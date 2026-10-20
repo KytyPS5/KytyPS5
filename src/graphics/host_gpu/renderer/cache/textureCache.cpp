@@ -1263,7 +1263,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	ImageId association = FindStencilPlane(depth, stencil);
 	if (!association) {
 		ForEachImageWithAddress(stencil.address, [&](ImageId id, Image& owner) {
-			if (owner.info.data == stencil && owner.info.extent == depth.info.extent) {
+			if (owner.info.data == stencil && owner.info.extent == depth.info.extent &&
+			    DataAspect(owner.info.pixel_format) != vk::ImageAspectFlagBits::eDepth) {
 				association = id;
 			}
 		});

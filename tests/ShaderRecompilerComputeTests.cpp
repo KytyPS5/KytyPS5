@@ -3336,6 +3336,95 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckStencilAssociationOwner() {
+    constexpr const char *name = "StencilAssociationOwner";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t plane_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "stencil association allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "stencil association mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto depth_target = [&](uint64_t depth, uint64_t stencil) {
+        auto desc = MakeLinearDesc(base + depth, plane_size, vk::Format::eD32SfloatS8Uint,
+                                   Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+                                   {128, 128, 1}, 1, 4, 1);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.stencil = {base + stencil, plane_size};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto associate = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        TextureCacheTestAccess::AssociateStencil(cache, id, desc.info.stencil);
+        return id;
+      };
+
+      const auto first = depth_target(0x00000, 0x10000);
+      const auto first_id = associate(first);
+      const auto first_planes = cache.GetImage(first_id).stencil_ids;
+      Require(name, "first target", first_planes.size() == 1 &&
+          cache.GetImage(first_planes[0]).depth_id == first_id,
+          "the first depth target has no stencil association");
+
+      const auto second = depth_target(0x20000, 0x00000);
+      const auto second_id = associate(second);
+      Require(name, "depth image kept", !cache.GetImage(first_id).depth_id &&
+          cache.GetImage(first_id).info.IsDepth() &&
+          cache.GetImage(first_id).info.HasStencil() &&
+          cache.GetImage(first_id).stencil_ids == first_planes,
+          "a depth image became the stencil association of another depth target");
+      const auto second_planes = cache.GetImage(second_id).stencil_ids;
+      Require(name, "own association", second_planes.size() == 1 && second_planes[0] != first_id &&
+          cache.GetImage(second_planes[0]).depth_id == second_id &&
+          cache.GetImage(second_planes[0]).info.data == second.info.stencil,
+          "the second depth target has no stencil association of its own");
+
+      cache.UnmapMemory(first.info.data.address, first.info.data.size);
+      scheduler.Finish();
+      Require(name, "retired together",
+          !TextureCacheTestAccess::Contains(cache, first_id) &&
+              !TextureCacheTestAccess::Contains(cache, first_planes[0]) &&
+              TextureCacheTestAccess::Contains(cache, second_id),
+          "a retired depth image left its stencil association behind");
+
+      auto standalone = MakeLinearDesc(base + 0x50000, plane_size, vk::Format::eS8Uint,
+                                       Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+                                       {128, 128, 1}, 1, 1, 1);
+      standalone.type = TextureCache::BindingType::DepthTarget;
+      standalone.info.stencil = standalone.info.data;
+      standalone.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+      standalone.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto standalone_id = cache.FindImage(standalone);
+      const auto third_id = associate(depth_target(0x40000, 0x50000));
+      Require(name, "standalone stencil adopted",
+          cache.GetImage(third_id).stencil_ids == std::vector{standalone_id} &&
+              cache.GetImage(standalone_id).depth_id == third_id,
+          "a standalone stencil target did not become the stencil association");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "stencil association release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckStreamBufferRing() {
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -59226,6 +59315,11 @@ int main(int argc, char **argv) {
     vulkan.CheckResolveCache();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--stencil-association-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStencilAssociationOwner();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-layout-only") == 0) {
     CheckStorageTextureLinearUploadLayout();
     CheckStorageTextureDepthTileUploadLayout();
@@ -59855,6 +59949,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
+  vulkan.CheckStencilAssociationOwner();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);

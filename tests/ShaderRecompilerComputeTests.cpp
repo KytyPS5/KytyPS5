@@ -4978,21 +4978,140 @@ public:
         Require("GpuCommandLane", "storage readback past the download ring",
                 release(1u << 9u, large_address, written),
                 "an image larger than the download ring was not read back");
-        // Without storage readback, an image enrolled for linear readback is
-        // copied back at the suspend point only, without trapping its pages.
+        // Without storage readback, a GL2 writeback arms on-demand CPU read
+        // tracking without proactively copying or blocking guest writes, while
+        // an actual guest CPU read downloads the image on demand.
         TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
         TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
         constexpr uint64_t enrolled_address = fault_base + 0x38000;
         const auto enrolled = shader_write(enrolled_address, {8, 8, 1}, linear);
+        auto enrolled_packet = make_interrupt_packet(0, 0, nullptr, 0, 0);
+        enrolled_packet[1] |= (1u << 9u) << 12u;
+        Pm4Execution enrolled_execution;
         const bool left =
-            release(1u << 9u, enrolled_address, stale) &&
-            TextureCacheTestAccess::PendingDownload(texture_cache, enrolled);
+            processor->Process(enrolled_execution, enrolled_packet) ==
+                Pm4ProcessResult::Complete &&
+            TextureCacheTestAccess::PendingDownload(texture_cache, enrolled) &&
+            !TextureCacheTestAccess::WriteBacksPending(texture_cache);
+        std::array<uint32_t, 4> enrolled_read{};
+        std::memcpy(enrolled_read.data(),
+                    reinterpret_cast<const void *>(enrolled_address),
+                    sizeof(enrolled_read));
         texture_cache.ProcessDownloadImages();
         Require("GpuCommandLane", "linear readback without storage readback",
-                left &&
+                left && enrolled_read == written &&
                     !TextureCacheTestAccess::WriteBacksPending(texture_cache),
-                "without storage readback, a GL2 release copied an image back "
-                "or a download blocked guest accesses");
+                "without storage readback, a GL2 release proactively copied "
+                "an image back, or an on-demand CPU read saw stale texels");
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+
+        // With all opt-in readback flags disabled, a tiled render-target write
+        // followed by a GL2 writeback still materializes on a guest CPU read.
+        constexpr uint64_t tiled_on_demand_address = fault_base + 0x24000;
+        (void)shader_write(tiled_on_demand_address, {8, 8, 1},
+                           Prospero::TileMode::kRenderTarget);
+        Require("GpuCommandLane", "on-demand tiled image readback",
+                release(1u << 9u, tiled_on_demand_address, written),
+                "a tiled GPU-written image was not materialized on CPU read");
+
+        // A full-image CPU invalidation drops the read-watcher without
+        // downloading, whereas a partial CPU write or a CPU write beside a
+        // GPU-written image on the same page preserves the unwritten texels.
+        constexpr uint64_t full_overwrite_address = fault_base + 0x28000;
+        const auto full_overwrite_image =
+            shader_write(full_overwrite_address, {8, 8, 1}, linear);
+        Pm4Execution overwrite_execution;
+        (void)processor->Process(overwrite_execution, enrolled_packet);
+        Common::DebugCounters::SetEnabled(true);
+        const auto dl_start = Common::DebugCounters::Get(
+            Common::DebugCounters::Counter::TextureDownloadBytes);
+        texture_cache.InvalidateMemory(
+            full_overwrite_address,
+            texture_cache.GetImage(full_overwrite_image).info.data.size);
+        const auto dl_full =
+            Common::DebugCounters::Get(
+                Common::DebugCounters::Counter::TextureDownloadBytes) -
+            dl_start;
+        Common::DebugCounters::SetEnabled(false);
+        Require("GpuCommandLane", "on-demand readback skips covered overwrite",
+                dl_full == 0,
+                "a whole-image CPU overwrite triggered a GPU image download");
+
+        constexpr uint64_t partial_write_address = fault_base + 0x2c000;
+        (void)shader_write(partial_write_address, {8, 8, 1}, linear);
+        (void)shader_write(partial_write_address + 0x800, {8, 4, 1}, linear);
+        Pm4Execution partial_execution;
+        (void)processor->Process(partial_execution, enrolled_packet);
+        constexpr uint32_t cpu_patch = 0xdeadbeefu;
+        std::memcpy(reinterpret_cast<void *>(partial_write_address), &cpu_patch,
+                    sizeof(cpu_patch));
+        std::array<uint32_t, 4> partial_head{};
+        std::array<uint32_t, 4> sibling_read{};
+        std::memcpy(partial_head.data(),
+                    reinterpret_cast<const void *>(partial_write_address),
+                    sizeof(partial_head));
+        std::memcpy(sibling_read.data(),
+                    reinterpret_cast<const void *>(partial_write_address + 0x800),
+                    sizeof(sibling_read));
+        Require("GpuCommandLane",
+                "on-demand readback preserves partial and shared-page writes",
+                partial_head[0] == cpu_patch &&
+                    partial_head[1] == written[1] &&
+                    partial_head[2] == written[2] &&
+                    partial_head[3] == written[3] && sibling_read == written,
+                "a partial CPU write or shared-page write lost GPU texels");
+
+        // A byte-disjoint CPU store on a queued image's page before GL2_WB
+        // marks it maybe-dirty; ArmPendingReadWatchers must still arm read
+        // tracking when the image edges are unchanged (whether refreshed earlier
+        // or resolved at the writeback boundary).
+        constexpr uint64_t pre_wb_address = fault_base + 0x14000;
+        const auto pre_wb_image =
+            shader_write(pre_wb_address, {8, 8, 1}, linear);
+        const auto pre_wb_refreshed =
+            shader_write(pre_wb_address + 0x1000, {8, 8, 1}, linear);
+        std::memcpy(reinterpret_cast<void *>(pre_wb_address + 0xc00),
+                    &cpu_patch, sizeof(cpu_patch));
+        std::memcpy(reinterpret_cast<void *>(pre_wb_address + 0x1c00),
+                    &cpu_patch, sizeof(cpu_patch));
+        const bool pre_wb_maybe_dirty =
+            texture_cache.GetImage(pre_wb_image).IsMaybeCpuDirty() &&
+            texture_cache.GetImage(pre_wb_refreshed).IsMaybeCpuDirty();
+        texture_cache.UpdateImage(pre_wb_refreshed);
+        Pm4Execution pre_wb_execution;
+        (void)processor->Process(pre_wb_execution, enrolled_packet);
+        std::array<uint32_t, 4> pre_wb_read{};
+        std::array<uint32_t, 4> pre_wb_refreshed_read{};
+        std::memcpy(pre_wb_read.data(),
+                    reinterpret_cast<const void *>(pre_wb_address),
+                    sizeof(pre_wb_read));
+        std::memcpy(pre_wb_refreshed_read.data(),
+                    reinterpret_cast<const void *>(pre_wb_address + 0x1000),
+                    sizeof(pre_wb_refreshed_read));
+        Require("GpuCommandLane",
+                "on-demand readback survives pre-writeback shared-page store",
+                pre_wb_maybe_dirty &&
+                    texture_cache.GetImage(pre_wb_image).SafeToDownload() &&
+                    pre_wb_read == written && pre_wb_refreshed_read == written,
+                "a pre-writeback shared-page store dropped read tracking");
+
+        // An older GPU-dirty BufferCache range under a newer GPU-written
+        // image must not clobber the materialized image on a guest CPU read.
+        constexpr uint64_t superseded_address = fault_base + 0x18000;
+        auto superseded_buffer =
+            buffer_cache.ObtainBuffer(superseded_address, 16, true, false);
+        Require("GpuCommandLane", "superseded buffer setup",
+                superseded_buffer.first != nullptr,
+                "failed to create the older GPU buffer");
+        superseded_buffer.first->Fill(superseded_buffer.second, 16, stale[0]);
+        texture_cache.InvalidateMemoryFromGPU(superseded_address, 16);
+        (void)shader_write(superseded_address, {8, 8, 1}, linear);
+        Require("GpuCommandLane",
+                "on-demand readback supersedes older GPU buffer",
+                release(1u << 9u, superseded_address, written),
+                "an older GPU buffer overwrote a newer GPU image on CPU read");
+
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
         // With storage readback too, linear readback still queues a rewrite,
         // and a GL2 writeback copies it back.
         TextureCacheTestAccess::SetStorageReadback(texture_cache, true);

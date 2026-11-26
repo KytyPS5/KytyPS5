@@ -48,6 +48,8 @@ public:
 
 	bool Create(const std::filesystem::path& name);
 	bool Open(const std::filesystem::path& name, Mode mode);
+	// Opens a directory handle so its times can be queried after the pathname changes.
+	bool OpenDirectory(const std::filesystem::path& name);
 
 	void Close();
 
@@ -87,6 +89,7 @@ public:
 	static bool DeleteFile(const std::filesystem::path& name);
 
 	static std::vector<DirEntry> GetDirEntries(const std::filesystem::path& path);
+	std::vector<DirEntry> GetDirEntries() const;
 	static bool RenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 	KYTY_CLASS_NO_COPY(File);

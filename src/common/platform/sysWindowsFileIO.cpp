@@ -12,6 +12,8 @@
 #include "common/platform/sysFileIO.h"
 #include "common/stringUtils.h"
 
+#include <array>
+
 
 // NOLINTNEXTLINE(readability-identifier-naming)
 struct sys_file_t {
@@ -71,6 +73,17 @@ sys_file_t* SysFileOpenW(const std::filesystem::path& file_name) {
 
 sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, READ_WRITE_DELETE, OPEN_EXISTING);
+}
+
+sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
+	// A backup-semantics handle opens a directory and queries its times through the handle,
+	// not the pathname.
+	HANDLE handle = CreateFileW(file_name.c_str(), GENERIC_READ, FILE_SHARE_POSIX, nullptr,
+	                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
+		return nullptr;
+	}
+	return new sys_file_t {handle};
 }
 
 void SysFileClose(sys_file_t* f) {
@@ -159,13 +172,16 @@ SysFileTimeStruct SysFileGetLastWriteTimeUtc(const std::filesystem::path& name) 
 
 void SysFileGetLastAccessAndWriteTimeUtc(const std::filesystem::path& name, SysFileTimeStruct& a,
                                          SysFileTimeStruct& w) {
-	sys_file_t* f = SysFileOpenR(name);
-	if (f == nullptr) {
+	// A backup-semantics handle follows symbolic links (GetFileAttributesExW would report the
+	// link itself) and can also open directories, whose timestamps the guest reads too.
+	const HANDLE handle = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_POSIX, nullptr,
+	                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	if (handle == INVALID_HANDLE_VALUE) {
 		a.is_invalid = w.is_invalid = true;
 		return;
 	}
-	SysFileGetLastAccessAndWriteTimeUtc(*f, a, w);
-	SysFileClose(f);
+	a.is_invalid = w.is_invalid = (GetFileTime(handle, nullptr, &a.time, &w.time) == 0);
+	CloseHandle(handle);
 }
 
 void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a,
@@ -196,6 +212,28 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 	} while (FindNextFileW(h, &data) != 0);
 
 	FindClose(h);
+}
+
+void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
+	alignas(FILE_ID_BOTH_DIR_INFO) std::array<std::uint8_t, 64 * 1024> buffer {};
+	for (;;) {
+		if (GetFileInformationByHandleEx(f.handle, FileIdBothDirectoryInfo, buffer.data(),
+		                                 static_cast<DWORD>(buffer.size())) == 0) {
+			break;
+		}
+		for (std::size_t offset = 0;;) {
+			const auto* info = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer.data() + offset);
+			sys_dir_entry_t r {};
+			r.is_file = (info->FileAttributes & static_cast<DWORD>(FILE_ATTRIBUTE_DIRECTORY)) == 0u;
+			r.name = Common::PathToString(std::filesystem::path(
+			    std::wstring(info->FileName, info->FileNameLength / sizeof(WCHAR))));
+			out.push_back(std::move(r));
+			if (info->NextEntryOffset == 0) {
+				break;
+			}
+			offset += info->NextEntryOffset;
+		}
+	}
 }
 
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst) {

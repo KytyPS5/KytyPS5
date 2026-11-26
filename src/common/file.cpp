@@ -88,6 +88,18 @@ bool File::Open(const std::filesystem::path& name, Mode mode) {
 	return m_p->f != nullptr;
 }
 
+bool File::OpenDirectory(const std::filesystem::path& name) {
+	EXIT_IF(!IsInvalid());
+
+	m_file_name = name;
+	if (IsArchivePath(name)) {
+		// A mounted archive has no host directory handle; its times come from the archive.
+		return true;
+	}
+	m_p->f = SysFileOpenDir(name);
+	return m_p->f != nullptr;
+}
+
 void File::Close() {
 	m_p->archive.reset();
 	if (m_p->f != nullptr) {
@@ -358,6 +370,20 @@ std::vector<File::DirEntry> File::GetDirEntries(const std::filesystem::path& pat
 		ret.emplace_back(std::move(f.name), f.is_file);
 	}
 
+	return ret;
+}
+
+std::vector<File::DirEntry> File::GetDirEntries() const {
+	EXIT_IF(IsInvalid());
+
+	std::vector<sys_dir_entry_t> files;
+	SysFileGetDents(*m_p->f, files);
+
+	std::vector<DirEntry> ret;
+	ret.reserve(files.size());
+	for (auto& f: files) {
+		ret.emplace_back(std::move(f.name), f.is_file);
+	}
 	return ret;
 }
 

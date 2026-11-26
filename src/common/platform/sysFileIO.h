@@ -26,6 +26,7 @@ sys_file_t* SysFileCreate(const std::filesystem::path& file_name);
 sys_file_t* SysFileOpenR(const std::filesystem::path& file_name);
 sys_file_t* SysFileOpenW(const std::filesystem::path& file_name);
 sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name);
+sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name);
 void        SysFileClose(sys_file_t* f);
 uint64_t    SysFileSize(sys_file_t& f);                    // NOLINT(google-runtime-references)
 bool        SysFileSeek(sys_file_t& f, uint64_t offset);   // NOLINT(google-runtime-references)
@@ -45,6 +46,8 @@ void SysFileGetLastAccessAndWriteTimeUtc(const std::filesystem::path& name, SysF
 void SysFileGetLastAccessAndWriteTimeUtc(sys_file_t& f, SysFileTimeStruct& a, SysFileTimeStruct& w);
 // NOLINTNEXTLINE(google-runtime-references)
 void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entry_t>& out);
+// NOLINTNEXTLINE(google-runtime-references)
+void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out);
 bool SysFileRenameFile(const std::filesystem::path& src, const std::filesystem::path& dst);
 
 #endif /* KYTY_COMMON_PLATFORM_SYSFILEIO_H_ */

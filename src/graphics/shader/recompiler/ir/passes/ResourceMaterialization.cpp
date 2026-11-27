@@ -66,6 +66,12 @@ Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
 	}
 }
 
+bool ReadsFirstSample(const ImageResource& image) {
+	return image.resource_class == ImageResourceClass::Sampled &&
+	       image.dimension == Decoder::ImageDimension::Dim2D && image.sample_access_only &&
+	       !image.depth_compare && !image.r128;
+}
+
 bool NullImageDescriptor(const DescriptorValue& descriptor) {
 	return descriptor.dwords[0] == 0 && (descriptor.dwords[1] & 0xffu) == 0;
 }
@@ -981,7 +987,11 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			                                  : Prospero::TextureNumericClass::Float;
 			continue;
 		}
-		const auto descriptor_dimension = DescriptorDimension(descriptor, base.dimension);
+		auto descriptor_dimension = DescriptorDimension(descriptor, base.dimension);
+		if (descriptor_dimension == Decoder::ImageDimension::Dim2DMsaa &&
+		    image.indirect_root == ImageResource::NoIndirectImage && ReadsFirstSample(base)) {
+			descriptor_dimension = Decoder::ImageDimension::Dim2D;
+		}
 		if (descriptor_dimension == Decoder::ImageDimension::Unknown) {
 			return SpecializationFail(fmt::format(
 			    "image descriptor {} has unsupported type {}: {:08x},{:08x},{:08x},{:08x},"

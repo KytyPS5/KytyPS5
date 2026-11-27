@@ -3862,6 +3862,55 @@ void TestGuardedMaterialImageKey() {
   }
 }
 
+void TestSampledMsaaImageReadsFirstSample() {
+  constexpr uint32_t FourSamples = 2u;
+  enum class Access { Sample, CompareSample, Gather, MsaaLoad };
+  for (const auto access : {Access::Sample, Access::CompareSample, Access::Gather, Access::MsaaLoad}) {
+    Fixture fixture;
+    std::array<Value, 8> words;
+    for (uint32_t word = 0; word < words.size(); ++word) {
+      words[word] = fixture.UserData(word);
+    }
+    const auto image = fixture.Image(words);
+    const auto sampler = fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)});
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Image;
+    memory.image_dimension = access == Access::MsaaLoad ? Decoder::ImageDimension::Dim2DMsaa
+                                                        : Decoder::ImageDimension::Dim2D;
+    if (access == Access::Gather) {
+      fixture.Emit(ValueOpcode::ImageGatherRaw,
+                   {image, sampler, fixture.ImageAddress(), Value(1u), Value(0u), Value(0u), Value(0u),
+                    Value(true)},
+                   fixture.AddMemory(memory, 0x80));
+    } else if (access == Access::MsaaLoad) {
+      fixture.Emit(ValueOpcode::ImageRead, {image, fixture.ImageAddress(), Value(true)},
+                   fixture.AddMemory(memory, 0x80));
+    } else {
+      fixture.Emit(ValueOpcode::ImageSampleRaw, {image, sampler, fixture.ImageAddress(), Value(true)},
+                   fixture.AddMemory(memory, 0x80));
+    }
+    fixture.PlanAndTrack();
+    auto plan = ExtractResourcePlan(fixture.program);
+    plan.info.images[0].depth_compare = access == Access::CompareSample;
+    std::array<uint32_t, 8> user_data{};
+    user_data[0] = 0x100u;
+    user_data[1] = static_cast<uint32_t>(
+        Libs::Graphics::Prospero::BufferFormat::k32_32_32_32Float) << 20u;
+    user_data[3] = Libs::Graphics::DstSel(4, 5, 6, 7) | (FourSamples << 16u) |
+        (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
+    user_data[5] = FourSamples << 4u;
+    const SrtRuntime runtime{.user_data = user_data};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    const auto expected = access == Access::Sample ? Decoder::ImageDimension::Dim2D
+                                                   : Decoder::ImageDimension::Dim2DMsaa;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              snapshot.images[0].dwords == user_data &&
+              specialization.images[0].dimension == expected,
+          "a 2D MSAA T# read only by 2D samples did not specialize as its sample 0, or another access did");
+  }
+}
+
 void TestImageDescriptorFields() {
   constexpr std::array<std::pair<uint32_t, uint32_t>, 5> reserved{
       {{1u, 0x20000000u}, {2u, 0x70003000u}, {4u, 0xe000e000u},
@@ -9647,6 +9696,7 @@ int main() {
     Run("pointer-table indexed material keys", TestPointerTableIndexedMaterialKeys);
     Run("guarded material image key", TestGuardedMaterialImageKey);
     Run("image descriptor fields", TestImageDescriptorFields);
+    Run("sampled MSAA image reads first sample", TestSampledMsaaImageReadsFirstSample);
     Run("draw-uniform scalar image", TestUniformScalarBufferImage);
     Run("compact scalar image table", TestCompactScalarImageTable);
     Run("scalar buffer selector domain", TestScalarBufferSelectorDomain);

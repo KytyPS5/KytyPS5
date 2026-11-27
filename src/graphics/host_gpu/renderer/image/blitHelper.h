@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <compare>
 #include <vector>
 
@@ -22,10 +23,21 @@ public:
 	~BlitHelper();
 	KYTY_CLASS_NO_COPY(BlitHelper);
 
+	enum class FirstSampleClass : uint8_t { Float, Uint, Sint };
+
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
+	void CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric);
 
 private:
+	enum class Pass : uint8_t {
+		ColorToMsDepth,
+		FirstSampleFloat,
+		FirstSampleUint,
+		FirstSampleSint
+	};
+
 	struct PipelineKey {
+		Pass       pass    = Pass::ColorToMsDepth;
 		uint32_t   samples = 1;
 		vk::Format format  = vk::Format::eUndefined;
 
@@ -45,6 +57,7 @@ private:
 	vk::PipelineLayout      m_pipeline_layout   = nullptr;
 	vk::ShaderModule        m_vertex_shader     = nullptr;
 	vk::ShaderModule        m_fragment_shader   = nullptr;
+	std::array<vk::ShaderModule, 3> m_first_sample_shaders {};
 	std::vector<Pipeline>   m_pipelines;
 };
 

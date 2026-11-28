@@ -485,14 +485,18 @@ public:
 					offset = ScalarTableKey(*block, where, read, indirect.table_stride);
 				} else if (plan.table_indexed) {
 					const auto* table = read.Arg(0).ResolveInstruction();
+					const auto row =
+					    plan.table_lane_mask.IsEmpty()
+					        ? read.Arg(1)
+					        : emit(ValueOpcode::ReadFirstLane, {read.Arg(1), plan.table_lane_mask});
 					const auto stride = emit(ValueOpcode::BitFieldUExtract,
 					    {table->Arg(1), Value(16u), Value(14u)});
 					const auto format = emit(ValueOpcode::BitFieldUExtract,
 					    {table->Arg(3), Value(12u), Value(7u)});
 					offset = emit(ValueOpcode::IAdd32,
-					    {emit(ValueOpcode::IMul32, {read.Arg(1), stride}), Value(memory.offset)});
+					    {emit(ValueOpcode::IMul32, {row, stride}), Value(memory.offset)});
 					valid = emit(ValueOpcode::LogicalAnd,
-					    {emit(ValueOpcode::ULessThan32, {read.Arg(1), table->Arg(2)}),
+					    {emit(ValueOpcode::ULessThan32, {row, table->Arg(2)}),
 					     emit(ValueOpcode::INotEqual32, {format, Value(0u)})});
 				} else {
 					const auto dynamic = emit(ValueOpcode::BitwiseAnd32, {read.Arg(1), Value(~3u)});
@@ -643,6 +647,7 @@ private:
 		bool retain_reads = false;
 		bool table_indexed = false;
 		const Inst* table_read = nullptr;
+		Value table_lane_mask;
 		const Inst* selection_anchor = nullptr;
 	};
 
@@ -3264,6 +3269,9 @@ private:
 			const auto* memory = ScalarReadMemory(*read, memory_index);
 			uint32_t component = 0;
 			const bool indexed = memory == nullptr;
+			const auto* lane =
+			    indexed ? InstOf(descriptor.dwords[dword], ValueOpcode::ReadFirstLane) : nullptr;
+			const auto lane_mask = lane != nullptr ? lane->Arg(1) : Value {};
 			if (indexed) {
 				if (handle.NumArgs() != 8u) return false;
 				const auto selected = UniformizedMaterialValue(descriptor.dwords[dword], handle);
@@ -3312,12 +3320,14 @@ private:
 			if (dword == 0u) {
 				if (component != 0u) return false;
 				plan.table_indexed = indexed;
+				plan.table_lane_mask = lane_mask;
 				key = current_key;
 				table_offset = offset;
 				table_immediate = memory->offset;
 				table_stride = stride;
 			} else if (plan.table_indexed != indexed || table_stride != stride ||
 			           !EquivalentValue(m_program, key, current_key) ||
+			           !EquivalentValue(m_program, lane_mask, plan.table_lane_mask) ||
 			           uint64_t {table_offset & alignment_mask} + (table_immediate & alignment_mask) +
 			                   dword * sizeof(uint32_t) !=
 			               uint64_t {offset & alignment_mask} + (memory->offset & alignment_mask)) {

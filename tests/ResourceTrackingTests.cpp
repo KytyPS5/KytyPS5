@@ -935,6 +935,77 @@ void TestWaterfallImageTable() {
              "waterfall without all descriptor equality witnesses was accepted");
 }
 
+void TestLaneReadIndexedImageTable() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  enum class Variant { Unpredicated, Selected, MixedMasks };
+  for (const auto variant : {Variant::Unpredicated, Variant::Selected, Variant::MixedMasks}) {
+    const bool selected = variant == Variant::Selected;
+    Fixture fixture;
+    auto *entry = fixture.block;
+    auto *body = fixture.AddBlock();
+    auto *exit = fixture.AddBlock();
+    entry->AddBranch(body);
+    const auto lane = fixture.Emit(ValueOpcode::LaneId);
+    const auto row = fixture.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(1u)});
+    const auto active =
+        variant == Variant::Unpredicated ? Value(true) : fixture.Emit(ValueOpcode::INotEqual32, {lane, Value(5u)});
+    const auto narrow = fixture.Emit(ValueOpcode::INotEqual32, {lane, Value(6u)});
+    const std::array masks{active, variant == Variant::MixedMasks ? narrow : active};
+    const auto load_mask = selected ? active : Value(true);
+    if (variant != Variant::Unpredicated) {
+      const auto witness =
+          variant == Variant::MixedMasks ? fixture.Emit(ValueOpcode::LogicalAnd, {active, narrow}) : active;
+      entry->AddBranch(exit);
+      entry->condition = fixture.Emit(ValueOpcode::ConditionRef, {witness}, CFG::BranchCondition::ExecNonZero);
+      entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = body, .false_block = exit};
+    } else {
+      entry->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = body};
+    }
+    body->AddBranch(exit);
+    body->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = exit};
+    exit->terminator.kind = CFG::TerminatorKind::Return;
+    fixture.block = body;
+    const auto table = fixture.Buffer({fixture.UserData(0), fixture.UserData(1), fixture.UserData(2),
+                                       fixture.UserData(3)});
+    std::array<Value, 8> image_words;
+    for (uint32_t group = 0; group < 2u; ++group) {
+      MemoryInfo memory;
+      memory.kind = ResourceKind::Buffer;
+      memory.idxen = true;
+      memory.data_dwords = 4u;
+      memory.offset = 16u + group * 16u;
+      const auto loaded = fixture.Emit(ValueOpcode::LoadBufferU32x4, {table, row, Value(0u), Value(0u), load_mask},
+                                       fixture.AddMemory(memory, 0x850u));
+      for (uint32_t component = 0; component < 4u; ++component) {
+        auto local = fixture.Emit(ValueOpcode::CompositeExtractU32x4, {loaded, Value(component)});
+        if (selected) local = fixture.Emit(ValueOpcode::SelectU32, {active, local, Value(0u)});
+        image_words[group * 4u + component] = fixture.Emit(ValueOpcode::ReadFirstLane, {local, masks[group]});
+      }
+    }
+    const auto image = fixture.Image(image_words);
+    MemoryInfo sample;
+    sample.kind = ResourceKind::Image;
+    sample.image_dimension = Decoder::ImageDimension::Dim2D;
+    fixture.Emit(ValueOpcode::ImageSampleRaw,
+                 {image, fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}), fixture.ImageAddress(),
+                  active},
+                 fixture.AddMemory(sample, 0x92cu));
+    if (variant == Variant::MixedMasks) {
+      CheckFatal([&] { fixture.PlanAndTrack(); }, "not a valid runtime value",
+                 "image table accepted descriptor DWORDs read from different lanes");
+      continue;
+    }
+    fixture.PlanAndTrack();
+    const auto arg = [](const Inst *inst, uint32_t index) {
+      return inst != nullptr ? inst->Arg(index).Resolve().TryInstruction() : nullptr;
+    };
+    const auto *index = arg(arg(arg(arg(image.Instruction(), 0u), 1u), 0u), 0u);
+    Check(index != nullptr && index->GetOpcode() == ValueOpcode::ReadFirstLane && index->Arg(0).Resolve() == row &&
+              index->Arg(1).Resolve() == active,
+          "lane-read image table projected each lane's own row instead of the read lane's row");
+  }
+}
+
 void TestNestedPointerImageTable() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   enum class Address { Shared, Equivalent, ImageMismatch, SamplerMismatch };
@@ -10181,6 +10252,7 @@ int main() {
     Run("bounded image view eligibility", TestBoundedImageViewEligibility);
     Run("exact unfiltered image candidates", TestExactUnfilteredImageCandidates);
     Run("waterfall image table", TestWaterfallImageTable);
+    Run("lane-read indexed image table", TestLaneReadIndexedImageTable);
     Run("nested pointer image table", TestNestedPointerImageTable);
     Run("indexed pointer image table", TestIndexedPointerImageTable);
     Run("guarded direct image table", TestGuardedDirectImageTable);

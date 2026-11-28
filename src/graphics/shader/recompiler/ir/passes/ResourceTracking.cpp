@@ -1538,16 +1538,24 @@ private:
 		if (inst->GetOpcode() != ValueOpcode::Phi || inst->GetType() != Type::U1 ||
 		    test == nullptr || test->Parent() == inst->Parent() || !AvailableBefore(*test, *inst))
 			return false;
-		// The required predicate must be invariant across this loop. Every entry
-		// establishes it; carried masks may only remove lanes from this same Phi.
-		bool entry = false;
-		for (size_t arm = 0; arm < inst->NumArgs(); ++arm) {
-			const bool carried = Dominates(inst->Parent(), inst->PhiBlock(arm));
-			if (carried && !allow_phi) return false;
-			if (!Implies(inst->Arg(arm), carried ? guard : required, false)) return false;
-			entry |= !carried;
-		}
-		return entry;
+		const std::pair visit {guard, required};
+		if (std::ranges::find(m_open_implications, visit) != m_open_implications.end())
+			return false;
+		m_open_implications.push_back(visit);
+		const bool implied = [&] {
+			// The required predicate must be invariant across this loop. Every entry
+			// establishes it; carried masks may only remove lanes from this same Phi.
+			bool entry = false;
+			for (size_t arm = 0; arm < inst->NumArgs(); ++arm) {
+				const bool carried = Dominates(inst->Parent(), inst->PhiBlock(arm));
+				if (carried && !allow_phi) return false;
+				if (!Implies(inst->Arg(arm), carried ? guard : required, false)) return false;
+				entry |= !carried;
+			}
+			return entry;
+		}();
+		m_open_implications.pop_back();
+		return implied;
 	}
 
 	Value EqualLocalValue(Value guard, const auto& matches) const {
@@ -4792,6 +4800,7 @@ private:
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
 	std::map<const Block*, DescriptorValues>   m_descriptor_values;
 	mutable std::unordered_map<const Inst*, bool>   m_loop_proofs; // By loop-bound comparison.
+	mutable std::vector<std::pair<Value, Value>>    m_open_implications;
 	ShaderWrites                               m_shader_writes = ShaderWrites::None;
 };
 

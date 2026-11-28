@@ -3947,6 +3947,50 @@ void TestGraphicsPointerTableMaterialKeys() {
         "pixel pointer-table selector lost its sorted raw keys or the OOB-zero root descriptor");
 }
 
+void TestIrreduciblePhiImplication() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture f;
+  auto *entry = f.block, *x = f.AddBlock(), *y = f.AddBlock(), *use = f.AddBlock(), *exit = f.AddBlock();
+  entry->AddBranch(x);
+  entry->AddBranch(y);
+  x->AddBranch(use);
+  x->AddBranch(y);
+  y->AddBranch(x);
+  y->AddBranch(exit);
+  use->AddBranch(exit);
+  const auto lane = f.Emit(ValueOpcode::LaneId);
+  const auto required = f.Emit(ValueOpcode::INotEqual32, {lane, Value(5u)});
+  const auto first = f.Emit(ValueOpcode::LogicalAnd, {required, f.Emit(ValueOpcode::INotEqual32, {lane, Value(6u)})});
+  const auto second = f.Emit(ValueOpcode::LogicalAnd, {required, f.Emit(ValueOpcode::INotEqual32, {lane, Value(7u)})});
+  auto &a = x->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U1));
+  auto &b = y->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U1));
+  a.AddPhiOperand(entry, first);
+  a.AddPhiOperand(y, Value(&b));
+  b.AddPhiOperand(entry, second);
+  b.AddPhiOperand(x, Value(&a));
+  const auto branch = [&](Block *from, Value condition, Block *taken, Block *other) {
+    from->condition = f.Emit(ValueOpcode::ConditionRef, {condition}, CFG::BranchCondition::ExecNonZero, from);
+    from->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = taken, .false_block = other};
+  };
+  branch(entry, first, x, y);
+  branch(x, Value(&a), use, y);
+  branch(y, Value(&b), x, exit);
+  use->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = exit};
+  exit->terminator.kind = CFG::TerminatorKind::Return;
+  f.block = use;
+  std::array<Value, 8> words;
+  words[0] = f.Emit(ValueOpcode::ReadFirstLane, {lane, required});
+  for (uint32_t word = 1; word < words.size(); ++word) words[word] = f.UserData(word);
+  MemoryInfo sample;
+  sample.kind = ResourceKind::Image;
+  sample.image_dimension = Decoder::ImageDimension::Dim2D;
+  f.Emit(ValueOpcode::ImageSampleRaw,
+         {f.Image(words), f.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}), f.ImageAddress(), required},
+         f.AddMemory(sample, 0x194u));
+  CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
+             "a lane read under a Phi cycle of an irreducible CFG was accepted as a descriptor");
+}
+
 void TestGraphicsThreadBitMaterialKeys() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   enum class Variant {
@@ -10264,6 +10308,7 @@ int main() {
     Run("signed guarded material image key", TestSignedGuardedMaterialImageKey);
     Run("graphics pointer-table material keys", TestGraphicsPointerTableMaterialKeys);
     Run("graphics thread-bit material keys", TestGraphicsThreadBitMaterialKeys);
+    Run("irreducible phi implication", TestIrreduciblePhiImplication);
     Run("image descriptor fields", TestImageDescriptorFields);
     Run("draw-uniform scalar image", TestUniformScalarBufferImage);
     Run("compact scalar image table", TestCompactScalarImageTable);

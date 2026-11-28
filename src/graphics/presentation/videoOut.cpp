@@ -218,6 +218,7 @@ public:
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
 	void Wait(VideoOutConfig& cfg, int index);
+	void NotifyGpuCommandQueued();
 
 private:
 	enum class RequestState { Reserved, Ready, Presenting };
@@ -1066,21 +1067,39 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 		if (m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
+		if (Libs::Graphics::GuestGpu::IsGpuThread() && m_presenter.Renderer().GetGpu().HasPendingCommands()) {
+			m_mutex.Unlock();
+			m_presenter.Renderer().GetGpu().ProcessCommands();
+			m_mutex.Lock();
+			continue;
+		}
 		m_submit_slot_cond_var.Wait(&m_mutex);
 	}
 }
 
 void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	Common::LockGuard lock(m_mutex);
-
+	
 	auto has_request = [this, &cfg, index] {
 		auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
 		return std::any_of(m_requests.begin(), m_requests.end(), matches) ||
 		       std::any_of(m_cpu_requests.begin(), m_cpu_requests.end(), matches);
 	};
 	while (has_request()) {
+		if (Libs::Graphics::GuestGpu::IsGpuThread() && m_presenter.Renderer().GetGpu().HasPendingCommands()) {
+			m_mutex.Unlock();
+			m_presenter.Renderer().GetGpu().ProcessCommands();
+			m_mutex.Lock();
+			continue;
+		}
 		m_done_cond_var.Wait(&m_mutex);
 	}
+}
+
+void FlipQueue::NotifyGpuCommandQueued() {
+	Common::LockGuard lock(m_mutex);
+	m_done_cond_var.SignalAll();
+	m_submit_slot_cond_var.SignalAll();
 }
 
 bool FlipQueue::Flip() {
@@ -1555,6 +1574,10 @@ void VideoOutDriver::WaitFlipDone(const uint64_t* label) {
 	EXIT_IF(ctx == nullptr);
 
 	m_impl->GetFlipQueue().Wait(*ctx, static_cast<int>(label - ctx->labels.data()));
+}
+
+void VideoOutDriver::NotifyGpuCommandQueued() {
+	m_impl->GetFlipQueue().NotifyGpuCommandQueued();
 }
 
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus) {

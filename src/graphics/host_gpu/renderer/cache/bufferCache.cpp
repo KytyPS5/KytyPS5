@@ -364,7 +364,8 @@ BufferCache::BufferMap::iterator BufferCache::FirstOverlap(uint64_t address) {
 	return first;
 }
 
-BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
+BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size,
+                                                        bool allow_stream_leap) {
 	static constexpr int StreamLeapThreshold = 16;
 
 	auto begin           = vaddr;
@@ -381,7 +382,8 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 		const bool  expands_right = buffer_end > end;
 		begin                     = std::min(begin, buffer_begin);
 		end                       = std::max(end, buffer_end);
-		if (!has_stream_leap && (stream_score += buffer.StreamScore()) > StreamLeapThreshold) {
+		if (allow_stream_leap && !has_stream_leap &&
+		    (stream_score += buffer.StreamScore()) > StreamLeapThreshold) {
 			has_stream_leap = true;
 			// Reserve space in the incoming stream's direction of growth.
 			// The old buffer extending left of the request predicts growth to the right, and vice versa.
@@ -423,7 +425,10 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
-	const auto overlap = ResolveOverlaps(vaddr, size);
+	auto overlap       = ResolveOverlaps(vaddr, size, true);
+	if (overlap.end - overlap.begin > m_graphics.max_buffer_size) {
+		overlap = ResolveOverlaps(vaddr, size, false);
+	}
 
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,

@@ -6482,6 +6482,34 @@ public:
                 right && right_size == right_begin - right_window && before_right != right &&
                     BufferCacheTestAccess::PageOwner(cache, right_begin) == right,
                 "a capped window took a cached buffer past the device limit");
+
+        constexpr uint64_t stream_limit_pages = 32;
+        constexpr uint64_t stream_pages = 19;
+        constexpr int stream_score = 17;
+        constexpr uint64_t far_offset_pages = 64;
+        constexpr uint64_t far_pages = 256;
+        buffer_limit = 2 * (page + BufferCache::STREAM_LEAP_SIZE) + stream_limit_pages * page;
+        const uint64_t stream_begin = base + 0x4300000;
+        auto stream = cache.FindBuffer(stream_begin, 2 * page);
+        for (uint64_t grown_end = stream_begin + 2 * page; grown_end < stream_begin + stream_pages * page;
+             grown_end += page) {
+          stream = cache.FindBuffer(grown_end - 4, 8);
+        }
+        const uint64_t far_begin = stream_begin + far_offset_pages * page;
+        const auto far_buffer = cache.FindBuffer(far_begin, far_pages * page);
+        Require(name, "stream before a capped window",
+                cache.GetBuffer(stream).CpuAddress() == stream_begin &&
+                    cache.GetBuffer(stream).Size() == stream_pages * page &&
+                    cache.GetBuffer(stream).StreamScore() == stream_score && far_buffer &&
+                    cache.GetBuffer(far_buffer).Size() < buffer_limit,
+                "the cached stream buffer did not reach the stream-leap score");
+        const uint64_t stream_window = stream_begin + page + 0x100;
+        const auto stream_size = cache.FitWindow(stream_window, 2 * stream_limit_pages * page);
+        const auto stream_merged = cache.FindBuffer(stream_window, stream_size);
+        Require(name, "capped window with a stream leap within the limit",
+                cache.GetBuffer(stream_merged).Size() <= buffer_limit &&
+                    BufferCacheTestAccess::PageOwner(cache, far_begin) == far_buffer,
+                "a stream leap merged a capped window into a buffer above the device limit");
         buffer_limit = original_buffer_limit;
       }
 

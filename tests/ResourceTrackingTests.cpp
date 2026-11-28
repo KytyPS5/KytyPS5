@@ -9501,13 +9501,20 @@ void TestMaskedRelativeRegisterWrites() {
                        {fixture.Emit(ValueOpcode::IEqual32, {Value(&bound), Value(7u)}, 0, body), lane,
                         Value(&records)}, 0, body)
         : relative_write(Value(&records), variant == Variant::DescriptorClobber ? 12u : 18u, executing, body);
+    auto carried_records = records_write;
+    if (unmasked_latch) {
+      auto &carried = *latch->PrependNewInst(latch->begin(), ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      carried.AddPhiOperand(body, records_write);
+      carried.AddPhiOperand(gate, Value(&records));
+      carried_records = Value(&carried);
+    }
     const auto bound_write = unmasked_latch
         ? relative_write(Value(&bound), 21u, Value(true), latch)
         : relative_write(Value(&bound), variant == Variant::BoundClobber ? 12u : 22u, executing, body);
     bound.AddPhiOperand(entry, initial_bound);
     bound.AddPhiOperand(latch, bound_write);
     records.AddPhiOperand(entry, initial_records);
-    records.AddPhiOperand(latch, records_write);
+    records.AddPhiOperand(latch, carried_records);
     mask.AddPhiOperand(entry, variant == Variant::WideEntry ? Value(true) : launched);
     mask.AddPhiOperand(latch, variant == Variant::WideningMask ? in_range : active);
     counter.AddPhiOperand(entry, Value(0u));

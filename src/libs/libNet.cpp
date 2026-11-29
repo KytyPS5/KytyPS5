@@ -208,6 +208,10 @@ int KYTY_SYSV_ABI NetEpollDestroy(int eid) {
 	return FinishSocketCall(Net::EpollDestroy(eid));
 }
 
+int KYTY_SYSV_ABI NetSocketAbort(int s, int flags) {
+	return FinishNetCall(Net::SocketAbort(s, flags));
+}
+
 int KYTY_SYSV_ABI NetSocketClose(int s) {
 	return FinishNetCall(Net::SocketClose(s));
 }
@@ -222,7 +226,7 @@ int KYTY_SYSV_ABI NetSetsockopt(int s, int level, int optname, const void* optva
 }
 
 int KYTY_SYSV_ABI NetSendto(int s, const void* buf, size_t len, int flags, const void* addr,
-                         uint32_t addrlen) {
+                            uint32_t addrlen) {
 	const auto size = std::min<size_t>(len, std::numeric_limits<int>::max());
 	return FinishSocketCall(
 	    static_cast<int>(Net::Sendto(s, buf, size, flags | 0x20000, addr, addrlen)));
@@ -238,7 +242,7 @@ int KYTY_SYSV_ABI NetRecv(int s, void* buf, size_t len, int flags) {
 }
 
 int KYTY_SYSV_ABI NetRecvfrom(int s, void* buf, size_t len, int flags, void* addr,
-                               uint32_t* addrlen) {
+                              uint32_t* addrlen) {
 	const auto size = std::min<size_t>(len, std::numeric_limits<int>::max());
 	return FinishSocketCall(static_cast<int>(Net::Recvfrom(s, buf, size, flags, addr, addrlen)));
 }
@@ -289,6 +293,7 @@ LIB_DEFINE(InitNet_1_Net) {
 	LIB_FUNC("kOj1HiAGE54", LibNet::NetListen);
 	LIB_FUNC("TSM6whtekok", LibNet::NetShutdown);
 	LIB_FUNC("Q4qBuN-c0ZM", LibNet::NetSocket);
+	LIB_FUNC("zJGf8xjFnQE", LibNet::NetSocketAbort);
 	LIB_FUNC("45ggEzakPJQ", LibNet::NetSocketClose);
 	LIB_FUNC("xphrZusl78E", LibNet::NetGetsockopt);
 	LIB_FUNC("2mKX2Spso7I", LibNet::NetSetsockopt);
@@ -657,7 +662,8 @@ static int KYTY_SYSV_ABI GameLiveStreamingGetCurrentStatus2(GameLiveStreamingSta
 	return OK;
 }
 
-static int KYTY_SYSV_ABI GameLiveStreamingGetSocialFeedbackMessagesCount(int type, uint32_t* count) {
+static int KYTY_SYSV_ABI GameLiveStreamingGetSocialFeedbackMessagesCount(int       type,
+                                                                         uint32_t* count) {
 	PRINT_NAME();
 
 	if (type < 1 || type > 3 || count == nullptr) {

@@ -2265,7 +2265,9 @@ u32 EncodeD16AsD32(uint16_t value) {
 
 class VulkanHarness {
 public:
-  VulkanHarness() { Init(); }
+  explicit VulkanHarness(bool require_fragment_barycentrics = true) {
+    Init(require_fragment_barycentrics);
+  }
   ~VulkanHarness() { Destroy(); }
   // Host float min/max is used on AMD GPUs, as in Kyty.
   [[nodiscard]] bool SupportsNativeFloatMinMax() const {
@@ -24738,7 +24740,7 @@ private:
     m_renderer = std::make_unique<RenderContext>(m_runtime_context);
   }
 
-  void Init() {
+  void Init(bool require_fragment_barycentrics) {
     static vk::detail::DynamicLoader loader;
     const auto get_instance_proc_addr =
         loader.getProcAddress<PFN_vkGetInstanceProcAddr>(
@@ -24796,7 +24798,8 @@ private:
           features.sType = vk::StructureType::ePhysicalDeviceFeatures2;
           features.pNext = &barycentric;
           physical.getFeatures2(&features);
-          if (barycentric.fragmentShaderBarycentric != true ||
+          if ((require_fragment_barycentrics &&
+               barycentric.fragmentShaderBarycentric != true) ||
               features.features.shaderInt64 != true ||
               features11.storageBuffer16BitAccess != true ||
               features12.storageBuffer8BitAccess != true ||
@@ -24822,7 +24825,9 @@ private:
       }
     }
     Require("VulkanHarness", "dispatch", m_physical_device != nullptr,
-            "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics");
+            require_fragment_barycentrics
+                ? "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics"
+                : "no Vulkan graphics+compute device with 64-bit LDS/image atomics");
     m_physical_device.getMemoryProperties(&m_memory_properties);
 
     vk::PhysicalDeviceFeatures available_features{};
@@ -24978,7 +24983,9 @@ private:
     vk::PhysicalDeviceVulkan13Features device_features13{};
     device_features13.sType =
         vk::StructureType::ePhysicalDeviceVulkan13Features;
-    device_features13.pNext = &barycentric;
+    device_features13.pNext = require_fragment_barycentrics
+                                 ? static_cast<void *>(&barycentric)
+                                 : static_cast<void *>(&device_features12);
     device_features13.dynamicRendering = true;
     device_features13.synchronization2 = true;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
@@ -25051,7 +25058,6 @@ private:
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
-        VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
         VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
@@ -25064,6 +25070,10 @@ private:
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME};
+    if (require_fragment_barycentrics) {
+      device_extensions.push_back(
+          VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    }
     if (m_rasterization_supported) {
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -58772,7 +58782,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
-    VulkanHarness vulkan;
+    VulkanHarness vulkan(/*require_fragment_barycentrics=*/false);
     vulkan.CheckSchedulerTimeline();
     return 0;
   }
@@ -58886,7 +58896,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--stream-buffer-only") == 0) {
-    VulkanHarness vulkan;
+    VulkanHarness vulkan(/*require_fragment_barycentrics=*/false);
     vulkan.CheckStreamBufferRing();
     return 0;
   }
@@ -59276,7 +59286,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
-    VulkanHarness vulkan;
+    VulkanHarness vulkan(/*require_fragment_barycentrics=*/false);
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     return 0;
   }

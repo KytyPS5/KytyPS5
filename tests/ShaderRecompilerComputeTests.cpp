@@ -7674,6 +7674,49 @@ public:
       resources.MapMemory(base, allocation_size);
 
       {
+        constexpr uint64_t offset = 0x47f0000;
+        constexpr uint32_t footprint_levels = 2;
+        constexpr uint32_t footprint_layers = 4;
+        constexpr uint32_t contained_levels = 1;
+        constexpr uint32_t contained_layers = footprint_layers - 1;
+        const auto make_view = [&](uint32_t levels, uint32_t layers) {
+          auto desc = MakeLinearDesc(
+              base + offset, 0, vk::Format::eR8Uint,
+              Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+              {4, 4, 1}, layers, 1, 1);
+          desc.info.resources = {levels, layers};
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          desc.view_info.level_count = levels;
+          desc.view_info.layer_count = layers;
+          desc.view_info.type = vk::ImageViewType::e2DArray;
+          return desc;
+        };
+        auto footprint = make_view(footprint_levels, footprint_layers);
+        const auto footprint_id = texture_cache.FindImage(footprint);
+        (void)texture_cache.FindTexture(footprint_id, footprint);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0x5au);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), footprint_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, footprint_layers}, clear);
+        auto contained = footprint;
+        contained.view_info.level_count = contained_levels;
+        contained.view_info.layer_count = contained_layers;
+        const auto contained_id = texture_cache.FindImage(contained);
+        Require(name, "contained mip/layer view",
+                contained_id == footprint_id,
+                "an in-footprint view missed its backing");
+        auto adjacent = make_view(1, footprint_layers + 1);
+        adjacent.view_info.base_layer = footprint_layers;
+        adjacent.view_info.layer_count = 1;
+        const auto adjacent_id = texture_cache.FindImage(adjacent);
+        Require(name, "adjacent layer view",
+                adjacent_id != footprint_id,
+                "a view starting past the layer footprint reused its backing");
+      }
+
+      {
         constexpr uint64_t offset = 0x4800000;
         std::memset(memory + offset, 0x5a, 0x2c0000);
         auto cached = MakeLinearDesc(

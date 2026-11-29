@@ -732,8 +732,13 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
 		});
 		if (range == merged_ranges.end()) {
-			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
-			     vertex.addr);
+			const auto fitted = cache.FitWindow(
+			    vertex.addr, Libs::LibKernel::Memory::ClampRangeSize(vertex.addr, size));
+			const auto [own_buffer, own_offset] = cache.ObtainBuffer(vertex.addr, fitted, false);
+			prepared.buffers[i]                 = own_buffer->Handle();
+			prepared.offsets[i]                 = own_offset;
+			prepared.sizes[i]                   = std::min(size, fitted);
+			continue;
 		}
 
 		prepared.buffers[i] = range->buffer->Handle();

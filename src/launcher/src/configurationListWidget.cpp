@@ -778,30 +778,14 @@ void ConfigurationListWidget::ScanGameDirectory() {
 			continue;
 		}
 
-		scan_archives(root, root);
-		QList<QDir> pending_dirs;
-		const auto  root_subdirs =
-		    root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-		for (const auto& subdir: root_subdirs) {
-			pending_dirs.append(QDir(subdir.absoluteFilePath()));
-		}
-
-		while (!pending_dirs.isEmpty()) {
-			QDir game_dir = pending_dirs.takeFirst();
+		for (const auto& folder: GameContent::ScanGameFolder(root.absolutePath())) {
+			const QDir game_dir(folder.path);
 			scan_archives(game_dir, root);
 
-			if (game_dir.exists(eboot_name)) {
-				const QString game_path        = NormalizeGameDirectory(game_dir.absolutePath());
-				const QString legacy_game_path = root.relativeFilePath(game_dir.absolutePath());
-				add_game(game_dir.absolutePath(), game_path, legacy_game_path, game_dir.dirName(),
-				         false);
-				continue;
-			}
-
-			const auto subdirs =
-			    game_dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-			for (const auto& subdir: subdirs) {
-				pending_dirs.append(QDir(subdir.absoluteFilePath()));
+			if (folder.game) {
+				const QString game_path        = NormalizeGameDirectory(folder.path);
+				const QString legacy_game_path = root.relativeFilePath(folder.path);
+				add_game(folder.path, game_path, legacy_game_path, game_dir.dirName(), false);
 			}
 		}
 	}

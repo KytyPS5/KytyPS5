@@ -14432,6 +14432,8 @@ public:
                               host_width <= device_limits.maxComputeWorkGroupSize[0];
       if (!group_fits) {
         m_skipped_cases++;
+        std::printf("[gpu]     %-32s skip %u-thread group, host limit %u invocations\n", name,
+                    group_threads, device_limits.maxComputeWorkGroupInvocations);
       } else {
         std::vector<u32> group_shader;
         AppendVop3(&group_shader, 0x346, 3, Vgpr(2), InlineU32(4), Vgpr(1));

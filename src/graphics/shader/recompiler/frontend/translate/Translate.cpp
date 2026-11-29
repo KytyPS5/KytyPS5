@@ -1360,6 +1360,20 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    static_cast<IR::VectorReg>(1),
 			    entry_ir.ShiftLeftLogical(builtin(IR::StageInputKind::InvocationId),
 			                              IR::U32(IR::Value(8u))));
+			if (tess.input_control_points == tess.output_control_points) {
+				const auto point = builtin(IR::StageInputKind::InvocationId);
+				for (const auto& carry: tess.carried) {
+					const auto address =
+					    entry_ir.IAdd(entry_ir.IMul(point, IR::U32(IR::Value(tess.ls_stride))),
+					                  IR::U32(IR::Value(carry.offset)));
+					entry_ir.SetVectorReg(
+					    static_cast<IR::VectorReg>(carry.vgpr),
+					    IR::U32(entry_ir.Emit(IR::ValueOpcode::GetTessellationAttribute,
+					                          {IR::Value(static_cast<uint32_t>(
+					                               IR::TessellationAttribute::ControlInput)),
+					                           address, IR::Value(true)})));
+				}
+			}
 		} else if (options.stage == ShaderType::TessellationEvaluation) {
 			// GS_TG_INFO and the merged wave info both count one full wave of vertices.
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(2),

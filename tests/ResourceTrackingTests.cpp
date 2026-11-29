@@ -4347,7 +4347,7 @@ void TestGuardedMaterialImageKey() {
 void TestSignedGuardedMaterialImageKey() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
   constexpr uint32_t first_row = 0x13u, row_stride = 14u, materials = 4u, records = 64u, decoy = 7u;
-  const auto make = [](bool foreign_load_mask) {
+  const auto make = [](bool foreign_load_mask, bool address_fallback, bool foreign_address = false) {
     Fixture f(ShaderType::Pixel);
     auto* entry = f.block;
     auto* other = f.AddBlock();
@@ -4367,11 +4367,15 @@ void TestSignedGuardedMaterialImageKey() {
     merge->terminator.kind = CFG::TerminatorKind::Return;
     const auto scaled = f.Emit(ValueOpcode::IMul32, {Value(row_stride), id}, 0, other);
     const auto row = f.Emit(ValueOpcode::IAdd32, {Value(first_row), scaled}, 0, other);
+    const auto address = address_fallback
+        ? f.Emit(ValueOpcode::SelectU32, {foreign_address ? foreign : in_table, row, Value(0u)}, 0, other)
+        : row;
     const auto load = f.Emit(ValueOpcode::LoadBufferU32x4,
-        {material, row, Value(0u), Value(0u), foreign_load_mask ? foreign : in_table},
+        {material, address, Value(0u), Value(0u), foreign_load_mask ? foreign : in_table},
         f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x10u), other);
     const auto field = f.Emit(ValueOpcode::CompositeExtractU32x4, {load, Value(3u)}, 0, other);
-    const auto picked = f.Emit(ValueOpcode::SelectU32, {in_table, field, fallback}, 0, other);
+    const auto picked =
+        f.Emit(ValueOpcode::SelectU32, {in_table, field, address_fallback ? address : fallback}, 0, other);
     f.block = merge;
     auto& phi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
     phi.AddPhiOperand(entry, fallback);
@@ -4391,26 +4395,30 @@ void TestSignedGuardedMaterialImageKey() {
     f.PlanAndTrack();
     return ExtractResourcePlan(f.program);
   };
-  CheckFatal([&] { make(true); }, "not a valid runtime value",
-             "signed material key used a field on lanes its load did not execute");
-  const auto plan = make(false);
-  LinearTestMemory memory;
-  const uint32_t table = uint32_t(memory.base) + records * 16u;
-  const std::array<uint32_t, 8> data{uint32_t(memory.base), 16u << 16u, records, 0x5204u, table, 0u, 0u, 0u};
-  constexpr std::array<uint32_t, materials> fields{3u, 5u, UINT32_MAX, 9u};
-  for (uint32_t material = 0; material < materials; ++material)
-    memory.words[(first_row + row_stride * material) * 4u + 3u] = fields[material];
-  memory.words[(first_row + 2u) * 4u + 3u] = decoy;
-  const SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
-  ResourceSnapshot snapshot;
-  ResourceSpecialization specialization;
-  const auto read_row = [&](uint32_t row) {
-    return std::ranges::find(snapshot.specialization_reads, std::pair<uint64_t, uint64_t>{table + row * 32u, 32u}) !=
-           snapshot.specialization_reads.end();
-  };
-  Check(MaterializeResources(plan, runtime, snapshot, specialization) && memory.descriptor_reads == 4u &&
-            read_row(0u) && read_row(3u) && read_row(5u) && read_row(9u) && !read_row(decoy),
-        "signed material key read a texture row outside its bounded material records");
+  for (const bool address_fallback : {false, true}) {
+    CheckFatal([&] { make(true, address_fallback); }, "not a valid runtime value",
+               "signed material key used a field on lanes its load did not execute");
+    const auto plan = make(false, address_fallback);
+    LinearTestMemory memory;
+    const uint32_t table = uint32_t(memory.base) + records * 16u;
+    const std::array<uint32_t, 8> data{uint32_t(memory.base), 16u << 16u, records, 0x5204u, table, 0u, 0u, 0u};
+    constexpr std::array<uint32_t, materials> fields{3u, 5u, UINT32_MAX, 9u};
+    for (uint32_t material = 0; material < materials; ++material)
+      memory.words[(first_row + row_stride * material) * 4u + 3u] = fields[material];
+    memory.words[(first_row + 2u) * 4u + 3u] = decoy;
+    const SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    const auto read_row = [&](uint32_t row) {
+      return std::ranges::find(snapshot.specialization_reads, std::pair<uint64_t, uint64_t>{table + row * 32u, 32u}) !=
+             snapshot.specialization_reads.end();
+    };
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) && memory.descriptor_reads == 4u &&
+              read_row(0u) && read_row(3u) && read_row(5u) && read_row(9u) && !read_row(decoy),
+          "signed material key read a texture row outside its bounded material records");
+  }
+  CheckFatal([&] { make(false, true, true); }, "not a valid runtime value",
+             "signed material key skipped a select arm whose condition was not ruled out");
 }
 
 void TestImageDescriptorFields() {

@@ -1907,11 +1907,11 @@ private:
 			start = select->Arg(1);
 		}
 		const Inst* field = nullptr;
-		Value                                field_guard;
-		std::vector<std::pair<Value, Value>> pending {{start, active}};
+		Value                                        field_guard;
+		std::vector<std::tuple<Value, Value, Value>> pending {{start, active, Value {}}};
 		for (size_t i = 0; i < pending.size(); ++i) {
-			auto       value = pending[i].first.Resolve();
-			const auto guard = pending[i].second;
+			const auto [pending_value, guard, refuted] = pending[i];
+			const auto value                           = pending_value.Resolve();
 			if (value == Value(0u)) continue;
 			const auto* inst = value.TryInstruction();
 			if (inst == nullptr || inst->Parent() == nullptr || InCycle(inst->Parent())) return nullptr;
@@ -1923,11 +1923,14 @@ private:
 				field = inst;
 				continue;
 			}
-			const bool taken = !phi && Implies(active, inst->Arg(0));
-			const auto end   = taken ? 2u : inst->NumArgs();
-			for (size_t arm = phi ? 0u : 1u; arm < end; ++arm) {
-				const std::pair next {inst->Arg(arm).Resolve(),
-				                      !phi && !taken && arm == 1u ? inst->Arg(0).Resolve() : guard};
+			const bool taken     = !phi && Implies(active, inst->Arg(0));
+			const bool false_arm = !phi && !refuted.IsEmpty() && inst->Arg(0).Resolve() == refuted;
+			const auto end       = taken ? 2u : inst->NumArgs();
+			for (size_t arm = phi ? 0u : false_arm ? 2u : 1u; arm < end; ++arm) {
+				const auto       condition = inst->Arg(0).Resolve();
+				const std::tuple next {inst->Arg(arm).Resolve(),
+				                       !phi && !taken && arm == 1u ? condition : guard,
+				                       !phi && !taken && arm == 2u ? condition : refuted};
 				if (std::ranges::find(pending, next) == pending.end()) pending.push_back(next);
 			}
 		}

@@ -22697,6 +22697,40 @@ public:
                       bound.offsets[2] == 0 && bound.sizes[2] == 0,
                   "overlapping vertex buffers did not share their merged range, or the "
                   "empty one bound bytes");
+
+          constexpr uint64_t fitted_prefix = 128;
+          constexpr uint64_t limit_overhead =
+              2 * (BufferCache::CACHING_PAGESIZE + BufferCache::STREAM_LEAP_SIZE);
+          constexpr uint32_t second_slot_stride = 32;
+          constexpr uint32_t second_slot_records = 6;
+          const auto second_slot_address = vertices_address + fitted_prefix;
+          auto &graphics = context.GetGraphics();
+          auto &buffer_limit = graphics.max_buffer_size;
+          const auto original_buffer_limit = buffer_limit;
+          buffers[4] = static_cast<u32>(second_slot_address);
+          buffers[5] = static_cast<u32>(second_slot_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          buffer_limit = limit_overhead + fitted_prefix;
+          RecordedCommandCounter::vertex_buffers = {};
+          const bool limited_drawn = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          const auto &limited_bound = RecordedCommandCounter::vertex_buffers;
+          buffer_limit = original_buffer_limit;
+          buffers[4] = static_cast<u32>(second_address);
+          buffers[5] = static_cast<u32>(second_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          Require("VertexBufferMerge", "fitted prefix",
+                  limited_drawn && limited_bound.sizes.size() == 3 &&
+                      limited_bound.buffers[0] == limited_bound.buffers[1] &&
+                      limited_bound.offsets[1] ==
+                          limited_bound.offsets[0] + fitted_prefix &&
+                      limited_bound.sizes[0] == fitted_prefix &&
+                      limited_bound.sizes[1] == fitted_prefix &&
+                      limited_bound.buffers[2] == null_buffer &&
+                      limited_bound.offsets[2] == 0 && limited_bound.sizes[2] == 0,
+                  "a vertex slot after the fitted prefix was not acquired and bound");
         }
       }
 

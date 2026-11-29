@@ -488,6 +488,7 @@ struct GameMetadata {
 	QString gameVersion;
 	QString firmwareVer;
 	bool    pro_supported   = false;
+	bool    vr_supported    = false;
 	bool    activity_intent = false;
 };
 
@@ -582,8 +583,10 @@ static GameMetadata GetGameMetadata(const QByteArray& param_data, const QString&
 	if (ret.gameVersion.isEmpty()) {
 		ret.gameVersion = GetJsonString(root, QStringLiteral("contentVersion"));
 	}
-	ret.firmwareVer   = GetFirmwareVersion(root);
-	ret.pro_supported = (root.value(QStringLiteral("attribute3")).toInteger() & (1 << 22)) != 0;
+	ret.firmwareVer = GetFirmwareVersion(root);
+	const auto attribute3 = root.value(QStringLiteral("attribute3")).toInteger();
+	ret.pro_supported     = (attribute3 & (1 << 22)) != 0;
+	ret.vr_supported      = (attribute3 & 0xC00) != 0;
 
 	const auto intents  = root.value("gameIntent").toObject().value("permittedIntents").toArray();
 	ret.activity_intent = std::any_of(intents.begin(), intents.end(), [](const QJsonValue& intent) {
@@ -604,6 +607,7 @@ static void SetGameFiles(Configuration& info, const QString& game_dir, const QSt
 	info.gameVersion   = metadata.gameVersion;
 	info.firmwareVer   = metadata.firmwareVer;
 	info.pro_supported = metadata.pro_supported;
+	info.vr_supported  = metadata.vr_supported;
 
 	if (info.name.isEmpty()) {
 		info.name = archive ? game.completeBaseName() : QDir(game_dir).dirName();

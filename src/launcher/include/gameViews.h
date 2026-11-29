@@ -73,17 +73,20 @@ private:
 	QPixmap m_scaled;
 };
 
-// Marks a title that supports PS5 Pro mode with a pill in the top-right corner of its cover.
-inline void PaintProBadge(QPainter* painter, const QRect& cover, QFont font, const QString& text) {
+// Marks a title's cover with a pill in the top-right corner; stack_row stacks badges vertically.
+inline void PaintBadge(QPainter* painter, const QRect& cover, QFont font, const QString& text,
+                       const QColor& color, int stack_row) {
 	font.setBold(true);
 	const QFontMetrics metrics(font);
 	const int          inset = metrics.height() / 3;
+	const int          gap   = metrics.height() / 4;
 	QRect              badge(0, 0, metrics.horizontalAdvance(text) + 2 * inset, metrics.height());
-	badge.moveTopRight(cover.topRight() + QPoint(-inset, inset));
+	badge.moveTopRight(
+	    cover.topRight() + QPoint(-inset, inset + stack_row * (metrics.height() + gap)));
 	painter->save();
 	painter->setRenderHint(QPainter::Antialiasing);
 	painter->setPen(Qt::NoPen);
-	painter->setBrush(QColor(0x534ab7));
+	painter->setBrush(color);
 	painter->drawRoundedRect(badge, 4, 4);
 	painter->setFont(font);
 	painter->setPen(QColor(0xeeedfe));
@@ -118,8 +121,15 @@ public:
 		const QRect cover(option.rect.topLeft() + QPoint(CARD_PADDING, CARD_PADDING),
 		                  option.decorationSize);
 		index.data(Qt::DecorationRole).value<QIcon>().paint(painter, cover);
-		if (index.data(Qt::UserRole).toBool()) {
-			PaintProBadge(painter, cover, option.font, QStringLiteral("PS5 PRO"));
+		const bool pro = index.data(Qt::UserRole).toBool();
+		const bool vr  = index.data(Qt::UserRole + 1).toBool();
+		if (pro) {
+			PaintBadge(painter, cover, option.font, QStringLiteral("PS5 PRO"),
+			           QColor(0x534ab7), 0);
+		}
+		if (vr) {
+			PaintBadge(painter, cover, option.font, QStringLiteral("VR"), QColor(0x2f80ed),
+			           pro ? 1 : 0);
 		}
 
 		QRect line(cover.left(), cover.bottom() + 1 + CARD_PADDING, cover.width(),
@@ -151,7 +161,7 @@ private:
 	static constexpr int CARD_PADDING = 8;
 };
 
-// The list's name cell, with the PS5 Pro badge over its icon.
+// The list's name cell, with the PS5 Pro and VR badges over its icon.
 class GameListNameDelegate: public QStyledItemDelegate {
 public:
 	using QStyledItemDelegate::QStyledItemDelegate;
@@ -159,7 +169,9 @@ public:
 	void paint(QPainter* painter, const QStyleOptionViewItem& option,
 	           const QModelIndex& index) const override {
 		QStyledItemDelegate::paint(painter, option, index);
-		if (!index.data(Qt::UserRole).toBool()) {
+		const bool pro = index.data(Qt::UserRole).toBool();
+		const bool vr  = index.data(Qt::UserRole + 1).toBool();
+		if (!pro && !vr) {
 			return;
 		}
 		QStyleOptionViewItem opt(option);
@@ -169,7 +181,13 @@ public:
 		// The list's small icon takes a smaller badge than the grid's covers.
 		auto font = opt.font;
 		font.setPixelSize(icon.height() / 5);
-		PaintProBadge(painter, icon, font, QStringLiteral("PRO"));
+		if (pro) {
+			PaintBadge(painter, icon, font, QStringLiteral("PRO"), QColor(0x534ab7), 0);
+		}
+		if (vr) {
+			PaintBadge(painter, icon, font, QStringLiteral("VR"), QColor(0x2f80ed),
+			           pro ? 1 : 0);
+		}
 	}
 };
 

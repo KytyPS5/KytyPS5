@@ -842,11 +842,15 @@ private:
 		    !ValidateRuntimeValue(m_program, inst->Arg(1))) {
 			return value;
 		}
-		if (!ValidateRuntimeValue(m_program, info.condition, m_shader_writes != ShaderWrites::None
-		        ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer)) {
+		if (!ValidateRuntimeValue(m_program, info.Condition(),
+		                          m_shader_writes != ShaderWrites::None
+		                              ? RuntimeValueType::ImmutableInteger
+		                              : RuntimeValueType::Integer)) {
 			// A repeated test of the very same SSA value guarantees which arm reaches this use.
 			// Comparing addresses of separate loads would be unsound for a writable shader.
-			if (use == nullptr || !ValidateRuntimeValue(m_program, info.condition, RuntimeValueType::Integer)) return value;
+			if (use == nullptr ||
+			    !ValidateRuntimeValue(m_program, info.Condition(), RuntimeValueType::Integer))
+				return value;
 			const auto first = EdgeZeroTest(*ConditionalEdge(branch, targets[0]));
 			if (first.first.IsEmpty()) return value;
 			std::optional<bool> nonzero;
@@ -863,7 +867,7 @@ private:
 		// Retain a host expression; replacing the GPU Phi would break SSA dominance.
 		const auto true_arg = term.true_block == targets[0] ? 0u : 1u;
 		auto&      selected = m_program.value_storage.emplace_back(ValueOpcode::SelectU32);
-		selected.SetArg(0, info.condition);
+		selected.SetArg(0, info.Condition());
 		selected.SetArg(1, inst->Arg(true_arg));
 		selected.SetArg(2, inst->Arg(true_arg ^ 1u));
 		cached->second = Value(&selected);
@@ -1044,10 +1048,6 @@ private:
 				for (uint32_t word = 0; word < source.dword_count; ++word)
 					if (source.dwords[word].Resolve() == Value(read))
 						source.dwords[word] = flat;
-			}
-			for (auto* block: m_program.blocks) {
-				if (block->condition.Resolve() == Value(read)) block->condition = flat;
-				if (block->indirect_target.Resolve() == Value(read)) block->indirect_target = flat;
 			}
 			if (keep) {
 				if (resolved->planning_handle.IsEmpty()) {
@@ -1351,7 +1351,7 @@ private:
 		if (term.kind != CFG::TerminatorKind::ConditionalBranch ||
 		    (term.true_block == to) == (term.false_block == to))
 			return {};
-		EdgePredicate edge {from->condition, term.true_block == to};
+		EdgePredicate edge {from->Condition(), term.true_block == to};
 		while (const auto* inst = edge.condition.Resolve().TryInstruction()) {
 			if (inst->GetOpcode() == ValueOpcode::LogicalNot) {
 				edge.positive = !edge.positive;
@@ -3983,7 +3983,7 @@ private:
 	bool ImpossibleSwitchEdge(const Block* from, const Block* to) const {
 		const auto& term = from->terminator;
 		if (term.kind != CFG::TerminatorKind::IndirectBranch || !term.indexed) return false;
-		const auto maximum = SelectorMaximum(from->indirect_target);
+		const auto maximum = SelectorMaximum(from->IndirectTarget());
 		bool found = false;
 		for (const auto& branch: term.cases) {
 			if (branch.target != to) continue;

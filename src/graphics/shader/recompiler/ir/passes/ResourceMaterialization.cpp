@@ -1252,7 +1252,7 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, co
 			case CFG::TerminatorKind::Branch: successors = std::span(targets).first(1); break;
 			case CFG::TerminatorKind::ConditionalBranch:
 				successors      = targets;
-				block.condition = info.condition;
+				block.condition = info.Condition();
 				break;
 			case CFG::TerminatorKind::IndirectBranch: successors = info.ImmSuccessors(); break;
 			case CFG::TerminatorKind::Return: break;

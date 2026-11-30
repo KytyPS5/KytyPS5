@@ -920,9 +920,8 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   const auto write =
       fixture.Emit(ValueOpcode::WriteLane, {undef, Value(42u), Value(5u)});
   const auto read = fixture.Emit(ValueOpcode::ReadLane, {write, Value(5u)});
-  entry_info.condition =
-      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)});
-  fixture.Emit(ValueOpcode::Reference, {entry_info.condition});
+  entry_info.SetCondition(
+      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)}));
 
   Check(EliminateReadLane(fixture.program, 64).rewritten_reads == 1,
         "control-flow fixture did not eliminate its fixed-lane read");
@@ -930,7 +929,7 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   RemoveIdentities(fixture.program);
   EliminateDeadCode(fixture.program.blocks);
 
-  Check(entry_info.condition == Value(true),
+  Check(entry_info.Condition() == Value(true),
         "folded branch condition did not survive identity removal");
   ValidateProgram(fixture.program);
 }

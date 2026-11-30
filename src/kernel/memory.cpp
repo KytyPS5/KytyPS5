@@ -1500,7 +1500,7 @@ static bool IsReservedSpan(uint64_t start, uint64_t size,
 }
 
 static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
-                             const char* name) {
+                             const char* name, Graphics::RangeSet* already_gpu_unmapped = nullptr) {
 	EXIT_NOT_IMPLEMENTED(addr_in_out == nullptr);
 
 	constexpr size_t   PAGE_SIZE                = 0x4000;
@@ -1607,6 +1607,9 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 	     in_addr, out_addr, len, magic_enum::enum_name(mode), static_cast<uint32_t>(flags), name);
 
 	MapGpuRange(out_addr, len);
+	if (already_gpu_unmapped != nullptr && IsGpuAddressRange(out_addr, len)) {
+		already_gpu_unmapped->Subtract(out_addr, len);
+	}
 
 	if (g_alloc_callback != nullptr) {
 		g_alloc_callback(out_addr, len);
@@ -3117,7 +3120,7 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 				break;
 			case MAP_OP_MAP_FLEXIBLE:
 				result = MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags,
-				                           "anon");
+				                           "anon", &unmap_ranges_batch);
 				break;
 			default: result = KERNEL_ERROR_EINVAL; break;
 		}

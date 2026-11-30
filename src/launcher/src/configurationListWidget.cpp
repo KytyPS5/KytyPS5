@@ -583,7 +583,7 @@ static GameMetadata GetGameMetadata(const QByteArray& param_data, const QString&
 	if (ret.gameVersion.isEmpty()) {
 		ret.gameVersion = GetJsonString(root, QStringLiteral("contentVersion"));
 	}
-	ret.firmwareVer = GetFirmwareVersion(root);
+	ret.firmwareVer       = GetFirmwareVersion(root);
 	const auto attribute3 = root.value(QStringLiteral("attribute3")).toInteger();
 	ret.pro_supported     = (attribute3 & (1 << 22)) != 0;
 	ret.vr_supported      = (attribute3 & 0xC00) != 0;

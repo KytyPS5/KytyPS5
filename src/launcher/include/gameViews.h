@@ -81,8 +81,8 @@ inline void PaintBadge(QPainter* painter, const QRect& cover, QFont font, const 
 	const int          inset = metrics.height() / 3;
 	const int          gap   = metrics.height() / 4;
 	QRect              badge(0, 0, metrics.horizontalAdvance(text) + 2 * inset, metrics.height());
-	badge.moveTopRight(
-	    cover.topRight() + QPoint(-inset, inset + stack_row * (metrics.height() + gap)));
+	badge.moveTopRight(cover.topRight() +
+	                   QPoint(-inset, inset + stack_row * (metrics.height() + gap)));
 	painter->save();
 	painter->setRenderHint(QPainter::Antialiasing);
 	painter->setPen(Qt::NoPen);
@@ -124,8 +124,7 @@ public:
 		const bool pro = index.data(Qt::UserRole).toBool();
 		const bool vr  = index.data(Qt::UserRole + 1).toBool();
 		if (pro) {
-			PaintBadge(painter, cover, option.font, QStringLiteral("PS5 PRO"),
-			           QColor(0x534ab7), 0);
+			PaintBadge(painter, cover, option.font, QStringLiteral("PS5 PRO"), QColor(0x534ab7), 0);
 		}
 		if (vr) {
 			PaintBadge(painter, cover, option.font, QStringLiteral("VR"), QColor(0x2f80ed),
@@ -185,8 +184,7 @@ public:
 			PaintBadge(painter, icon, font, QStringLiteral("PRO"), QColor(0x534ab7), 0);
 		}
 		if (vr) {
-			PaintBadge(painter, icon, font, QStringLiteral("VR"), QColor(0x2f80ed),
-			           pro ? 1 : 0);
+			PaintBadge(painter, icon, font, QStringLiteral("VR"), QColor(0x2f80ed), pro ? 1 : 0);
 		}
 	}
 };

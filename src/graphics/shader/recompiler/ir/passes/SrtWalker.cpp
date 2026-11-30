@@ -374,7 +374,7 @@ private:
 // plus m_bias, r8 capture cursor.
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code) {}
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code), m_memo(1) {}
 
 	void Compile(std::span<const Value> values);
 
@@ -425,6 +425,7 @@ private:
 		const auto found = std::ranges::find(m_masks, mask);
 		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
 		m_masks.push_back(mask);
+		m_memo.emplace_back();
 		return static_cast<uint32_t>(m_masks.size() - 1u);
 	}
 
@@ -450,7 +451,9 @@ private:
 	Xbyak::CodeGenerator&                             m_code;
 	std::vector<Value>                                m_masks {Value {}};
 	std::deque<Node>                                  m_nodes;
-	std::map<std::pair<const Inst*, uint32_t>, uint32_t> m_memo;
+	// Node index per value, per mask context.
+	std::vector<std::unordered_map<const Inst*, uint32_t>> m_memo;
+	std::unordered_map<const Inst*, Value>               m_invariant_phis;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
@@ -557,13 +560,14 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 		case ValueOpcode::GetShaderBase: return {{Kind::ShaderBase}};
 		case ValueOpcode::Phi:
 			if (!m_plan.control_phi_predecessors.contains(inst)) {
-				const auto invariant = ResolveInvariantPhi(m_plan, value);
-				return invariant.IsEmpty() ? Ref {} : Evaluate(invariant, context);
+				const auto [invariant, inserted] = m_invariant_phis.try_emplace(inst);
+				if (inserted) invariant->second = ResolveInvariantPhi(m_plan, value);
+				return invariant->second.IsEmpty() ? Ref {} : Evaluate(invariant->second, context);
 			}
 			break;
 		default: break;
 	}
-	const auto [found, inserted] = m_memo.try_emplace({inst, context}, static_cast<uint32_t>(m_nodes.size()));
+	const auto [found, inserted] = m_memo[context].try_emplace(inst, static_cast<uint32_t>(m_nodes.size()));
 	const auto index = found->second;
 	if (!inserted) {
 		auto& node = m_nodes[index];

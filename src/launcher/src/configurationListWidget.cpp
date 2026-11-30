@@ -707,9 +707,14 @@ void ConfigurationListWidget::ScanGameDirectory() {
 		    GetGameMetadata(GameContent::ReadFile(base, QStringLiteral("sce_sys/param.json"),
 		                                          GameContent::MaxMetadataSize),
 		                    fallback);
+		// Title and version always come from the base game; the update package is only a
+		// persisted overlay selection restored from the matching custom configuration.
+		const auto* custom = FindCustomInfo(&m_custom_infos, game_path, legacy_game_path);
 		auto info = std::make_unique<Configuration>();
-		info->custom_settings =
-		    FindCustomInfo(&m_custom_infos, game_path, legacy_game_path) != nullptr;
+		info->custom_settings = custom != nullptr;
+		if (custom != nullptr) {
+			info->update_pkg = custom->update_pkg;
+		}
 
 		SetGameFiles(*info, base, game_path, metadata, archive);
 		const auto* compatibility = m_compatibility->Find(info->title_id);
@@ -854,6 +859,38 @@ void ConfigurationListWidget::edit_configuration() {
 	}
 }
 
+void ConfigurationListWidget::SetUpdatePackage(ConfigurationItem& item, const QString& path) {
+	auto info = CreateConfiguration(item);
+	info->update_pkg      = path;
+	info->custom_settings = true;
+
+	item.GetInfo().update_pkg      = path;
+	item.GetInfo().custom_settings = true;
+
+	const auto game_path = info->game_path;
+	delete m_custom_infos.take(game_path);
+	m_custom_infos.insert(game_path, info.release());
+	WriteSettings();
+	item.Update();
+	SelectItem(&item);
+}
+
+bool ConfigurationListWidget::ValidateUpdatePackage(const QString& path) {
+	const QFileInfo info(path);
+	if (!info.exists() || !info.isFile()) {
+		QMessageBox::warning(this, tr("Select PS5 update package"),
+		                     tr("The selected file does not exist: %1")
+		                         .arg(QDir::toNativeSeparators(path)));
+		return false;
+	}
+	if (info.suffix().compare(QStringLiteral("pkg"), Qt::CaseInsensitive) != 0) {
+		QMessageBox::warning(this, tr("Select PS5 update package"),
+		                     tr("The update package must be a .pkg file."));
+		return false;
+	}
+	return true;
+}
+
 void ConfigurationListWidget::delete_configuartion() {
 	auto* item = static_cast<ConfigurationItem*>(m_ui->cfgs_list->currentItem());
 	if (item == nullptr || !item->GetInfo().custom_settings) {
@@ -864,6 +901,7 @@ void ConfigurationListWidget::delete_configuartion() {
 	                                              tr("Clear this game's config and use global settings?"))) {
 		delete m_custom_infos.take(item->GetInfo().game_path);
 		item->GetInfo().custom_settings = false;
+		item->GetInfo().update_pkg.clear();
 		WriteSettings();
 		item->Update();
 		SelectItem(item);
@@ -1346,6 +1384,39 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		        }
 	        });
 	action_addcont->setEnabled(item != nullptr && !item->GetInfo().title_id.trimmed().isEmpty());
+	QAction* action_update = menu.addAction(
+	    item != nullptr && !item->GetInfo().update_pkg.isEmpty()
+	        ? tr("Replace update package...")
+	        : tr("Select update package..."));
+	connect(action_update, &QAction::triggered, this,
+	        [this, item = QPointer<ConfigurationItem>(item)]() {
+		        if (item == nullptr || item->IsRunning() || !m_run_enabled) {
+			        return;
+		        }
+		        const auto& current = item->GetInfo().update_pkg;
+		        auto        start_dir = QDir::homePath();
+		        if (!current.isEmpty()) {
+			        start_dir = QFileInfo(current).absolutePath();
+		        }
+		        const auto path = QFileDialog::getOpenFileName(
+		            this, tr("Select PS5 update package"), start_dir,
+		            tr("PS5 update packages (*.pkg)"));
+		        if (path.isEmpty()) {
+			        return;
+		        }
+		        const auto native_path = QDir::toNativeSeparators(path);
+		        if (!ValidateUpdatePackage(native_path)) {
+			        return;
+		        }
+		        SetUpdatePackage(*item, native_path);
+	        });
+	QAction* action_remove_update = menu.addAction(tr("Remove update package"));
+	connect(action_remove_update, &QAction::triggered, this,
+	        [this, item = QPointer<ConfigurationItem>(item)]() {
+		        if (item != nullptr && !item->IsRunning() && m_run_enabled) {
+			        SetUpdatePackage(*item, {});
+		        }
+	        });
 	QAction* action_compress =
 	    menu.addAction(tr("Compress to ZAR..."), this, SLOT(compress_game()));
 	QAction* action_remove_save_data =
@@ -1373,12 +1444,17 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		action_view_trophies->setDisabled(!has_trophy_data);
 		action_compress->setDisabled(item->IsRunning() || !QDir(base).exists());
 		action_remove_save_data->setDisabled(item->IsRunning() || save_data_dirs.isEmpty());
+		action_update->setDisabled(item->IsRunning() || !m_run_enabled);
+		action_remove_update->setDisabled(item->IsRunning() || !m_run_enabled ||
+		                                 item->GetInfo().update_pkg.isEmpty());
 		action_edit->setDisabled(item->IsRunning());
 		action_delete->setDisabled(item->IsRunning() || !item->GetInfo().custom_settings);
 	} else {
 		action_run->setDisabled(true);
 		action_open_folder->setDisabled(true);
 		action_view_trophies->setDisabled(true);
+		action_update->setDisabled(true);
+		action_remove_update->setDisabled(true);
 		action_compress->setDisabled(true);
 		action_remove_save_data->setDisabled(true);
 		action_edit->setDisabled(true);

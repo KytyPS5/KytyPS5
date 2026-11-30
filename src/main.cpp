@@ -21,9 +21,10 @@ static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",
 	         KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release", KYTY_TOOLCHAIN, KYTY_VERSION,
 	         KYTY_GIT_VERSION, __DATE__);
-	::printf("kyty_emulator --game <dir|elf|zar> [options]\n\n");
+	::printf("kyty_emulator --game <dir|elf|zar|pkg> [options]\n\n");
 	::printf("Options:\n");
-	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
+	::printf("  --game <dir|elf|zar|pkg>             Game directory, ELF, ZArchive, or PS5 package to load.\n");
+	::printf("  --update <pkg>                       Optional PS5 update package streamed as an overlay.\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
@@ -310,6 +311,19 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.game_patch = path;
+		} else if (arg == "--update") {
+			if (!options.update_pkg.empty()) {
+				::printf("--update can only be specified once\n");
+				return false;
+			}
+			value = Common::FixFilenameSlash(value);
+			const auto path = Common::PathFromUtf8(value);
+
+			if (!Common::File::IsFileExisting(path)) {
+				::printf("--update must point to an existing file: %s\n", value.c_str());
+				return false;
+			}
+			options.update_pkg = path;
 		} else if (arg == "--addcont-dir") {
 			if (!options.addcont_dir.empty()) {
 				::printf("--addcont-dir can only be specified once\n");

@@ -1,10 +1,15 @@
 #include "emulator.h"
 
 #include "common/abi.h"
+#include "common/archive.h"
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/pkg/overlayArchiveReader.h"
+#include "common/pkg/overlayIdentity.h"
+#include "common/pkg/packageSource.h"
+#include "common/pkg/ps5Package.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
@@ -174,7 +179,60 @@ void Run(const RunOptions& options) {
 	EXIT_NOT_IMPLEMENTED(ok != 0);
 
 	// /hostapp mounts the same folder writable.
-	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
+	// When --update is supplied, mount the registered overlay (update wins over
+	// base) instead of the base folder directly. Both packages stay untouched.
+	std::filesystem::path app0_mount = options.app0_dir;
+	std::shared_ptr<Common::ArchiveReader> overlay_holder;
+	if (!options.update_pkg.empty()) {
+		if (!Common::IsArchivePath(options.app0_dir)) {
+			EXIT(" --update requires --game to be an archive (.pkg/.zar), got a directory\n");
+		}
+		if (!Common::File::IsFileExisting(options.update_pkg)) {
+			EXIT(" --update package not found\n");
+		}
+		// A base and an update must belong to the same title.  The check uses the
+		// non-throwing metadata helper so the emulator entry point keeps building
+		// without C++ exceptions.
+		{
+			std::string base_title;
+			std::string update_title;
+			const auto base_path = Common::GetArchiveHostPath(options.app0_dir);
+			if (Common::Pkg::Ps5Package::TryReadTitleId(base_path, base_title) &&
+			    Common::Pkg::Ps5Package::TryReadTitleId(options.update_pkg, update_title) &&
+			    !Common::Pkg::Ps5Package::TitleIdsMatch(base_title, update_title)) {
+				EXIT(" --update is not compatible with --game: title '%s' does not match '%s'\n",
+				     update_title.c_str(), base_title.c_str());
+			}
+		}
+		auto identity = Common::Pkg::OverlayIdentity::Make(
+		    Common::GetArchiveHostPath(options.app0_dir), options.update_pkg);
+		auto base_reader = Common::OpenArchive(options.app0_dir);
+		auto update_reader = Common::OpenArchive(options.update_pkg);
+		if (!base_reader) {
+			EXIT(" base package cannot be mounted (unsupported or corrupt; see log)\n");
+		}
+		if (!update_reader) {
+			EXIT(" update package cannot be mounted (unsupported or corrupt; see log)\n");
+		}
+		// TODO: validate title/content association here once PS5 update metadata
+		// semantics are confirmed against real fixtures. Mismatches must be
+		// rejected, never silently mounted.
+		auto overlay = Common::Pkg::OverlayArchiveReader::FromReaders(
+		    std::move(identity), {update_reader, base_reader});
+		if (!overlay) {
+			EXIT(" failed to construct base/update overlay\n");
+		}
+		const auto overlay_path = overlay->Identity().ToOverlayPath();
+		Common::Pkg::OverlayIdentity::RegisterOverlay(
+		    overlay->Identity().Fingerprint(), overlay);
+		LOGF("Mounted overlay %s over base %s + update %s\n",
+		     Common::PathToString(overlay_path).c_str(),
+		     Common::PathToString(options.app0_dir).c_str(),
+		     Common::PathToString(options.update_pkg).c_str());
+		app0_mount = overlay_path;
+		overlay_holder = std::move(overlay);
+	}
+	Libs::LibKernel::FileSystem::Mount(app0_mount, "/app0", true);
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
 
 	MountSandboxDirs();

@@ -714,10 +714,11 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	uint32_t bytes_read = 0;
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	const bool read_failed = file->f.HasReadError();
 
 	file->mutex.Unlock();
 
-	if (is_invalid) {
+	if (is_invalid || read_failed) {
 		LOGF("\tfile is invalid\n");
 		return KERNEL_ERROR_EIO;
 	}
@@ -842,11 +843,12 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	file->f.Seek(offset);
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
+	const bool read_failed = file->f.HasReadError();
 	file->f.Seek(pos);
 
 	file->mutex.Unlock();
 
-	if (is_invalid) {
+	if (is_invalid || read_failed) {
 		LOGF("\tfile is invalid\n");
 		return KERNEL_ERROR_EIO;
 	}
@@ -946,11 +948,18 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
 		bytes_read += bytes;
 		remaining -= bytes;
+		if (file->f.HasReadError()) {
+			break;
+		}
 		if (bytes < count) {
 			break;
 		}
 	}
+	const bool read_failed = file->f.HasReadError();
 	if (!file->f.Seek(position)) {
+		return KERNEL_ERROR_EIO;
+	}
+	if (read_failed) {
 		return KERNEL_ERROR_EIO;
 	}
 	LOGF("\tReadv %" PRId64 " bytes (pos = %" PRId64 ", iovcnt = %d) from: %s\n", bytes_read,

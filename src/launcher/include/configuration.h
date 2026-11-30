@@ -101,6 +101,7 @@ public:
 	QString     firmwareVer; /* requiredSystemSoftwareVersion from sce_sys/param.json */
 	QString     basedir;     /* Game base directory */
 	QString     game_path;   /* Launcher-unique game path */
+	QString     update_pkg;  /* Optional PS5 update package associated with the base game */
 	QString     addons_dir;  /* Global setting; not saved per game. */
 	QStringList addcont;     /* User add-ons ("LABEL" or "LABEL=DIR"), saved by title ID. */
 	bool        custom_settings = false;
@@ -228,6 +229,7 @@ public:
 		firmwareVer     = other.firmwareVer;
 		basedir         = other.basedir;
 		game_path       = other.game_path;
+		update_pkg        = other.update_pkg;
 		custom_settings = other.custom_settings;
 		pro_supported   = other.pro_supported;
 		vr_supported    = other.vr_supported;

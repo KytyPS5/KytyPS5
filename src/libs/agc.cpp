@@ -1910,6 +1910,17 @@ uint32_t* KYTY_SYSV_ABI AgcCbSetShRegistersDirect(CommandBuffer*                
 	return set_registers_direct(buf, regs, num_regs, Pm4::IT_SET_SH_REG);
 }
 
+uint32_t KYTY_SYSV_ABI AgcCbSetShRegistersDirectGetSize(uint32_t num_regs) {
+	PRINT_NAME();
+
+	AgcTrace("\t num_regs = %" PRIu32 "\n", num_regs);
+
+	// One three-dword packet per register when no offset is its predecessor + 1; consecutive
+	// offsets merge into one packet and take less. The 32-bit byte count wraps past 0x15555555
+	// registers.
+	return 12u * num_regs;
+}
+
 uint32_t* KYTY_SYSV_ABI AgcCbSetUcRegistersDirect(CommandBuffer*                 buf,
                                                   const volatile ShaderRegister* regs,
                                                   uint32_t                       num_regs) {

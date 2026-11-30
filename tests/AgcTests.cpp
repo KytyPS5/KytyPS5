@@ -1,3 +1,4 @@
+#include "graphics/shader/shader.h"
 #include "libs/agc.h"
 #include "loader/symbolDatabase.h"
 
@@ -137,6 +138,30 @@ TEST(Agc, BranchLeavesNullTargetSlotsZero) {
 	Agc::AgcCbBranch(dcb.Buf(), 1, 3, nullptr, 0, 0, 1, then_target, 0x10u, 2, nullptr, 0x20u);
 	EXPECT_EQ(dcb.dw, (std::array<uint32_t, 14> {0xc00c3f00u, 0x301u, 0u, 0u, 0u, 0u, 0u, 0u,
 	                                             0x34567898u, 0x12u, 0x10000010u, 0u, 0u, 0u}));
+}
+
+TEST(Agc, SetShRegistersDirectSizeIsTwelveBytesPerRegister) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using GetSize      = uint32_t(KYTY_SYSV_ABI*)(uint32_t);
+	const auto* symbol = symbols.Find({"yUBESvCCJ4I", "Agc", "Agc", Loader::SymbolType::Func});
+	ASSERT_NE(symbol, nullptr);
+	const auto get_size = reinterpret_cast<GetSize>(symbol->vaddr);
+	for (const auto [count, bytes]: {std::pair {0u, 0u}, std::pair {1u, 12u},
+	                                 std::pair {0x15555556u, 8u},
+	                                 std::pair {0xffffffffu, 0xfffffff4u}}) {
+		EXPECT_EQ(get_size(count), bytes) << count;
+	}
+}
+
+TEST(Agc, SetShRegistersDirectSizeCoversTheWriter) {
+	// No offset is its predecessor + 1, so every register takes its own three-dword packet.
+	const std::array<ShaderRegister, 4> scattered {
+	    {{0x12u, 1u}, {0x11u, 2u}, {0x20u, 3u}, {0xffffu, 4u}}};
+	Packet<12> packet;
+	Agc::AgcCbSetShRegistersDirect(packet.Buf(), scattered.data(), scattered.size());
+	const auto bytes = static_cast<uint32_t>(packet.layout.cursor_up - packet.dw.data()) * 4u;
+	EXPECT_EQ(bytes, Agc::AgcCbSetShRegistersDirectGetSize(scattered.size()));
 }
 
 TEST(Agc, DebugRaiseExceptionFails) {

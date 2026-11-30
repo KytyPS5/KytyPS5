@@ -294,6 +294,20 @@ void TestInvariantAndDivergentPhi() {
         "divergent phi was accepted");
 }
 
+// A Phi that is not loop-invariant is rejected before its arms are walked.
+void TestNonInvariantPhiSkipsArmWalk() {
+  Fixture fixture(3);
+  Value chain(0u);
+  for (uint32_t depth = 0; depth < 200000u; ++depth)
+    chain = fixture.Emit(ValueOpcode::IAdd32, {chain, Value(1u)});
+  auto &phi = fixture.BlockAt(2).AppendNewInst(ValueOpcode::Phi);
+  phi.SetFlags(Type::U32);
+  phi.AddPhiOperand(&fixture.BlockAt(0), chain);
+  phi.AddPhiOperand(&fixture.BlockAt(1), Value(9u));
+  Check(!ValidateRuntimeValue(fixture.program, Value(&phi), RuntimeValueType::Integer),
+        "non-invariant phi was accepted as a runtime integer");
+}
+
 void TestOperandMutationLifecycle() {
   Fixture fixture(6);
   const auto definition = fixture.Emit(ValueOpcode::IAdd32, {Value(0x55u), Value(0u)});
@@ -997,6 +1011,7 @@ int main() {
     TestSignedConversionDescriptorInputs();
     TestSignedMinDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
+    TestNonInvariantPhiSkipsArmWalk();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteWaveReduction();

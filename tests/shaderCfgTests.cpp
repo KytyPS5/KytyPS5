@@ -3409,6 +3409,49 @@ void TestNewShaderRecompilerIrLookupMissFailsExplicitly() {
   }
 }
 
+// Every candidate register of an indexed write is gated by the same EXEC value.
+void TestNewShaderRecompilerMoveRelDestinationReadsExecOnce() {
+  namespace Decoder = ShaderRecompiler::Decoder;
+  namespace CFG = ShaderRecompiler::CFG;
+  namespace Frontend = ShaderRecompiler::Frontend;
+  namespace IR = ShaderRecompiler::IR;
+
+  Decoder::Program decoded;
+  decoded.instructions.emplace_back();
+  auto &store = decoded.instructions.front();
+  store.family = Decoder::Family::VOP1;
+  store.opcode = Decoder::Opcode::V_MOVRELD_B32;
+  store.dst.kind = Decoder::OperandKind::Vgpr;
+  store.dst.reg = 0u;
+  store.src0.kind = Decoder::OperandKind::Vgpr;
+  store.src0.reg = 7u;
+  store.src_count = 1u;
+
+  CFG::Graph cfg;
+  CFG::BasicBlock block;
+  block.inst_end = 1u;
+  cfg.blocks.push_back(block);
+  cfg.entry_block = 0u;
+
+  ShaderComputeInputInfo compute{};
+  Frontend::TranslateOptions options{};
+  options.stage = ShaderType::Compute;
+  options.wave_size = 64u;
+  options.input_info.compute = &compute;
+
+  const auto ir = Frontend::TranslateProgram(decoded, cfg, options);
+  size_t candidates = 0;
+  size_t exec_reads = 0;
+  for (const auto *typed_block : ir.blocks) {
+    for (const auto &typed_inst : *typed_block) {
+      candidates += typed_inst.GetOpcode() == IR::ValueOpcode::IEqual32;
+      exec_reads += typed_inst.GetOpcode() == IR::ValueOpcode::GetExec;
+    }
+  }
+  Check(candidates == 8u, "V_MOVRELD_B32 did not compare M0 with every candidate");
+  Check(exec_reads == 1u, "V_MOVRELD_B32 read EXEC once per candidate register");
+}
+
 void TestNewShaderRecompilerScalarMemoryBindingDomains() {
   const auto count_live_memory_ops =
       [](const ShaderRecompiler::IR::Program &program,
@@ -13667,6 +13710,7 @@ int main() {
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();
   TestNewShaderRecompilerIrLookupMissFailsExplicitly();
+  TestNewShaderRecompilerMoveRelDestinationReadsExecOnce();
   TestNewShaderRecompilerInteger64CompareEncodings();
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();

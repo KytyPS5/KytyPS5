@@ -16,6 +16,9 @@ struct RunOptions {
 	std::filesystem::path                game_patch;
 	std::filesystem::path                addcont_dir;
 	std::vector<Common::AddContentEntry> addcont;
+	// Optional PS5 update package streamed as an overlay over the base game.
+	// Empty when no update is supplied (--update omitted).
+	std::filesystem::path update_pkg;
 };
 
 void Run(const RunOptions& options);

@@ -71,6 +71,10 @@ public:
 	void Read(void* data, uint32_t size, uint32_t* bytes_read = nullptr);
 	void Write(const void* data, uint32_t size, uint32_t* bytes_written = nullptr);
 
+	// True when the last Read hit a genuine backend I/O/decode failure
+	// (distinct from EOF/short reads, which stay error-free for ZAR).
+	[[nodiscard]] bool HasReadError() const;
+
 	void Printf(const char* format, ...) KYTY_FORMAT_PRINTF(2, 3);
 
 	std::vector<std::byte> ReadWholeBuffer();

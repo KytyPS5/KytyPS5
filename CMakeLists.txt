@@ -476,6 +476,18 @@ add_executable(archive_file_tests EXCLUDE_FROM_ALL
 target_link_libraries(archive_file_tests common ZArchive::zarchive)
 target_include_directories(archive_file_tests PRIVATE ${inc_headers})
 
+add_executable(pkg_format_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PkgFormatTests.cpp"
+)
+target_link_libraries(pkg_format_tests common ZArchive::zarchive)
+target_include_directories(pkg_format_tests PRIVATE ${inc_headers})
+
+add_executable(pkg_kraken_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/KrakenUnitTests.cpp"
+)
+target_link_libraries(pkg_kraken_tests common ZArchive::zarchive)
+target_include_directories(pkg_kraken_tests PRIVATE ${inc_headers})
+
 add_executable(trophy_system_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/TrophySystemTests.cpp"
 )
@@ -784,7 +796,7 @@ target_include_directories(gpu_blit_shader_tests PRIVATE ${inc_headers})
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
 	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests
-			virtual_memory_allocation_tests)
+			virtual_memory_allocation_tests pkg_format_tests pkg_kraken_tests)
 		target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
 	endforeach()
 endif()
@@ -808,6 +820,8 @@ if(BUILD_TESTING)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
+	add_test(NAME pkg_format COMMAND $<TARGET_FILE:pkg_format_tests>)
+	add_test(NAME pkg_kraken COMMAND $<TARGET_FILE:pkg_kraken_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
@@ -930,6 +944,8 @@ if(BUILD_TESTING)
 		page_manager_tests
 		build_flags_tests
 		archive_file_tests
+		pkg_format_tests
+		pkg_kraken_tests
 		trophy_system_tests
 		avplayer_file_tests
 		vdecsw_tests
@@ -983,7 +999,15 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 	endif()
 endif()
 
+# emulator.cpp includes the pkg headers whose inline failure helper throws, so it
+# needs exceptions wherever it is compiled (emulator and full-emulator tests).
+if(KYTY_CLANG_CL OR MSVC)
+	set_source_files_properties("${KYTY_SOURCE_DIR}/emulator.cpp" PROPERTIES COMPILE_OPTIONS "/EHsc")
+else()
+	set_source_files_properties("${KYTY_SOURCE_DIR}/emulator.cpp" PROPERTIES COMPILE_OPTIONS "-fexceptions")
+endif()
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
+
 configure_macos_guest_address_space(kyty_emulator)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")

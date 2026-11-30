@@ -74,6 +74,8 @@ protected slots:
 private:
 	void               SelectItem(QTreeWidgetItem* witem);
 	void               ShowContextMenu(QTreeWidgetItem* witem);
+	void               SetUpdatePackage(ConfigurationItem& item, const QString& path);
+	bool               ValidateUpdatePackage(const QString& path);
 	void               ApplyCompatibility();
 	void               UpdateToolbarIcons();
 	void               ImportGameSettings(QWidget* parent);

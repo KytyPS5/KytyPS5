@@ -151,6 +151,7 @@ void Configuration::WriteSettings(QSettings* s) const {
 	s->setValue("name", name);
 	s->setValue("basedir", basedir);
 	s->setValue("game_path", game_path);
+	s->setValue("update_pkg", update_pkg);
 	s->setValue("custom_settings", QVariant::fromValue(custom_settings).toString());
 	s->setValue("host_input_mapping", host_input_mapping);
 }
@@ -160,6 +161,7 @@ void Configuration::ReadSettings(QSettings* s) {
 	name               = s->value("name").toString();
 	basedir            = s->value("basedir").toString();
 	game_path          = s->value("game_path").toString();
+	update_pkg         = s->value("update_pkg").toString();
 	custom_settings    = s->value("custom_settings").toBool();
 	host_input_mapping = s->value("host_input_mapping", host_input_mapping).toStringList();
 }

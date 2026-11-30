@@ -83,7 +83,22 @@ QString GetPathText(const Configuration& info) {
 	return !info.game_path.isEmpty() ? info.game_path : info.basedir;
 }
 
-QString GetDisplayText(const Configuration& info) {
+// Effective overlay identity, read from the update package's CNT param.json.
+// An unreadable/non-PS5 package yields an empty string so the caller keeps the
+// plain "Update selected: <file>" fallback; metadata is never required for
+// launching.
+QString GetUpdateText(const Configuration& info) {
+	GameContent::UpdateMetadata update;
+	if (!GameContent::ReadUpdateMetadata(info.update_pkg, update)) {
+		return {};
+	}
+
+	return QStringLiteral("Update: %1 %2")
+	    .arg(update.title_id,
+	         update.version.isEmpty() ? QStringLiteral("unknown") : update.version);
+}
+
+QString GetDisplayText(const Configuration& info, const QString& update_text) {
 	QStringList lines({info.name});
 
 	if (!info.title_id.isEmpty()) {
@@ -94,6 +109,12 @@ QString GetDisplayText(const Configuration& info) {
 	}
 	if (!info.firmwareVer.isEmpty()) {
 		lines.append(QStringLiteral("Firmware version: %1").arg(info.firmwareVer));
+	}
+	if (!update_text.isEmpty()) {
+		lines.append(update_text);
+	} else if (!info.update_pkg.isEmpty()) {
+		const auto update_name = QFileInfo(info.update_pkg).fileName();
+		lines.append(QStringLiteral("Update selected: %1").arg(update_name));
 	}
 
 	const auto path = GetPathText(info);
@@ -198,7 +219,7 @@ ConfigurationItem::ConfigurationItem(std::unique_ptr<Configuration> info, QTreeW
 ConfigurationItem::~ConfigurationItem() = default;
 
 void ConfigurationItem::Update(bool reload_icon) {
-	const auto display_text = GetDisplayText(*m_info);
+	const auto display_text = GetDisplayText(*m_info, GetUpdateText(*m_info));
 	const auto path         = GetPathText(*m_info);
 
 	setText(NameColumn, m_info->name);

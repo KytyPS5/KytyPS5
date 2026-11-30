@@ -14,6 +14,15 @@ file(GLOB launcher_forms
 	"forms/*.ui"
 )
 
+# gameContent.cpp opens update packages through the exception-based PS5 reader
+# (PackageSource/Ps5Package/PkgImageReader) so ReadUpdateMetadata can verify the
+# real mounted metadata and fall back to the CNT-only probe when that fails.
+if(KYTY_CLANG_CL OR MSVC)
+	set_source_files_properties(src/gameContent.cpp PROPERTIES COMPILE_OPTIONS "/EHsc")
+elseif(CLANG OR GCC)
+	set_source_files_properties(src/gameContent.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
+endif()
+
 add_executable(launcher WIN32
 	${launcher_src}
 	${launcher_forms}

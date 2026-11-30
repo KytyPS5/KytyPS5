@@ -1,6 +1,7 @@
 #ifndef KYTY_COMMON_ARCHIVE_H_
 #define KYTY_COMMON_ARCHIVE_H_
 
+#include "common/archiveReader.h"
 #include "common/file.h"
 
 #include <cstdint>
@@ -11,8 +12,6 @@
 
 namespace Common {
 
-class ArchiveReader;
-
 class ArchiveFile {
 public:
 	~ArchiveFile();
@@ -21,6 +20,10 @@ public:
 	[[nodiscard]] uint64_t Tell() const;
 	bool                   Seek(uint64_t offset);
 	void                   Read(void* data, uint32_t size, uint32_t* bytes_read);
+
+	// True when the last Read hit a genuine backend I/O/decode failure
+	// (distinct from EOF/short reads, which stay error-free for ZAR).
+	[[nodiscard]] bool HasError() const;
 
 	KYTY_CLASS_NO_COPY(ArchiveFile);
 

@@ -210,6 +210,11 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	}
 }
 
+bool File::HasReadError() const {
+	EXIT_IF(IsInvalid());
+	return m_p->archive != nullptr && m_p->archive->HasError();
+}
+
 void File::Write(const void* data, uint32_t size, uint32_t* bytes_written) {
 	EXIT_IF(IsInvalid());
 

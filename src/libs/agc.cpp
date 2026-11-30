@@ -1915,11 +1915,10 @@ uint32_t KYTY_SYSV_ABI AgcCbSetShRegistersDirectGetSize(uint32_t num_regs) {
 
 	AgcTrace("\t num_regs = %" PRIu32 "\n", num_regs);
 
-	// One three-dword packet per register when no two are adjacent; adjacent registers merge
-	// into a range and take less, so this covers the writer's worst case.
-	constexpr uint32_t bytes_per_register = 3u * sizeof(uint32_t);
-	EXIT_IF(num_regs > UINT32_MAX / bytes_per_register);
-	return bytes_per_register * num_regs;
+	// One three-dword packet per register when no offset is its predecessor + 1; consecutive
+	// offsets merge into one packet and take less. The 32-bit byte count wraps past 0x15555555
+	// registers.
+	return 12u * num_regs;
 }
 
 uint32_t* KYTY_SYSV_ABI AgcCbSetUcRegistersDirect(CommandBuffer*                 buf,

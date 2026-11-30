@@ -24,9 +24,10 @@ void Replace(Inst& inst, Value value) {
 
 bool HasOneUse(const Inst& inst) {
 	// Replacement aliases preserve external Values but emit no additional operation.
-	return std::ranges::count_if(inst.Uses(), [](const Use& use) {
-		return use.user->GetOpcode() != ValueOpcode::Identity;
-	}) == 1;
+	size_t count = 0;
+	for (const auto& use: inst.Uses())
+		if (use.user->GetOpcode() != ValueOpcode::Identity && ++count > 1u) return false;
+	return count == 1u;
 }
 
 class FoldWorklist {
@@ -1024,6 +1025,9 @@ private:
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	FoldWorklist worklist;
 	LaneMaskProjection mask_projection(worklist);
+	size_t instruction_count = 0;
+	for (const auto* block: blocks) instruction_count += block->Instructions().size();
+	worklist.locations.reserve(instruction_count);
 	for (auto* block: blocks)
 		for (auto inst = block->begin(); inst != block->end(); ++inst) worklist.Register(inst);
 	std::vector<Use> users;

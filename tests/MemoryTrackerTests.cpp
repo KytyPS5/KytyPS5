@@ -280,6 +280,14 @@ void TestRangeSet() {
   ranges.Add(0x1000, 0x80);
   ranges.Add(0x1080, 0x80);
   ranges.Add(0x1200, 0x40);
+  const auto& const_ranges = ranges;
+  auto it = const_ranges.begin();
+  Check(it != const_ranges.end() && it->first == 0x1000 && it->second == 0x1100,
+        "range set iterator did not yield the merged half-open range");
+  ++it;
+  Check(it != const_ranges.end() && it->first == 0x1200 && it->second == 0x1240,
+        "range set iterator did not preserve address order");
+  Check(++it == const_ranges.end(), "range set iterator did not reach the end");
   Check(ranges.Contains(0x1010, 0xe0) && !ranges.Contains(0x1010, 0x200),
         "range set containment did not require full coverage");
   Check(ranges.Intersects(0x0fff, 2) && ranges.Intersects(0x11ff, 2) &&

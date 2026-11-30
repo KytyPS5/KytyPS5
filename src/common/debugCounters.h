@@ -47,6 +47,8 @@ enum class Counter {
 	GuestFileReadBytes,
 	GuestFileWriteBytes,
 	AudioUnderruns,
+	MapDirectGpuUnmapEmpty,
+	MapDirectGpuUnmapOccupied,
 	// Overlapping host elapsed timings, including waits.
 	GpuThreadBusyNs,
 	PresentNs, // Includes image acquire and overlay preparation.

@@ -1,11 +1,13 @@
 #include "kernel/memory.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -22,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <vector>
 
@@ -97,11 +100,11 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	GetGpuResources().MapMemory(vaddr, size);
 }
 
-static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
+static void UnmapGpuRange(uint64_t vaddr, uint64_t size, Graphics::RangeSet* already_gpu_unmapped = nullptr) {
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (g_test_gpu_range != nullptr) g_test_gpu_range(false, vaddr, size);
 #endif
-	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size) || (already_gpu_unmapped != nullptr && already_gpu_unmapped->Contains(vaddr, size))) {
 		return;
 	}
 	GetGpuResources().UnmapMemory(vaddr, size);
@@ -1812,9 +1815,9 @@ static void FreeCallbacks(const std::vector<VirtualRanges::Range>& ranges) {
 
 // Reserved fragments and holes hold nothing the GPU can cache, so each run of adjacent committed
 // fragments is unmapped from the GPU with one call.
-static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
+static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges, Graphics::RangeSet* already_gpu_unmapped = nullptr) {
 	for (size_t i = 0; i < ranges.size(); i++) {
-		if (IsReservedRangeType(ranges[i].type)) continue;
+		if (IsReservedRangeType(ranges[i].type) || (already_gpu_unmapped != nullptr && already_gpu_unmapped->Contains(ranges[i].start, ranges[i].size))) continue;
 		const auto start = ranges[i].start;
 		auto       end   = start + ranges[i].size;
 		while (i + 1 < ranges.size() && ranges[i + 1].start == end &&
@@ -1828,8 +1831,8 @@ static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
 // Unmaps the ranges from the GPU, releases their owners and applies the caller's commit in one
 // state change, then runs the free callbacks.
 template <typename Commit>
-static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, Commit&& commit) {
-	UnmapGpuRanges(ranges);
+static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, Commit&& commit, Graphics::RangeSet* already_gpu_unmapped = nullptr) {
+	UnmapGpuRanges(ranges, already_gpu_unmapped);
 	{
 		std::lock_guard state(g_memory_state_mutex);
 		for (const auto& range: ranges) {
@@ -1840,22 +1843,29 @@ static void UnmapMemoryOwners(const std::vector<VirtualRanges::Range>& ranges, C
 	FreeCallbacks(ranges);
 }
 
+static bool AlignUnmapRange(uint64_t vaddr, size_t len, size_t* rounded_len) {
+	constexpr uint64_t page_size = 0x4000;
+	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
+		return false;
+	}
+	*rounded_len = (len + page_size - 1) & ~(page_size - 1);
+	return true;
+}
+
 // The ABI entry point and batch operations hold g_memory_operation_mutex.
-static int UnmapMemory(uint64_t vaddr, size_t len) {
+static int UnmapMemory(uint64_t vaddr, size_t len, Graphics::RangeSet* already_gpu_unmapped = nullptr) {
 	LOGF("\t start = 0x%016" PRIx64 "\n"
 	     "\t len   = 0x%016" PRIx64 "\n",
 	     vaddr, len);
 
-	constexpr uint64_t page_size = 0x4000;
-	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
+	if (!AlignUnmapRange(vaddr, len, &len)) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	len = (len + page_size - 1) & ~(page_size - 1);
 	std::vector<VirtualRanges::Range> ranges;
 	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
 		return KERNEL_ERROR_EACCES;
 	}
-	UnmapMemoryOwners(ranges, [] {});
+	UnmapMemoryOwners(ranges, [] {}, already_gpu_unmapped);
 	return OK;
 }
 
@@ -2189,7 +2199,7 @@ int KYTY_SYSV_ABI KernelCheckedReleaseDirectMemory(int64_t start, size_t len) {
 // The ABI entry points and batch operations hold g_memory_operation_mutex.
 static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
                            int64_t direct_memory_start, size_t alignment, const char* name,
-                           int type = -1) {
+                           int type = -1, Graphics::RangeSet* already_gpu_unmapped = nullptr) {
 	if (addr == nullptr) {
 		return KERNEL_ERROR_EFAULT;
 	}
@@ -2267,7 +2277,15 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	CopyVirtualRangeName(range_name, name);
 	uint64_t out_addr = 0;
 	if (target != 0) {
-		UnmapGpuRange(target, len);
+		if (!replace_target || replaced_type == VirtualRangeType::Reserved) {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::MapDirectGpuUnmapEmpty);
+		} else {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::MapDirectGpuUnmapOccupied);
+		}
+		if (replace_target && replaced_type != VirtualRangeType::Reserved) {
+			UnmapGpuRange(target, len, already_gpu_unmapped);
+		}
+		
 		std::lock_guard state(g_memory_state_mutex);
 		if (replaced_type == VirtualRangeType::Direct) {
 			for (const auto& old: replaced) {
@@ -2314,6 +2332,9 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	}
 
 	MapGpuRange(out_addr, len);
+	if (already_gpu_unmapped != nullptr && IsGpuAddressRange(out_addr, len)) {
+		already_gpu_unmapped->Subtract(out_addr, len);
+	}
 
 	if (g_alloc_callback != nullptr) {
 		g_alloc_callback(out_addr, len);
@@ -3028,8 +3049,44 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	int processed = 0;
+	Graphics::RangeSet unmap_ranges_batch;
+	if (g_gpu_resources != nullptr) {
+		constexpr int GUEST_MAP_FIXED = 0x10;
+		for (int i = 0; i < num_entries; ++i) {
+			const auto& entry = entries[i];
+			if (entry.length == 0) {
+				break;
+			}
+			switch (entry.operation) {
+				case MAP_OP_MAP_DIRECT:
+					if ((flags & GUEST_MAP_FIXED) == 0) {
+						continue;
+					}
+					[[fallthrough]];
+				case MAP_OP_UNMAP: {
+					const auto address     = reinterpret_cast<uint64_t>(entry.start);
+					size_t     rounded_len = 0;
+					if (!AlignUnmapRange(address, entry.length, &rounded_len)) {
+						break;
+					}
+					if (IsGpuAddressRange(address, rounded_len)) {
+						unmap_ranges_batch.Add(address, rounded_len);
+					}
+					continue;
+				}
+				case MAP_OP_PROTECT:
+				case MAP_OP_MAP_FLEXIBLE:
+				case MAP_OP_TYPE_PROTECT:
+				default:
+					break;
+			}
+			// The main loop stops at an unknown operation.
+			break;
+		}
+		GetGpuResources().UnmapMemoryBatch(unmap_ranges_batch);
+	}
 
+	int processed = 0;
 	for (int i = 0; i < num_entries; i++, processed++) {
 		auto* entry = &entries[i];
 
@@ -3047,11 +3104,12 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 		int result = OK;
 		switch (entry->operation) {
 			case MAP_OP_MAP_DIRECT:
+				unmap_ranges_batch.Subtract(reinterpret_cast<uint64_t>(entry->start), entry->length);
 				result = MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
-				                         static_cast<int64_t>(entry->offset), 0, "anon");
+				                         static_cast<int64_t>(entry->offset), 0, "anon", -1, &unmap_ranges_batch);
 				break;
 			case MAP_OP_UNMAP:
-				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
+				result = UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length, &unmap_ranges_batch);
 				break;
 			case MAP_OP_PROTECT:
 			case MAP_OP_TYPE_PROTECT:

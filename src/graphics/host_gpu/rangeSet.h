@@ -53,9 +53,13 @@ public:
 		}
 	}
 
+	// Iteration yields [begin, end) ranges ordered by address.
+	[[nodiscard]] auto begin() const noexcept { return m_ranges.cbegin(); }
+	[[nodiscard]] auto end() const noexcept { return m_ranges.cend(); }
+
 	template <typename Func>
 	void ForEach(Func&& func) const {
-		for (const auto& [begin, end]: m_ranges) {
+		for (const auto& [begin, end]: *this) {
 			func(begin, end);
 		}
 	}

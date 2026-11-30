@@ -696,6 +696,10 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 		        static_cast<unsigned long long>(guest.gpu_page_entries),
 		        static_cast<unsigned long long>(guest.gpu_page_entries_total)),
 		    LevelColor(static_cast<double>(percent), 90, 100));
+		const auto unmap_empty = Rate(shown, Counter::MapDirectGpuUnmapEmpty);
+		const auto unmap_occ   = Rate(shown, Counter::MapDirectGpuUnmapOccupied);
+		Row("MapDirect GPU unmap",
+		    Fmt("%.0f/s empty, %.0f/s used", unmap_empty, unmap_occ));
 		ImGui::EndTable();
 	}
 	if (BeginSection("Emulator process")) {

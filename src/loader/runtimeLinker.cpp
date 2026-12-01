@@ -1742,6 +1742,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			totals.rdpid += result.rdpid;
 			totals.clwb += result.clwb;
 			totals.clzero += result.clzero;
+			totals.monitor_wait += result.monitor_wait;
 			totals.rdtsc += result.rdtsc;
 			if (protect_memory_faults) {
 				LOGF("Windows guest red-zone patching: %s, functions=%" PRIu64 ", red_zone=%" PRIu64
@@ -1769,7 +1770,8 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			                                  {"INSERTQ", totals.insertq},
 			                                  {"RDPID", totals.rdpid},
 			                                  {"CLWB", totals.clwb},
-			                                  {"CLZERO", totals.clzero}}) {
+			                                  {"CLZERO", totals.clzero},
+			                                  {"MONITORX/MWAITX", totals.monitor_wait}}) {
 				combined += counts;
 				if (!details.empty()) details += "; ";
 				details += fmt::format("{}: native={}, trapped={}, skipped={}", name, counts.native,

@@ -5970,6 +5970,41 @@ void TestCpuExtensionPatches() {
 	      red_zone.native == 1 &&
 	          output == std::array<int64_t, 4> {-128, 0x123456789abcdef0, 0x123456789abcdef0, 0},
 	      "patched CLZERO of a red-zone line lost RAX, RCX, the red zone or the line");
+
+	// The jump target at CLZERO leaves only its forward span, which carries the first MWAITX as
+	// PAUSE. The next MONITORX and MWAITX are rewritten in place although together they could start
+	// a span.
+	code.reset();
+	code.mov(code.rax, code.rdi);
+	Xbyak::Label clzero_site, monitor_site, wait_site;
+	code.jmp(clzero_site, Xbyak::CodeGenerator::T_SHORT);
+	code.L(clzero_site);
+	code.clzero();
+	code.mwaitx();
+	code.L(monitor_site);
+	code.monitorx();
+	code.L(wait_site);
+	code.mwaitx();
+	code.ret();
+	register_module(code_size);
+	const auto host_wait = Loader::PatchGuestInstructions(mapping, code.getSize(), starts, false,
+	                                                      true, {.clzero = true, .monitorx = true});
+	const auto wait =
+	    Loader::PatchGuestInstructions(mapping, code.getSize(), starts, false, true, {})
+	        .monitor_wait;
+	constexpr std::array<uint8_t, 3> nop {0x0f, 0x1f, 0x00};
+	constexpr std::array<uint8_t, 3> pause {0xf3, 0x90, 0x90};
+	const auto* trampoline     = code.getCode() + code_size;
+	const auto* trampoline_end = trampoline + code_size;
+	const auto  wait_traps     = g_instruction_traps;
+	Check(test,
+	      host_wait.monitor_wait.found == 0 && wait.native == 3 &&
+	          std::equal(nop.begin(), nop.end(), monitor_site.getAddress()) &&
+	          std::equal(pause.begin(), pause.end(), wait_site.getAddress()) &&
+	          std::search(trampoline, trampoline_end, pause.begin(), pause.begin() + 2) !=
+	              trampoline_end &&
+	          zero(&lines[15], nullptr) == &lines[15] && g_instruction_traps == wait_traps,
+	      "MONITORX/MWAITX were not rewritten natively");
 	std::printf("[host]    %-48s ok\n", test);
 }
 

@@ -5921,6 +5921,55 @@ void TestCpuExtensionPatches() {
 	const auto zero = reinterpret_cast<void*(KYTY_SYSV_ABI*)(void*, void*)>(mapping);
 	Check(test, zero(&lines[15], nullptr) == &lines[15] && lines == expected,
 	      "CLZERO failed to preserve RAX, carry or adjacent cache lines");
+	// The patched copy zeroes the same line in a native trampoline, without a trap.
+	register_module(code_size);
+	const auto host_clzero = Loader::PatchGuestInstructions(mapping, code.getSize(), starts,
+	                                                        false, true, {.clzero = true});
+	const auto clzero =
+	    Loader::PatchGuestInstructions(mapping, code.getSize(), starts, false, true, {}).clzero;
+	lines.fill(~uint64_t {0});
+	const auto clzero_traps = g_instruction_traps;
+	Check(test,
+	      host_clzero.clzero.found == 0 && clzero.found == 1 && clzero.native == 1 &&
+	          zero(&lines[15], nullptr) == &lines[15] && lines == expected &&
+	          g_instruction_traps == clzero_traps,
+	      "patched CLZERO trapped or failed to preserve RAX, carry or adjacent cache lines");
+
+	// CLZERO of a red-zone line keeps the rest of the red zone, RCX and the trampoline's spills.
+	code.reset();
+	code.mov(code.r11, code.rsp);
+	code.and_(code.rsp, -64);
+	code.sub(code.rsp, 8); // The line of [rsp - 128] is [rsp - 184, rsp - 120).
+	code.mov(code.rcx, 0x123456789abcdef0ull);
+	for (int offset = -184; offset < -120; offset += 8) {
+		code.mov(code.qword[code.rsp + offset], code.rcx);
+	}
+	code.mov(code.qword[code.rsp - 8], code.rcx);
+	code.lea(code.rax, code.ptr[code.rsp - 128]);
+	code.clzero();
+	code.sfence();
+	code.sub(code.rax, code.rsp);
+	code.mov(code.qword[code.rdi], code.rax);
+	code.mov(code.qword[code.rdi + 8], code.rcx);
+	code.mov(code.rax, code.qword[code.rsp - 8]);
+	code.mov(code.qword[code.rdi + 16], code.rax);
+	code.xor_(code.eax, code.eax);
+	for (int offset = -184; offset < -120; offset += 8) {
+		code.or_(code.rax, code.qword[code.rsp + offset]);
+	}
+	code.mov(code.qword[code.rdi + 24], code.rax);
+	code.mov(code.rsp, code.r11);
+	code.ret();
+	Check(test, Xbyak::GetError() == 0, "failed to generate red-zone CLZERO fixture");
+	register_module(code_size);
+	const auto red_zone =
+	    Loader::PatchGuestInstructions(mapping, code.getSize(), starts, false, true, {}).clzero;
+	std::array<int64_t, 4> output {};
+	zero(output.data(), nullptr);
+	Check(test,
+	      red_zone.native == 1 &&
+	          output == std::array<int64_t, 4> {-128, 0x123456789abcdef0, 0x123456789abcdef0, 0},
+	      "patched CLZERO of a red-zone line lost RAX, RCX, the red zone or the line");
 	std::printf("[host]    %-48s ok\n", test);
 }
 

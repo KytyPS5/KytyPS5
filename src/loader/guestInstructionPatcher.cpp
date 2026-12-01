@@ -126,6 +126,7 @@ enum class InstructionReplacement {
 	InsertQ,
 	ReadProcessorId,
 	CacheLineWriteBack,
+	CacheLineZero,
 	ReadTimeStampCounter
 };
 
@@ -143,6 +144,7 @@ InstructionPatchCounts& ReplacementCounts(GuestInstructionPatchResult& result,
 		case InstructionReplacement::ExtractQ: return result.extrq;
 		case InstructionReplacement::InsertQ: return result.insertq;
 		case InstructionReplacement::ReadProcessorId: return result.rdpid;
+		case InstructionReplacement::CacheLineZero: return result.clzero;
 		case InstructionReplacement::ReadTimeStampCounter: return result.rdtsc;
 		default: return result.clwb;
 	}
@@ -919,6 +921,25 @@ void GenerateExtractQ(const DecodedCodeInstruction& decoded, Xbyak::CodeGenerato
 	generator.lea(rsp, ptr[rsp + GuestRedZoneSize]);
 }
 
+// CLZERO zeroes the 64-byte line holding [RAX] with weakly ordered stores. The spills sit below any
+// line a red-zone address selects; BMI2 shifts and MOV keep RFLAGS.
+void GenerateCacheLineZero(Xbyak::CodeGenerator& generator) {
+	constexpr size_t LineSize = 64;
+	generator.lea(rsp, ptr[rsp - GuestRedZoneSize - LineSize]);
+	generator.push(rax);
+	generator.push(rcx);
+	generator.mov(ecx, 6);
+	generator.shrx(rax, rax, rcx);
+	generator.shlx(rax, rax, rcx);
+	generator.mov(ecx, 0);
+	for (size_t offset = 0; offset < LineSize; offset += sizeof(u64)) {
+		generator.movnti(ptr[rax + offset], rcx);
+	}
+	generator.pop(rcx);
+	generator.pop(rax);
+	generator.lea(rsp, ptr[rsp + GuestRedZoneSize + LineSize]);
+}
+
 void CollectAmdInstructions(const DecodedFunction&                   function,
                             std::map<uintptr_t, InstructionRewrite>& rewrite_sites,
                             GuestInstructionPatchResult&             result,
@@ -939,6 +960,10 @@ void CollectAmdInstructions(const DecodedFunction&                   function,
 			replacement = InstructionReplacement::ReadProcessorId;
 		} else if (!host_features.clwb && instruction.mnemonic == ZYDIS_MNEMONIC_CLWB) {
 			replacement = InstructionReplacement::CacheLineWriteBack;
+		} else if (!host_features.clzero && instruction.mnemonic == ZYDIS_MNEMONIC_CLZERO &&
+		           instruction.raw.prefix_count == 0) {
+			// Prefixed forms (address size, FS/GS) keep the trap path.
+			replacement = InstructionReplacement::CacheLineZero;
 		} else {
 			continue;
 		}
@@ -1093,6 +1118,8 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 						GenerateExtractQ(*decoded, generator);
 					} else if (replacement == InstructionReplacement::ReadTimeStampCounter) {
 						GenerateReadTimeStampCounter(*decoded, tsc_multiplier, generator);
+					} else if (replacement == InstructionReplacement::CacheLineZero) {
+						GenerateCacheLineZero(generator);
 					} else {
 						// CLFLUSH writes back dirty data too; invalidation is a permitted stronger
 						// action.
@@ -1528,7 +1555,8 @@ GuestInstructionHostFeatures GetGuestInstructionHostFeatures() {
 			rdpid = (leaf[2] & (1u << 22)) != 0;
 		}
 		return GuestInstructionHostFeatures {cpu.has(Xbyak::util::Cpu::tSSE4a), rdpid,
-		                                     cpu.has(Xbyak::util::Cpu::tCLWB)};
+		                                     cpu.has(Xbyak::util::Cpu::tCLWB),
+		                                     cpu.has(Xbyak::util::Cpu::tCLZERO)};
 	}();
 	return features;
 }

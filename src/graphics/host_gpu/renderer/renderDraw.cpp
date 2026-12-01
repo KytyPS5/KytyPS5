@@ -729,7 +729,8 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		}
 
 		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
-			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end &&
+			       size <= value.acquired_end - vertex.addr;
 		});
 		if (range == merged_ranges.end()) {
 			const auto fitted = cache.FitWindow(
@@ -743,7 +744,7 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 
 		prepared.buffers[i] = range->buffer->Handle();
 		prepared.offsets[i] = range->offset + vertex.addr - range->base_address;
-		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
+		prepared.sizes[i]   = size;
 	}
 }
 

@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
+#include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -413,12 +415,370 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	return value;
 }
 
+constexpr uint32_t WordBytes   = sizeof(uint32_t);
+constexpr uint32_t WaveSize    = 64;
+constexpr uint32_t ScalarCodes = 128;
+constexpr uint32_t VgprCode    = 256;
+constexpr uint32_t VccCode     = 106;
+constexpr uint32_t M0Code      = 124;
+constexpr uint32_t ExecCode    = 126;
+
+using RegisterSet = std::bitset<VgprCode + IR::NumVectorRegs>;
+
+struct RegisterAccess {
+	RegisterSet reads;
+	RegisterSet writes;
+};
+
+bool ResetsExec(const Decoder::Instruction& inst) {
+	return inst.opcode == Decoder::Opcode::S_MOV_B64 &&
+	       inst.dst.kind == Decoder::OperandKind::ExecLo &&
+	       inst.src0.kind == Decoder::OperandKind::IntegerInlineConstant &&
+	       inst.src0.signed_val == -1;
+}
+
+bool WideScalarSource(Decoder::Opcode opcode, uint32_t index) {
+	using Decoder::Opcode;
+	switch (opcode) {
+		case Opcode::S_CSELECT_B64:
+		case Opcode::S_AND_B64:
+		case Opcode::S_OR_B64:
+		case Opcode::S_XOR_B64:
+		case Opcode::S_ANDN2_B64:
+		case Opcode::S_ORN2_B64:
+		case Opcode::S_NAND_B64:
+		case Opcode::S_NOR_B64:
+		case Opcode::S_XNOR_B64:
+		case Opcode::S_CMP_EQ_U64:
+		case Opcode::S_CMP_LG_U64: return true;
+		case Opcode::S_MOV_B64:
+		case Opcode::S_CMOV_B64:
+		case Opcode::S_NOT_B64:
+		case Opcode::S_WQM_B64:
+		case Opcode::S_BREV_B64:
+		case Opcode::S_BCNT0_I32_B64:
+		case Opcode::S_BCNT1_I32_B64:
+		case Opcode::S_FF0_I32_B64:
+		case Opcode::S_FF1_I32_B64:
+		case Opcode::S_FLBIT_I32_B64:
+		case Opcode::S_FLBIT_I32_I64:
+		case Opcode::S_AND_SAVEEXEC_B64:
+		case Opcode::S_ORN2_SAVEEXEC_B64:
+		case Opcode::S_ANDN1_SAVEEXEC_B64:
+		case Opcode::S_QUADMASK_B64:
+		case Opcode::S_SETPC_B64:
+		case Opcode::S_SWAPPC_B64:
+		case Opcode::S_LSHL_B64:
+		case Opcode::S_LSHR_B64:
+		case Opcode::S_ASHR_I64:
+		case Opcode::S_BFE_U64:
+		case Opcode::S_BITCMP0_B64:
+		case Opcode::S_BITCMP1_B64: return index == 0u;
+		default: return false;
+	}
+}
+
+bool WideVectorResult(Decoder::Opcode opcode) {
+	using Decoder::Opcode;
+	switch (opcode) {
+		case Opcode::V_CVT_F64_I32:
+		case Opcode::V_CVT_F64_F32:
+		case Opcode::V_CVT_F64_U32:
+		case Opcode::V_RCP_F64:
+		case Opcode::V_FRACT_F64:
+		case Opcode::V_TRUNC_F64:
+		case Opcode::V_CEIL_F64:
+		case Opcode::V_FLOOR_F64:
+		case Opcode::V_MAD_U64_U32:
+		case Opcode::V_FMA_F64:
+		case Opcode::V_ADD_F64:
+		case Opcode::V_MUL_F64:
+		case Opcode::V_MIN_F64:
+		case Opcode::V_MAX_F64:
+		case Opcode::V_LSHLREV_B64:
+		case Opcode::V_LSHRREV_B64:
+		case Opcode::V_ASHRREV_I64: return true;
+		default: return false;
+	}
+}
+
+bool StoresData(Decoder::Opcode opcode) {
+	using Decoder::Opcode;
+	return (opcode >= Opcode::BUFFER_STORE_FORMAT_X &&
+	        opcode <= Opcode::BUFFER_STORE_FORMAT_D16_XYZW) ||
+	       (opcode >= Opcode::BUFFER_STORE_BYTE && opcode <= Opcode::BUFFER_STORE_DWORDX4) ||
+	       (opcode >= Opcode::TBUFFER_STORE_FORMAT_X &&
+	        opcode <= Opcode::TBUFFER_STORE_FORMAT_XYZW) ||
+	       (opcode >= Opcode::FLAT_STORE_BYTE && opcode <= Opcode::FLAT_STORE_DWORDX4) ||
+	       opcode == Opcode::IMAGE_STORE || opcode == Opcode::IMAGE_STORE_MIP;
+}
+
+bool AtomicData(Decoder::Opcode opcode) {
+	using Decoder::Opcode;
+	return (opcode >= Opcode::BUFFER_ATOMIC_SWAP && opcode <= Opcode::BUFFER_ATOMIC_FMAX) ||
+	       (opcode >= Opcode::IMAGE_ATOMIC_SWAP && opcode <= Opcode::IMAGE_ATOMIC_FMAX);
+}
+
+bool DsReturnsData(Decoder::Opcode opcode) {
+	using Decoder::Opcode;
+	switch (opcode) {
+		case Opcode::DS_ADD_U32:
+		case Opcode::DS_ADD_U64:
+		case Opcode::DS_SUB_U32:
+		case Opcode::DS_INC_U32:
+		case Opcode::DS_DEC_U32:
+		case Opcode::DS_MIN_I32:
+		case Opcode::DS_MAX_I32:
+		case Opcode::DS_MIN_U32:
+		case Opcode::DS_MAX_U32:
+		case Opcode::DS_AND_B32:
+		case Opcode::DS_OR_B32:
+		case Opcode::DS_OR_B64:
+		case Opcode::DS_XOR_B32:
+		case Opcode::DS_MSKOR_B32:
+		case Opcode::DS_MIN_F32:
+		case Opcode::DS_MAX_F32:
+		case Opcode::DS_WRITE_ADDTID_B32: return false;
+		default: return !Decoder::IsDsWriteOpcode(opcode);
+	}
+}
+
+RegisterAccess AccessOf(const Decoder::Instruction& inst) {
+	using namespace Decoder;
+	constexpr uint32_t LaneMaskDwords = WaveSize / 32u;
+	constexpr uint32_t AddressDwords  = 2;
+	constexpr uint32_t BufferDwords   = 4;
+	constexpr uint32_t ImageDwords    = 8;
+	constexpr uint32_t SamplerDwords  = 4;
+	constexpr uint32_t ScratchSegment = 1;
+	constexpr uint32_t PairedChannels = 3;
+	constexpr uint32_t NsaAddresses   = 4;
+	RegisterAccess     access;
+	const auto         mark = [](RegisterSet& set, const Operand& operand, uint32_t count) {
+		uint32_t code = 0;
+		if (operand.kind == OperandKind::Vgpr) {
+			code = VgprCode + operand.reg;
+		} else if (!CFG::ScalarOperandCode(operand, code)) {
+			return;
+		}
+		const uint32_t limit = code < VgprCode ? ScalarCodes : static_cast<uint32_t>(set.size());
+		for (const uint32_t end = std::min(code + count, limit); code < end; code++)
+			set.set(code);
+	};
+	const std::array sources {&inst.src0, &inst.src1, &inst.src2, &inst.src3};
+	const auto       read_sources = [&](const auto& width) {
+		for (uint32_t index = 0; index < std::min<size_t>(inst.src_count, sources.size()); index++)
+			mark(access.reads, *sources[index], width(index));
+	};
+	const auto read_vcc = [&] {
+		for (uint32_t index = 0; index < LaneMaskDwords; index++)
+			access.reads.set(VccCode + index);
+	};
+	const bool     data = StoresData(inst.opcode) || AtomicData(inst.opcode);
+	const uint32_t loaded =
+	    StoresData(inst.opcode) || (AtomicData(inst.opcode) && !inst.glc) ? 0u : inst.data_dwords;
+	uint32_t written = 0;
+	switch (inst.family) {
+		case Family::SOP1:
+		case Family::SOP2:
+		case Family::SOPK:
+		case Family::SOPC:
+			read_sources(
+			    [&](uint32_t index) { return WideScalarSource(inst.opcode, index) ? 2u : 1u; });
+			break;
+		case Family::SOPP:
+			if (inst.opcode == Opcode::S_CBRANCH_VCCZ || inst.opcode == Opcode::S_CBRANCH_VCCNZ)
+				read_vcc();
+			break;
+		case Family::VOP1:
+		case Family::VOP2:
+		case Family::VOP3:
+		case Family::VOP3P:
+		case Family::VOPC:
+		case Family::VINTRP: {
+			const bool relative = inst.opcode == Opcode::V_MOVRELS_B32;
+			const bool lane_mask =
+			    inst.opcode == Opcode::V_CNDMASK_B32 || inst.opcode == Opcode::V_ADDC_U32 ||
+			    inst.opcode == Opcode::V_SUB_CO_CI_U32 || inst.opcode == Opcode::V_SUBREV_CO_CI_U32;
+			read_sources([&](uint32_t index) {
+				return relative ? 0u : lane_mask && index == 2u ? LaneMaskDwords : 1u;
+			});
+			if (inst.opcode == Opcode::V_CNDMASK_B32 && inst.src_count < 3u) read_vcc();
+			if (inst.opcode == Opcode::V_MAC_F32 || inst.opcode == Opcode::V_FMAC_F32 ||
+			    inst.opcode == Opcode::V_FMAC_F16 || inst.opcode == Opcode::V_PK_FMAC_F16)
+				mark(access.reads, inst.dst, 1u);
+			if (relative || inst.opcode == Opcode::V_MOVRELD_B32) access.reads.set(M0Code);
+			written = inst.opcode == Opcode::V_MOVRELD_B32 ? IR::NumVectorRegs
+			          : WideVectorResult(inst.opcode)      ? 2u
+			                                               : 1u;
+			break;
+		}
+		case Family::SMEM:
+			if (inst.src_count != 0u) {
+				const bool buffer = inst.opcode >= Opcode::S_BUFFER_LOAD_DWORD &&
+				                    inst.opcode <= Opcode::S_BUFFER_LOAD_DWORDX16;
+				mark(access.reads, inst.src0, buffer ? BufferDwords : AddressDwords);
+				mark(access.reads, inst.src1, 1u);
+			}
+			break;
+		case Family::MUBUF:
+		case Family::MTBUF:
+			mark(access.reads, inst.dst,
+			     data ? inst.data_dwords * (inst.opcode == Opcode::BUFFER_ATOMIC_CMPSWAP ? 2u : 1u)
+			          : 0u);
+			mark(access.reads, inst.src0, (inst.idxen ? 1u : 0u) + (inst.offen ? 1u : 0u));
+			mark(access.reads, inst.src1, BufferDwords);
+			mark(access.reads, inst.src2, 1u);
+			written = loaded;
+			break;
+		case Family::FLAT:
+			mark(access.reads, inst.dst, data ? inst.data_dwords : 0u);
+			if (inst.memory_segment == ScratchSegment) {
+				mark(access.reads, inst.src1.kind == OperandKind::Vgpr ? inst.src0 : inst.src1, 1u);
+			} else {
+				mark(access.reads, inst.src0, 1u);
+				mark(access.reads, inst.src1,
+				     inst.src1.kind == OperandKind::Vgpr ? 1u : AddressDwords);
+			}
+			written = loaded;
+			break;
+		case Family::MIMG: {
+			const bool bvh = inst.opcode == Opcode::IMAGE_BVH_INTERSECT_RAY ||
+			                 inst.opcode == Opcode::IMAGE_BVH8_INTERSECT_RAY;
+			const auto addresses =
+			    bvh ? 1u
+			        : ImageAddressDwordCount(inst.image_sample_flags, inst.image_dimension,
+			                                 inst.image_address_components);
+			const auto separate =
+			    std::min(inst.image_nsa_dwords * NsaAddresses, MaxImageNsaAddressComponents);
+			mark(access.reads, inst.dst, data ? inst.data_dwords : 0u);
+			for (uint32_t index = 0; index < addresses; index++) {
+				auto address = inst.src0;
+				address.reg = index != 0u && index - 1u < separate ? inst.image_nsa_addr[index - 1u]
+				                                                   : inst.src0.reg + index;
+				mark(access.reads, address, 1u);
+			}
+			mark(access.reads, inst.src1, inst.image_r128 ? BufferDwords : ImageDwords);
+			if (inst.opcode == Opcode::IMAGE_SAMPLE || inst.opcode == Opcode::IMAGE_GATHER4 ||
+			    inst.opcode == Opcode::IMAGE_GET_LOD)
+				mark(access.reads, inst.src2, SamplerDwords);
+			written = loaded;
+			break;
+		}
+		case Family::DS: {
+			const bool paired =
+			    inst.opcode == Opcode::DS_WRITE2_B32 || inst.opcode == Opcode::DS_WRITE2ST64_B32 ||
+			    inst.opcode == Opcode::DS_WRITE2_B64 || inst.opcode == Opcode::DS_WRITE2ST64_B64;
+			const bool stack = inst.opcode == Opcode::DS_BVH_STACK_PUSH8_POP1_RTN_B32;
+			const auto width = paired ? inst.data_dwords / 2u : stack ? 1u : inst.data_dwords;
+			if (inst.opcode == Opcode::DS_WRITE_ADDTID_B32) {
+				mark(access.reads, inst.src1, 1u);
+			} else {
+				read_sources([&](uint32_t index) { return index == 0u ? 1u : width; });
+			}
+			if (inst.gds || inst.opcode == Opcode::DS_WRITE_ADDTID_B32 ||
+			    inst.opcode == Opcode::DS_READ_ADDTID_B32)
+				access.reads.set(M0Code);
+			if (stack) mark(access.writes, inst.src0, 1u);
+			written = DsReturnsData(inst.opcode) ? inst.data_dwords : 0u;
+			break;
+		}
+		case Family::EXP:
+			for (uint32_t index = 0; index < sources.size(); index++) {
+				const auto channels = inst.exp.compr ? PairedChannels << (2u * index) : 1u << index;
+				mark(access.reads, *sources[index], (inst.exp.en & channels) != 0u ? 1u : 0u);
+			}
+			break;
+		default: break;
+	}
+	if (inst.dst.kind == OperandKind::Vgpr) mark(access.writes, inst.dst, written);
+	for (uint32_t code = 0; code < ScalarCodes; code++) {
+		if (CFG::MayWriteScalarRegister(inst, code, WaveSize)) access.writes.set(code);
+	}
+	for (auto* set: {&access.reads, &access.writes}) {
+		set->reset(ExecCode);
+		set->reset(ExecCode + 1u);
+	}
+	return access;
+}
+
+std::optional<LocalRegisterRead> FindLocalRead(const Decoder::Program&            local,
+                                               const Decoder::Program&            control,
+                                               const ShaderTessellationInputInfo& info) {
+	using namespace Decoder;
+	const auto& code    = local.instructions;
+	const auto  handoff = code.back().pc;
+	const auto  guard   = std::ranges::find_if(
+	    code, [](const Instruction& inst) { return IsDirectBranch(inst.opcode); });
+	if (guard == code.end() || guard->opcode != Opcode::S_CBRANCH_EXECZ ||
+	    guard->branch_target != handoff) {
+		return std::nullopt;
+	}
+	const auto prologue = local.code.first(guard->pc / WordBytes);
+	const auto join     = std::ranges::find(control.instructions, guard->pc, &Instruction::pc);
+	if (join == control.instructions.end() || !ResetsExec(*join) ||
+	    !std::ranges::equal(prologue, control.code.first(prologue.size()))) {
+		return std::nullopt;
+	}
+	RegisterSet tracked;
+	for (const auto& inst: code) {
+		if (inst.pc > guard->pc && inst.pc < handoff) tracked |= AccessOf(inst).writes;
+	}
+	if (info.input_control_points == info.output_control_points) {
+		for (const auto& carry: info.carried) {
+			tracked.reset(VgprCode + carry.vgpr);
+		}
+	}
+	if (tracked.none()) return std::nullopt;
+	const auto                  graph = CFG::BuildGraph(control);
+	std::vector<RegisterAccess> accesses;
+	std::ranges::transform(control.instructions, std::back_inserter(accesses), AccessOf);
+	const auto index_of = [&](uint32_t id) {
+		return static_cast<size_t>(graph.FindBlock(id) - graph.blocks.data());
+	};
+	std::vector<RegisterSet> exposed(graph.blocks.size());
+	const auto               walk = [&](size_t block, const auto& visit) {
+		auto state = exposed[block];
+		for (auto index = graph.blocks[block].inst_begin; index < graph.blocks[block].inst_end;
+		     index++) {
+			if (control.instructions[index].pc < join->pc) continue;
+			visit(index, state);
+			state &= ~accesses[index].writes;
+		}
+		return state;
+	};
+	const auto entry = index_of(graph.entry_block);
+	exposed[entry]   = tracked;
+	for (std::vector pending {entry}; !pending.empty();) {
+		const auto block = pending.back();
+		pending.pop_back();
+		const auto state = walk(block, [](uint32_t, const RegisterSet&) {});
+		for (const auto successor: graph.blocks[block].successors) {
+			const auto next = index_of(successor);
+			if ((state & ~exposed[next]).none()) continue;
+			exposed[next] |= state;
+			pending.push_back(next);
+		}
+	}
+	std::optional<LocalRegisterRead> read;
+	for (size_t block = 0; block < graph.blocks.size() && !read; block++) {
+		walk(block, [&](uint32_t index, const RegisterSet& state) {
+			const auto hit = state & accesses[index].reads;
+			for (uint32_t operand = 0; operand < hit.size() && !read; operand++) {
+				if (hit[operand])
+					read = LocalRegisterRead {operand,
+					                          control.instructions[index].pc - join->pc + handoff};
+			}
+		});
+	}
+	return read;
+}
+
 } // namespace
 
 MergedHullHalves SplitMergedHullProgram(std::span<const uint32_t> code) {
 	using Decoder::Opcode;
 	constexpr uint32_t MergedStageHandoff = 0xbe802006u;
-	constexpr uint32_t WordBytes          = sizeof(uint32_t);
 	Decoder::Program   program;
 	Decoder::DecodeProgram(code, program);
 	const auto& instructions = program.instructions;
@@ -440,10 +800,7 @@ MergedHullHalves SplitMergedHullProgram(std::span<const uint32_t> code) {
 		        (local ? inst.branch_target > join : inst.branch_target < join));
 	};
 	const auto resets_exec = [join](const Decoder::Instruction& inst) {
-		return inst.pc == join && inst.opcode == Opcode::S_MOV_B64 &&
-		       inst.dst.kind == Decoder::OperandKind::ExecLo &&
-		       inst.src0.kind == Decoder::OperandKind::IntegerInlineConstant &&
-		       inst.src0.signed_val == -1;
+		return inst.pc == join && ResetsExec(inst);
 	};
 	if (std::ranges::none_of(instructions, resets_exec) ||
 	    std::ranges::any_of(instructions, crosses_join)) {
@@ -460,12 +817,26 @@ MergedHullHalves SplitMergedHullProgram(std::span<const uint32_t> code) {
 	return halves;
 }
 
+std::optional<LocalRegisterRead> FindLocalRegisterRead(std::span<const uint32_t>          local,
+                                                       std::span<const uint32_t>          control,
+                                                       const ShaderTessellationInputInfo& info) {
+	Decoder::Program control_program;
+	Decoder::DecodeProgram(control, control_program);
+	return FindLocalRead(Decoder::DecodeFrontProgram(local), control_program, info);
+}
+
 void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
                                  ShaderTessellationInputInfo& info) {
 	const auto       local_program = Decoder::DecodeFrontProgram(local);
 	Decoder::Program control_program;
 	Decoder::DecodeProgram(control, control_program);
 	ReflectTessellationLayout(local_program, true, info);
+	if (const auto read = FindLocalRead(local_program, control_program, info)) {
+		Decoder::Operand operand;
+		Decoder::DecodeScalarSource(read->operand, read->pc, operand);
+		EXIT("HS part of the merged LS+HS program reads %s, written by its LS part, at pc 0x%x\n",
+		     Decoder::OperandToString(operand).c_str(), read->pc);
+	}
 	ReflectTessellationLayout(control_program, false, info);
 	LOGF("Tessellation interface: input_cp=%u output_cp=%u ls_stride=%u hs_stride=%u "
 	     "patch_base=0x%x patch_size=%u\n",

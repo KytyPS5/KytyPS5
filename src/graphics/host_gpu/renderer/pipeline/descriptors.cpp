@@ -663,14 +663,6 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	return binding;
 }
 
-static BlitHelper::FirstSampleClass FirstSampleClassOf(Prospero::TextureNumericClass numeric) {
-	switch (numeric) {
-		case Prospero::TextureNumericClass::Uint: return BlitHelper::FirstSampleClass::Uint;
-		case Prospero::TextureNumericClass::Sint: return BlitHelper::FirstSampleClass::Sint;
-		default: return BlitHelper::FirstSampleClass::Float;
-	}
-}
-
 static vk::Sampler NativeSampler(RenderContext&                       context,
                                  const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                  uint32_t index,
@@ -891,8 +883,8 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else if (binding.first_sample) {
-			binding.image_view = texture_cache.FindFirstSampleTexture(
-			    binding.image_id, binding.desc, FirstSampleClassOf(resource.numeric_class));
+			binding.image_view =
+			    texture_cache.FindFirstSampleTexture(binding.image_id, binding.desc);
 		} else {
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
 		}

@@ -6,7 +6,9 @@
 
 #include <array>
 #include <compare>
+#include <string_view>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 
@@ -25,9 +27,16 @@ public:
 
 	enum class FirstSampleClass : uint8_t { Float, Uint, Sint };
 
+	[[nodiscard]] static constexpr FirstSampleClass FirstSampleClassOf(vk::Format format) {
+		const std::string_view numeric = vk::componentNumericFormat(format, 0);
+		return numeric == "UINT"   ? FirstSampleClass::Uint
+		       : numeric == "SINT" ? FirstSampleClass::Sint
+		                           : FirstSampleClass::Float;
+	}
+
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
-	void CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric,
-	                     uint32_t base_layer, uint32_t layer_count);
+	void CopyFirstSample(Image& source, Image& destination, uint32_t base_layer,
+	                     uint32_t layer_count);
 
 private:
 	enum class Pass : uint8_t {

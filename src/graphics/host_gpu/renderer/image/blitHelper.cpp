@@ -213,8 +213,8 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	m_scheduler.GetDynamicState().Invalidate();
 }
 
-void BlitHelper::CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric,
-                                 uint32_t base_layer, uint32_t layer_count) {
+void BlitHelper::CopyFirstSample(Image& source, Image& destination, uint32_t base_layer,
+                                 uint32_t layer_count) {
 	const auto& source_info      = source.info;
 	const auto& destination_info = destination.info;
 	EXIT_IF(source_info.samples <= 1 || destination_info.samples != 1 ||
@@ -232,9 +232,10 @@ void BlitHelper::CopyFirstSample(Image& source, Image& destination, FirstSampleC
 	destination.Transit(vk::ImageLayout::eColorAttachmentOptimal,
 	                    vk::AccessFlagBits2::eColorAttachmentWrite, {}, command);
 
-	const auto pass = numeric == FirstSampleClass::Uint   ? Pass::FirstSampleUint
-	                  : numeric == FirstSampleClass::Sint ? Pass::FirstSampleSint
-	                                                      : Pass::FirstSampleFloat;
+	const auto numeric = FirstSampleClassOf(source_info.pixel_format);
+	const auto pass    = numeric == FirstSampleClass::Uint   ? Pass::FirstSampleUint
+	                     : numeric == FirstSampleClass::Sint ? Pass::FirstSampleSint
+	                                                         : Pass::FirstSampleFloat;
 
 	const vk::Viewport viewport {0.0f,
 	                             0.0f,

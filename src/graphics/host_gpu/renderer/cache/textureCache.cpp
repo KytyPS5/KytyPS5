@@ -1523,8 +1523,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return image.FindView(desc.view_info);
 }
 
-vk::ImageView TextureCache::FindFirstSampleTexture(ImageId id, const ImageDesc& desc,
-                                                   BlitHelper::FirstSampleClass numeric) {
+vk::ImageView TextureCache::FindFirstSampleTexture(ImageId id, const ImageDesc& desc) {
 	(void)FindTexture(id, desc);
 	std::scoped_lock lock {m_lock};
 	if (const auto companion = m_slot_images[id].first_sample_id) {
@@ -1544,7 +1543,7 @@ vk::ImageView TextureCache::FindFirstSampleTexture(ImageId id, const ImageDesc& 
 	}
 	auto& source    = m_slot_images[id];
 	auto& companion = m_slot_images[source.first_sample_id];
-	m_blit_helper.CopyFirstSample(source, companion, numeric, desc.view_info.base_layer,
+	m_blit_helper.CopyFirstSample(source, companion, desc.view_info.base_layer,
 	                              desc.view_info.layer_count);
 	return companion.FindView(desc.view_info);
 }

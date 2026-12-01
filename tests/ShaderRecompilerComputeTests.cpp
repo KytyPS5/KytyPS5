@@ -176,6 +176,14 @@ static_assert(!HasPolicyDetileImage<TileManager>);
 static_assert(!HasPolicyTileImageBacking<TileManager>);
 static_assert(BlitHelper::ColorToMsDepthLayout ==
               vk::ImageLayout::eDepthStencilAttachmentOptimal);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR32Uint) ==
+              BlitHelper::FirstSampleClass::Uint);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR16G16Sint) ==
+              BlitHelper::FirstSampleClass::Sint);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR32Sfloat) ==
+              BlitHelper::FirstSampleClass::Float);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR8G8B8A8Unorm) ==
+              BlitHelper::FirstSampleClass::Float);
 
 struct BufferCacheTestAccess {
   static_assert(std::same_as<decltype(BufferCache::m_slot_buffers),

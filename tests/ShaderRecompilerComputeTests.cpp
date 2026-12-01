@@ -32572,16 +32572,26 @@ TestCase Vop1MoveRelSourceRuntimeIndex() {
   return test;
 }
 
-TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
+enum class FirstLaneIndex { Bounded, MaskedBounded, RetainsOld, Escapes };
+constexpr FirstLaneIndex first_lane_indexes[] = {FirstLaneIndex::Bounded, FirstLaneIndex::MaskedBounded,
+                                                 FirstLaneIndex::RetainsOld, FirstLaneIndex::Escapes};
+
+TestCase Vop1MoveRelFirstLaneIndex(FirstLaneIndex variant) {
   using O = ShaderOpcode;
+  constexpr std::array names = {"Vop1MoveRelFirstLaneBoundedIndex",
+                                "Vop1MoveRelFirstLaneMaskedBoundedIndex",
+                                "Vop1MoveRelFirstLaneRetainsOldIndex",
+                                "Vop1MoveRelFirstLaneEscapesIndex"};
+  const bool restore_lane_zero = variant == FirstLaneIndex::RetainsOld;
+  const bool escapes = variant == FirstLaneIndex::Escapes;
+  const bool masked = variant == FirstLaneIndex::MaskedBounded || escapes;
   TestCase test;
-  test.name = restore_lane_zero ? "Vop1MoveRelFirstLaneRetainsOldIndex"
-                                : "Vop1MoveRelFirstLaneBoundedIndex";
+  test.name = names[static_cast<size_t>(variant)];
   test.compute_info.wave_size = test.compute_info.threads_num[0] = 64;
   test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
-  test.initial = {12, 4, 0, 0, 0, 0, 0, 0, 0};
+  test.initial = {escapes ? 0u : 12u, escapes ? 0u : 4u, 0, 0, 0, 0, 0, 0, 0};
   auto &code = test.code;
   for (u32 reg = 12; reg < 155; ++reg) AppendVMovU32(&code, reg, reg);
   code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0));
@@ -32590,9 +32600,12 @@ TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
   AppendVMovU32(&code, 4, 99);
   // Restoring lane zero after a masked multiply exposes its old index of 40.
   if (restore_lane_zero) code.push_back(EncodeSop1(0x04, 126, InlineU32(2)));
+  // Lanes loading zero skip the masked multiply and keep 40, but the waterfall over the
+  // saved EXEC never reads them.
+  if (masked) code.push_back(EncodeVopc(0xd5, InlineU32(0), 1));
   AppendVop3(&code, 0x148, 2, Vgpr(1), InlineU32(2), InlineU32(2));
   code.push_back(EncodeVop2(0x0b, 155, InlineU32(3), 2));
-  code.push_back(EncodeSop1(0x04, 6, InlineU32(3)));
+  code.push_back(EncodeSop1(0x04, 6, masked ? 126u : InlineU32(3)));
   code.push_back(EncodeSop1(0x04, 126, 6));
   // Each iteration consumes one lane. The relative write must preserve v155 for the next.
   const auto loop = code.size();
@@ -32602,14 +32615,18 @@ TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
       EncodeSop1(0x04, 126, 6)});
   code.push_back(EncodeSopp(0x05, static_cast<int16_t>(loop - code.size() - 1u)));
   code.push_back(EncodeSop1(0x04, 126, InlineU32(7)));
+  // With every lane loading zero the waterfall runs once over empty EXEC, and its M0 of 40,
+  // read from lane zero, indexes under the restored EXEC.
+  if (escapes) code.push_back(EncodeVop1(0x43, 4, Vgpr(12)));
   const u32 lane_zero_reg = restore_lane_zero ? 52u : 21u;
   AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
   AppendStoreVgprAtLaneDwordOffset(&code, lane_zero_reg, 0, 3);
   AppendStoreVgprAtLaneDwordOffset(&code, 15, 0, 6);
   AppendEnd(&code);
   test.expected = {lane_zero_reg, 15, 99, 55, lane_zero_reg, lane_zero_reg, 15, 55, 15};
+  if (escapes) test.expected = {52, 52, 52, 21, 21, 21, 15, 15, 15};
   // Two extracted bits times three can reach only v12 through v21.
-  if (!restore_lane_zero) test.max_spirv_words = 2600;
+  if (!restore_lane_zero && !escapes) test.max_spirv_words = 2600;
   test.opcodes = {O::V_BFE_U32, O::V_MUL_U32_U24, O::V_READFIRSTLANE_B32,
                   O::V_MOVRELS_B32, O::V_MOVRELD_B32};
   return test;
@@ -50466,7 +50483,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop3LdexpSourceModifier);
   AddCase(Vop1MoveRelSource);
   AddCase(Vop1MoveRelSourceRuntimeIndex);
-  for (bool restore : {false, true}) cases.push_back(Vop1MoveRelFirstLaneIndex(restore));
+  for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
@@ -59322,7 +59339,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--readlane-key-guard-only") == 0) {
     VulkanHarness vulkan;
-    for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
+    for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;
   }

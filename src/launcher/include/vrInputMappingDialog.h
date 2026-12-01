@@ -61,8 +61,8 @@ private:
 	void                FillStickCombo(QComboBox* combo, const QString& keep) const;
 	[[nodiscard]] static QList<MouseDevice> ListMice();
 
-	QHash<QString, QString>     m_bindings; // User-assigned bindings (Custom mode).
 	QSet<QString>               m_cleared;  // Controls explicitly unbound in Custom mode.
+	QHash<QString, QString>     m_bindings; // User-assigned bindings (Custom mode).
 	Configuration::VrInputMode  m_mode;
 	bool                        m_two_mice       = false;
 	int                         m_mouse_left_id  = -1;

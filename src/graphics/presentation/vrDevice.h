@@ -84,7 +84,7 @@ public:
 	// Output side. The eye image arrives in transfer-source layout, side by side.
 	virtual void SubmitEyeImage(Graphics::CommandBuffer& command,
 	                            const Graphics::VulkanImage& source) {}
-	// Haptic output on a controller: amplitude and frequency are nominal 0..1.
+	// Haptic output on a controller: amplitude and frequency are normalized 0..1.
 	virtual void SetHaptics(int hand, float amplitude, float frequency) {}
 	// Adaptive trigger resistance mode for a controller (0 = off).
 	virtual void SetTriggerResistance(int hand, int mode) {}

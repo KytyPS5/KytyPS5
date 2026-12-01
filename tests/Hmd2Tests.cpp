@@ -105,6 +105,9 @@ static_assert(sizeof(GazeResult) == 56);
 
 struct FunctionTable {
 	int(KYTY_SYSV_ABI* initialize)(const void*);
+	int(KYTY_SYSV_ABI* terminate)();
+	int(KYTY_SYSV_ABI* open)(int32_t, int32_t, int32_t, const void*);
+	int(KYTY_SYSV_ABI* close)(int32_t);
 	int(KYTY_SYSV_ABI* device_info)(void*);
 	int(KYTY_SYSV_ABI* gaze_result)(const void*, void*);
 };
@@ -119,13 +122,25 @@ FunctionTable LoadHmd2() {
 	const auto find = [&](const char* nid) {
 		return symbols.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
 	};
-	return {reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*)>(find("c812oYs7Vsc")),
-	        reinterpret_cast<int(KYTY_SYSV_ABI*)(void*)>(find("bIi4YUfSRys")),
-	        reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*, void*)>(find("lAoFUedcfqA"))};
+	return {
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*)>(find("c812oYs7Vsc")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)()>(find("QU2M1pPNbaY")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(int32_t, int32_t, int32_t, const void*)>(
+	        find("f3kPeoTZnIE")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(int32_t)>(find("oPhtjySuHa8")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*)>(find("bIi4YUfSRys")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*, void*)>(find("lAoFUedcfqA"))};
 }
 
 void UseConfig(Config::ConfigOptions& options) {
 	Config::Load(options);
+}
+
+void ResetHmd2(const FunctionTable& fns) {
+	fns.terminate();
+	fns.close(HMD_HANDLE);
+	fns.initialize(&InitializeParam {});
+	fns.open(0, 0, 0, nullptr);
 }
 
 TEST(Hmd2, DeviceIsAbsentWithoutTheVrFlag) {
@@ -146,6 +161,7 @@ TEST(Hmd2, DeviceInformationFollowsTheVirtualHeadsetConfiguration) {
 	options.vr_focal_distance = 1.5f;
 	UseConfig(options);
 	const auto fns = LoadHmd2();
+	ResetHmd2(fns);
 	InitializeParam param {};
 	// Hmd2Initialize is sticky across tests in this process; an already-initialized
 	// answer is fine.
@@ -167,6 +183,7 @@ TEST(Hmd2, GazeReportsTheScreenCenterWithoutEyeTracking) {
 	Libs::Vr::g_fake_backend.active     = true;
 	Libs::Vr::g_fake_backend.gaze_valid = true;
 	const auto fns = LoadHmd2();
+	ResetHmd2(fns);
 	GazeParam     param {sizeof(param), HMD_HANDLE, 0};
 	GazeResult    result {sizeof(result)};
 	ASSERT_EQ(fns.gaze_result(&param, &result), 0);
@@ -191,6 +208,7 @@ TEST(Hmd2, GazeFollowsTheBackendWhenEyeTrackingIsEnabled) {
 	backend.gaze.orientation[2] = 0.0f;
 	backend.gaze.orientation[3] = 0.0f;
 	const auto fns = LoadHmd2();
+	ResetHmd2(fns);
 	GazeParam     param {sizeof(param), HMD_HANDLE, 0};
 	GazeResult    result {sizeof(result)};
 	ASSERT_EQ(fns.gaze_result(&param, &result), 0);
@@ -210,6 +228,7 @@ TEST(Hmd2, GazeStaysDisabledWhileTheBackendIsInactive) {
 	backend.active          = false;
 	backend.gaze_valid      = true;
 	const auto fns = LoadHmd2();
+	ResetHmd2(fns);
 	GazeParam     param {sizeof(param), HMD_HANDLE, 0};
 	GazeResult    result {sizeof(result)};
 	ASSERT_EQ(fns.gaze_result(&param, &result), 0);
@@ -220,6 +239,7 @@ TEST(Hmd2, GazeStaysDisabledWhileTheBackendIsInactive) {
 
 TEST(Hmd2, InvalidGazeCallsAreRejected) {
 	const auto fns = LoadHmd2();
+	ResetHmd2(fns);
 	GazeParam     bad_handle {sizeof(GazeParam), 1, 0};
 	GazeResult    result {sizeof(result)};
 	EXPECT_EQ(fns.gaze_result(&bad_handle, &result), -1972240381); // ERROR_HANDLE_INVALID

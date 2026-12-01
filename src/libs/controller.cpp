@@ -130,6 +130,7 @@ public:
 	void ResetInputState();
 	void GetConnectionInfo(bool* flag, int* count);
 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
+	void SetVibrationDisabled(bool disabled);
 	int  GetActiveControllerId();
 	void SetLightBar(uint8_t r, uint8_t g, uint8_t b);
 	bool SetTriggerEffect(const PadTriggerEffectParam& param);
@@ -179,6 +180,7 @@ private:
 	// The game's last requests, re-sent when their intensity setting changes.
 	std::array<uint8_t, 2> m_vibration {};
 	uint64_t               m_vibration_until = 0;
+	bool                   m_vibration_disabled = false;
 	PadTriggerEffectParam  m_trigger_effect {};
 	PadTriggerEffectStateInformation m_trigger_state {};
 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
@@ -534,8 +536,9 @@ void GameController::SetDevices(int active_id) {
 	m_states_num    = 0;
 	m_first_state   = 0;
 	m_next_touch_id = 1;
-	m_vibration          = {};
-	m_vibration_until    = 0;
+	m_vibration                = {};
+	m_vibration_until          = 0;
+	m_vibration_disabled       = false;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
 }
@@ -872,11 +875,19 @@ void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 	ApplyVibration();
 }
 
+void GameController::SetVibrationDisabled(bool disabled) {
+	Common::LockGuard lock(m_mutex);
+	m_vibration_disabled = disabled;
+	ApplyVibration();
+}
+
 void GameController::ApplyVibration() {
 	const auto now = SDL_GetTicks();
 	const auto duration =
 	    m_vibration_until > now ? static_cast<uint32_t>(m_vibration_until - now) : 0;
-	const auto scale       = duration != 0 ? GetSettingScale(Setting::VibrationIntensity) : 0.0f;
+	const auto scale       = duration != 0 && !m_vibration_disabled
+	                             ? GetSettingScale(Setting::VibrationIntensity)
+	                             : 0.0f;
 	const auto large_motor = Scale(m_vibration[0], scale);
 	const auto small_motor = Scale(m_vibration[1], scale);
 	// The DualSense haptics backend drives a single pad, so only player 1 uses it.
@@ -1119,6 +1130,13 @@ void SetButton(int id, uint32_t button, bool down) {
 	}
 }
 
+void SetVibrationDisabled(int id, bool disabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetVibrationDisabled(disabled);
+	}
+}
+
 void SetAxis(int id, Axis axis, int value) {
 	Common::LockGuard lock(g_router_mutex);
 	if (auto* player = PlayerForDevice(id)) {
@@ -1166,6 +1184,15 @@ int GetActiveControllerId() {
 	return g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
 }
 
+bool SetVibrationDisabledForDevice(int id, bool disabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetVibrationDisabled(disabled);
+		return true;
+	}
+	return false;
+}
+
 bool IsPlayerConnected(int player) {
 	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
 		return false;
@@ -1174,10 +1201,18 @@ bool IsPlayerConnected(int player) {
 }
 
 void SetPlayerVibration(int player, uint8_t large_motor, uint8_t small_motor) {
+	Common::LockGuard lock(g_router_mutex);
 	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
 		return;
 	}
 	g_players[player]->SetVibration(large_motor, small_motor);
+}
+
+void SetPlayerVibrationDisabled(int player, bool disabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (player >= 0 && player < Config::MAX_PLAYERS && g_players[player] != nullptr) {
+		g_players[player]->SetVibrationDisabled(disabled);
+	}
 }
 
 bool GetPlayerStateSnapshot(int player, PadData* data) {

@@ -313,45 +313,20 @@ static int KYTY_SYSV_ABI GetDefaultConfig(void* config) {
 	if (config == nullptr) {
 		return kErrInvalid;
 	}
-	// The default config embeds the face detection defaults; reproduce the same
-	// constants the runtime writes.
-	uint8_t  local_config[0x7e] = {};
-	uint32_t* out               = reinterpret_cast<uint32_t*>(local_config);
 	// Detection defaults mapped into the tracker config layout.
-	out[0x00 / 4] = 0x3f574bc7; // param[0x08/4]
-	out[0x04 / 4] = 0;          // param[0x10/4]
-	out[0x08 / 4] = 13200;      // param[0x0c/4]
-	out[0x0c / 4] = 0;
-	out[0x10 / 4] = 0;
-	out[0x14 / 4] = 2;          // param[0x1c/4]
-	out[0x18 / 4] = 2;          // param[0x20/4]
-	out[0x1c / 4] = 0;
-	out[0x20 / 4] = 0;
-	out[0x24 / 4] = 0x3f000000; // param[0x2c/4]
-	out[0x28 / 4] = 1;          // param[0x30/4]
-	out[0x2c / 4] = 0;
-	out[0x30 / 4] = 0x20;
-	out[0x34 / 4] = 4;
-	out[0x38 / 4] = 0x3f574bc7;
-	out[0x3c / 4] = 0x40000000;
-	out[0x40 / 4] = 0x40000000;
-	out[0x44 / 4] = 2;
-	out[0x48 / 4] = 2;
-	out[0x4c / 4] = 0x3e99999a;
-	out[0x50 / 4] = 4;
-	out[0x54 / 4] = 0x42b40000;
-	out[0x58 / 4] = 5;
-	out[0x5c / 4] = 0x42480000;
-	out[0x60 / 4] = 0xa;
-	local_config[0x64]          = 1;
-	out[0x68 / 4] = 0xf;
-	out[0x6c / 4] = 0x42500000;
-	out[0x70 / 4] = 0x1e;
-	out[0x74 / 4] = 0xf;
-	out[0x78 / 4] = 5;
-	const uint16_t tail = 0x101;
-	std::memcpy(local_config + 0x7c, &tail, sizeof(tail));
-	std::memcpy(config, local_config, sizeof(local_config));
+	uint32_t words[30] = {
+	    0x3f574bc7, 0,         13200,      0,         0,          2,
+	    2,         0,          0,          0x3f000000, 1,          0,
+	    0x20,      4,          0x3f574bc7, 0x40000000, 0x40000000, 2,
+	    2,         0x3e99999a, 4,          0x42b40000, 5,          0x42480000,
+	    0x0a,      1,          0xf,        0x42500000, 0x1e,       0xf,
+	    5};
+	uint8_t  config_bytes[0x7e] = {};
+	std::memcpy(config_bytes, words, sizeof(words));
+	config_bytes[0x64] = 1;
+	static constexpr uint16_t tail = 0x101;
+	std::memcpy(config_bytes + 0x7c, &tail, sizeof(tail));
+	std::memcpy(config, config_bytes, sizeof(config_bytes));
 	return OK;
 }
 

@@ -157,9 +157,12 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	    s.value("red_zone_protection_enabled", red_zone_protection_enabled).toBool();
 #endif
 	elf = s.value("elf", elf).toString();
-	KYTY_CFG_GET(vr_screen_view);
-	if (EnumToText(vr_screen_view).isEmpty()) {
+	const auto screen_view = static_cast<VrScreenView>(
+	    s.value("vr_screen_view", static_cast<int>(vr_screen_view)).toInt());
+	if (EnumToText(screen_view).isEmpty()) {
 		vr_screen_view = VrScreenView::SideBySide;
+	} else {
+		vr_screen_view = screen_view;
 	}
 	vr_eye_scale = qBound(25, s.value("vr_eye_scale", vr_eye_scale).toInt(), 400);
 	vr_focal_distance = qBound(0.0, s.value("vr_focal_distance", vr_focal_distance).toDouble(), 20.0);

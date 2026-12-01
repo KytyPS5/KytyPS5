@@ -118,6 +118,9 @@ NullBackend g_null_backend;
 VrBackend& ActiveBackend() {
 	return g_null_backend;
 }
+VrDeviceInfo ConfigVrDeviceInfo() {
+	return {};
+}
 } // namespace Libs::Vr
 
 namespace Libs::Controller::DualSenseHaptics {

@@ -136,7 +136,14 @@ static int KYTY_SYSV_ABI Init(const void* param) {
 
 static int KYTY_SYSV_ABI Term() {
 	bool expected = true;
-	return g_initialized.compare_exchange_strong(expected, false) ? OK : NOT_INIT;
+	if (!g_initialized.compare_exchange_strong(expected, false)) {
+		return NOT_INIT;
+	}
+	std::lock_guard lock(g_devices_mutex);
+	for (auto& handle : g_device_handles) {
+		handle = -1;
+	}
+	return OK;
 }
 
 static int KYTY_SYSV_ABI QueryMemory(const void* param, void* result) {

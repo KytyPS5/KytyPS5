@@ -81,7 +81,8 @@ const VrControl* FindControl(const QString& id) {
 	return nullptr;
 }
 
-QHash<QString, QString> ParseBindings(const QStringList& mapping) {
+QHash<QString, QString> ParseBindings(const QStringList& mapping,
+                                      QSet<QString>* cleared = nullptr) {
 	QHash<QString, QString> result;
 	for (const auto& entry: mapping) {
 		if (!entry.startsWith(QLatin1String("Vr")) ||
@@ -94,7 +95,28 @@ QHash<QString, QString> ParseBindings(const QStringList& mapping) {
 		}
 		const auto separator = entry.indexOf(QLatin1Char('='));
 		if (separator > 0 && separator + 1 < entry.size()) {
-			result.insert(entry.left(separator), entry.mid(separator + 1));
+			const auto id    = entry.left(separator);
+			const auto value = entry.mid(separator + 1);
+			if (cleared != nullptr && value == QLatin1String("None")) {
+				cleared->insert(id);
+				result.remove(id);
+			} else {
+				result.insert(id, value);
+			}
+		}
+	}
+	bool use_defaults = true;
+	for (const auto& entry: mapping) {
+		if (entry.startsWith(QLatin1String(VR_USE_DEFAULTS))) {
+			use_defaults = entry.endsWith(QLatin1Char('1'));
+		}
+	}
+	if (cleared != nullptr && !use_defaults) {
+		for (const auto& control: VR_CONTROLS) {
+			const QString id = QString::fromLatin1(control.id);
+			if (!result.contains(id)) {
+				cleared->insert(id);
+			}
 		}
 	}
 	return result;
@@ -123,16 +145,20 @@ int ComboMouseId(const QComboBox* combo) {
 
 QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
 	QList<MouseDevice> devices;
-	if (SDL_InitSubSystem(SDL_INIT_EVENTS)) {
-		int          count = 0;
-		SDL_MouseID* mice  = SDL_GetMice(&count);
-		for (int i = 0; i < count; i++) {
-			const char* name = SDL_GetMouseNameForID(mice[i]);
-			devices.append({QString::fromUtf8(name != nullptr ? name : "Mouse"),
-			                static_cast<int>(mice[i])});
-		}
-		SDL_free(mice);
-		SDL_QuitSubSystem(SDL_INIT_EVENTS);
+	const bool video_initialized = SDL_WasInit(SDL_INIT_VIDEO) != 0;
+	if (!video_initialized && SDL_InitSubSystem(SDL_INIT_VIDEO) == 0) {
+		return devices;
+	}
+	int          count = 0;
+	SDL_MouseID* mice  = SDL_GetMice(&count);
+	for (int i = 0; i < count; i++) {
+		const char* name = SDL_GetMouseNameForID(mice[i]);
+		devices.append({QString::fromUtf8(name != nullptr ? name : "Mouse"),
+		                static_cast<int>(mice[i])});
+	}
+	SDL_free(mice);
+	if (!video_initialized) {
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
 	}
 	return devices;
 }
@@ -142,7 +168,7 @@ VrInputMappingDialog::VrInputMappingDialog(const QStringList& mapping,
                                            bool two_mice, int mouse_left, int mouse_right,
                                            QWidget* parent)
     : QWidget(parent),
-      m_bindings(ParseBindings(mapping)),
+      m_bindings(ParseBindings(mapping, &m_cleared)),
       m_mode(mode),
       m_two_mice(two_mice),
       m_mouse_left_id(mouse_left),
@@ -543,6 +569,11 @@ QStringList VrInputMappingDialog::Mapping() const {
 			const auto   binding   = EffectiveBinding(id);
 			if (!binding.isEmpty()) {
 				result << id + QLatin1Char('=') + binding;
+			}
+		}
+		for (const QString& id: m_cleared) {
+			if (!id.isEmpty() && !result.contains(id + QLatin1Char('='))) {
+				result << id + QLatin1Char('=') + QStringLiteral("None");
 			}
 		}
 	} else {

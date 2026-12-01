@@ -83,6 +83,7 @@ void Disconnect(int id);
 // Moves the keyboard to the next player (shared with player 1, then 1-4) while the game runs.
 void CycleKeyboardPlayer();
 void SetButton(int id, uint32_t button, bool down);
+void SetVibrationDisabled(int id, bool disabled);
 void SetAxis(int id, Axis axis, int value);
 void SetRightStick(int id, int x, int y);
 // A host input controller touch also presses the touch pad button unless click is false.
@@ -101,6 +102,8 @@ float GetSettingScale(Setting setting);
 
 // Virtual headset support: vibrate the host device of a player (0..MAX_PLAYERS-1).
 void SetPlayerVibration(int player, uint8_t large_motor, uint8_t small_motor);
+// Disables host vibration for a player until re-enabled.
+void SetPlayerVibrationDisabled(int player, bool disabled);
 // Copies the player's latest input state into PadData regardless of open ports;
 // returns false for an invalid player.
 bool GetPlayerStateSnapshot(int player, PadData* data);

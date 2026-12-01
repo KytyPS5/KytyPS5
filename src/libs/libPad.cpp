@@ -534,6 +534,13 @@ static int32_t KYTY_SYSV_ABI PadDisableVibration(int32_t p0, bool p1) {
 		if (!PadHandleConnected(p0)) {
 			return Controller::PAD_ERROR_INVALID_HANDLE;
 		}
+		if (p1) {
+			return Controller::PAD_ERROR_INVALID_ARG;
+		}
+		const int id = Controller::GetActiveControllerId();
+		if (id < 0 || !Controller::SetVibrationDisabledForDevice(id, true)) {
+			return Controller::PAD_ERROR_DEVICE_NOT_CONNECTED;
+		}
 		return OK;
 }
 
@@ -1249,7 +1256,7 @@ static int32_t KYTY_SYSV_ABI PadResetLightBarAllByPortType(uint32_t p0) {
 		if (!Controller::PadInitialized()) {
 			return OK;
 		}
-		return OK;
+		return Controller::PAD_ERROR_INVALID_ARG;
 }
 
 

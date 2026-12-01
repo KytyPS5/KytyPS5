@@ -222,6 +222,10 @@ public:
 	InputMap() {
 		for (const auto& value: Config::GetKeymap()) {
 			const std::string_view entry = value;
+			if (entry.starts_with("Vr") || entry.starts_with(TOUCH_PARTICLE_SKIN) ||
+			    entry.starts_with("TouchCursorImage=")) {
+				continue;
+			}
 			if (entry == "Keyboard=Disabled") {
 				m_custom = true;
 				continue;
@@ -235,9 +239,6 @@ public:
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
 				m_mouse_sensitivity =
 				    std::clamp(std::isfinite(sensitivity) ? sensitivity : 1.0f, 0.1f, 5.0f);
-				continue;
-			}
-			if (entry.starts_with(TOUCH_PARTICLE_SKIN) || entry.starts_with("TouchCursorImage=")) {
 				continue;
 			}
 			if (entry.starts_with(PAD_PREFIX)) {

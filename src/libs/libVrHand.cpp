@@ -17,6 +17,7 @@ namespace VrHand {
 constexpr int ERROR_NOT_INITIALIZED     = static_cast<int>(0x8a870001u);
 constexpr int ERROR_ALREADY_INITIALIZED = static_cast<int>(0x8a870002u);
 constexpr int ERROR_INVALID_ARGUMENT    = static_cast<int>(0x8a870006u);
+constexpr int ERROR_NOT_SUPPORTED        = static_cast<int>(0x8a870008u);
 
 // 0 = never initialized, 1 = initialized, 2 = started.
 static std::atomic<int> g_state {0};
@@ -60,7 +61,7 @@ static int KYTY_SYSV_ABI GetMesh() {
 		return ERROR_NOT_INITIALIZED;
 	}
 	LOGF("\t sceVrHandGetMesh is not implemented\n");
-	return OK;
+	return ERROR_NOT_SUPPORTED;
 }
 
 static int KYTY_SYSV_ABI GetMeshSize(void* size) {

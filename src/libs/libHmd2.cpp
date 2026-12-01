@@ -194,6 +194,7 @@ static_assert(sizeof(SceHmd2ReprojectionStatus) == 104);
 
 static std::atomic<bool>     g_initialized = false;
 static std::atomic<int32_t>  g_open_handle {0};
+static std::mutex            g_lifecycle_mutex;
 static std::mutex            g_reprojection_mutex;
 static std::atomic<ReprojectionState*> g_reprojection_state {nullptr};
 static std::atomic<uint8_t>  g_allow_positional_reprojection {0};
@@ -255,10 +256,15 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 	return OK;
 }
 
+static bool IsLiveHandle(int32_t handle) {
+	std::scoped_lock lock {g_lifecycle_mutex};
+	return g_initialized.load() && handle != 0 && handle == g_open_handle.load();
+}
+
 static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformationByHandle(int32_t                   handle,
                                                               SceHmd2DeviceInformation* info) {
 	PRINT_NAME();
-	return handle == HMD_HANDLE ? Hmd2GetDeviceInformation(info) : ERROR_HANDLE_INVALID;
+	return IsLiveHandle(handle) ? Hmd2GetDeviceInformation(info) : ERROR_HANDLE_INVALID;
 }
 
 static int32_t KYTY_SYSV_ABI Hmd2GetFieldOfViewWithoutHandle(SceHmd2FieldOfView* fov) {
@@ -349,21 +355,24 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionEnableVrMode(uint64_t output_mode) 
 
 static int32_t KYTY_SYSV_ABI Hmd2Terminate() {
 	PRINT_NAME();
+	std::scoped_lock lock {g_lifecycle_mutex, g_reprojection_mutex};
 	if (!g_initialized.load()) {
 		return ERROR_NOT_INITIALIZED;
 	}
 	g_initialized.store(false);
 	g_open_handle.store(0);
+	ReprojectionTerminate();
 	return OK;
 }
 
 static int32_t KYTY_SYSV_ABI Hmd2Open(int32_t user_id, int32_t type, int32_t index,
                                       const void* param) {
 	PRINT_NAME();
+	std::scoped_lock lock {g_lifecycle_mutex};
 	if (!g_initialized.load()) {
 		return ERROR_NOT_INITIALIZED;
 	}
-	if (type != 0 || index != 0 || param != nullptr) {
+	if (user_id != Config::GetUserId() || type != 0 || index != 0 || param != nullptr) {
 		return ERROR_PARAMETER_INVALID;
 	}
 	int32_t expected = 0;
@@ -375,19 +384,20 @@ static int32_t KYTY_SYSV_ABI Hmd2Open(int32_t user_id, int32_t type, int32_t ind
 
 static int32_t KYTY_SYSV_ABI Hmd2Close(int32_t handle) {
 	PRINT_NAME();
+	std::scoped_lock lock {g_lifecycle_mutex};
 	if (!g_initialized.load()) {
 		return ERROR_NOT_INITIALIZED;
 	}
-	if (handle != g_open_handle.load() || handle == 0) {
+	int32_t expected = handle;
+	if (handle == 0 || !g_open_handle.compare_exchange_strong(expected, 0)) {
 		return ERROR_HANDLE_INVALID;
 	}
-	g_open_handle.store(0);
 	return OK;
 }
 
 static int32_t KYTY_SYSV_ABI Hmd2SetVibration(int32_t handle, int32_t frequency) {
 	PRINT_NAME();
-	if (handle != HMD_HANDLE) {
+	if (!IsLiveHandle(handle)) {
 		return ERROR_HANDLE_INVALID;
 	}
 	// A disconnected headset accepts any frequency.
@@ -410,9 +420,12 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionGetPredictedDisplayTime(int64_t   f
 	if (timestamp == nullptr) {
 		return ERROR_PARAMETER_NULL;
 	}
-	const auto* state = GetReprojectionState();
-	const bool  fast  = state != nullptr && state->output_mode.load() == OUTPUT_MODE_119_88HZ;
-	*timestamp        = LibKernel::KernelGetProcessTime() + (fast ? 8342 : 11122);
+	{
+		std::scoped_lock lock {g_reprojection_mutex};
+		const auto*     state  = GetReprojectionState();
+		const bool      fast   = state != nullptr && state->output_mode.load() == OUTPUT_MODE_119_88HZ;
+		*timestamp            = LibKernel::KernelGetProcessTime() + (fast ? 8342 : 11122);
+	}
 	LOGF("\t flip_arg = %" PRId64 ", time = %" PRIu64 "\n", flip_arg, *timestamp);
 	return OK;
 }
@@ -478,7 +491,7 @@ static int32_t GazeResult(const SceHmd2GazeGetResultParam* param, Result* result
 	if (param->sizeOfThis != sizeof(*param) || result->sizeOfThis != sizeof(*result)) {
 		return ERROR_PARAMETER_INVALID;
 	}
-	if (param->handle != HMD_HANDLE) {
+	if (!IsLiveHandle(param->handle)) {
 		return ERROR_HANDLE_INVALID;
 	}
 	*result               = {};

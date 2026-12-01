@@ -2315,6 +2315,11 @@ public:
     return m_rasterization_supported;
   }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
+  [[nodiscard]] vk::ImageLayout DepthFeedbackLayout() const {
+    return m_feedback_loop_supported
+               ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+               : vk::ImageLayout::eGeneral;
+  }
   void SkipComputeCase() { ++m_skipped_compute_cases; }
   [[nodiscard]] bool RobustPipelinesSupported() const { return m_robust_pipelines; }
   [[nodiscard]] bool DerivativeQuadsSupported() const { return m_derivative_quads; }
@@ -18427,7 +18432,7 @@ public:
       Require(name, "disjoint depth sampling during depth writes",
               !disjoint_feedback &&
                   disjoint_rendering.depth_stencil_attachment.image_layout ==
-                      vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                      DepthFeedbackLayout() &&
                   disjoint_binding.images[0].layout ==
                       disjoint_rendering.depth_stencil_attachment.image_layout &&
                   disjoint_image.backing.state.layout ==
@@ -18470,7 +18475,7 @@ public:
               overlapping_view != nullptr &&
                   depth_views_feedback == vk::ImageAspectFlagBits::eDepth &&
                   depth_views_rendering.depth_stencil_attachment.image_layout ==
-                      vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                      DepthFeedbackLayout() &&
                   MakeImageInfo(depth_views_binding.images[0]).imageLayout ==
                       depth_views_rendering.depth_stencil_attachment.image_layout &&
                   MakeImageInfo(depth_views_binding.images[1]).imageLayout ==
@@ -18948,7 +18953,7 @@ public:
         const auto &vertex_depth = bounds_bindings.vertex[0].images[0];
         const auto &pixel_depth = bounds_bindings.pixel.images[0];
         const auto expected_layout = pass == 0
-            ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+            ? DepthFeedbackLayout()
             : vk::ImageLayout::eDepthReadOnlyOptimal;
         Require(name, "deferred clear with sampled depth bounds",
                 bounds_depth.image_id == depth_only.image_id &&
@@ -19383,7 +19388,7 @@ public:
             shared_bindings.pixel));
         const auto expected_layout =
             stencil_write
-                ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                ? DepthFeedbackLayout()
                 : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
         const auto expected_access =
             vk::AccessFlagBits2::eShaderRead |
@@ -21205,6 +21210,10 @@ public:
   void CheckRasterization(
       bool depth_feedback,
       Prospero::BufferFormat color_format = Prospero::BufferFormat::k32_32_32_32Float) {
+    if (depth_feedback && !m_feedback_loop_supported) {
+      SkipRasterizationCases(1);
+      return;
+    }
     const char *name = depth_feedback ? "DepthAttachmentFeedback" : "PolygonModeRasterization";
     uint32_t packed_color = 0;
     std::array<float, 4> packed_expected{};
@@ -21472,7 +21481,9 @@ public:
         set_stencil(vk::StencilFaceFlagBits::eFront, depth.stencil_front);
         set_stencil(vk::StencilFaceFlagBits::eBack, depth.stencil_back);
       }
-      cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      if (m_feedback_loop_supported) {
+        cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      }
       const vk::DeviceSize offset = 0;
       cmd.bindVertexBuffers(0, 1, &buffer.buffer, &offset);
       cmd.draw(vertex_count, 1, 0, 0);
@@ -24675,6 +24686,7 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_feedback_loop_supported = true;
   bool m_robust_pipelines = true;
   bool m_derivative_quads = true;
   u32   m_skipped_cases          = 0;
@@ -24709,7 +24721,7 @@ private:
     m_runtime_context.r8g8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8G8Srgb);
     m_runtime_context.conditional_rendering_enabled = true;
     m_runtime_context.sampler_filter_minmax_enabled = true;
-    m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
+    m_runtime_context.attachment_feedback_loop_enabled = m_feedback_loop_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
@@ -24978,8 +24990,9 @@ private:
                                 available_depth_clip.depthClipEnable &&
                                 available_clip_control.depthClipControl &&
                                 available_feedback_layout.attachmentFeedbackLoopLayout &&
-                                available_feedback_dynamic.attachmentFeedbackLoopDynamicState &&
                                 available_provoking_vertex.provokingVertexLast;
+    m_feedback_loop_supported = m_rasterization_supported &&
+                                available_feedback_dynamic.attachmentFeedbackLoopDynamicState;
     if (!m_rasterization_supported) {
       std::printf(
           "[host]    ProductionRasterization   unavailable, rasterization cases "
@@ -25039,7 +25052,8 @@ private:
       feedback_layout.attachmentFeedbackLoopLayout = true;
       feedback_dynamic.pNext = &feedback_layout;
       feedback_dynamic.attachmentFeedbackLoopDynamicState = true;
-      provoking_vertex.pNext = &feedback_dynamic;
+      provoking_vertex.pNext = m_feedback_loop_supported ? static_cast<void *>(&feedback_dynamic)
+                                                         : static_cast<void *>(&feedback_layout);
       provoking_vertex.provokingVertexLast = available_provoking_vertex.provokingVertexLast;
     }
     vk::PhysicalDeviceImageViewMinLodFeaturesEXT min_lod{};
@@ -25112,8 +25126,10 @@ private:
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
-      device_extensions.push_back(
-          VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+      if (m_feedback_loop_supported) {
+        device_extensions.push_back(
+            VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+      }
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
@@ -59232,16 +59248,18 @@ int main(int argc, char **argv) {
     CheckDepthFeedbackAspects();
     CheckDynamicRenderingState();
     VulkanHarness vulkan;
-    vulkan.CheckRasterization(false);
-    vulkan.CheckRenderExecutorColorDiscovery();
-    vulkan.CheckRenderExecutorColor1DArrayDiscovery();
-    vulkan.CheckRenderExecutorColorVolumeDiscovery();
-    vulkan.CheckRenderExecutorColorMetadataClear();
-    vulkan.CheckSampledDccClear();
-    vulkan.CheckRenderExecutorColorDepthTileDiscovery();
-    vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    if (vulkan.RasterizationSupported()) {
+      vulkan.CheckRasterization(false);
+      vulkan.CheckRenderExecutorColorDiscovery();
+      vulkan.CheckRenderExecutorColor1DArrayDiscovery();
+      vulkan.CheckRenderExecutorColorVolumeDiscovery();
+      vulkan.CheckRenderExecutorColorMetadataClear();
+      vulkan.CheckSampledDccClear();
+      vulkan.CheckRenderExecutorColorDepthTileDiscovery();
+      vulkan.CheckRenderExecutorStencilBindingDiscovery();
+      vulkan.CheckBgra16Readback();
+    }
     vulkan.CheckUnifiedTextureCacheFlow();
-    vulkan.CheckBgra16Readback();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-offset-only") == 0) {
@@ -59256,9 +59274,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
     VulkanHarness vulkan;
-    vulkan.CheckRasterization(false);
-    vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
-    vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    if (vulkan.RasterizationSupported()) {
+      vulkan.CheckRasterization(false);
+      vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
+      vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {

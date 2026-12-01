@@ -31,7 +31,7 @@ bool Verified(const Program& program, const Build& build) {
     return std::all_of(build.audited.begin(), build.audited.end(), [&](const Function& function) {
         return function.rva + function.size <= program.mapped_size &&
                GuestCode::Readable(program.base_vaddr + function.rva, function.size) &&
-               VerifyLoadedFunction(guest, build, function, program.tls.handler_vaddr - program.base_vaddr);
+               VerifyLoadedFunction(guest, build, function, 0);
     });
 }
 }
@@ -42,9 +42,7 @@ void Install(Program* program) {
     if ((enabled && std::strcmp(enabled, "0") == 0) || cave || !program ||
         program->file_name.filename() != "eboot.bin" ||
         !IsSupportedGame() || program->mapped_size >= CaveOffset ||
-        program->base_vaddr > UINT64_MAX - CaveOffset - ImageSize ||
-        program->tls.handler_vaddr < program->base_vaddr ||
-        program->tls.handler_vaddr - program->base_vaddr > INT32_MAX) return;
+        program->base_vaddr > UINT64_MAX - CaveOffset - ImageSize) return;
     const auto* guest = reinterpret_cast<const uint8_t*>(program->base_vaddr);
     const auto build = std::find_if(Builds.begin(), Builds.end(), [&](const Build& b) { return Verified(*program, b); });
     if (build == Builds.end()) {

@@ -7700,9 +7700,7 @@ public:
         TextureCacheTestAccess::ClearImage(
             texture_cache, scheduler.Current(), footprint_id,
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, footprint_layers}, clear);
-        auto contained = footprint;
-        contained.view_info.level_count = contained_levels;
-        contained.view_info.layer_count = contained_layers;
+        auto contained = make_view(contained_levels, contained_layers);
         const auto contained_id = texture_cache.FindImage(contained);
         Require(name, "contained mip/layer view",
                 contained_id == footprint_id,

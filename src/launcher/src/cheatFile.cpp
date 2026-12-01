@@ -113,7 +113,7 @@ QString ConvertTrainer(QByteArray* data, bool encrypted) {
 }
 
 bool IsSupportedTitleId(const QString& title_id) {
-	static const QRegularExpression pattern(QStringLiteral("\\APPSA[0-9]{5}\\z"));
+	static const QRegularExpression pattern(QStringLiteral("\\A(?:APPSA|PPSA)[0-9]{5}\\z"));
 	return pattern.match(title_id.trimmed().toUpper()).hasMatch();
 }
 

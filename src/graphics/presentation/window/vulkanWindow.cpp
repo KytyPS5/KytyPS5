@@ -62,7 +62,6 @@ vk::PhysicalDeviceVulkan12Features WindowContext::RequiredVulkan12Features() noe
 	return {.samplerMirrorClampToEdge                     = VK_TRUE,
 	        .storageBuffer8BitAccess                      = VK_TRUE,
 	        .shaderBufferInt64Atomics                     = VK_TRUE,
-	        .shaderFloat16                                = VK_TRUE,
 	        .shaderSampledImageArrayNonUniformIndexing    = VK_TRUE,
 	        .shaderStorageBufferArrayNonUniformIndexing   = VK_TRUE,
 	        .shaderStorageImageArrayNonUniformIndexing    = VK_TRUE,
@@ -257,7 +256,9 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 		              "descriptorBindingUpdateUnusedWhilePending");
 		check_feature(features12.descriptorBindingPartiallyBound,
 		              "descriptorBindingPartiallyBound");
-		check_feature(features12.shaderFloat16, "shaderFloat16");
+		if (!features12.shaderFloat16) {
+			LOGF("shaderFloat16 is not supported; shaders using FP16 will fail to compile\n");
+		}
 		check_feature(features12.uniformBufferStandardLayout, "uniformBufferStandardLayout");
 		check_feature(features13.robustImageAccess, "robustImageAccess");
 		check_feature(robustness2.nullDescriptor, "nullDescriptor");

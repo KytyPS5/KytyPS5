@@ -1311,6 +1311,10 @@ static void* KYTY_SYSV_ABI KernelGetProcParam() {
 	return reinterpret_cast<void*>(rt->GetProcParam());
 }
 
+static int KYTY_SYSV_ABI KernelIsTrinityHardware() {
+	return Config::Ps5ProEnabled();
+}
+
 static int KYTY_SYSV_ABI KernelIsTrinityMode() {
 	return Loader::SystemContentIsTrinityMode() ? 1 : 0;
 }
@@ -3451,6 +3455,7 @@ LIB_DEFINE(InitLibKernel_1) {
 	LIB_FUNC("6Z83sYWFlA8", LibKernel::exit);
 	LIB_FUNC("8OnWXlgQlvo", LibKernel::KernelRtldThreadAtexitDecrement);
 	LIB_FUNC("959qrazPIrg", LibKernel::KernelGetProcParam);
+	LIB_FUNC("yu17wG8L5FI", LibKernel::KernelIsTrinityHardware);
 	LIB_FUNC("tU5e3f9gSiU", LibKernel::KernelIsTrinityMode);
 	LIB_FUNC("NH6xARDOVv8", LibKernel::KernelGetOperationMode);
 	LIB_FUNC("fTx66l5iWIA", FileSystem::KernelFsync);

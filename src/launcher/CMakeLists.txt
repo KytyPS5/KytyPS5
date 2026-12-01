@@ -42,6 +42,9 @@ target_link_libraries(launcher pthread)
 endif()
 target_include_directories(launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_definitions(launcher PRIVATE KYTY_PIPELINE_SHARE_URL="${KYTY_PIPELINE_SHARE_URL}")
+if(MSVC)
+	target_compile_definitions(launcher PRIVATE _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+endif()
 
 # One round of the pipeline sharing from the command line (for tests and for diagnosing a server):
 #   pipeline_share_cli <url> <emulator folder> <title id> [client id] [--fetch] [--version <v>]

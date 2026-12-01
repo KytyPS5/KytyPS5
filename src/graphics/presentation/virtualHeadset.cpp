@@ -26,6 +26,11 @@
 // controllers up for inspection. Arrow keys cycle the modes (rebindable through
 // "VrMode:*" keymap entries).
 //
+// Hands are stored as offsets in head space and composed with the head pose on
+// every query, so they stay glued to the head: rotating or moving the head in
+// CAMERA mode carries both controllers with it, and switching modes never loses
+// the hand positions.
+//
 // With --vr-2-mice a second physical mouse drives the other hand directly: the
 // first mouse owns the left controller and the second the right one.
 //
@@ -155,6 +160,45 @@ void RotateVec(const float q[4], float v[3]) {
 	v[0] += q[3] * tx + q[1] * tz - q[2] * ty;
 	v[1] += q[3] * ty + q[2] * tx - q[0] * tz;
 	v[2] += q[3] * tz + q[0] * ty - q[1] * tx;
+}
+
+// Rotates a vector by the inverse of a unit quaternion.
+void RotateVecInverse(const float q[4], float v[3]) {
+	const float inv[4] = {-q[0], -q[1], -q[2], q[3]};
+	RotateVec(inv, v);
+}
+
+// Hands are stored as offsets in head space so they stay glued to the head:
+// the world pose is the head pose composed with the offset. The offset
+// position is expressed in the head's local frame (unrotated) and its
+// orientation is a yaw/pitch/roll applied before the head's own rotation.
+VrPose ComposePose(const Entity& head, const Entity& off) {
+	VrPose pose {};
+	pose.valid = true;
+	float   qh[4], qo[4], q[4];
+	EulerToQuat(head.yaw, head.pitch, head.roll, qh);
+	EulerToQuat(off.yaw, off.pitch, off.roll, qo);
+	// q = qh * qo (Hamilton product, x,y,z,w).
+	q[0] = qh[3] * qo[0] + qh[0] * qo[3] + qh[1] * qo[2] - qh[2] * qo[1];
+	q[1] = qh[3] * qo[1] - qh[0] * qo[2] + qh[1] * qo[3] + qh[2] * qo[0];
+	q[2] = qh[3] * qo[2] + qh[0] * qo[1] - qh[1] * qo[0] + qh[2] * qo[3];
+	q[3] = qh[3] * qo[3] - qh[0] * qo[0] - qh[1] * qo[1] - qh[2] * qo[2];
+	std::memcpy(pose.orientation, q, sizeof(q));
+	float p[3] = {off.x, off.y, off.z};
+	RotateVec(qh, p);
+	pose.position[0] = head.x + p[0];
+	pose.position[1] = head.y + p[1];
+	pose.position[2] = head.z + p[2];
+	return pose;
+}
+
+// World pose of an entity: the head is already in world space, hands are
+// head-relative offsets.
+VrPose WorldPoseOf(const Entity& e) {
+	if (&e == &g.head) {
+		return MakePose(e);
+	}
+	return ComposePose(g.head, e);
 }
 
 void Forward(const VrPose& pose, float out[3]) {
@@ -609,10 +653,12 @@ void Recenter() {
 	g.head.y   = EYE_HEIGHT;
 	g.hands[0] = Entity {};
 	g.hands[1] = Entity {};
-	// Rest the controllers at the sides, slightly forward.
-	g.hands[0].x    = -0.25f; g.hands[0].y = EYE_HEIGHT - 0.4f; g.hands[0].z = -0.35f;
+	// Rest the controllers at the sides, slightly forward. Hand entities hold
+	// head-relative offsets: x/z are head-local (so -z is forward) and y is the
+	// height offset from the head.
+	g.hands[0].x    = -0.25f; g.hands[0].y = -0.4f; g.hands[0].z = -0.35f;
 	g.hands[0].roll = 0.35f;
-	g.hands[1].x    = 0.25f;  g.hands[1].y = EYE_HEIGHT - 0.4f; g.hands[1].z = -0.35f;
+	g.hands[1].x    = 0.25f;  g.hands[1].y = -0.4f; g.hands[1].z = -0.35f;
 	g.hands[1].roll = -0.35f;
 	LOGF("VR: recentered\n");
 }
@@ -807,12 +853,12 @@ public:
 		StepRamp(e.grip, now);
 
 		if (g.mode == Mode::Lifted) {
-			// Inspection pose: both controllers held up in front of the face.
-			e.x = g.head.x + (hand == 0 ? -0.18f : 0.18f);
-			e.y = g.head.y + 0.05f;
-			e.z = g.head.z - 0.45f;
-			e.yaw = g.head.yaw;
-			e.pitch = g.head.pitch;
+			// Inspection pose: both controllers held up in front of the face,
+			// expressed as head-space offsets (-z is the head's forward).
+			e.x = hand == 0 ? -0.18f : 0.18f;
+			e.y = 0.05f;
+			e.z = -0.45f;
+			e.yaw = e.pitch = 0.0f;
 		}
 		ApplyFingers(e, e.trigger.value, e.grip.value);
 
@@ -833,7 +879,7 @@ public:
 
 		VrSenseState out {};
 		out.connected          = true;
-		out.pose               = MakePose(e);
+		out.pose               = WorldPoseOf(e);
 		out.trigger            = e.trigger.value;
 		out.grip               = e.grip.value;
 		out.stick_x            = stick_x;
@@ -911,7 +957,7 @@ void ApplyLook(Entity& e, float dx, float dy) {
 }
 
 void ApplyDolly(Entity& e, float forward, float up) {
-	const VrPose pose = MakePose(e);
+	const VrPose pose = WorldPoseOf(e);
 	float        fwd[3] = {0.0f, 0.0f, -1.0f};
 	float        upv[3] = {0.0f, 1.0f, 0.0f};
 	RotateVec(pose.orientation, fwd);
@@ -919,9 +965,24 @@ void ApplyDolly(Entity& e, float forward, float up) {
 		upv[0] = 0.0f; upv[1] = 1.0f; upv[2] = 0.0f;
 		RotateVec(pose.orientation, upv);
 	}
+	float delta[3];
 	for (int i = 0; i < 3; i++) {
-		e.x += fwd[i] * forward * POSITION_SPEED + upv[i] * up * HEIGHT_SPEED;
+		delta[i] = fwd[i] * forward * POSITION_SPEED + upv[i] * up * HEIGHT_SPEED;
 	}
+	if (&e == &g.head) {
+		e.x += delta[0];
+		e.y += delta[1];
+		e.z += delta[2];
+		return;
+	}
+	// Hand entities store head-local offsets: rotate the world-space delta back
+	// into the head's frame before applying it.
+	float qh[4];
+	EulerToQuat(g.head.yaw, g.head.pitch, g.head.roll, qh);
+	RotateVecInverse(qh, delta);
+	e.x += delta[0];
+	e.y += delta[1];
+	e.z += delta[2];
 }
 
 } // namespace

@@ -80,6 +80,14 @@ QVariantMap Configuration::GameSettings() const {
 	values.insert(QStringLiteral("vr_mouse_left"), QVariant::fromValue(vr_mouse_left).toString());
 	values.insert(QStringLiteral("vr_mouse_right"), QVariant::fromValue(vr_mouse_right).toString());
 	values.insert(QStringLiteral("vr_input_mode"), QVariant::fromValue(vr_input_mode).toString());
+	values.insert(QStringLiteral("vr_ipd"), QVariant::fromValue(vr_ipd).toString());
+	values.insert(QStringLiteral("vr_fov_tan_out"), QVariant::fromValue(vr_fov_tan_out).toString());
+	values.insert(QStringLiteral("vr_fov_tan_in"), QVariant::fromValue(vr_fov_tan_in).toString());
+	values.insert(QStringLiteral("vr_fov_tan_top"), QVariant::fromValue(vr_fov_tan_top).toString());
+	values.insert(QStringLiteral("vr_fov_tan_bottom"), QVariant::fromValue(vr_fov_tan_bottom).toString());
+	values.insert(QStringLiteral("vr_play_area_width"), QVariant::fromValue(vr_play_area_width).toString());
+	values.insert(QStringLiteral("vr_play_area_depth"), QVariant::fromValue(vr_play_area_depth).toString());
+	values.insert(QStringLiteral("vr_play_area_height"), QVariant::fromValue(vr_play_area_height).toString());
 #undef KYTY_CFG_SET
 	return values;
 }
@@ -164,6 +172,14 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	if (EnumToText(vr_input_mode).isEmpty()) {
 		vr_input_mode = VrInputMode::DualSense;
 	}
+	vr_ipd = qBound(40.0, s.value("vr_ipd", vr_ipd).toDouble(), 100.0);
+	vr_fov_tan_out   = qBound(0.05, s.value("vr_fov_tan_out", vr_fov_tan_out).toDouble(), 5.0);
+	vr_fov_tan_in    = qBound(0.05, s.value("vr_fov_tan_in", vr_fov_tan_in).toDouble(), 5.0);
+	vr_fov_tan_top   = qBound(0.05, s.value("vr_fov_tan_top", vr_fov_tan_top).toDouble(), 5.0);
+	vr_fov_tan_bottom = qBound(0.05, s.value("vr_fov_tan_bottom", vr_fov_tan_bottom).toDouble(), 5.0);
+	vr_play_area_width  = qBound(0.25, s.value("vr_play_area_width", vr_play_area_width).toDouble(), 20.0);
+	vr_play_area_depth  = qBound(0.25, s.value("vr_play_area_depth", vr_play_area_depth).toDouble(), 20.0);
+	vr_play_area_height = qBound(0.25, s.value("vr_play_area_height", vr_play_area_height).toDouble(), 20.0);
 #undef KYTY_CFG_GET
 }
 

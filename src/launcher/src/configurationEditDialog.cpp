@@ -784,6 +784,47 @@ void ConfigurationEditDialog::InitVrTabs() {
 	       "Experimental."));
 	page_layout->addWidget(m_vr_force);
 
+	// Fallback headset values, used when the runtime cannot report the real
+	// ones (for example the virtual headset or a runtime without eye metrics).
+	auto* stubs_group = new QGroupBox(tr("Headset fallback values"), page);
+	stubs_group->setToolTip(
+	    tr("Reported to games when the runtime cannot measure the real values. "
+	       "Experimental."));
+	auto* grid = new QGridLayout(stubs_group);
+	grid->setHorizontalSpacing(8);
+
+	const auto add_spin = [&](int row, const QString& label, QDoubleSpinBox*& slot,
+	                          double minimum, double maximum, const QString& suffix,
+	                          const QString& tip) {
+		grid->addWidget(new QLabel(label, stubs_group), row, 0);
+		slot = new QDoubleSpinBox(stubs_group);
+		slot->setRange(minimum, maximum);
+		slot->setSingleStep(0.1);
+		slot->setDecimals(3);
+		slot->setSuffix(suffix);
+		slot->setToolTip(tip);
+		grid->addWidget(slot, row, 1);
+	};
+	add_spin(0, tr("IPD (lens separation)"), m_vr_ipd, 40.0, 100.0, QStringLiteral(" mm"),
+	         tr("Interpupillary distance reported to the game when the headset "
+	            "cannot measure it."));
+	add_spin(1, tr("FOV tangent, out"), m_vr_fov_out, 0.05, 5.0, QString(),
+	         tr("Outermost (temporal) field-of-view tangent per eye."));
+	add_spin(2, tr("FOV tangent, in"), m_vr_fov_in, 0.05, 5.0, QString(),
+	         tr("Innermost (nasal) field-of-view tangent per eye."));
+	add_spin(3, tr("FOV tangent, top"), m_vr_fov_top, 0.05, 5.0, QString(),
+	         tr("Upper field-of-view tangent."));
+	add_spin(4, tr("FOV tangent, bottom"), m_vr_fov_bottom, 0.05, 5.0, QString(),
+	         tr("Lower field-of-view tangent."));
+	add_spin(5, tr("Play area width"), m_vr_play_w, 0.25, 20.0, QStringLiteral(" m"),
+	         tr("Fallback play area used when the runtime has no stage bounds."));
+	add_spin(6, tr("Play area depth"), m_vr_play_d, 0.25, 20.0, QStringLiteral(" m"),
+	         tr("Fallback play area depth."));
+	add_spin(7, tr("Play area height"), m_vr_play_h, 0.25, 20.0, QStringLiteral(" m"),
+	         tr("Fallback play area height, centred on the tracking origin."));
+	grid->setColumnStretch(1, 1);
+	page_layout->addWidget(stubs_group);
+
 	page_layout->addStretch(1);
 	tabs->addTab(page, tr("PSVR"));
 }
@@ -801,6 +842,14 @@ void ConfigurationEditDialog::LoadVrInfo(const Configuration& info) {
 	m_vr_focal->setEnabled(!focal_auto);
 	m_vr_eye_tracking->setChecked(info.vr_eye_tracking);
 	m_vr_force->setChecked(info.vr_force);
+	m_vr_ipd->setValue(info.vr_ipd);
+	m_vr_fov_out->setValue(info.vr_fov_tan_out);
+	m_vr_fov_in->setValue(info.vr_fov_tan_in);
+	m_vr_fov_top->setValue(info.vr_fov_tan_top);
+	m_vr_fov_bottom->setValue(info.vr_fov_tan_bottom);
+	m_vr_play_w->setValue(info.vr_play_area_width);
+	m_vr_play_d->setValue(info.vr_play_area_depth);
+	m_vr_play_h->setValue(info.vr_play_area_height);
 	m_vr_touched = false;
 }
 
@@ -812,4 +861,12 @@ void ConfigurationEditDialog::UpdateVrInfo(Configuration& info) {
 	info.vr_focal_distance = m_vr_focal_mode->currentIndex() == 0 ? 0.0 : m_vr_focal->value();
 	info.vr_eye_tracking   = m_vr_eye_tracking->isChecked();
 	info.vr_force          = m_vr_force->isChecked();
+	info.vr_ipd            = m_vr_ipd->value();
+	info.vr_fov_tan_out    = m_vr_fov_out->value();
+	info.vr_fov_tan_in     = m_vr_fov_in->value();
+	info.vr_fov_tan_top    = m_vr_fov_top->value();
+	info.vr_fov_tan_bottom = m_vr_fov_bottom->value();
+	info.vr_play_area_width  = m_vr_play_w->value();
+	info.vr_play_area_depth  = m_vr_play_d->value();
+	info.vr_play_area_height = m_vr_play_h->value();
 }

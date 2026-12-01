@@ -63,6 +63,14 @@ private:
 	QDoubleSpinBox* m_vr_focal        = nullptr;
 	QCheckBox*      m_vr_eye_tracking = nullptr;
 	QCheckBox*      m_vr_force        = nullptr;
+	QDoubleSpinBox* m_vr_ipd          = nullptr;
+	QDoubleSpinBox* m_vr_fov_out      = nullptr;
+	QDoubleSpinBox* m_vr_fov_in       = nullptr;
+	QDoubleSpinBox* m_vr_fov_top      = nullptr;
+	QDoubleSpinBox* m_vr_fov_bottom   = nullptr;
+	QDoubleSpinBox* m_vr_play_w       = nullptr;
+	QDoubleSpinBox* m_vr_play_d       = nullptr;
+	QDoubleSpinBox* m_vr_play_h       = nullptr;
 	bool            m_vr_touched      = false;
 
 protected:

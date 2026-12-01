@@ -153,6 +153,38 @@ VrInputMode GetVrInputMode() {
 	return g_config->vr_input_mode;
 }
 
+float GetVrIpdMm() {
+	return std::clamp(g_config->vr_ipd_mm, 40.0f, 100.0f);
+}
+
+float GetVrFovTanOut() {
+	return std::clamp(g_config->vr_fov_tan_out, 0.05f, 5.0f);
+}
+
+float GetVrFovTanIn() {
+	return std::clamp(g_config->vr_fov_tan_in, 0.05f, 5.0f);
+}
+
+float GetVrFovTanTop() {
+	return std::clamp(g_config->vr_fov_tan_top, 0.05f, 5.0f);
+}
+
+float GetVrFovTanBottom() {
+	return std::clamp(g_config->vr_fov_tan_bottom, 0.05f, 5.0f);
+}
+
+float GetVrPlayAreaWidth() {
+	return std::clamp(g_config->vr_play_area_width, 0.25f, 20.0f);
+}
+
+float GetVrPlayAreaDepth() {
+	return std::clamp(g_config->vr_play_area_depth, 0.25f, 20.0f);
+}
+
+float GetVrPlayAreaHeight() {
+	return std::clamp(g_config->vr_play_area_height, 0.25f, 20.0f);
+}
+
 bool Ps5ProEnabled() {
 	return g_config->pro_enabled;
 }

@@ -185,6 +185,15 @@ public:
 	int          vr_mouse_right    = -1;
 	QStringList  vr_input_mapping;
 	VrInputMode  vr_input_mode     = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
+	// Headset stubs used when the runtime cannot report the real values.
+	double       vr_ipd               = 63.0; // Lens separation, millimetres.
+	double       vr_fov_tan_out        = 1.4281480312;
+	double       vr_fov_tan_in         = 0.9163311720;
+	double       vr_fov_tan_top        = 1.2437491417;
+	double       vr_fov_tan_bottom     = 1.2437491417;
+	double       vr_play_area_width    = 2.0; // Fallback stage, metres.
+	double       vr_play_area_depth    = 2.0;
+	double       vr_play_area_height   = 2.0;
 
 	QString elf = QStringLiteral("eboot.bin");
 
@@ -249,6 +258,14 @@ public:
 		vr_mouse_right      = other.vr_mouse_right;
 		vr_input_mapping    = other.vr_input_mapping;
 		vr_input_mode       = other.vr_input_mode;
+		vr_ipd              = other.vr_ipd;
+		vr_fov_tan_out      = other.vr_fov_tan_out;
+		vr_fov_tan_in       = other.vr_fov_tan_in;
+		vr_fov_tan_top      = other.vr_fov_tan_top;
+		vr_fov_tan_bottom   = other.vr_fov_tan_bottom;
+		vr_play_area_width  = other.vr_play_area_width;
+		vr_play_area_depth  = other.vr_play_area_depth;
+		vr_play_area_height = other.vr_play_area_height;
 	}
 
 	void CopyGameInfoFrom(const Configuration& other) {

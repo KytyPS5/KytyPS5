@@ -234,9 +234,11 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 		return ERROR_NOT_INITIALIZED;
 	}
 	if (Config::VrEnabled()) {
-		// Virtual headset defaults: READY, MOUNT, 63 mm lens separation.
-		info->hmuMount               = 1;
-		info->lensSeparationDistance = LENS_SEPARATION_MM;
+		// Virtual headset defaults: READY, MOUNT, lens separation from the
+		// active backend (runtime-measured or the configured stub).
+		info->hmuMount = 1;
+		info->lensSeparationDistance = static_cast<uint8_t>(
+		    std::clamp(Vr::ActiveDeviceInfo().ipd_m * 1000.0f + 0.5f, 0.0f, 255.0f));
 		// Headset characteristics: 4000x2040 panel and the configured virtual image
 		// distance (2 m when unset).
 		info->deviceInfo.panelResolution = {PANEL_WIDTH, PANEL_HEIGHT};
@@ -267,7 +269,8 @@ static int32_t KYTY_SYSV_ABI Hmd2GetFieldOfViewWithoutHandle(SceHmd2FieldOfView*
 	if (fov == nullptr) {
 		return ERROR_PARAMETER_NULL;
 	}
-	*fov = {FOV_TAN_OUT, FOV_TAN_IN, FOV_TAN_TOP, FOV_TAN_BOTTOM};
+	const auto info = Vr::ActiveDeviceInfo();
+	*fov            = {info.fov_tan[0], info.fov_tan[1], info.fov_tan[2], info.fov_tan[3]};
 	LOGF("Hmd2: FOV tangents out=%f in=%f top=%f bottom=%f\n", fov->tanOut, fov->tanIn,
 	     fov->tanTop, fov->tanBottom);
 	return OK;
@@ -284,7 +287,8 @@ static int32_t KYTY_SYSV_ABI Hmd2GetFieldOfView(int32_t handle, SceHmd2FieldOfVi
 	if (handle == 0 || handle != g_open_handle.load()) {
 		return ERROR_HANDLE_INVALID;
 	}
-	*fov = {FOV_TAN_OUT, FOV_TAN_IN, FOV_TAN_TOP, FOV_TAN_BOTTOM};
+	const auto info = Vr::ActiveDeviceInfo();
+	*fov            = {info.fov_tan[0], info.fov_tan[1], info.fov_tan[2], info.fov_tan[3]};
 	return OK;
 }
 

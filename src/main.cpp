@@ -68,6 +68,15 @@ static void PrintUsage() {
 	::printf("  --vr-eye-tracking                   Report gaze from eye tracking.\n"
 	         "  --no-vr-eye-tracking                Fall back to the screen centre for gaze.\n");
 	::printf("  --vr-input-mode <value>             VR input bindings: DualSense or Custom. Default: DualSense.\n");
+	::printf("  --vr-ipd <mm>                       Lens separation stub; runtimes that report\n"
+	         "                                     the real IPD override it. Default: 63.\n");
+	::printf("  --vr-fov-out <tan>                  Field-of-view tangents (out in top bottom);\n"
+	         "  --vr-fov-in <tan>                   stubs used when the runtime cannot measure them.\n"
+	         "  --vr-fov-top <tan>                  Defaults: 1.4281 0.9163 1.2437 1.2437.\n"
+	         "  --vr-fov-bottom <tan>\n");
+	::printf("  --vr-play-area-width <m>            Fallback play area when there is no stage;\n"
+	         "  --vr-play-area-depth <m>            defaults to a 2x2x2 m box centred on the origin.\n"
+	         "  --vr-play-area-height <m>\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
@@ -440,6 +449,24 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid VR input mode: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--vr-ipd" || arg == "--vr-fov-out" || arg == "--vr-fov-in" ||
+		           arg == "--vr-fov-top" || arg == "--vr-fov-bottom" ||
+		           arg == "--vr-play-area-width" || arg == "--vr-play-area-depth" ||
+		           arg == "--vr-play-area-height") {
+			char*  end = nullptr;
+			const float number = std::strtof(value.c_str(), &end);
+			if (end == value.c_str() || *end != '\0' || !std::isfinite(number) || number <= 0.0f) {
+				::printf("invalid VR value: %s\n", value.c_str());
+				return false;
+			}
+			if (arg == "--vr-ipd") options.config.vr_ipd_mm = number;
+			else if (arg == "--vr-fov-out") options.config.vr_fov_tan_out = number;
+			else if (arg == "--vr-fov-in") options.config.vr_fov_tan_in = number;
+			else if (arg == "--vr-fov-top") options.config.vr_fov_tan_top = number;
+			else if (arg == "--vr-fov-bottom") options.config.vr_fov_tan_bottom = number;
+			else if (arg == "--vr-play-area-width") options.config.vr_play_area_width = number;
+			else if (arg == "--vr-play-area-depth") options.config.vr_play_area_depth = number;
+			else options.config.vr_play_area_height = number;
 		} else if (arg == "--pssr-upscaler") {
 			if (!ParseEnum(value, options.config.pssr_upscaler)) {
 				::printf("invalid PSSR upscaler: %s\n", value.c_str());

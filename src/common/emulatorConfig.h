@@ -87,6 +87,15 @@ struct ConfigOptions {
 	float                  vr_focal_distance           = 0.0f; // Metres; 0 picks the headset default.
 	bool                   vr_eye_tracking             = false;
 	VrInputMode            vr_input_mode               = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
+	// Headset stubs used when the runtime cannot report the real values.
+	float                  vr_ipd_mm                   = 63.0f; // Lens separation, millimetres.
+	float                  vr_fov_tan_out              = 1.4281480312f;
+	float                  vr_fov_tan_in               = 0.9163311720f;
+	float                  vr_fov_tan_top              = 1.2437491417f;
+	float                  vr_fov_tan_bottom           = 1.2437491417f;
+	float                  vr_play_area_width          = 2.0f; // Fallback stage, metres.
+	float                  vr_play_area_depth          = 2.0f;
+	float                  vr_play_area_height         = 2.0f;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
 	std::filesystem::path  dlss_folder;
@@ -170,6 +179,14 @@ uint32_t GetVrEyeScale();
 float    GetVrFocalDistance();
 bool     VrEyeTrackingEnabled();
 VrInputMode GetVrInputMode();
+float    GetVrIpdMm();
+float    GetVrFovTanOut();
+float    GetVrFovTanIn();
+float    GetVrFovTanTop();
+float    GetVrFovTanBottom();
+float    GetVrPlayAreaWidth();
+float    GetVrPlayAreaDepth();
+float    GetVrPlayAreaHeight();
 bool     Ps5ProEnabled();
 PssrUpscaler GetPssrUpscaler();
 const std::filesystem::path& GetDlssFolder();

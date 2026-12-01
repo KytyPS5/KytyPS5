@@ -227,12 +227,14 @@ static int32_t KYTY_SYSV_ABI GetResult(const SceVrTracker2GetResultParam* param,
 	result->orientationQuality         = QUALITY_FULL;
 	result->motionSensorDataValidFlags = MOTION_SENSOR_DATA_VALID;
 	const auto origin                  = OriginInCoordinateSystem();
+	// Each eye sits half the reported IPD to the side of the head.
+	const float eye_offset             = Vr::ActiveDeviceInfo().ipd_m * 0.5f;
 	if (type == DEVICE_TYPE_HMD) {
 		const auto pose = Vr::Compose(origin, Vr::GetHead().pose);
 		auto&      hmd  = result->hmdInfo;
 		SetPose(hmd.devicePose, pose);
-		SetPose(hmd.leftEyePose, pose, -Hmd2::EYE_OFFSET_M);
-		SetPose(hmd.rightEyePose, pose, Hmd2::EYE_OFFSET_M);
+		SetPose(hmd.leftEyePose, pose, -eye_offset);
+		SetPose(hmd.rightEyePose, pose, eye_offset);
 		hmd.headPose       = hmd.devicePose;
 		hmd.gazeOriginPose = hmd.devicePose;
 		return OK;
@@ -258,7 +260,8 @@ static int32_t KYTY_SYSV_ABI SetCoordinateSystem(int32_t type) {
 	return OK;
 }
 
-// There is no room-scale play area, and a stationary one has no boundary geometry.
+// The boundary comes from the active backend: the runtime stage bounds on
+// OpenXR, or the configured fallback area otherwise.
 static int32_t KYTY_SYSV_ABI
 GetPlayAreaBoundaryGeometry(SceVrTracker2PlayAreaBoundaryGeometryData* geometry) {
 	PRINT_NAME();
@@ -269,7 +272,16 @@ GetPlayAreaBoundaryGeometry(SceVrTracker2PlayAreaBoundaryGeometryData* geometry)
 		return ERROR_ARGUMENT_INVALID;
 	}
 	*geometry = {sizeof(*geometry)};
-	return ERROR_NOT_AVAILABLE_IN_CURRENT_PLAY_AREA_MODE;
+	float points[256][3];
+	const int count = Vr::PlayAreaBoundary(points, 256);
+	if (count <= 0) {
+		return ERROR_NOT_AVAILABLE_IN_CURRENT_PLAY_AREA_MODE;
+	}
+	geometry->numPoints = static_cast<uint32_t>(count);
+	for (int i = 0; i < count; i++) {
+		geometry->point[i] = {points[i][0], points[i][1], points[i][2]};
+	}
+	return OK;
 }
 
 static int32_t KYTY_SYSV_ABI NotInitialized() {

@@ -10,7 +10,6 @@
 #include "graphics/presentation/vrDevice.h"
 #include "graphics/presentation/vrInput.h"
 #include "kernel/pthread.h"
-#include "libs/hmd2.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <algorithm>
@@ -127,6 +126,15 @@ struct State {
 	bool              gaze_valid = false;
 	VrPose            last_head_read;
 	VrPose            origin_in_stage;
+
+	// Runtime-measured headset characteristics, valid once the views are
+	// located; until then the configured stubs are reported.
+	float device_ipd_m      = 0.0f;
+	float device_fov_tan[4] = {};
+	bool  device_info_valid = false;
+	// Play-area boundary polygon on the floor plane, in the local tracking space.
+	float boundary[4][3] = {};
+	int   boundary_count = 0;
 };
 
 State g;
@@ -210,6 +218,19 @@ XrPosef ToXr(const VrPose& pose) {
 	const auto [x, y, z, w] = pose.orientation;
 	const auto [px, py, pz] = pose.position;
 	return {{x, y, z, w}, {px, py, pz}};
+}
+
+// Runtime-measured device characteristics once the views are located, the
+// configured stubs until then.
+VrDeviceInfo EffectiveDeviceInfo() {
+	std::lock_guard lock(g.input_mutex);
+	if (g.device_info_valid) {
+		VrDeviceInfo info;
+		info.ipd_m = g.device_ipd_m;
+		std::memcpy(info.fov_tan, g.device_fov_tan, sizeof(info.fov_tan));
+		return info;
+	}
+	return ConfigVrDeviceInfo();
 }
 
 VrPose Locate(XrSpace space, XrTime time, XrSpace base = g.local_space,
@@ -380,6 +401,9 @@ void PollInput(XrTime time) {
 	VrControllerInput input[2];
 	VrPose            gaze;
 	bool              gaze_valid = false;
+	// Play-area boundary for this frame; empty when the runtime has no stage.
+	float boundary[4][3] = {};
+	int   boundary_count = 0;
 	XrActiveActionSet active {g.action_set, XR_NULL_PATH};
 	XrActionsSyncInfo sync {XR_TYPE_ACTIONS_SYNC_INFO};
 	sync.countActiveActionSets = 1;
@@ -439,11 +463,39 @@ void PollInput(XrTime time) {
 			}
 		}
 	}
+	// The STAGE bounds rect becomes the boundary polygon; without room-scale
+	// tracking the configured fallback area is reported instead.
+	if (g.stage_space != XR_NULL_HANDLE) {
+		XrExtent2Df bounds {};
+		if (XR_SUCCEEDED(xrGetReferenceSpaceBoundsRect(g.session,
+		                                             XR_REFERENCE_SPACE_TYPE_STAGE, &bounds)) &&
+		    bounds.width > 0.01f && bounds.height > 0.01f) {
+			const auto stage_in_local =
+			    Locate(g.stage_space, time, g.local_space,
+			           XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+			               XR_SPACE_LOCATION_POSITION_VALID_BIT);
+			if (stage_in_local.valid) {
+				const float half_w = bounds.width * 0.5f;
+				const float half_d = bounds.height * 0.5f;
+				const float cx[4]  = {-half_w, half_w, half_w, -half_w};
+				const float cz[4]  = {-half_d, -half_d, half_d, half_d};
+				for (int i = 0; i < 4; i++) {
+					const auto corner = Compose(
+					    stage_in_local,
+					    {true, {0.0f, 0.0f, 0.0f, 1.0f}, {cx[i], 0.0f, cz[i]}});
+					std::memcpy(boundary[i], corner.position, sizeof(boundary[i]));
+				}
+				boundary_count = 4;
+			}
+		}
+	}
 	std::lock_guard lock(g.input_mutex);
 	g.head            = head;
 	g.gaze            = gaze;
 	g.gaze_valid      = gaze_valid;
 	g.origin_in_stage = origin_in_stage;
+	std::memcpy(g.boundary, boundary, sizeof(g.boundary));
+	g.boundary_count = boundary_count;
 	g.input[0]        = input[0];
 	g.input[1]        = input[1];
 }
@@ -583,14 +635,45 @@ void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
 	const bool  valid =
 	    XR_SUCCEEDED(xrLocateViews(g.session, &locate, &state, 2, &count, located)) &&
 	    (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+	if (valid && count >= 2) {
+		// The located eye views carry the real IPD and per-eye FOV; they feed
+		// the device info the guest libraries report.
+		const float ipd = located[1].pose.position.x - located[0].pose.position.x;
+		if (ipd > 0.03f && ipd < 0.12f) {
+			std::lock_guard lock(g.input_mutex);
+			g.device_ipd_m = ipd;
+			for (int eye = 0; eye < 2; eye++) {
+				const auto& f = located[eye].fov;
+				// The temporal side is the outer edge of each eye.
+				const float out = std::tan(std::fabs(eye == 0 ? f.angleLeft : f.angleRight));
+				const float in  = std::tan(std::fabs(eye == 0 ? f.angleRight : f.angleLeft));
+				if (eye == 0) {
+					g.device_fov_tan[0] = out;
+					g.device_fov_tan[1] = in;
+					g.device_fov_tan[2] = std::tan(std::fabs(f.angleUp));
+					g.device_fov_tan[3] = std::tan(std::fabs(f.angleDown));
+				} else {
+					g.device_fov_tan[0] = (g.device_fov_tan[0] + out) * 0.5f;
+					g.device_fov_tan[1] = (g.device_fov_tan[1] + in) * 0.5f;
+					g.device_fov_tan[2] =
+					    (g.device_fov_tan[2] + std::tan(std::fabs(f.angleUp))) * 0.5f;
+					g.device_fov_tan[3] =
+					    (g.device_fov_tan[3] + std::tan(std::fabs(f.angleDown))) * 0.5f;
+				}
+			}
+			g.device_info_valid = true;
+		}
+	}
 	const auto& head = g.shown_head;
-	// The outer side of each eye is its temporal side: left for the left eye.
-	const float out    = std::atan(Hmd2::FOV_TAN_OUT);
-	const float in     = std::atan(Hmd2::FOV_TAN_IN);
-	const float top    = std::atan(Hmd2::FOV_TAN_TOP);
-	const float bottom = std::atan(Hmd2::FOV_TAN_BOTTOM);
+	// The submitted projection matches the FOV the guest libraries report.
+	const auto  device = EffectiveDeviceInfo();
+	const float out    = std::atan(device.fov_tan[0]);
+	const float in     = std::atan(device.fov_tan[1]);
+	const float top    = std::atan(device.fov_tan[2]);
+	const float bottom = std::atan(device.fov_tan[3]);
+	const float eye_offset = device.ipd_m * 0.5f;
 	for (int eye = 0; eye < 2; eye++) {
-		const float side = eye == 0 ? -Hmd2::EYE_OFFSET_M : Hmd2::EYE_OFFSET_M;
+		const float side = eye == 0 ? -eye_offset : eye_offset;
 		auto&       view = views[eye];
 		view.pose        = valid ? located[eye].pose : XrPosef {{0, 0, 0, 1}, {side, 0, 0}};
 		if (head.valid) {
@@ -752,6 +835,20 @@ public:
 		if (hand >= 0 && hand < 2) {
 			g_trigger_resistance[hand].store(mode, std::memory_order_relaxed);
 		}
+	}
+
+	VrDeviceInfo GetDeviceInfo() override { return EffectiveDeviceInfo(); }
+
+	int GetPlayAreaBoundary(float points[][3], int max_points) override {
+		if (!g.running) {
+			return 0;
+		}
+		std::lock_guard lock(g.input_mutex);
+		const int count = std::min(g.boundary_count, max_points);
+		for (int i = 0; i < count; i++) {
+			std::memcpy(points[i], g.boundary[i], sizeof(points[i]));
+		}
+		return count;
 	}
 };
 

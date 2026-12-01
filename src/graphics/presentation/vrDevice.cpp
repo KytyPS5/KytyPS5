@@ -34,6 +34,39 @@ bool VirtualHeadsetEnabled() {
 	return Config::VrEnabled();
 }
 
+VrDeviceInfo ConfigVrDeviceInfo() {
+	return {Config::GetVrIpdMm() / 1000.0f,
+	        {Config::GetVrFovTanOut(), Config::GetVrFovTanIn(), Config::GetVrFovTanTop(),
+	         Config::GetVrFovTanBottom()}};
+}
+
+VrDeviceInfo ActiveDeviceInfo() {
+	return ActiveBackend().GetDeviceInfo();
+}
+
+// The configured fallback stage: a rectangle on the floor plane centred on the
+// tracking origin, sized by vr_play_area_width/depth.
+static int StubPlayAreaBoundary(float points[][3], int max_points) {
+	if (max_points < 4) {
+		return 0;
+	}
+	const float half_w = Config::GetVrPlayAreaWidth() * 0.5f;
+	const float half_d = Config::GetVrPlayAreaDepth() * 0.5f;
+	const float x[4]   = {-half_w, half_w, half_w, -half_w};
+	const float z[4]   = {-half_d, -half_d, half_d, half_d};
+	for (int i = 0; i < 4; i++) {
+		points[i][0] = x[i];
+		points[i][1] = 0.0f;
+		points[i][2] = z[i];
+	}
+	return 4;
+}
+
+int PlayAreaBoundary(float points[][3], int max_points) {
+	const int count = ActiveBackend().GetPlayAreaBoundary(points, max_points);
+	return count > 0 ? count : StubPlayAreaBoundary(points, max_points);
+}
+
 void InputKey(int key_code, bool down) {
 	VirtualInputKey(key_code, down);
 }

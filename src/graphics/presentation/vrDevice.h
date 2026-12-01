@@ -28,6 +28,20 @@ struct VrHeadState {
 	bool   eyes_closed   = false;
 };
 
+struct VrDeviceInfo;
+
+// Static headset characteristics reported to guest libraries: the interpupillary
+// distance in metres and the per-eye field-of-view tangents in the order
+// out, in, top, bottom (matching SceHmd2FieldOfView).
+struct VrDeviceInfo {
+	float ipd_m      = 0.063f;
+	float fov_tan[4] = {1.4281480312f, 0.9163311720f, 1.2437491417f, 1.2437491417f};
+};
+
+// The configured PSVR2 stubs for IPD and field of view, used when the active
+// backend cannot measure the real values.
+[[nodiscard]] VrDeviceInfo ConfigVrDeviceInfo();
+
 // Latest state of one Sense-style controller. Analog fields are 0..1, sticks -1..1
 // with +y up. fingers[] holds the simulated finger curl per finger
 // (0 = extended, 1 = fully curled); the order is thumb, index, middle, ring, pinky.
@@ -74,6 +88,13 @@ public:
 	virtual void SetHaptics(int hand, float amplitude, float frequency) {}
 	// Adaptive trigger resistance mode for a controller (0 = off).
 	virtual void SetTriggerResistance(int hand, int mode) {}
+
+	// Headset characteristics; the default reports the configured PSVR2 stubs.
+	[[nodiscard]] virtual VrDeviceInfo GetDeviceInfo() { return ConfigVrDeviceInfo(); }
+	// Play-area boundary polygon on the floor plane (y = 0) in the local tracking
+	// space. Returns the point count; 0 means "no boundary", the caller then
+	// falls back to the configured stub area.
+	virtual int GetPlayAreaBoundary(float points[][3], int max_points) { return 0; }
 };
 
 // The backend guest libraries read from: the registered one (OpenXR while a session
@@ -107,6 +128,13 @@ void InputMouseWheel(int which, float delta_x, float delta_y);
 // The OpenXR backend reads it too: the blink key is a host input, not an
 // OpenXR action.
 [[nodiscard]] bool VirtualEyeClosed();
+
+// Device info of the active backend: runtime-measured values when available,
+// the configured stubs otherwise.
+[[nodiscard]] VrDeviceInfo ActiveDeviceInfo();
+// Play-area boundary of the active backend, or the configured fallback
+// rectangle (vr_play_area_*) when the runtime has no stage bounds.
+int PlayAreaBoundary(float points[][3], int max_points);
 
 } // namespace Libs::Vr
 

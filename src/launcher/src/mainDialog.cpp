@@ -338,6 +338,28 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 			args << "--vr-mouse-right" << QString::number(info.vr_mouse_right);
 		}
 		args << "--vr-input-mode" << EnumToText(info.vr_input_mode);
+		if (info.vr_ipd != 63.0) {
+			args << "--vr-ipd" << QString::number(info.vr_ipd, 'f', 1);
+		}
+		const double default_fov[4] = {1.4281480312, 0.9163311720, 1.2437491417, 1.2437491417};
+		const double fov[4]         = {info.vr_fov_tan_out, info.vr_fov_tan_in,
+		                               info.vr_fov_tan_top, info.vr_fov_tan_bottom};
+		static const char* fov_flags[4] = {"--vr-fov-out", "--vr-fov-in", "--vr-fov-top",
+		                                   "--vr-fov-bottom"};
+		for (int i = 0; i < 4; i++) {
+			if (fov[i] != default_fov[i]) {
+				args << fov_flags[i] << QString::number(fov[i], 'f', 4);
+			}
+		}
+		if (info.vr_play_area_width != 2.0) {
+			args << "--vr-play-area-width" << QString::number(info.vr_play_area_width, 'f', 2);
+		}
+		if (info.vr_play_area_depth != 2.0) {
+			args << "--vr-play-area-depth" << QString::number(info.vr_play_area_depth, 'f', 2);
+		}
+		if (info.vr_play_area_height != 2.0) {
+			args << "--vr-play-area-height" << QString::number(info.vr_play_area_height, 'f', 2);
+		}
 		// Passed in both modes: DualSense only honors the eye blink override
 		// and the mouse sensitivity from this list.
 		for (const auto& binding: info.vr_input_mapping) {

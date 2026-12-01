@@ -24,6 +24,8 @@ struct VrHeadState {
 	bool   gaze_valid    = false;
 	bool   proximity     = false; // Headset is worn (on the user's head).
 	bool   function_button = false; // PS VR2 function button (the one below the headset).
+	// Eyes closed through the eye-blink binding; reported as isBlink per eye.
+	bool   eyes_closed   = false;
 };
 
 // Latest state of one Sense-style controller. Analog fields are 0..1, sticks -1..1
@@ -100,6 +102,11 @@ void InputMouseWheel(int which, float delta_x, float delta_y);
 // real headset session). Guest libraries use it to decide between "no device"
 // and emulated device responses.
 [[nodiscard]] bool VirtualHeadsetEnabled();
+
+// The eye-close state driven by the virtual headset's "VrEye:Blink" binding.
+// The OpenXR backend reads it too: the blink key is a host input, not an
+// OpenXR action.
+[[nodiscard]] bool VirtualEyeClosed();
 
 } // namespace Libs::Vr
 

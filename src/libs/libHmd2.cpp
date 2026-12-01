@@ -482,9 +482,17 @@ static int32_t GazeResult(const SceHmd2GazeGetResultParam* param, Result* result
 	result->status        = GAZE_TRACKING_STATUS_DISABLE;
 	result->gazeDirection = {0.0f, 0.0f,
 	                         -1.0f}; // The display center; +z points away from the lens.
-	if (Config::VrEyeTrackingEnabled() && Vr::ActiveBackend().IsActive()) {
+	if (Vr::ActiveBackend().IsActive()) {
 		const auto head = Vr::GetHead();
-		if (head.gaze_valid) {
+		// The blink button works even when eye tracking is off: it is the only
+		// way to report closed eyes then.
+		if (head.eyes_closed) {
+			if constexpr (std::is_same_v<Result, SceHmd2GazeResult>) {
+				result->left.isBlink  = 1;
+				result->right.isBlink = 1;
+			}
+		}
+		if (Config::VrEyeTrackingEnabled() && head.gaze_valid) {
 			result->status = GAZE_TRACKING_STATUS_ENABLE;
 			float direction[3];
 			GazeForward(head.gaze.orientation, direction);

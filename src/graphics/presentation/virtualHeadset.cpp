@@ -508,6 +508,38 @@ std::unordered_map<SDL_Keycode, bool> g_keys;
 // (mouse_index * 256 + SDL button) -> down
 std::unordered_map<uint64_t, bool>    g_mouse_buttons;
 
+// "Close eyes" button: the Eye:Blink binding must be held for EYE_BLINK_MS to
+// close the eyes and stay released for the same time to reopen them, so a
+// quick tap does nothing and a held press reads as a deliberate blink.
+constexpr uint64_t EYE_BLINK_MS   = 50;
+uint64_t          g_blink_down_at = 0;
+uint64_t          g_blink_up_at   = 0;
+bool              g_blink_held    = false;
+bool              g_eyes_closed   = false;
+
+bool EyeClosed(uint64_t now_ms) {
+	const bool held = Bindings().Down(BindTarget::EyeBlink, g_keys, g_mouse_buttons);
+	if (held != g_blink_held) {
+		if (held) {
+			g_blink_down_at = now_ms;
+			g_blink_up_at   = 0;
+		} else {
+			g_blink_up_at   = now_ms;
+			g_blink_down_at = 0;
+		}
+		g_blink_held = held;
+	}
+	if (held) {
+		if (!g_eyes_closed && now_ms - g_blink_down_at >= EYE_BLINK_MS) {
+			g_eyes_closed = true;
+		}
+	} else if (g_eyes_closed && now_ms - g_blink_up_at >= EYE_BLINK_MS) {
+		g_eyes_closed = false;
+		g_blink_up_at = 0;
+	}
+	return g_eyes_closed;
+}
+
 Entity& SelectedEntity(Mode mode) {
 	switch (mode) {
 		case Mode::LeftHand: return g.hands[0];
@@ -716,6 +748,7 @@ public:
 		head.pose      = MakePose(g.head);
 		head.proximity = true; // The emulated user always wears the headset.
 		head.function_button = function;
+		head.eyes_closed     = EyeClosed(now);
 		// Gaze is the head forward ray, one metre out. Without eye tracking the
 		// guest falls back to the screen centre.
 		if (Config::VrEyeTrackingEnabled()) {
@@ -895,6 +928,15 @@ void ApplyDolly(Entity& e, float forward, float up) {
 
 VrBackend& VirtualBackend() {
 	return g_backend;
+}
+
+bool VirtualEyeClosed() {
+	if (!Config::VrEnabled()) {
+		return false;
+	}
+	std::lock_guard lock(g.mutex);
+	Bindings();
+	return EyeClosed(SDL_GetTicks());
 }
 
 void VirtualInputKey(int key_code, bool down) {

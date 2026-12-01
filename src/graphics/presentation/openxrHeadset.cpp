@@ -104,12 +104,27 @@ struct State {
 	XrPath      hand_path[2] {};
 	XrSpace     grip_space[2] {};
 
+	// XR_EXT_eye_gaze_interaction: a single pooled gaze pose, no subactions.
+	XrAction eye_gaze_action = XR_NULL_HANDLE;
+	XrSpace  eye_gaze_space  = XR_NULL_HANDLE;
+
+	// XR_EXT_user_presence events.
+	bool user_present = true;
+
+	// Optional features, enabled at instance creation when the runtime has them.
+	bool eye_gaze_ext          = false;
+	bool user_presence_ext     = false;
+	bool eye_gaze_supported    = false;
+	bool user_presence_supported = false;
+
 	// Haptic output requested through VrBackend::SetHaptics; applied every frame.
 	float haptic_applied[2] = {0.0f, 0.0f};
 
 	std::mutex        input_mutex;
 	VrControllerInput input[2];
 	VrPose            head;
+	VrPose            gaze;
+	bool              gaze_valid = false;
 	VrPose            last_head_read;
 	VrPose            origin_in_stage;
 };
@@ -141,6 +156,15 @@ void DestroyInstance(const char* reason) {
 	}
 	g.instance = XR_NULL_HANDLE;
 	g.session  = XR_NULL_HANDLE;
+	g.action_set       = XR_NULL_HANDLE;
+	for (auto& action: g.actions) {
+		action = XR_NULL_HANDLE;
+	}
+	for (auto& space: g.grip_space) {
+		space = XR_NULL_HANDLE;
+	}
+	g.eye_gaze_action = XR_NULL_HANDLE;
+	g.eye_gaze_space  = XR_NULL_HANDLE;
 }
 
 struct Access {
@@ -311,6 +335,38 @@ bool CreateInput() {
 			return false;
 		}
 	}
+	// Eye gaze is optional: without it the guest falls back to the head-forward
+	// ray, like a headset without eye tracking.
+	if (g.eye_gaze_supported) {
+		XrActionCreateInfo gaze {XR_TYPE_ACTION_CREATE_INFO};
+		std::strcpy(gaze.actionName, "eye_gaze");
+		std::strcpy(gaze.localizedActionName, "Eye gaze");
+		gaze.actionType          = XR_ACTION_TYPE_POSE_INPUT;
+		gaze.countSubactionPaths = 0;
+		if (Ok(xrCreateAction(g.action_set, &gaze, &g.eye_gaze_action), "eye gaze action")) {
+			XrPath gaze_path = XR_NULL_PATH, gaze_profile = XR_NULL_PATH;
+			xrStringToPath(g.instance, "/user/eyes_ext/input/gaze_ext/pose", &gaze_path);
+			xrStringToPath(g.instance, "/interaction_profiles/ext/eye_gaze_interaction",
+			               &gaze_profile);
+			XrActionSuggestedBinding binding {g.eye_gaze_action, gaze_path};
+			XrInteractionProfileSuggestedBinding suggested {
+			    XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+			suggested.interactionProfile    = gaze_profile;
+			suggested.countSuggestedBindings = 1;
+			suggested.suggestedBindings      = &binding;
+			(void)xrSuggestInteractionProfileBindings(g.instance, &suggested);
+			XrActionSpaceCreateInfo space {XR_TYPE_ACTION_SPACE_CREATE_INFO};
+			space.action                   = g.eye_gaze_action;
+			space.subactionPath            = XR_NULL_PATH;
+			space.poseInActionSpace        = {{0, 0, 0, 1}, {0, 0, 0}};
+			if (!Ok(xrCreateActionSpace(g.session, &space, &g.eye_gaze_space),
+			        "eye gaze space")) {
+				g.eye_gaze_space = XR_NULL_HANDLE;
+			}
+		} else {
+			g.eye_gaze_action = XR_NULL_HANDLE;
+		}
+	}
 	return true;
 }
 
@@ -322,6 +378,8 @@ void PollInput(XrTime time) {
 	    Locate(g.local_space, time, g.stage_space,
 	           XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT);
 	VrControllerInput input[2];
+	VrPose            gaze;
+	bool              gaze_valid = false;
 	XrActiveActionSet active {g.action_set, XR_NULL_PATH};
 	XrActionsSyncInfo sync {XR_TYPE_ACTIONS_SYNC_INFO};
 	sync.countActiveActionSets = 1;
@@ -362,9 +420,29 @@ void PollInput(XrTime time) {
 			    get(GRIP, xrGetActionStatePose, XrActionStatePose {XR_TYPE_ACTION_STATE_POSE})
 			        .isActive == XR_TRUE;
 		}
+		if (g.eye_gaze_space != XR_NULL_HANDLE) {
+			XrActionStatePose     state {XR_TYPE_ACTION_STATE_POSE};
+			XrActionStateGetInfo  info {XR_TYPE_ACTION_STATE_GET_INFO};
+			info.action           = g.eye_gaze_action;
+			info.subactionPath    = XR_NULL_PATH;
+			if (XR_SUCCEEDED(xrGetActionStatePose(g.session, &info, &state)) &&
+			    state.isActive == XR_TRUE) {
+				// Located in the local space so the orientation is the gaze
+				// direction in the tracking space, like head.pose.
+				const auto pose = Locate(g.eye_gaze_space, time, g.local_space,
+				                         XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+				                             XR_SPACE_LOCATION_POSITION_VALID_BIT);
+				if (pose.valid) {
+					gaze       = pose;
+					gaze_valid = true;
+				}
+			}
+		}
 	}
 	std::lock_guard lock(g.input_mutex);
 	g.head            = head;
+	g.gaze            = gaze;
+	g.gaze_valid      = gaze_valid;
 	g.origin_in_stage = origin_in_stage;
 	g.input[0]        = input[0];
 	g.input[1]        = input[1];
@@ -375,6 +453,12 @@ void HandleEvents() {
 	     xrPollEvent(g.instance, &event) == XR_SUCCESS; event = {XR_TYPE_EVENT_DATA_BUFFER}) {
 		if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
 			g.running = false;
+			continue;
+		}
+		if (event.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) {
+			g.user_present =
+			    reinterpret_cast<const XrEventDataUserPresenceChangedEXT&>(event)
+			        .isUserPresent == XR_TRUE;
 			continue;
 		}
 		if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
@@ -393,9 +477,11 @@ void HandleEvents() {
 				xrEndSession(g.session);
 				g.session_running = false;
 				std::lock_guard lock(g.input_mutex);
-				g.head     = {};
-				g.input[0] = {};
-				g.input[1] = {};
+				g.head       = {};
+				g.gaze       = {};
+				g.gaze_valid = false;
+				g.input[0]   = {};
+				g.input[1]   = {};
 				break;
 			}
 			case XR_SESSION_STATE_EXITING:
@@ -601,7 +687,13 @@ public:
 		}
 		std::lock_guard lock(g.input_mutex);
 		head.pose      = g.head;
-		head.proximity = g.session_running;
+		head.gaze      = g.gaze;
+		head.gaze_valid = g.gaze_valid;
+		// Without XR_EXT_user_presence the headset counts as worn whenever the
+		// session runs.
+		head.proximity = g.session_running &&
+		                 (!g.user_presence_supported || g.user_present);
+		head.eyes_closed = VirtualEyeClosed();
 		return head;
 	}
 
@@ -680,8 +772,32 @@ void OpenXrInit() {
 	std::strcpy(info.applicationInfo.applicationName, "KytyPS5");
 	std::strcpy(info.applicationInfo.engineName, "Kyty");
 	info.applicationInfo.apiVersion = XR_API_VERSION_1_0;
-	info.enabledExtensionCount      = 1;
-	info.enabledExtensionNames      = extensions;
+	// Optional extensions, enabled only when the runtime lists them: requesting
+	// an unsupported one fails the whole instance creation.
+	uint32_t instance_ext_count = 0;
+	xrEnumerateInstanceExtensionProperties(nullptr, 0, &instance_ext_count, nullptr);
+	std::vector<XrExtensionProperties> instance_exts(
+	    instance_ext_count, {XR_TYPE_EXTENSION_PROPERTIES});
+	if (instance_ext_count > 0) {
+		xrEnumerateInstanceExtensionProperties(nullptr, instance_ext_count,
+		                                       &instance_ext_count, instance_exts.data());
+	}
+	const auto has_ext = [&](const char* name) {
+		return std::any_of(instance_exts.begin(), instance_exts.end(), [&](const auto& ext) {
+			return std::strcmp(ext.extensionName, name) == 0;
+		});
+	};
+	std::vector<const char*> enabled_extensions {std::begin(extensions), std::end(extensions)};
+	if (has_ext(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME)) {
+		enabled_extensions.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
+		g.eye_gaze_ext = true;
+	}
+	if (has_ext(XR_EXT_USER_PRESENCE_EXTENSION_NAME)) {
+		enabled_extensions.push_back(XR_EXT_USER_PRESENCE_EXTENSION_NAME);
+		g.user_presence_ext = true;
+	}
+	info.enabledExtensionCount  = static_cast<uint32_t>(enabled_extensions.size());
+	info.enabledExtensionNames  = enabled_extensions.data();
 	if (XR_FAILED(xrCreateInstance(&info, &g.instance))) {
 		DestroyInstance("no runtime available");
 		return;
@@ -729,9 +845,21 @@ void OpenXrInit() {
 		g.eye.width  = std::max(16u, g.eye.width * scale / 100);
 		g.eye.height = std::max(16u, g.eye.height * scale / 100);
 	}
+	XrSystemUserPresencePropertiesEXT   presence_props {
+	    XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT};
+	XrSystemEyeGazeInteractionPropertiesEXT eye_props {
+	    XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
+	eye_props.next     = &presence_props;
 	XrSystemProperties properties {XR_TYPE_SYSTEM_PROPERTIES};
+	properties.next = &eye_props;
 	xrGetSystemProperties(g.instance, g.system, &properties);
-	Log::WriteToConsoleAndLog(fmt::format("OpenXR: headset '{}' ready\n", properties.systemName));
+	g.eye_gaze_supported = g.eye_gaze_ext && eye_props.supportsEyeGazeInteraction == XR_TRUE;
+	g.user_presence_supported =
+	    g.user_presence_ext && presence_props.supportsUserPresence == XR_TRUE;
+	Log::WriteToConsoleAndLog(fmt::format("OpenXR: headset '{}' ready (eye gaze {}, user presence {})\n",
+	                                      properties.systemName,
+	                                      g.eye_gaze_supported ? "yes" : "no",
+	                                      g.user_presence_supported ? "yes" : "no"));
 }
 
 void OpenXrAppendExtensions(std::vector<const char*>&                   out,
@@ -811,8 +939,9 @@ void OpenXrStartSession(GraphicContext& graphics) {
 	vk::FenceCreateInfo fence {};
 	(void)graphics.device.createFence(&fence, nullptr, &g.fence);
 
-	g.running = true;
-	g.thread  = std::thread(ThreadMain);
+	g.user_present = true;
+	g.running      = true;
+	g.thread       = std::thread(ThreadMain);
 	SetBackend(&g_backend);
 }
 

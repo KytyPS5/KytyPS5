@@ -287,6 +287,7 @@ void TextureCache::ReleaseFirstSample(Image& image) {
 	if (!companion) {
 		return;
 	}
+	m_total_used_memory -= m_slot_images[companion].AccountedSize() / image.info.samples;
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, companion] { m_slot_images.erase(companion); });
 	} else {
@@ -1540,6 +1541,8 @@ vk::ImageView TextureCache::FindFirstSampleTexture(ImageId id, const ImageDesc& 
 		info.metadata                     = {};
 		const auto companion              = m_slot_images.insert(m_graphics, m_scheduler, info);
 		m_slot_images[id].first_sample_id = companion;
+		m_total_used_memory +=
+		    m_slot_images[companion].AccountedSize() / m_slot_images[id].info.samples;
 	}
 	auto& source    = m_slot_images[id];
 	auto& companion = m_slot_images[source.first_sample_id];

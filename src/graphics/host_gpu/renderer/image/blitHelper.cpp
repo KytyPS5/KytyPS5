@@ -289,6 +289,8 @@ void BlitHelper::CopyFirstSample(Image& source, Image& destination, uint32_t bas
 		command.draw(3, 1, 0, 0);
 		command.endRendering();
 	}
+	destination.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead,
+	                    {}, command);
 	m_scheduler.GetDynamicState().Invalidate();
 }
 

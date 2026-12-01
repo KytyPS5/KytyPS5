@@ -1,6 +1,8 @@
 ﻿#ifndef LAUNCHER_INCLUDE_INPUT_MAPPING_DIALOG_H_
 #define LAUNCHER_INCLUDE_INPUT_MAPPING_DIALOG_H_
 
+#include "configuration.h"
+
 #include <QDialog>
 #include <QHash>
 #include <QSet>
@@ -14,15 +16,24 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QTabWidget;
+class VrInputMappingDialog;
 class QWidget;
 
 class InputMappingDialog final: public QDialog {
 public:
 	explicit InputMappingDialog(const QStringList& mapping, ControllerPreview* preview,
+	                            const Configuration* vr_settings = nullptr,
 	                            QWidget* parent = nullptr);
 	~InputMappingDialog() override;
 
 	[[nodiscard]] QStringList Mapping() const;
+
+	// PSVR2 tab results; valid only when the dialog was given vr_settings.
+	[[nodiscard]] QStringList              VrMapping() const;
+	[[nodiscard]] Configuration::VrInputMode VrMode() const;
+	[[nodiscard]] bool                     VrTwoMiceEnabled() const;
+	[[nodiscard]] int                      VrMouseLeftId() const;
+	[[nodiscard]] int                      VrMouseRightId() const;
 
 private:
 	QWidget* BuildTab(bool pad);
@@ -37,6 +48,7 @@ private:
 	ControllerPreview*           m_preview;
 	DualSenseWidget*             m_controller = nullptr;
 	QTabWidget*                  m_tabs       = nullptr;
+	VrInputMappingDialog*        m_vr_widget  = nullptr;
 	QHash<QString, QString>      m_bindings;
 	QHash<QString, QString>      m_pad_bindings;
 	QHash<QString, QPushButton*> m_buttons;

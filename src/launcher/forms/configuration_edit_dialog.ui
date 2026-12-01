@@ -471,23 +471,6 @@
        </item>
       </layout>
      </widget>
-     <widget class="QWidget" name="vr_input_tab">
-      <attribute name="title"><string>PSVR Input</string></attribute>
-      <layout class="QVBoxLayout" name="vrInputTabLayout">
-       <item>
-        <widget class="QLabel" name="label_vr_input_placeholder">
-         <property name="text"><string>PSVR input mapping (loaded dynamically)</string></property>
-         <property name="alignment"><set>Qt::AlignCenter</set></property>
-        </widget>
-       </item>
-       <item>
-        <spacer name="vrInputSpacer">
-         <property name="orientation"><enum>Qt::Vertical</enum></property>
-         <property name="sizeHint" stdset="0"><size><width>20</width><height>40</height></size></property>
-        </spacer>
-       </item>
-      </layout>
-     </widget>
      <widget class="QWidget" name="network_tab">
       <attribute name="title"><string>Network</string></attribute>
       <layout class="QVBoxLayout" name="networkTabLayout">

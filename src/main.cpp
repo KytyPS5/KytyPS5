@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -56,10 +57,10 @@ static void PrintUsage() {
 	    "  --stretch                            Stretch the image to the window. Default: off.\n");
 	::printf("  --no-splash                          Disable the startup splash screen.\n");
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
-	::printf("  --vr-2-mice                         With --vr, a second mouse drives the right\n"
-	         "                                       controller while the first drives the left.\n");
-	::printf("  --vr-mouse-left <num>               Mouse index for the left controller (-1 auto).\n");
-	::printf("  --vr-mouse-right <num>              Mouse index for the right controller (-1 auto).\n");
+	::printf("  --vr-2-mice                         With --vr, assign the mouse ids below to the\n"
+	         "                                       left and right controllers directly.\n");
+	::printf("  --vr-mouse-left <num>               SDL mouse id for the left controller (-1 none).\n");
+	::printf("  --vr-mouse-right <num>              SDL mouse id for the right controller (-1 none).\n");
 	::printf("  --vr-view <value>                   Screen mirror of the headset image:\n"
 	         "                                       LeftEye, RightEye, SideBySide, or Off.\n");
 	::printf("  --vr-eye-scale <percent>            Per-eye render scale. Default: 100.\n");
@@ -410,7 +411,7 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--vr-mouse-left" || arg == "--vr-mouse-right") {
 			int32_t index = 0;
 			if (!ParseInt32(value, index) || index < -1) {
-				::printf("invalid VR mouse index: %s\n", value.c_str());
+				::printf("invalid VR mouse id: %s\n", value.c_str());
 				return false;
 			}
 			(arg == "--vr-mouse-left" ? options.config.vr_mouse_left
@@ -428,7 +429,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		} else if (arg == "--vr-focal") {
 			char* end = nullptr;
 			options.config.vr_focal_distance = std::strtof(value.c_str(), &end);
-			if (end == value.c_str() || *end != '\0' || options.config.vr_focal_distance < 0.0f) {
+			if (end == value.c_str() || *end != '\0' ||
+			    !std::isfinite(options.config.vr_focal_distance) ||
+			    options.config.vr_focal_distance < 0.0f) {
 				::printf("invalid VR focal distance: %s\n", value.c_str());
 				return false;
 			}

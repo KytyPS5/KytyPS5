@@ -1,18 +1,22 @@
 #include "vrInputMappingDialog.h"
 
-#include "controllerPreview.h"
+#include "inputCaptureDialog.h"
+
 #include <SDL3/SDL.h>
 
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
+#include <QMenu>
+#include <QPoint>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QScreen>
-#include <QStringList>
+#include <QTreeWidget>
 #include <QVBoxLayout>
 
 #include <QtAlgorithms>
@@ -20,51 +24,72 @@
 namespace {
 
 constexpr char VR_MOUSE_SENSITIVITY[] = "VrMouseSensitivity=";
+constexpr char VR_USE_DEFAULTS[]      = "VrUseDefaults=";
+constexpr char VR_TWO_MICE[]          = "VrTwoMice=";
+constexpr char VR_LEFT_MOUSE[]        = "VrLeftMouse=";
+constexpr char VR_RIGHT_MOUSE[]       = "VrRightMouse=";
+constexpr char VR_EYE_BLINK[]         = "VrEye:Blink";
+
+constexpr double DEFAULT_MOUSE_SENSITIVITY = 1.0;
 
 struct VrControl {
 	const char* id;
 	const char* label;
-	const char* ps5_name;
-	const char* gamepad_default;
-	const char* keyboard_default;
+	const char* dualsense_source; // PS5 control feeding this in DualSense mode.
+	const char* keyboard_default; // Custom-mode fallback binding.
 };
 
-// PSVR2 controls mapped to DualSense/gamepad equivalents.
+// PSVR2 controls. The PSVR2 has no touchpad and its PS/Create buttons are
+// stubs, so they are not listed. The sticks are a single analog field each,
+// bindable to a pad stick of any player ("Pad:<n>:<Left|Right>Stick").
 constexpr VrControl VR_CONTROLS[] = {
     // Head
-    {"VrHead:FunctionButton", "Function button", "PSVR2 Function", "Back", "F13"},
+    {"VrHead:FunctionButton", "Tasto PS (stub)", nullptr, "F13"},
     // Left hand
-    {"VrLeft:Trigger", "Trigger", "PSVR2 L Trigger", "LeftTrigger", "Z"},
-    {"VrLeft:Grip", "Grip", "PSVR2 L Grip", "LeftShoulder", "Q"},
-    {"VrLeft:Primary", "Primary", "PSVR2 L Primary", "South", "J"},
-    {"VrLeft:Secondary", "Secondary", "PSVR2 L Secondary", "West", "K"},
-    {"VrLeft:StickClick", "Stick click", "PSVR2 L3", "LeftStick", "Left Shift"},
-    {"VrLeft:Menu", "Menu", "PSVR2 L Menu", "Back", "Tab"},
-    {"VrLeft:Touchpad", "Touchpad", "PSVR2 L Touch", "Touchpad", "Backspace"},
+    {"VrLeft:Trigger", "Trigger L2", "L2", "Z"},
+    {"VrLeft:Grip", "Grip L1", "L1", "X"},
+    {"VrLeft:Primary", "Quadrato", "Cross", "I"},
+    {"VrLeft:Secondary", "Triangolo", "Square", "K"},
+    {"VrLeft:Stick", "Left Stick", nullptr, nullptr},
+    {"VrLeft:StickClick", "L3 (stick click)", "L3", "Left Shift"},
     // Right hand
-    {"VrRight:Trigger", "Trigger", "PSVR2 R Trigger", "RightTrigger", "C"},
-    {"VrRight:Grip", "Grip", "PSVR2 R Grip", "RightShoulder", "E"},
-    {"VrRight:Primary", "Primary", "PSVR2 R Primary", "East", "L"},
-    {"VrRight:Secondary", "Secondary", "PSVR2 R Secondary", "North", "I"},
-    {"VrRight:StickClick", "Stick click", "PSVR2 R3", "RightStick", "Left Ctrl"},
-    {"VrRight:Menu", "Menu", "PSVR2 R Menu", "Start", "Return"},
-    {"VrRight:Touchpad", "Touchpad", "PSVR2 R Touch", "Touchpad", "Tab"},
+    {"VrRight:Trigger", "Trigger R2", "R2", "C"},
+    {"VrRight:Grip", "Grip R1", "R1", "V"},
+    {"VrRight:Primary", "Croce", "Circle", "J"},
+    {"VrRight:Secondary", "Cerchio", "Triangle", "L"},
+    {"VrRight:Menu", "Tasto Options", "Options", "Return"},
+    {"VrRight:Stick", "Right Stick", nullptr, nullptr},
+    {"VrRight:StickClick", "R3 (stick click)", "R3", "Left Ctrl"},
     // Mode switching
-    {"VrMode:Next", "Next mode", "PSVR2 Mode Next", "DpadUp", "Right"},
-    {"VrMode:Prev", "Previous mode", "PSVR2 Mode Prev", "DpadDown", "Left"},
-    {"VrMode:Camera", "Headset mode", "PSVR2 Camera", "DpadLeft", "F9"},
-    {"VrMode:LeftHand", "Left hand mode", "PSVR2 Left Hand", "DpadRight", "F10"},
-    {"VrMode:RightHand", "Right hand mode", "PSVR2 Right Hand", "DpadLeft", "F12"},
-    {"VrMode:Lifted", "Lifted mode", "PSVR2 Lifted", "DpadRight", "F14"},
-    {"VrMode:Recenter", "Recenter", "PSVR2 Recenter", "DpadUp", "Up"},
-    // Eye blink (custom only, no default)
-    {"VrEye:Blink", "Eye blink", "PSVR2 Blink", nullptr, nullptr},
+    {"VrMode:Next", "Next mode", "Up", "Right"},
+    {"VrMode:Prev", "Previous mode", "Down", "Left"},
+    {"VrMode:Camera", "Headset mode", "Left stick up", "F9"},
+    {"VrMode:LeftHand", "Left hand mode", "Left", "F10"},
+    {"VrMode:RightHand", "Right hand mode", "Right", "F12"},
+    {"VrMode:Lifted", "Lifted mode", "Left stick left", "F14"},
+    {"VrMode:Recenter", "Recenter", "Left stick down", "Up"},
+    // Eye blink: no DualSense equivalent, always user-assignable.
+    {"VrEye:Blink", "Eye blink", nullptr, nullptr},
 };
 
-QHash<QString, QString> ParseMapping(const QStringList& mapping) {
+const VrControl* FindControl(const QString& id) {
+	for (const auto& control: VR_CONTROLS) {
+		if (id == QLatin1String(control.id)) {
+			return &control;
+		}
+	}
+	return nullptr;
+}
+
+QHash<QString, QString> ParseBindings(const QStringList& mapping) {
 	QHash<QString, QString> result;
 	for (const auto& entry: mapping) {
-		if (!entry.startsWith(QLatin1String("Vr"))) {
+		if (!entry.startsWith(QLatin1String("Vr")) ||
+		    entry.startsWith(QLatin1String(VR_USE_DEFAULTS)) ||
+		    entry.startsWith(QLatin1String(VR_TWO_MICE)) ||
+		    entry.startsWith(QLatin1String(VR_LEFT_MOUSE)) ||
+		    entry.startsWith(QLatin1String(VR_RIGHT_MOUSE)) ||
+		    entry.startsWith(QLatin1String(VR_MOUSE_SENSITIVITY))) {
 			continue;
 		}
 		const auto separator = entry.indexOf(QLatin1Char('='));
@@ -75,35 +100,57 @@ QHash<QString, QString> ParseMapping(const QStringList& mapping) {
 	return result;
 }
 
-QStringList GetMouseDeviceNames() {
-	QStringList names;
-	if (SDL_InitSubSystem(SDL_INIT_EVENTS)) {
-		int              count = 0;
-		SDL_MouseID*     mice = SDL_GetMice(&count);
-		for (int i = 0; i < count; i++) {
-			const char* name = SDL_GetMouseNameForID(mice[i]);
-			names << QString::fromUtf8(name ? name : QStringLiteral("Mouse %1").arg(i + 1).toUtf8().constData());
+double ParseSensitivity(const QStringList& mapping) {
+	for (const auto& entry: mapping) {
+		if (entry.startsWith(QLatin1String(VR_MOUSE_SENSITIVITY))) {
+			bool ok = false;
+			const double value =
+			    entry.mid(sizeof(VR_MOUSE_SENSITIVITY) - 1).toDouble(&ok);
+			if (ok && value > 0.0) {
+				return value;
+			}
 		}
-		SDL_free(mice);
-		SDL_QuitSubSystem(SDL_INIT_EVENTS);
 	}
-	if (names.isEmpty()) {
-		names << QStringLiteral("Mouse 1") << QStringLiteral("Mouse 2");
-	}
-	return names;
+	return DEFAULT_MOUSE_SENSITIVITY;
+}
+
+int ComboMouseId(const QComboBox* combo) {
+	const auto data = combo->currentData();
+	return data.isValid() ? data.toInt() : -1;
 }
 
 } // namespace
 
+QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
+	QList<MouseDevice> devices;
+	if (SDL_InitSubSystem(SDL_INIT_EVENTS)) {
+		int          count = 0;
+		SDL_MouseID* mice  = SDL_GetMice(&count);
+		for (int i = 0; i < count; i++) {
+			const char* name = SDL_GetMouseNameForID(mice[i]);
+			devices.append({QString::fromUtf8(name != nullptr ? name : "Mouse"),
+			                static_cast<int>(mice[i])});
+		}
+		SDL_free(mice);
+		SDL_QuitSubSystem(SDL_INIT_EVENTS);
+	}
+	return devices;
+}
+
 VrInputMappingDialog::VrInputMappingDialog(const QStringList& mapping,
                                            Configuration::VrInputMode mode,
-                                           ControllerPreview* preview, QWidget* parent)
-    : QWidget(parent), m_mode(mode), m_preview(preview) {
-	m_mapping  = mapping;
-	m_bindings = ParseMapping(mapping);
-
+                                           bool two_mice, int mouse_left, int mouse_right,
+                                           QWidget* parent)
+    : QWidget(parent),
+      m_bindings(ParseBindings(mapping)),
+      m_mode(mode),
+      m_two_mice(two_mice),
+      m_mouse_left_id(mouse_left),
+      m_mouse_right_id(mouse_right) {
+	m_sensitivity = ParseSensitivity(mapping);
+	m_mice = ListMice();
 	BuildUi();
-	RefreshInheritedLabels();
+	RefreshButtons();
 }
 
 void VrInputMappingDialog::BuildUi() {
@@ -121,14 +168,10 @@ void VrInputMappingDialog::BuildUi() {
 	m_mode_combo->setCurrentIndex(m_mode == Configuration::VrInputMode::Custom ? 1 : 0);
 	connect(m_mode_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
 	        [this](int index) {
-		        m_mode = static_cast<Configuration::VrInputMode>(m_mode_combo->itemData(index).toInt());
-		        RefreshInheritedLabels();
-		        // Enable/disable binding buttons based on mode.
-		        const bool custom = (m_mode == Configuration::VrInputMode::Custom);
-		        for (auto* button: m_buttons) {
-			    button->setEnabled(custom);
-		        }
-	        });
+		        m_mode = static_cast<Configuration::VrInputMode>(
+		            m_mode_combo->itemData(index).toInt());
+		        RefreshButtons();
+		});
 	mode_layout->addWidget(m_mode_combo);
 	mode_layout->addStretch();
 	layout->addLayout(mode_layout);
@@ -144,109 +187,11 @@ void VrInputMappingDialog::BuildUi() {
 	auto* content_layout = new QVBoxLayout(content);
 	content_layout->setSpacing(10);
 
-	// Head section
-	auto* head_group = new QGroupBox(tr("Head"), content);
-	auto* head_layout = new QVBoxLayout(head_group);
-	head_layout->setSpacing(6);
-	for (const auto& control: VR_CONTROLS) {
-	    if (QString::fromLatin1(control.id).startsWith("VrHead:")) {
-		    auto* row_layout = new QHBoxLayout();
-		    auto* label = new QLabel(tr(control.label), head_group);
-		    auto* ps5_label = new QLabel(tr(control.ps5_name), head_group);
-		    ps5_label->setStyleSheet("color: #888;");
-		    ps5_label->setFixedWidth(120);
-		    auto* button = new QPushButton(tr("Unbound"), head_group);
-		    button->setEnabled(false);
-		    button->setMinimumWidth(100);
-		    const QString id = QString::fromLatin1(control.id);
-		    m_buttons.insert(id, button);
-		    m_labels.insert(id, label);
-		    row_layout->addWidget(label);
-		    row_layout->addWidget(ps5_label);
-		    row_layout->addWidget(button);
-		    row_layout->addStretch();
-		    head_layout->addLayout(row_layout);
-	    }
-	}
-	content_layout->addWidget(head_group);
-
-	// Left hand section
-	auto* left_group = new QGroupBox(tr("Left hand"), content);
-	auto* left_layout = new QVBoxLayout(left_group);
-	left_layout->setSpacing(6);
-	for (const auto& control: VR_CONTROLS) {
-	    if (QString::fromLatin1(control.id).startsWith("VrLeft:")) {
-		    auto* row_layout = new QHBoxLayout();
-		    auto* label = new QLabel(tr(control.label), left_group);
-		    auto* ps5_label = new QLabel(tr(control.ps5_name), left_group);
-		    ps5_label->setStyleSheet("color: #888;");
-		    ps5_label->setFixedWidth(120);
-		    auto* button = new QPushButton(tr("Unbound"), left_group);
-		    button->setEnabled(false);
-		    button->setMinimumWidth(100);
-		    const QString id = QString::fromLatin1(control.id);
-		    m_buttons.insert(id, button);
-		    m_labels.insert(id, label);
-		    row_layout->addWidget(label);
-		    row_layout->addWidget(ps5_label);
-		    row_layout->addWidget(button);
-		    row_layout->addStretch();
-		    left_layout->addLayout(row_layout);
-	    }
-	}
-	content_layout->addWidget(left_group);
-
-	// Right hand section
-	auto* right_group = new QGroupBox(tr("Right hand"), content);
-	auto* right_layout = new QVBoxLayout(right_group);
-	right_layout->setSpacing(6);
-	for (const auto& control: VR_CONTROLS) {
-	    if (QString::fromLatin1(control.id).startsWith("VrRight:")) {
-		    auto* row_layout = new QHBoxLayout();
-		    auto* label = new QLabel(tr(control.label), right_group);
-		    auto* ps5_label = new QLabel(tr(control.ps5_name), right_group);
-		    ps5_label->setStyleSheet("color: #888;");
-		    ps5_label->setFixedWidth(120);
-		    auto* button = new QPushButton(tr("Unbound"), right_group);
-		    button->setEnabled(false);
-		    button->setMinimumWidth(100);
-		    const QString id = QString::fromLatin1(control.id);
-		    m_buttons.insert(id, button);
-		    m_labels.insert(id, label);
-		    row_layout->addWidget(label);
-		    row_layout->addWidget(ps5_label);
-		    row_layout->addWidget(button);
-		    row_layout->addStretch();
-		    right_layout->addLayout(row_layout);
-	    }
-	}
-	content_layout->addWidget(right_group);
-
-	// Mode switching section
-	auto* mode_group = new QGroupBox(tr("Mode switching"), content);
-	auto* mode_switch_layout = new QVBoxLayout(mode_group);
-	mode_switch_layout->setSpacing(6);
-	for (const auto& control: VR_CONTROLS) {
-	    if (QString::fromLatin1(control.id).startsWith("VrMode:")) {
-		    auto* row_layout = new QHBoxLayout();
-		    auto* label = new QLabel(tr(control.label), mode_group);
-		    auto* ps5_label = new QLabel(tr(control.ps5_name), mode_group);
-		    ps5_label->setStyleSheet("color: #888;");
-		    ps5_label->setFixedWidth(120);
-		    auto* button = new QPushButton(tr("Unbound"), mode_group);
-		    button->setEnabled(false);
-		    button->setMinimumWidth(100);
-		    const QString id = QString::fromLatin1(control.id);
-		    m_buttons.insert(id, button);
-		    m_labels.insert(id, label);
-		    row_layout->addWidget(label);
-		    row_layout->addWidget(ps5_label);
-		    row_layout->addWidget(button);
-		    row_layout->addStretch();
-		    mode_switch_layout->addLayout(row_layout);
-	    }
-	}
-	content_layout->addWidget(mode_group);
+	BuildBindingSection(tr("Head"), "VrHead:", content_layout);
+	BuildBindingSection(tr("Left hand"), "VrLeft:", content_layout);
+	BuildBindingSection(tr("Right hand"), "VrRight:", content_layout);
+	BuildBindingSection(tr("Mode switching"), "VrMode:", content_layout);
+	BuildBindingSection(tr("Eye blink"), "VrEye:", content_layout);
 
 	// Two mice mode section
 	auto* mice_group  = new QGroupBox(tr("Two mice mode"), content);
@@ -257,35 +202,59 @@ void VrInputMappingDialog::BuildUi() {
 	m_two_mice_checkbox->setToolTip(
 	    tr("A second physical mouse drives the other hand directly. "
 	       "Requires at least 2 input devices."));
+	m_two_mice_checkbox->setChecked(m_two_mice);
 	mice_layout->addWidget(m_two_mice_checkbox);
+
+	m_devices_list = new QTreeWidget(mice_group);
+	m_devices_list->setObjectName(QStringLiteral("vrMouseDevices"));
+	m_devices_list->setRootIsDecorated(false);
+	m_devices_list->setHeaderLabels({tr("Device"), tr("ID")});
+	m_devices_list->setEditTriggers(QAbstractItemView::NoEditTriggers);
+	m_devices_list->setSelectionMode(QAbstractItemView::NoSelection);
+	m_devices_list->setMaximumHeight(140);
+	m_devices_list->header()->setStretchLastSection(false);
+	m_devices_list->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+	for (const auto& device: m_mice) {
+		auto* item = new QTreeWidgetItem(m_devices_list);
+		item->setText(0, device.name);
+		item->setText(1, QString::number(device.id));
+	}
+	if (m_mice.isEmpty()) {
+		auto* item = new QTreeWidgetItem(m_devices_list);
+		item->setText(0, tr("No mouse devices detected"));
+		item->setText(1, QStringLiteral("—"));
+	}
+	mice_layout->addWidget(m_devices_list);
 
 	m_left_mouse_combo  = new QComboBox(mice_group);
 	m_right_mouse_combo = new QComboBox(mice_group);
-
-	// Fill mouse combos with detected devices
-	const auto mouse_names = GetMouseDeviceNames();
-	m_left_mouse_combo->addItem(tr("Automatic"), -1);
-	m_right_mouse_combo->addItem(tr("Automatic"), -1);
-	for (int i = 0; i < mouse_names.size(); i++) {
-	    const auto& name = mouse_names.at(i);
-	    m_left_mouse_combo->addItem(name, i);
-	    m_right_mouse_combo->addItem(name, i);
-	}
+	m_left_mouse_combo->setObjectName(QStringLiteral("vrLeftMouse"));
+	m_right_mouse_combo->setObjectName(QStringLiteral("vrRightMouse"));
+	FillMouseCombo(m_left_mouse_combo, m_mouse_left_id);
+	FillMouseCombo(m_right_mouse_combo, m_mouse_right_id);
+	SyncMouseCombos();
 
 	auto* mice_row = new QHBoxLayout;
-	mice_row->addWidget(new QLabel(tr("Left controller mouse"), mice_group));
-	mice_row->addWidget(m_left_mouse_combo);
-	mice_row->addWidget(new QLabel(tr("Right controller mouse"), mice_group));
-	mice_row->addWidget(m_right_mouse_combo);
-	mice_row->addStretch(1);
+	mice_row->addWidget(new QLabel(tr("Left hand mouse"), mice_group));
+	mice_row->addWidget(m_left_mouse_combo, 1);
+	mice_row->addWidget(new QLabel(tr("Right hand mouse"), mice_group));
+	mice_row->addWidget(m_right_mouse_combo, 1);
 	mice_layout->addLayout(mice_row);
+
+	connect(m_left_mouse_combo, &QComboBox::currentIndexChanged, this,
+	        [this](int) { SyncMouseCombos(); });
+	connect(m_right_mouse_combo, &QComboBox::currentIndexChanged, this,
+	        [this](int) { SyncMouseCombos(); });
 
 	m_mouse_sensitivity = new QDoubleSpinBox(mice_group);
 	m_mouse_sensitivity->setObjectName(QStringLiteral("vrMouseSensitivity"));
-	m_mouse_sensitivity->setRange(0.1, 5.0);
+	m_mouse_sensitivity->setRange(0.1, 2.0);
 	m_mouse_sensitivity->setSingleStep(0.1);
 	m_mouse_sensitivity->setDecimals(1);
 	m_mouse_sensitivity->setSuffix(QStringLiteral("×"));
+	m_mouse_sensitivity->setValue(m_sensitivity);
+	m_mouse_sensitivity->setToolTip(
+	    tr("Scales mouse look sensitivity for the virtual headset."));
 
 	auto* sens_row = new QHBoxLayout;
 	sens_row->addWidget(new QLabel(tr("Mouse sensitivity"), mice_group));
@@ -293,139 +262,302 @@ void VrInputMappingDialog::BuildUi() {
 	sens_row->addStretch(1);
 	mice_layout->addLayout(sens_row);
 
-	// Disable two mice if less than 2 devices
-	if (mouse_names.size() < 2) {
-	    m_two_mice_checkbox->setEnabled(false);
-	    m_two_mice_checkbox->setChecked(false);
-	    m_left_mouse_combo->setEnabled(false);
-	    m_right_mouse_combo->setEnabled(false);
-	    m_mouse_sensitivity->setEnabled(false);
-	} else {
-	    connect(m_two_mice_checkbox, &QCheckBox::toggled, this, [this](bool checked) {
-		    m_left_mouse_combo->setEnabled(checked);
-		    m_right_mouse_combo->setEnabled(checked);
-		    m_mouse_sensitivity->setEnabled(checked);
-	    });
+	// Two mice needs two distinct devices; without them the section is inert.
+	const bool enough_mice = m_mice.size() >= 2;
+	m_two_mice_checkbox->setEnabled(enough_mice);
+	if (!enough_mice) {
+		m_two_mice_checkbox->setChecked(false);
+		m_two_mice = false;
 	}
+	auto update_mice_state = [this] {
+		const bool checked = m_two_mice_checkbox->isChecked();
+		m_devices_list->setEnabled(checked);
+		m_left_mouse_combo->setEnabled(checked);
+		m_right_mouse_combo->setEnabled(checked);
+		if (checked) {
+			// Pre-fill the first two devices so both hands get an explicit pick.
+			if (leftMouseId() < 0 && !m_mice.isEmpty()) {
+				m_left_mouse_combo->setCurrentIndex(0);
+			}
+			if (rightMouseId() < 0 || rightMouseId() == leftMouseId()) {
+				for (int i = 0; i < m_right_mouse_combo->count(); i++) {
+					if (m_right_mouse_combo->itemData(i).toInt() != leftMouseId()) {
+						m_right_mouse_combo->setCurrentIndex(i);
+						break;
+					}
+				}
+			}
+		}
+	};
+	connect(m_two_mice_checkbox, &QCheckBox::toggled, this, update_mice_state);
+	update_mice_state();
 
 	content_layout->addWidget(mice_group);
-
-	// Eye blink section (custom only)
-	auto* blink_group = new QGroupBox(tr("Eye blink"), content);
-	auto* blink_layout = new QVBoxLayout(blink_group);
-	blink_layout->setSpacing(6);
-	for (const auto& control: VR_CONTROLS) {
-	    if (QString::fromLatin1(control.id).startsWith("VrEye:")) {
-		    auto* row_layout = new QHBoxLayout();
-		    auto* label = new QLabel(tr(control.label), blink_group);
-		    auto* ps5_label = new QLabel(tr(control.ps5_name), blink_group);
-		    ps5_label->setStyleSheet("color: #888;");
-		    ps5_label->setFixedWidth(120);
-		    auto* button = new QPushButton(tr("Unbound"), blink_group);
-		    button->setEnabled(false);
-		    button->setMinimumWidth(100);
-		    const QString id = QString::fromLatin1(control.id);
-		    m_buttons.insert(id, button);
-		    m_labels.insert(id, label);
-		    row_layout->addWidget(label);
-		    row_layout->addWidget(ps5_label);
-		    row_layout->addWidget(button);
-		    row_layout->addStretch();
-		    blink_layout->addLayout(row_layout);
-	    }
-	}
-	blink_group->setToolTip(tr("Eye blink binding (prepared for future implementation)"));
-	content_layout->addWidget(blink_group);
-
 	content_layout->addStretch();
 	scroll->setWidget(content);
 	layout->addWidget(scroll, 1);
-
-	// Initial state
-	const bool custom = (m_mode == Configuration::VrInputMode::Custom);
-	for (auto* button: m_buttons) {
-	    button->setEnabled(custom);
-	}
 }
 
-void VrInputMappingDialog::RefreshInheritedLabels() {
-	const bool custom = (m_mode == Configuration::VrInputMode::Custom);
-
-	if (custom) {
-		m_info_label->setText(tr("Custom mode: PSVR2 bindings are independent. "
-		                        "You can assign any keyboard key, mouse button, or gamepad input."));
-	} else {
-		m_info_label->setText(tr("DualSense mode: PSVR2 bindings inherit from Gamepad/Keyboard mappings. "
-		                        "Changes to Gamepad bindings automatically update PSVR2 bindings."));
-	}
-
-	// Update button labels
+void VrInputMappingDialog::BuildBindingSection(const QString& title, const char* prefix,
+                                               QVBoxLayout* content_layout) {
+	auto* group = new QGroupBox(title, this);
+	auto* rows  = new QVBoxLayout(group);
+	rows->setSpacing(6);
 	for (const auto& control: VR_CONTROLS) {
-	    const QString id = QString::fromLatin1(control.id);
-	    auto* button = m_buttons.value(id);
-	    if (button == nullptr) {
-		    continue;
-	    }
+		if (!QString::fromLatin1(control.id).startsWith(QLatin1String(prefix))) {
+			continue;
+		}
+		auto* row_layout = new QHBoxLayout();
+		auto* label      = new QLabel(tr(control.label), group);
+		const QString id = QString::fromLatin1(control.id);
+		row_layout->addWidget(label);
 
-	    if (custom) {
-		    // Show custom binding if set, otherwise show default.
-		    const auto binding = m_bindings.value(id);
-		    if (!binding.isEmpty()) {
-			    button->setText(binding);
-		    } else if (control.keyboard_default != nullptr) {
-			    button->setText(QString::fromLatin1(control.keyboard_default));
-		    } else {
-			    button->setText(tr("Unbound"));
-		    }
-		    button->setStyleSheet("");
-	    } else {
-		    // Show inherited gamepad binding.
-		    const auto gamepad = QString::fromLatin1(control.gamepad_default);
-		    if (control.gamepad_default != nullptr) {
-			    button->setText(tr("%1 (inherited)").arg(gamepad));
-		    } else {
-			    button->setText(tr("Unbound"));
-		    }
-		    button->setStyleSheet("color: #888; font-style: italic;");
-	    }
+		if (IsStickControl(id)) {
+			auto* combo = new QComboBox(group);
+			combo->setMinimumWidth(220);
+			FillStickCombo(combo, m_bindings.value(id));
+			m_stick_combos.insert(id, combo);
+			connect(combo, &QComboBox::currentIndexChanged, this, [this, id, combo](int) {
+				const auto value = combo->currentData().toString();
+				if (value.isEmpty()) {
+					m_bindings.remove(id);
+					m_cleared.remove(id);
+				} else {
+					m_bindings.insert(id, value);
+					m_cleared.remove(id);
+				}
+			});
+			row_layout->addWidget(combo, 1);
+		} else {
+			auto* button = new QPushButton(tr("Unbound"), group);
+			button->setEnabled(false);
+			button->setMinimumWidth(100);
+			button->setAutoDefault(false);
+			button->setContextMenuPolicy(Qt::CustomContextMenu);
+			m_buttons.insert(id, button);
+			row_layout->addWidget(button);
+			connect(button, &QPushButton::clicked, this, [this, id] { ChangeBinding(id); });
+			connect(button, &QPushButton::customContextMenuRequested, this,
+			        [this, id, button](const QPoint&) { ShowBindingMenu(id, button); });
+		}
+
+		row_layout->addStretch();
+		rows->addLayout(row_layout);
+	}
+	content_layout->addWidget(group);
+}
+
+bool VrInputMappingDialog::IsCustomEditable(const QString& id) const {
+	// In DualSense mode every control inherits the Gamepad/Keyboard mapping,
+	// except the eye blink which has no DualSense equivalent.
+	return m_mode == Configuration::VrInputMode::Custom || id == QLatin1String(VR_EYE_BLINK);
+}
+
+bool VrInputMappingDialog::IsStickControl(const QString& id) const {
+	return id.endsWith(QLatin1String(":Stick"));
+}
+
+void VrInputMappingDialog::FillStickCombo(QComboBox* combo, const QString& keep) const {
+	combo->clear();
+	combo->addItem(tr("Default"), QString());
+	for (int player = 0; player < Config::MAX_PLAYERS; ++player) {
+		combo->addItem(tr("Pad %1 — left stick").arg(player + 1),
+		               QStringLiteral("Pad:%1:LeftStick").arg(player));
+		combo->addItem(tr("Pad %1 — right stick").arg(player + 1),
+		               QStringLiteral("Pad:%1:RightStick").arg(player));
+	}
+	// Keep a saved source selectable even if it is no longer offered.
+	if (!keep.isEmpty() && combo->findData(keep) < 0) {
+		combo->addItem(keep, keep);
+	}
+	combo->setCurrentIndex(keep.isEmpty() ? 0 : qMax(0, combo->findData(keep)));
+}
+
+QString VrInputMappingDialog::EffectiveBinding(const QString& id) const {
+	if (m_cleared.contains(id)) {
+		return {};
+	}
+	const auto custom = m_bindings.value(id);
+	if (!custom.isEmpty()) {
+		return custom;
+	}
+	const auto* control = FindControl(id);
+	return control != nullptr && control->keyboard_default != nullptr
+	           ? QString::fromLatin1(control->keyboard_default)
+	           : QString();
+}
+
+void VrInputMappingDialog::RefreshButtons() {
+	const bool custom = (m_mode == Configuration::VrInputMode::Custom);
+	m_info_label->setText(
+	    custom ? tr("Custom mode: every PSVR2 control can be bound to a keyboard key "
+	               "or mouse button. Click a binding, then press the input you want.")
+	           : tr("DualSense mode: PSVR2 controls inherit the Gamepad/Keyboard "
+	               "mappings. Only the eye blink key can be changed here."));
+
+	for (const auto& control: VR_CONTROLS) {
+		const QString id     = QString::fromLatin1(control.id);
+		auto*       button  = m_buttons.value(id);
+		if (button == nullptr) {
+			continue;
+		}
+		button->setEnabled(IsCustomEditable(id));
+
+		if (custom) {
+			const auto binding = EffectiveBinding(id);
+			button->setText(binding.isEmpty() ? tr("Unbound") : binding);
+			button->setStyleSheet(m_bindings.contains(id) ? QString() : QStringLiteral("color: #888;"));
+			button->setToolTip(tr("%1: %2. Click to change, right-click for options.")
+			                       .arg(tr(control.label), binding.isEmpty() ? tr("unbound") : binding));
+		} else if (id == QLatin1String(VR_EYE_BLINK)) {
+			const auto binding = m_bindings.value(id);
+			button->setText(binding.isEmpty() ? tr("Inherited") : binding);
+			button->setStyleSheet(binding.isEmpty() ? QStringLiteral("color: #888;") : QString());
+			button->setToolTip(tr("Eye blink key. Click to assign a custom binding."));
+		} else {
+			button->setText(control.dualsense_source != nullptr
+			                    ? tr(control.dualsense_source)
+			                    : tr("Unbound"));
+			button->setStyleSheet(QStringLiteral("color: #888; font-style: italic;"));
+			button->setToolTip(tr("Inherited from the Gamepad/Keyboard mapping."));
+		}
+	}
+	for (auto item = m_stick_combos.begin(); item != m_stick_combos.end(); ++item) {
+		item.value()->setEnabled(custom);
 	}
 }
 
-bool VrInputMappingDialog::IsInherited(const QString& id) const {
-	return m_mode == Configuration::VrInputMode::DualSense;
+void VrInputMappingDialog::ChangeBinding(const QString& id) {
+	if (!IsCustomEditable(id)) {
+		return;
+	}
+	const auto* control = FindControl(id);
+	InputCaptureDialog dialog(this);
+	dialog.setWindowTitle(tr("Set binding — %1")
+	                         .arg(control != nullptr ? tr(control->label) : id));
+	if (dialog.exec() == QDialog::Accepted) {
+		m_bindings.insert(id, dialog.Binding());
+		m_cleared.remove(id);
+	}
+	RefreshButtons();
 }
 
-void VrInputMappingDialog::UpdateBindings(const QString& id, const QString& binding) {
-	m_bindings.insert(id, binding);
+void VrInputMappingDialog::ClearBinding(const QString& id) {
+	m_bindings.remove(id);
+	m_cleared.insert(id);
+	RefreshButtons();
+}
+
+void VrInputMappingDialog::RestoreDefault(const QString& id) {
+	m_bindings.remove(id);
+	m_cleared.remove(id);
+	RefreshButtons();
+}
+
+void VrInputMappingDialog::ShowBindingMenu(const QString& id, QPushButton* button) {
+	QMenu menu(button);
+	const auto* control = FindControl(id);
+	const bool  has_default = control != nullptr && control->keyboard_default != nullptr;
+
+	const bool custom = (m_mode == Configuration::VrInputMode::Custom);
+	auto* unbind = menu.addAction(tr("Unbind"));
+	unbind->setEnabled(custom ? !EffectiveBinding(id).isEmpty()
+	                          : !m_bindings.value(id).isEmpty());
+	auto* restore = menu.addAction(tr("Restore default"));
+	restore->setEnabled(m_mode == Configuration::VrInputMode::Custom && has_default &&
+	                    (m_cleared.contains(id) || m_bindings.contains(id)));
+	auto* chosen = menu.exec(button->mapToGlobal(QPoint(0, button->height())));
+	if (chosen == unbind) {
+		ClearBinding(id);
+	} else if (chosen == restore) {
+		RestoreDefault(id);
+	}
+}
+
+void VrInputMappingDialog::FillMouseCombo(QComboBox* combo, int keep_id) const {
+	combo->clear();
+	for (const auto& device: m_mice) {
+		combo->addItem(QStringLiteral("%1 — #%2").arg(device.name).arg(device.id), device.id);
+	}
+	// Keep a saved id selectable even when the device is currently unplugged.
+	if (combo->findData(keep_id) < 0 && keep_id >= 0) {
+		combo->insertItem(0, tr("Unavailable device #%1").arg(keep_id), keep_id);
+	}
+	// No implicit selection: an unset id stays empty until the user picks one.
+	combo->setCurrentIndex(keep_id >= 0 ? qMax(0, combo->findData(keep_id)) : -1);
+}
+
+void VrInputMappingDialog::SyncMouseCombos() {
+	const int left  = ComboMouseId(m_left_mouse_combo);
+	const int right = ComboMouseId(m_right_mouse_combo);
+	// A hand cannot drive the same physical mouse as the other hand.
+	if (left >= 0 && left == right) {
+		for (int i = 0; i < m_right_mouse_combo->count(); i++) {
+			if (m_right_mouse_combo->itemData(i).toInt() != left) {
+				m_right_mouse_combo->setCurrentIndex(i);
+				break;
+			}
+		}
+	}
+}
+
+bool VrInputMappingDialog::twoMiceEnabled() const {
+	return m_two_mice_checkbox->isChecked() && leftMouseId() >= 0 && rightMouseId() >= 0 &&
+	       leftMouseId() != rightMouseId();
+}
+
+int VrInputMappingDialog::leftMouseId() const {
+	return ComboMouseId(m_left_mouse_combo);
+}
+
+int VrInputMappingDialog::rightMouseId() const {
+	return ComboMouseId(m_right_mouse_combo);
+}
+
+void VrInputMappingDialog::RestoreDefaults() {
+	m_bindings.clear();
+	m_cleared.clear();
+	m_mode = Configuration::VrInputMode::DualSense;
+	m_mode_combo->setCurrentIndex(0);
+	m_two_mice_checkbox->setChecked(false);
+	FillMouseCombo(m_left_mouse_combo, -1);
+	FillMouseCombo(m_right_mouse_combo, -1);
+	for (auto item = m_stick_combos.begin(); item != m_stick_combos.end(); ++item) {
+		item.value()->setCurrentIndex(0);
+	}
+	m_mouse_sensitivity->setValue(DEFAULT_MOUSE_SENSITIVITY);
+	RefreshButtons();
 }
 
 QStringList VrInputMappingDialog::Mapping() const {
 	QStringList result;
+	result << QString::fromLatin1(VR_USE_DEFAULTS) +
+	              (m_mode == Configuration::VrInputMode::Custom ? QStringLiteral("0")
+	                                                             : QStringLiteral("1"));
 
-	// Add mode indicator
 	if (m_mode == Configuration::VrInputMode::Custom) {
-	    result << QStringLiteral("VrUseDefaults=0");
+		// Custom mode writes the complete effective map: built-in defaults plus
+		// user overrides, minus explicit unbinds.
+		for (const auto& control: VR_CONTROLS) {
+			const QString id       = QString::fromLatin1(control.id);
+			const auto   binding   = EffectiveBinding(id);
+			if (!binding.isEmpty()) {
+				result << id + QLatin1Char('=') + binding;
+			}
+		}
 	} else {
-	    result << QStringLiteral("VrUseDefaults=1");
+		// DualSense mode inherits every control; user bindings are kept so they
+		// survive a mode switch. The emulator only honors the eye blink there.
+		for (auto it = m_bindings.begin(); it != m_bindings.end(); ++it) {
+			if (!it.value().isEmpty()) {
+				result << it.key() + QLatin1Char('=') + it.value();
+			}
+		}
 	}
 
-	// Add custom bindings (only in Custom mode)
-	if (m_mode == Configuration::VrInputMode::Custom) {
-	    for (auto it = m_bindings.begin(); it != m_bindings.end(); ++it) {
-		    if (!it.value().isEmpty()) {
-			    result << it.key() + QLatin1Char('=') + it.value();
-		    }
-	    }
-	}
-
-	// Add two mice settings
-	if (m_two_mice_checkbox->isChecked()) {
-	    result << QStringLiteral("VrTwoMice=1");
-	    result << QStringLiteral("VrLeftMouse=%1").arg(m_left_mouse_combo->currentData().toInt());
-	    result << QStringLiteral("VrRightMouse=%1").arg(m_right_mouse_combo->currentData().toInt());
-	    if (m_mouse_sensitivity->value() != 1.0) {
-		    result << QStringLiteral("VrMouseSensitivity=%1").arg(m_mouse_sensitivity->value(), 0, 'f', 1);
-	    }
+	if (m_mouse_sensitivity->value() != DEFAULT_MOUSE_SENSITIVITY) {
+		result << QString::fromLatin1(VR_MOUSE_SENSITIVITY) +
+		              QString::number(m_mouse_sensitivity->value(), 'f', 1);
 	}
 
 	return result;

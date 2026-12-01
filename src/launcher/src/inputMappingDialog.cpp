@@ -1,7 +1,10 @@
 ﻿#include "inputMappingDialog.h"
 
+#include "configuration.h"
 #include "controllerPreview.h"
 #include "dualsenseWidget.h"
+#include "inputCaptureDialog.h"
+#include "vrInputMappingDialog.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -11,10 +14,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHash>
-#include <QKeyEvent>
-#include <QKeySequence>
 #include <QLabel>
-#include <QMouseEvent>
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
@@ -129,133 +129,6 @@ QString PadSourceLabel(const QString& id) {
 	return id;
 }
 
-QString KeypadName(int key) {
-	if (key >= Qt::Key_0 && key <= Qt::Key_9) {
-		return QStringLiteral("Keypad %1").arg(key - Qt::Key_0);
-	}
-
-	switch (key) {
-		case Qt::Key_Return:
-		case Qt::Key_Enter: return QStringLiteral("Keypad Enter");
-		case Qt::Key_Slash: return QStringLiteral("Keypad /");
-		case Qt::Key_Asterisk: return QStringLiteral("Keypad *");
-		case Qt::Key_Minus: return QStringLiteral("Keypad -");
-		case Qt::Key_Plus: return QStringLiteral("Keypad +");
-		case Qt::Key_Period: return QStringLiteral("Keypad .");
-		case Qt::Key_Equal: return QStringLiteral("Keypad =");
-		case Qt::Key_Comma: return QStringLiteral("Keypad ,");
-		default: return {};
-	}
-}
-
-QString KeyName(const QKeyEvent& event) {
-	const int key = event.key();
-	if (event.modifiers().testFlag(Qt::KeypadModifier)) {
-		return KeypadName(key);
-	}
-	if (key >= Qt::Key_A && key <= Qt::Key_Z) {
-		return QChar(key);
-	}
-	if (key >= Qt::Key_0 && key <= Qt::Key_9) {
-		return QChar(key);
-	}
-	if (key >= Qt::Key_F1 && key <= Qt::Key_F24) {
-		return QStringLiteral("F%1").arg(key - Qt::Key_F1 + 1);
-	}
-
-	switch (key) {
-		case Qt::Key_Space: return QStringLiteral("Space");
-		case Qt::Key_Return:
-		case Qt::Key_Enter: return QStringLiteral("Return");
-		case Qt::Key_Backspace: return QStringLiteral("Backspace");
-		case Qt::Key_Tab: return QStringLiteral("Tab");
-		case Qt::Key_Shift: return QStringLiteral("Left Shift");
-		case Qt::Key_Control: return QStringLiteral("Left Ctrl");
-		case Qt::Key_Alt: return QStringLiteral("Left Alt");
-		case Qt::Key_Meta: return QStringLiteral("Left GUI");
-		case Qt::Key_Insert: return QStringLiteral("Insert");
-		case Qt::Key_Delete: return QStringLiteral("Delete");
-		case Qt::Key_Home: return QStringLiteral("Home");
-		case Qt::Key_End: return QStringLiteral("End");
-		case Qt::Key_PageUp: return QStringLiteral("PageUp");
-		case Qt::Key_PageDown: return QStringLiteral("PageDown");
-		case Qt::Key_Left: return QStringLiteral("Left");
-		case Qt::Key_Right: return QStringLiteral("Right");
-		case Qt::Key_Up: return QStringLiteral("Up");
-		case Qt::Key_Down: return QStringLiteral("Down");
-		case Qt::Key_CapsLock: return QStringLiteral("CapsLock");
-		case Qt::Key_NumLock: return QStringLiteral("Numlock");
-		case Qt::Key_ScrollLock: return QStringLiteral("ScrollLock");
-		case Qt::Key_Pause: return QStringLiteral("Pause");
-		case Qt::Key_Print: return QStringLiteral("PrintScreen");
-		default: break;
-	}
-
-	if (event.modifiers() != Qt::NoModifier) {
-		return {};
-	}
-	const auto name = QKeySequence(key).toString(QKeySequence::PortableText);
-	return name.size() == 1 ? name : QString();
-}
-
-class InputCaptureDialog final: public QDialog {
-public:
-	explicit InputCaptureDialog(QWidget* parent): QDialog(parent) {
-		setWindowTitle(tr("Set Binding"));
-		setModal(true);
-		setMinimumWidth(360);
-
-		auto* layout = new QVBoxLayout(this);
-		m_label      = new QLabel(
-		    tr("Press a key or mouse button.\nF1, F2, F7, F8, and F11 are reserved; Esc cancels."),
-		    this);
-		m_label->setAlignment(Qt::AlignCenter);
-		layout->addWidget(m_label);
-	}
-
-	[[nodiscard]] const QString& Binding() const { return m_binding; }
-
-protected:
-	void keyPressEvent(QKeyEvent* event) override {
-		if (event->isAutoRepeat()) {
-			return;
-		}
-		if (event->key() == Qt::Key_Escape) {
-			reject();
-			return;
-		}
-		if (event->key() == Qt::Key_F1 || event->key() == Qt::Key_F2 ||
-		    event->key() == Qt::Key_F7 || event->key() == Qt::Key_F8 ||
-		    event->key() == Qt::Key_F11) {
-			m_label->setText(tr("That key is reserved by the emulator."));
-			return;
-		}
-
-		m_binding = KeyName(*event);
-		if (!m_binding.isEmpty()) {
-			accept();
-		} else {
-			m_label->setText(tr("That key is not supported."));
-		}
-	}
-
-	void mousePressEvent(QMouseEvent* event) override {
-		switch (event->button()) {
-			case Qt::LeftButton: m_binding = QStringLiteral("Mouse:Left"); break;
-			case Qt::RightButton: m_binding = QStringLiteral("Mouse:Right"); break;
-			case Qt::MiddleButton: m_binding = QStringLiteral("Mouse:Middle"); break;
-			case Qt::BackButton: m_binding = QStringLiteral("Mouse:X1"); break;
-			case Qt::ForwardButton: m_binding = QStringLiteral("Mouse:X2"); break;
-			default: return;
-		}
-		accept();
-	}
-
-private:
-	QLabel* m_label = nullptr;
-	QString m_binding;
-};
-
 class PadCaptureDialog final: public QDialog {
 public:
 	PadCaptureDialog(ControllerPreview* preview, QWidget* parent): QDialog(parent) {
@@ -354,7 +227,7 @@ double ParseMouseSensitivity(const QStringList& mapping) {
 } // namespace
 
 InputMappingDialog::InputMappingDialog(const QStringList& mapping, ControllerPreview* preview,
-                                       QWidget* parent)
+                                       const Configuration* vr_settings, QWidget* parent)
     : QDialog(parent), m_preview(preview) {
 	setWindowTitle(tr("Controls"));
 	resize(QSize(1360, 780).boundedTo(screen()->availableGeometry().size()));
@@ -391,6 +264,14 @@ InputMappingDialog::InputMappingDialog(const QStringList& mapping, ControllerPre
 	m_tabs->setDocumentMode(true);
 	m_tabs->addTab(BuildTab(true), tr("Gamepad"));
 	m_tabs->addTab(BuildTab(false), tr("Keyboard && Mouse"));
+	if (vr_settings != nullptr) {
+		m_vr_widget = new VrInputMappingDialog(vr_settings->vr_input_mapping,
+		                                        vr_settings->vr_input_mode,
+		                                        vr_settings->vr_two_mice,
+		                                        vr_settings->vr_mouse_left,
+		                                        vr_settings->vr_mouse_right, m_tabs);
+		m_tabs->addTab(m_vr_widget, tr("PSVR2"));
+	}
 	layout->addWidget(m_tabs, 1);
 	m_sensitivity->setValue(ParseMouseSensitivity(mapping));
 
@@ -573,6 +454,27 @@ QWidget* InputMappingDialog::BuildTab(bool pad) {
 	return page;
 }
 
+QStringList InputMappingDialog::VrMapping() const {
+	return m_vr_widget != nullptr ? m_vr_widget->Mapping() : QStringList {};
+}
+
+Configuration::VrInputMode InputMappingDialog::VrMode() const {
+	return m_vr_widget != nullptr ? m_vr_widget->Mode()
+	                              : Configuration::VrInputMode::DualSense;
+}
+
+bool InputMappingDialog::VrTwoMiceEnabled() const {
+	return m_vr_widget != nullptr && m_vr_widget->twoMiceEnabled();
+}
+
+int InputMappingDialog::VrMouseLeftId() const {
+	return m_vr_widget != nullptr ? m_vr_widget->leftMouseId() : -1;
+}
+
+int InputMappingDialog::VrMouseRightId() const {
+	return m_vr_widget != nullptr ? m_vr_widget->rightMouseId() : -1;
+}
+
 QStringList InputMappingDialog::Mapping() const {
 	QStringList result;
 	if (m_custom_bindings) {
@@ -658,6 +560,10 @@ void InputMappingDialog::ClearBinding(bool pad, const QString& id) {
 }
 
 void InputMappingDialog::RestoreDefaults() {
+	if (m_tabs->currentIndex() == 2 && m_vr_widget != nullptr) {
+		m_vr_widget->RestoreDefaults();
+		return;
+	}
 	if (m_tabs->currentIndex() == 0) {
 		m_pad_bindings.clear();
 		for (const auto& control: PAD_CONTROLS) {

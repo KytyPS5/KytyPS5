@@ -105,9 +105,10 @@ struct VirtualState {
 	Entity head;
 	Entity hands[2];
 
-	// Gamepad snapshot of player 0, refreshed on demand.
-	Controller::PadData pad {};
-	uint64_t pad_stamp_ms = 0;
+	// Gamepad snapshots of every player, refreshed on demand.
+	Controller::PadData pads[Config::MAX_PLAYERS] {};
+	bool                 pad_valid[Config::MAX_PLAYERS] = {};
+	uint64_t             pad_stamp_ms = 0;
 
 	// Edge detection for the mode-switch bindings, refreshed on every head poll.
 	static constexpr int MODE_BINDS = 7; // Next, Prev, Recenter, Camera, LHand, RHand, Lifted
@@ -203,9 +204,9 @@ enum class BindTarget : uint8_t {
 	None,
 	HeadFunctionButton,
 	LeftTrigger, LeftGrip, LeftPrimary, LeftSecondary, LeftStickClick, LeftMenu,
-	LeftTouchpad,
+	LeftTouchpad, LeftStick,
 	RightTrigger, RightGrip, RightPrimary, RightSecondary, RightStickClick, RightMenu,
-	RightTouchpad,
+	RightTouchpad, RightStick,
 	ModeNext, ModePrev, ModeRecenter,
 	ModeCamera, ModeLeftHand, ModeRightHand, ModeLifted,
 	EyeBlink, // Prepared for future implementation; no-op for now.
@@ -220,12 +221,17 @@ const std::pair<std::string_view, BindTarget> DEFAULT_BINDINGS[] = {
     {"VrLeft:Primary", BindTarget::LeftPrimary},
     {"VrLeft:Secondary", BindTarget::LeftSecondary},
     {"VrLeft:StickClick", BindTarget::LeftStickClick},
+    {"VrLeft:Menu", BindTarget::LeftMenu},
+    {"VrLeft:Touchpad", BindTarget::LeftTouchpad},
+    {"VrLeft:Stick", BindTarget::LeftStick},
     {"VrRight:Trigger", BindTarget::RightTrigger},
     {"VrRight:Grip", BindTarget::RightGrip},
     {"VrRight:Primary", BindTarget::RightPrimary},
     {"VrRight:Secondary", BindTarget::RightSecondary},
     {"VrRight:StickClick", BindTarget::RightStickClick},
     {"VrRight:Menu", BindTarget::RightMenu},
+    {"VrRight:Touchpad", BindTarget::RightTouchpad},
+    {"VrRight:Stick", BindTarget::RightStick},
     {"VrMode:Next", BindTarget::ModeNext},
     {"VrMode:Prev", BindTarget::ModePrev},
     {"VrMode:Recenter", BindTarget::ModeRecenter},
@@ -239,9 +245,44 @@ const std::pair<std::string_view, BindTarget> DEFAULT_BINDINGS[] = {
 struct Binding {
 	SDL_Keycode key         = SDLK_UNKNOWN;
 	uint8_t     mouse_button = 0; // SDL_BUTTON_*
+	// Analog stick source: "Pad:<player>:<Left|Right>Stick" keymap values.
+	// stick_player < 0 means no stick source; stick_side 0 = left, 1 = right.
+	int stick_player = -1;
+	int stick_side   = 0;
 };
 
 BindTarget TargetFromName(std::string_view name);
+
+// A host input string ("Z", "Return", "Mouse:Left", "Pad:1:RightStick", ...)
+// as a binding source.
+Binding ParseHostInput(std::string_view host) {
+	Binding out;
+	if (host.starts_with("Pad:")) {
+		// Analog stick source for the Vr*Stick bindings: "Pad:<player>:<side>Stick".
+		const auto rest   = host.substr(4);
+		const auto colon  = rest.find(':');
+		const auto player = colon == std::string_view::npos
+		                        ? -1
+		                        : std::atoi(std::string(rest.substr(0, colon)).c_str());
+		const auto side = colon == std::string_view::npos ? std::string_view {}
+		                                                  : rest.substr(colon + 1);
+		if (player >= 0 && player < Config::MAX_PLAYERS &&
+		    (side == "LeftStick" || side == "RightStick")) {
+			out.stick_player = player;
+			out.stick_side   = side == "RightStick" ? 1 : 0;
+			return out;
+		}
+	}
+	if (host == "Mouse:Left") out.mouse_button = SDL_BUTTON_LEFT;
+	else if (host == "Mouse:Middle") out.mouse_button = SDL_BUTTON_MIDDLE;
+	else if (host == "Mouse:Right") out.mouse_button = SDL_BUTTON_RIGHT;
+	else if (host == "Mouse:X1") out.mouse_button = SDL_BUTTON_X1;
+	else if (host == "Mouse:X2") out.mouse_button = SDL_BUTTON_X2;
+	if (out.mouse_button == 0) {
+		out.key = SDL_GetKeyFromName(std::string(host).c_str());
+	}
+	return out;
+}
 
 // Maps Gamepad control names to PSVR2 bind targets for DualSense mode.
 BindTarget GamepadToVrTarget(std::string_view control) {
@@ -274,6 +315,18 @@ struct BindingTable {
 	BindingTable() {
 		const auto vr_input_mode = Config::GetVrInputMode();
 
+		// Mouse sensitivity applies in both input modes.
+		for (const auto& value: Config::GetKeymap()) {
+			const std::string_view entry = value;
+			if (entry.starts_with("VrMouseSensitivity=")) {
+				const float s = std::strtof(
+				    value.c_str() + std::string_view("VrMouseSensitivity=").size(), nullptr);
+				if (std::isfinite(s)) {
+					g.sensitivity = Clamp(s, 0.01f, 2.0f) * DEFAULT_SENSITIVITY;
+				}
+			}
+		}
+
 		if (vr_input_mode == Config::VrInputMode::DualSense) {
 			// Inherit bindings from Gamepad/Keyboard mappings.
 			for (const auto& value: Config::GetKeymap()) {
@@ -292,20 +345,27 @@ struct BindingTable {
 				if (vr_target == BindTarget::None) {
 					continue;
 				}
-				// Parse host input (same logic as Custom mode).
-				uint8_t    mouse_button = 0;
-				if (host_input == "Mouse:Left") mouse_button = SDL_BUTTON_LEFT;
-				else if (host_input == "Mouse:Middle") mouse_button = SDL_BUTTON_MIDDLE;
-				else if (host_input == "Mouse:Right") mouse_button = SDL_BUTTON_RIGHT;
-				else if (host_input == "Mouse:X1") mouse_button = SDL_BUTTON_X1;
-				else if (host_input == "Mouse:X2") mouse_button = SDL_BUTTON_X2;
-				const SDL_Keycode key = mouse_button == 0
-				                             ? SDL_GetKeyFromName(std::string(host_input).c_str())
-				                             : SDLK_UNKNOWN;
-				if (key == SDLK_UNKNOWN && mouse_button == 0) {
+				const auto input = ParseHostInput(host_input);
+				if (input.key == SDLK_UNKNOWN && input.mouse_button == 0 &&
+				    input.stick_player < 0) {
 					continue;
 				}
-				Add(vr_target, key, mouse_button);
+				Add(vr_target, input);
+			}
+			// The eye blink has no DualSense source: an explicit VrEye:Blink
+			// binding replaces the inherited one.
+			for (const auto& value: Config::GetKeymap()) {
+				const std::string_view entry = value;
+				if (!entry.starts_with("VrEye:Blink=")) {
+					continue;
+				}
+				const auto input = ParseHostInput(entry.substr(12));
+				if (input.key == SDLK_UNKNOWN && input.mouse_button == 0 &&
+				    input.stick_player < 0) {
+					continue;
+				}
+				map[static_cast<uint8_t>(BindTarget::EyeBlink)].clear();
+				Add(BindTarget::EyeBlink, input);
 			}
 			return;
 		}
@@ -323,7 +383,9 @@ struct BindingTable {
 		static constexpr SDL_Keycode DEFAULT_KEYS[] = {
 		    SDLK_F13, // HeadFunctionButton
 		    SDLK_Z, SDLK_X, SDLK_I, SDLK_K, SDLK_LSHIFT, // left
+		    SDLK_UNKNOWN, SDLK_UNKNOWN, SDLK_UNKNOWN, // left menu, left touchpad, left stick
 		    SDLK_C, SDLK_V, SDLK_J, SDLK_L, SDLK_LCTRL, SDLK_RETURN, // right
+		    SDLK_UNKNOWN, SDLK_UNKNOWN, // right touchpad, right stick
 		    SDLK_RIGHT, SDLK_LEFT, SDLK_UP, // mode cycle
 		    SDLK_F9, SDLK_F10, SDLK_F12, SDLK_F14, // mode set: camera, left, right, lifted
 		    SDLK_UNKNOWN, // EyeBlink (no default)
@@ -331,20 +393,12 @@ struct BindingTable {
 		static_assert(std::size(DEFAULT_KEYS) == std::size(DEFAULT_BINDINGS));
 		if (use_defaults) {
 			for (std::size_t i = 0; i < std::size(DEFAULT_BINDINGS); i++) {
-				Add(DEFAULT_BINDINGS[i].second, DEFAULT_KEYS[i], 0);
+				Add(DEFAULT_BINDINGS[i].second, Binding {DEFAULT_KEYS[i], 0});
 			}
 		}
 		for (const auto& value: Config::GetKeymap()) {
 			const std::string_view entry = value;
-			if (entry.starts_with("VrMouseSensitivity=")) {
-				const float s = std::strtof(
-				    value.c_str() + std::string_view("VrMouseSensitivity=").size(), nullptr);
-				if (std::isfinite(s)) {
-					g.sensitivity = Clamp(s, 0.01f, 2.0f) * DEFAULT_SENSITIVITY;
-				}
-				continue;
-			}
-			if (!entry.starts_with("Vr")) {
+			if (entry.starts_with("VrMouseSensitivity=") || !entry.starts_with("Vr")) {
 				continue;
 			}
 			const auto split = entry.find('=');
@@ -355,29 +409,36 @@ struct BindingTable {
 			if (target == BindTarget::None) {
 				continue;
 			}
-			const auto host = entry.substr(split + 1);
-			uint8_t    mouse_button = 0;
-			if (host == "Mouse:Left") mouse_button = SDL_BUTTON_LEFT;
-			else if (host == "Mouse:Middle") mouse_button = SDL_BUTTON_MIDDLE;
-			else if (host == "Mouse:Right") mouse_button = SDL_BUTTON_RIGHT;
-			else if (host == "Mouse:X1") mouse_button = SDL_BUTTON_X1;
-			else if (host == "Mouse:X2") mouse_button = SDL_BUTTON_X2;
-			const SDL_Keycode key = mouse_button == 0
-			                             ? SDL_GetKeyFromName(std::string(host).c_str())
-			                             : SDLK_UNKNOWN;
-			if (key == SDLK_UNKNOWN && mouse_button == 0) {
+			const auto input = ParseHostInput(entry.substr(split + 1));
+			if (input.key == SDLK_UNKNOWN && input.mouse_button == 0 &&
+			    input.stick_player < 0) {
 				LOGF("VR: ignoring invalid input mapping: %s\n", value.c_str());
 				continue;
 			}
-			Add(target, key, mouse_button);
+			Add(target, input);
 		}
 	}
 
-	void Add(BindTarget target, SDL_Keycode key, uint8_t mouse_button) {
-		if (key == SDLK_UNKNOWN && mouse_button == 0) {
+	void Add(BindTarget target, const Binding& binding) {
+		if (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0 &&
+		    binding.stick_player < 0) {
 			return;
 		}
-		map[static_cast<uint8_t>(target)].push_back({key, mouse_button});
+		map[static_cast<uint8_t>(target)].push_back(binding);
+	}
+
+	// First analog stick source bound to the target, or nullptr.
+	const Binding* StickSource(BindTarget target) const {
+		const auto it = map.find(static_cast<uint8_t>(target));
+		if (it == map.end()) {
+			return nullptr;
+		}
+		for (const auto& b: it->second) {
+			if (b.stick_player >= 0) {
+				return &b;
+			}
+		}
+		return nullptr;
 	}
 
 	// Whether the given host key or mouse button is bound to the target.
@@ -524,19 +585,19 @@ void Recenter() {
 	LOGF("VR: recentered\n");
 }
 
-// Which hand a physical mouse drives: 0 left, 1 right, -1 none/selected.
-// mouse_index comes from the SDL mouse instance order. --vr-mouse-left/right pick
-// the mice explicitly; -1 falls back to the first two.
-int MouseHand(int mouse_index) {
+// Which hand a physical mouse drives: 0 left, 1 right, -1 selected entity,
+// -2 ignored. --vr-mouse-left/right hold SDL_MouseID values; -1 leaves that
+// hand unassigned, there is no automatic fallback.
+int MouseHand(SDL_MouseID which) {
 	if (!Config::VrTwoMiceEnabled()) {
 		return -1;
 	}
-	const int left  = Config::GetVrMouseLeft() >= 0 ? Config::GetVrMouseLeft() : 0;
-	const int right = Config::GetVrMouseRight() >= 0 ? Config::GetVrMouseRight() : 1;
-	if (mouse_index == left) {
+	const int32_t left  = Config::GetVrMouseLeft();
+	const int32_t right = Config::GetVrMouseRight();
+	if (left >= 0 && which == static_cast<SDL_MouseID>(left)) {
 		return 0;
 	}
-	if (mouse_index == right && right != left) {
+	if (right >= 0 && right != left && which == static_cast<SDL_MouseID>(right)) {
 		return 1;
 	}
 	return -2;
@@ -549,8 +610,11 @@ void RefreshPad(uint64_t now_ms) {
 		return;
 	}
 	g.pad_stamp_ms = now_ms;
-	if (!Controller::GetPlayerStateSnapshot(0, &g.pad)) {
-		g.pad = {};
+	for (int i = 0; i < Config::MAX_PLAYERS; i++) {
+		g.pad_valid[i] = Controller::GetPlayerStateSnapshot(i, &g.pads[i]);
+		if (!g.pad_valid[i]) {
+			g.pads[i] = {};
+		}
 	}
 }
 
@@ -684,7 +748,7 @@ public:
 		}
 		Entity& e = g.hands[hand];
 
-		ApplyPad(e, g.pad, hand);
+		ApplyPad(e, g.pads[0], hand);
 		// Analog targets combine the pad's values with the digital sources
 		// (key bindings and mouse buttons); the ramps turn them into trigger pulls.
 		const auto& bindings = Bindings();
@@ -719,13 +783,28 @@ public:
 		}
 		ApplyFingers(e, e.trigger.value, e.grip.value);
 
+		// A "Vr*Stick=Pad:<player>:<side>Stick" binding replaces the default
+		// same-side pad stick for this hand.
+		float stick_x = e.pad_stick_x;
+		float stick_y = e.pad_stick_y;
+		if (const Binding* src = bindings.StickSource(
+		        hand == 0 ? BindTarget::LeftStick : BindTarget::RightStick);
+		    src != nullptr && src->stick_player < Config::MAX_PLAYERS &&
+		    g.pad_valid[src->stick_player]) {
+			const auto& pad = g.pads[src->stick_player];
+			const int   sx  = src->stick_side != 0 ? pad.right_stick_x : pad.left_stick_x;
+			const int   sy  = src->stick_side != 0 ? pad.right_stick_y : pad.left_stick_y;
+			stick_x         = Clamp((static_cast<float>(sx) - 128.0f) / 127.0f, -1.0f, 1.0f);
+			stick_y         = Clamp((128.0f - static_cast<float>(sy)) / 127.0f, -1.0f, 1.0f);
+		}
+
 		VrSenseState out {};
 		out.connected          = true;
 		out.pose               = MakePose(e);
 		out.trigger            = e.trigger.value;
 		out.grip               = e.grip.value;
-		out.stick_x            = e.pad_stick_x;
-		out.stick_y            = e.pad_stick_y;
+		out.stick_x            = stick_x;
+		out.stick_y            = stick_y;
 		out.stick_click        = e.pad_stick_click || bind_click;
 		out.primary            = e.pad_primary || e.ui.primary || bind_primary;
 		out.secondary          = e.pad_secondary || e.ui.secondary || bind_secondary;
@@ -842,7 +921,7 @@ void VirtualInputMouseMotion(int which, float delta_x, float delta_y) {
 	if (index < 0) {
 		return;
 	}
-	const int hand = MouseHand(index);
+	const int hand = MouseHand(static_cast<SDL_MouseID>(which));
 	if (hand == -2) {
 		return; // Third mouse or more: ignored.
 	}
@@ -860,7 +939,7 @@ void VirtualInputMouseButton(int which, uint8_t button, bool down) {
 	if (index < 0) {
 		return;
 	}
-	const int     hand  = MouseHand(index);
+	const int     hand  = MouseHand(static_cast<SDL_MouseID>(which));
 	const uint64_t id   = static_cast<uint64_t>(index) * 256 + button;
 	g_mouse_buttons[id] = down;
 	if (hand == -2) {
@@ -890,7 +969,7 @@ void VirtualInputMouseWheel(int which, float delta_x, float delta_y) {
 	if (index < 0) {
 		return;
 	}
-	const int hand = MouseHand(index);
+	const int hand = MouseHand(static_cast<SDL_MouseID>(which));
 	if (hand == -2) {
 		return;
 	}

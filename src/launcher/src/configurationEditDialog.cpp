@@ -3,7 +3,6 @@
 #include "common/emulatorConfig.h"
 #include "configuration.h"
 #include "mandatoryLineEdit.h"
-#include "vrInputMappingDialog.h"
 #include <SDL3/SDL.h>
 
 #include <QAbstractItemView>
@@ -711,22 +710,6 @@ void ConfigurationEditDialog::update_game_directory_buttons() {
 	m_remove_game_dir_button->setEnabled(!m_game_dirs_list->selectedItems().isEmpty());
 }
 
-namespace {
-
-// VR binding targets shown in the PSVR input tab, grouped head / right hand /
-// left hand. fallback is the built-in emulator default.
-struct VrControl {
-	const char* target;
-	const char* label;
-	const char* fallback;
-};
-
-
-
-
-
-} // namespace
-
 void ConfigurationEditDialog::InitVrTabs() {
 	auto* tabs = m_ui->settings_tabs;
 
@@ -803,33 +786,6 @@ void ConfigurationEditDialog::InitVrTabs() {
 
 	page_layout->addStretch(1);
 	tabs->addTab(page, tr("PSVR"));
-
-	// ---- PSVR input mapping page ----
-	auto* vr_input_page = m_ui->vr_input_tab;
-	// Remove placeholder label
-	auto* layout = vr_input_page->layout();
-	if (layout != nullptr) {
-	    while (layout->count() > 0) {
-		    auto* item = layout->takeAt(0);
-		    if (item->widget() != nullptr) {
-			    delete item->widget();
-		    }
-		    delete item;
-	    }
-	}
-
-	// Create VR input mapping widget
-	m_vr_input_widget = new VrInputMappingDialog(m_info.vr_input_mapping,
-	                                              m_info.vr_input_mode,
-	                                              nullptr, // No controller preview here
-	                                              vr_input_page);
-	layout->addWidget(m_vr_input_widget);
-
-	// Load two mice settings from info
-	m_vr_input_widget->setTwoMiceEnabled(m_info.vr_two_mice);
-	m_vr_input_widget->setLeftMouseIndex(m_info.vr_mouse_left);
-	m_vr_input_widget->setRightMouseIndex(m_info.vr_mouse_right);
-	// Sensitivity is stored in vr_input_mapping, not as separate field
 }
 
 
@@ -846,11 +802,6 @@ void ConfigurationEditDialog::LoadVrInfo(const Configuration& info) {
 	m_vr_eye_tracking->setChecked(info.vr_eye_tracking);
 	m_vr_force->setChecked(info.vr_force);
 	m_vr_touched = false;
-
-	// Load VR input mapping widget if it exists
-	if (m_vr_input_widget != nullptr) {
-	    // The widget is already initialized with info in InitVrTabs
-	}
 }
 
 
@@ -861,14 +812,4 @@ void ConfigurationEditDialog::UpdateVrInfo(Configuration& info) {
 	info.vr_focal_distance = m_vr_focal_mode->currentIndex() == 0 ? 0.0 : m_vr_focal->value();
 	info.vr_eye_tracking   = m_vr_eye_tracking->isChecked();
 	info.vr_force          = m_vr_force->isChecked();
-
-	// Save VR input mapping from widget
-	if (m_vr_input_widget != nullptr) {
-	    info.vr_input_mapping = m_vr_input_widget->Mapping();
-	    info.vr_input_mode    = m_vr_input_widget->Mode();
-	    info.vr_two_mice      = m_vr_input_widget->twoMiceEnabled();
-	    info.vr_mouse_left    = m_vr_input_widget->leftMouseIndex();
-	    info.vr_mouse_right   = m_vr_input_widget->rightMouseIndex();
-	    // Sensitivity is included in vr_input_mapping
-	}
 }

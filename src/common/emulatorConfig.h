@@ -79,7 +79,7 @@ struct ConfigOptions {
 	bool                   splash_enabled              = true;
 	bool                   vr_enabled                  = false;
 	bool                   vr_two_mice                 = false;
-	// Indices into SDL's mouse list for the two-mice mode (-1 picks automatically).
+	// SDL mouse instance ids for the two-mice mode (-1 leaves the hand unassigned).
 	int32_t                vr_mouse_left               = -1;
 	int32_t                vr_mouse_right              = -1;
 	VrScreenView           vr_screen_view              = VrScreenView::SideBySide;

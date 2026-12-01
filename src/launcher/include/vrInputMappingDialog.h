@@ -8,51 +8,74 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QHash>
+#include <QList>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
-class ControllerPreview;
 class QGroupBox;
 class QLabel;
 class QPushButton;
+class QTreeWidget;
+class QVBoxLayout;
 
+// PSVR2 input mapping page: DualSense mode inherits the Gamepad/Keyboard
+// bindings, Custom mode assigns an independent key or mouse button to every
+// PSVR2 control. Also hosts the two-mice mode device assignment.
 class VrInputMappingDialog final: public QWidget {
 	Q_OBJECT
 
 public:
 	VrInputMappingDialog(const QStringList& mapping, Configuration::VrInputMode mode,
-	                     ControllerPreview* preview, QWidget* parent = nullptr);
+	                     bool two_mice, int mouse_left, int mouse_right,
+	                     QWidget* parent = nullptr);
 
 	[[nodiscard]] QStringList Mapping() const;
 	[[nodiscard]] Configuration::VrInputMode Mode() const { return m_mode; }
 
-	// Two mice mode accessors
-	[[nodiscard]] bool twoMiceEnabled() const { return m_two_mice_checkbox->isChecked(); }
-	[[nodiscard]] int  leftMouseIndex() const { return m_left_mouse_combo->currentData().toInt(); }
-	[[nodiscard]] int  rightMouseIndex() const { return m_right_mouse_combo->currentData().toInt(); }
-
-	void setTwoMiceEnabled(bool enabled) { m_two_mice_checkbox->setChecked(enabled); }
-	void setLeftMouseIndex(int index) { m_left_mouse_combo->setCurrentIndex(qMax(0, m_left_mouse_combo->findData(index))); }
-	void setRightMouseIndex(int index) { m_right_mouse_combo->setCurrentIndex(qMax(0, m_right_mouse_combo->findData(index))); }
-	void setMouseSensitivity(double value) { m_mouse_sensitivity->setValue(value); }
+	// Two mice mode accessors; mouse ids are SDL_MouseID values, -1 when unset.
+	[[nodiscard]] bool twoMiceEnabled() const;
+	[[nodiscard]] int  leftMouseId() const;
+	[[nodiscard]] int  rightMouseId() const;
+	void               RestoreDefaults();
 
 private:
-	void                BuildUi();
-	void                UpdateBindings(const QString& id, const QString& binding);
-	void                RefreshInheritedLabels();
-	[[nodiscard]] bool  IsInherited(const QString& id) const;
+	struct MouseDevice {
+		QString name;
+		int     id = -1;
+	};
 
-	QStringList              m_mapping;
-	Configuration::VrInputMode m_mode;
-	ControllerPreview*       m_preview;
-	QHash<QString, QString>  m_bindings; // Custom bindings only.
-	QHash<QString, QString>  m_inherited; // Gamepad bindings for display.
-	QComboBox*               m_mode_combo = nullptr;
-	QLabel*                  m_info_label = nullptr;
+	void                BuildUi();
+	void                BuildBindingSection(const QString& title, const char* prefix,
+	                                        QVBoxLayout* content_layout);
+	void                RefreshButtons();
+	void                ChangeBinding(const QString& id);
+	void                ClearBinding(const QString& id);
+	void                RestoreDefault(const QString& id);
+	void                ShowBindingMenu(const QString& id, QPushButton* button);
+	[[nodiscard]] bool  IsCustomEditable(const QString& id) const;
+	[[nodiscard]] QString EffectiveBinding(const QString& id) const;
+	void                SyncMouseCombos();
+	void                FillMouseCombo(QComboBox* combo, int keep_id) const;
+	[[nodiscard]] bool  IsStickControl(const QString& id) const;
+	void                FillStickCombo(QComboBox* combo, const QString& keep) const;
+	[[nodiscard]] static QList<MouseDevice> ListMice();
+
+	QHash<QString, QString>     m_bindings; // User-assigned bindings (Custom mode).
+	QSet<QString>               m_cleared;  // Controls explicitly unbound in Custom mode.
+	Configuration::VrInputMode  m_mode;
+	bool                        m_two_mice       = false;
+	int                         m_mouse_left_id  = -1;
+	int                         m_mouse_right_id = -1;
+	double                      m_sensitivity    = 1.0;
+	QList<MouseDevice>          m_mice;
+	QComboBox*                  m_mode_combo        = nullptr;
+	QLabel*                     m_info_label        = nullptr;
 	QHash<QString, QPushButton*> m_buttons;
-	QHash<QString, QLabel*>     m_labels;
+	QHash<QString, QComboBox*>   m_stick_combos;
 	// Two mice mode
 	QCheckBox*               m_two_mice_checkbox = nullptr;
+	QTreeWidget*             m_devices_list      = nullptr;
 	QComboBox*               m_left_mouse_combo  = nullptr;
 	QComboBox*               m_right_mouse_combo = nullptr;
 	QDoubleSpinBox*          m_mouse_sensitivity = nullptr;

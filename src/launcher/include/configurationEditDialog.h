@@ -23,7 +23,6 @@ class QSettings;
 class QWidget;
 
 class Configuration;
-class VrInputMappingDialog;
 namespace Ui {
 class ConfigurationEditDialog;
 } // namespace Ui
@@ -57,7 +56,7 @@ private:
 	bool                         m_global_settings        = false;
 	bool                         m_geometry_restored      = false;
 
-	// PSVR settings page (experimental). Input mapping handled by VrInputMappingDialog.
+	// PSVR settings page (experimental). Input mapping lives in the Controls dialog.
 	QComboBox*      m_vr_view         = nullptr;
 	QSpinBox*       m_vr_eye_scale    = nullptr;
 	QComboBox*      m_vr_focal_mode   = nullptr;
@@ -65,7 +64,6 @@ private:
 	QCheckBox*      m_vr_eye_tracking = nullptr;
 	QCheckBox*      m_vr_force        = nullptr;
 	bool            m_vr_touched      = false;
-	VrInputMappingDialog* m_vr_input_widget = nullptr;
 
 protected:
 	void Init(const Configuration& info);

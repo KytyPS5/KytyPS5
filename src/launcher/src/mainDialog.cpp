@@ -338,11 +338,10 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 			args << "--vr-mouse-right" << QString::number(info.vr_mouse_right);
 		}
 		args << "--vr-input-mode" << EnumToText(info.vr_input_mode);
-		// Custom VR input only; DualSense inherits from host_input_mapping.
-		if (info.vr_input_mode == Configuration::VrInputMode::Custom) {
-			for (const auto& binding: info.vr_input_mapping) {
-				args << "--keymap" << binding;
-			}
+		// Passed in both modes: DualSense only honors the eye blink override
+		// and the mouse sensitivity from this list.
+		for (const auto& binding: info.vr_input_mapping) {
+			args << "--keymap" << binding;
 		}
 	}
 	AddFlag(args, info.renderdoc_enabled, "--rd");

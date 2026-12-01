@@ -1341,6 +1341,18 @@ void TestSignedStorageSpecialization() {
     image.written = true;
     image.read = false;
   }
+  // A 32-bit atomic accepts a k8UInt T# only where every use is an OR whose result is unused.
+  auto &image = plan.info.images[0];
+  image.read = image.atomic = true;
+  for (const bool unread_or : {false, true}) {
+    image.unread_or_only = unread_or;
+    for (const auto format : {F::k8UInt, F::k16UInt, F::k8SInt}) {
+      data[0] = uint32_t(format) << 20u;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) ==
+                (unread_or && format == F::k8UInt),
+            "a 32-bit image atomic accepted a format it cannot update, or rejected an unread OR");
+    }
+  }
 }
 
 // One descriptor serves a store, an atomic that a user-data condition guards, and an image no

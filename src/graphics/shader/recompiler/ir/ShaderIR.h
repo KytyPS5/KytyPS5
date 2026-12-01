@@ -153,6 +153,7 @@ struct ImageResource {
 	bool                          written           = false;
 	bool                          atomic            = false;
 	bool                          atomic64          = false;
+	bool                          unread_or_only    = false; // Every use is a 32-bit atomic OR with an unused result.
 	bool                          unfiltered_access_only = true;
 	bool                          sample_access_only     = true; // Every use is a sample.
 	bool                          depth_compare     = false;
@@ -173,6 +174,13 @@ struct ImageResource {
 	// An atomic treats one or two 32-bit channels as a single word regardless of their numeric type.
 	return wide ? format >= F::k32_32UInt && format <= F::k32_32Float
 	            : format >= F::k32UInt && format <= F::k32Float;
+}
+
+// A k8UInt T# has no 32-bit texels for an atomic to update. The host binds the null descriptor,
+// which drops the update, and allows this only for ORs whose result is unused.
+[[nodiscard]] constexpr bool DropsAtomicUpdates(const ImageResource& image,
+                                                Prospero::BufferFormat format) {
+	return image.unread_or_only && format == Prospero::BufferFormat::k8UInt;
 }
 
 [[nodiscard]] constexpr Prospero::BufferFormat

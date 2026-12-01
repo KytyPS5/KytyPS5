@@ -994,7 +994,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.cube      = DescriptorIsCube(descriptor);
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
-		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
+		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64) &&
+		    !DropsAtomicUpdates(base, format)) {
 			return SpecializationFail(
 			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
 			                static_cast<uint32_t>(format)));

@@ -5715,6 +5715,29 @@ void TestImagesSamplersAndAliases() {
         "unused sampler border color was not canonicalized");
 }
 
+// Tracking marks an image only when every use is a 32-bit atomic OR with an unused result.
+void TestUnreadAtomicOrImages() {
+  Fixture fixture;
+  const auto address = fixture.ImageAddress();
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Image;
+  memory.image_dimension = Decoder::ImageDimension::Dim2D;
+  const auto atomic = [&](ValueOpcode op, uint32_t source, uint32_t pc) {
+    const auto image = fixture.Image({Value(source), Value(0u), Value(0u), Value(0u), Value(0u),
+                                      Value(0u), Value(0u), Value(0u)}, pc);
+    return fixture.Emit(op, {image, address, Value(1u), Value(true)}, fixture.AddMemory(memory, pc));
+  };
+  atomic(ValueOpcode::ImageAtomicOr32, 0, 0);
+  fixture.Emit(ValueOpcode::ReferenceU32, {atomic(ValueOpcode::ImageAtomicOr32, 1, 4)});
+  atomic(ValueOpcode::ImageAtomicOr32, 2, 8);
+  atomic(ValueOpcode::ImageAtomicIAdd32, 2, 12);
+  fixture.PlanAndTrack();
+  const auto &images = fixture.program.info.images;
+  Check(images.size() == 3 && images[0].unread_or_only && !images[1].unread_or_only &&
+            !images[2].unread_or_only,
+        "image marking missed an unread atomic OR, or kept a used OR or another atomic");
+}
+
 void TestIndependentImageSamplerPairs() {
   Fixture fixture(ShaderType::Pixel);
   const auto address = fixture.ImageAddress();
@@ -9626,6 +9649,7 @@ int main() {
     Run("runtime clamp", TestRuntimeClampedDescriptor);
     Run("images and samplers", TestImagesSamplersAndAliases);
     Run("independent image/sampler pairs", TestIndependentImageSamplerPairs);
+    Run("unread atomic OR images", TestUnreadAtomicOrImages);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
     Run("FMASK load specialization", TestFmaskLoadSpecialization);
     Run("folded image operation memory", TestFoldedImageOperationMemory);

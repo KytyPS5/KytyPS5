@@ -568,6 +568,19 @@ add_executable(movrel_pruning_tests EXCLUDE_FROM_ALL
 target_link_libraries(movrel_pruning_tests common kyty_test_gtest)
 target_include_directories(movrel_pruning_tests PRIVATE ${inc_headers})
 
+add_executable(shader_structurize_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderStructurizeTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/ShaderCFG.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+)
+target_link_libraries(shader_structurize_tests common kyty_test_gtest)
+target_include_directories(shader_structurize_tests PRIVATE ${inc_headers})
+
 add_executable(audio_out2_port_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AudioOut2PortTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libAudio2.cpp"

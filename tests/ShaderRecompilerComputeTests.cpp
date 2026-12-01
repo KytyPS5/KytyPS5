@@ -22731,6 +22731,34 @@ public:
                       limited_bound.buffers[2] == null_buffer &&
                       limited_bound.offsets[2] == 0 && limited_bound.sizes[2] == 0,
                   "a vertex slot after the fitted prefix was not acquired and bound");
+
+          constexpr uint64_t partial_slot_offset = fitted_prefix / 2;
+          constexpr uint32_t partial_slot_records = fitted_prefix / second_slot_stride;
+          const auto partial_slot_address = vertices_address + partial_slot_offset;
+          buffers[4] = static_cast<u32>(partial_slot_address);
+          buffers[5] = static_cast<u32>(partial_slot_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = partial_slot_records;
+          buffer_limit = limit_overhead + fitted_prefix;
+          RecordedCommandCounter::vertex_buffers = {};
+          const bool partial_drawn = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          const auto &partial_bound = RecordedCommandCounter::vertex_buffers;
+          buffer_limit = original_buffer_limit;
+          buffers[4] = static_cast<u32>(second_address);
+          buffers[5] = static_cast<u32>(second_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          Require("VertexBufferMerge", "slot crossing the fitted prefix",
+                  partial_drawn && partial_bound.sizes.size() == 3 &&
+                      partial_bound.buffers[0] == partial_bound.buffers[1] &&
+                      partial_bound.offsets[1] ==
+                          partial_bound.offsets[0] + partial_slot_offset &&
+                      partial_bound.sizes[0] == fitted_prefix &&
+                      partial_bound.sizes[1] == fitted_prefix &&
+                      partial_bound.buffers[2] == null_buffer &&
+                      partial_bound.offsets[2] == 0 && partial_bound.sizes[2] == 0,
+                  "a vertex slot crossing the fitted prefix was bound only up to its end");
         }
       }
 

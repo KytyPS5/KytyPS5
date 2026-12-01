@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -55,6 +56,17 @@ static void PrintUsage() {
 	    "  --stretch                            Stretch the image to the window. Default: off.\n");
 	::printf("  --no-splash                          Disable the startup splash screen.\n");
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
+	::printf("  --vr-2-mice                         With --vr, a second mouse drives the right\n"
+	         "                                       controller while the first drives the left.\n");
+	::printf("  --vr-mouse-left <num>               Mouse index for the left controller (-1 auto).\n");
+	::printf("  --vr-mouse-right <num>              Mouse index for the right controller (-1 auto).\n");
+	::printf("  --vr-view <value>                   Screen mirror of the headset image:\n"
+	         "                                       LeftEye, RightEye, SideBySide, or Off.\n");
+	::printf("  --vr-eye-scale <percent>            Per-eye render scale. Default: 100.\n");
+	::printf("  --vr-focal <metres>                 Virtual image distance; 0 is the default.\n");
+	::printf("  --vr-eye-tracking                   Report gaze from eye tracking.\n"
+	         "  --no-vr-eye-tracking                Fall back to the screen centre for gaze.\n");
+	::printf("  --vr-input-mode <value>             VR input bindings: DualSense or Custom. Default: DualSense.\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
@@ -202,6 +214,9 @@ static constexpr Flag FLAGS[] = {
     {"--stretch", &ConfigOptions::stretch_enabled},
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
+    {"--vr-2-mice", &ConfigOptions::vr_two_mice},
+    {"--vr-eye-tracking", &ConfigOptions::vr_eye_tracking},
+    {"--no-vr-eye-tracking", &ConfigOptions::vr_eye_tracking, false},
     {"--trinity", &ConfigOptions::pro_enabled},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
@@ -392,6 +407,36 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid present mode: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--vr-mouse-left" || arg == "--vr-mouse-right") {
+			int32_t index = 0;
+			if (!ParseInt32(value, index) || index < -1) {
+				::printf("invalid VR mouse index: %s\n", value.c_str());
+				return false;
+			}
+			(arg == "--vr-mouse-left" ? options.config.vr_mouse_left
+			                          : options.config.vr_mouse_right) = index;
+		} else if (arg == "--vr-view") {
+			if (!ParseEnum(value, options.config.vr_screen_view)) {
+				::printf("invalid VR screen view: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-eye-scale") {
+			if (!ParseUint32(value, options.config.vr_eye_scale)) {
+				::printf("invalid VR eye scale: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-focal") {
+			char* end = nullptr;
+			options.config.vr_focal_distance = std::strtof(value.c_str(), &end);
+			if (end == value.c_str() || *end != '\0' || options.config.vr_focal_distance < 0.0f) {
+				::printf("invalid VR focal distance: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-input-mode") {
+			if (!ParseEnum(value, options.config.vr_input_mode)) {
+				::printf("invalid VR input mode: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--pssr-upscaler") {
 			if (!ParseEnum(value, options.config.pssr_upscaler)) {
 				::printf("invalid PSSR upscaler: %s\n", value.c_str());
@@ -513,7 +558,6 @@ int wmain(int argc, wchar_t* argv[]) {
     for (auto& argument: utf8_args) {
         utf8_argv.push_back(argument.data());
     }
-
     return Main(argc, utf8_argv.data());
 }
 

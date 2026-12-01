@@ -1,0 +1,906 @@
+#include "graphics/presentation/vrDevice.h"
+
+#include "common/emulatorConfig.h"
+#include "common/logging/log.h"
+#include "kernel/pthread.h"
+#include "libs/controller.h"
+#include "libs/padData.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+// The virtual PS VR2: a software headset driven by the mouse, the keyboard and a
+// gamepad. A state machine selects which entity the mouse controls: CAMERA moves
+// the head, LEFT_HAND and RIGHT_HAND move a Sense controller and LIFTED holds both
+// controllers up for inspection. Arrow keys cycle the modes (rebindable through
+// "VrMode:*" keymap entries).
+//
+// With --vr-2-mice a second physical mouse drives the other hand directly: the
+// first mouse owns the left controller and the second the right one.
+//
+// Controls can be rebound through "Vr*" keymap entries, e.g.
+//   VrLeft:Trigger=Z   VrRight:Primary=Mouse:Left   VrHead:FunctionButton=F13
+// The defaults are listed in DEFAULT_BINDINGS below.
+namespace Libs::Vr {
+
+namespace {
+
+constexpr float    DEFAULT_SENSITIVITY = 0.002f; // Radians per mouse pixel.
+constexpr float    POSITION_SPEED     = 0.004f; // Metres per wheel notch.
+constexpr float    HEIGHT_SPEED       = 0.003f;
+constexpr uint64_t RAMP_UP_MS         = 80;
+constexpr uint64_t RAMP_DOWN_MS       = 60;
+constexpr float    EYE_HEIGHT         = 1.6f;
+
+enum class Mode : uint8_t { Camera, LeftHand, RightHand, Lifted };
+
+const char* ModeName(Mode mode) {
+	switch (mode) {
+		case Mode::Camera: return "camera";
+		case Mode::LeftHand: return "left hand";
+		case Mode::RightHand: return "right hand";
+		case Mode::Lifted: return "lifted";
+	}
+	return "?";
+}
+
+// A digital source ramped to an analog value, like a real trigger pull.
+struct Ramp {
+	float    target   = 0.0f;
+	float    value    = 0.0f;
+	uint64_t stamp_ms = 0;
+};
+
+struct Entity {
+	// Orientation as yaw/pitch/roll in radians; position in metres.
+	float yaw = 0.0f, pitch = 0.0f, roll = 0.0f;
+	float x = 0.0f, y = 0.0f, z = 0.0f;
+
+	Ramp trigger, grip;
+
+	// Transient per-poll inputs, rewritten by ApplyPad each query and OR-ed with
+	// the persistent mouse-button state and the key bindings.
+	bool  pad_primary = false, pad_secondary = false, pad_menu = false;
+	bool  pad_stick_click = false, pad_touchpad = false, pad_grip = false;
+	float pad_stick_x = 0.0f, pad_stick_y = 0.0f;
+	float pad_trigger = 0.0f;
+	// IMU provided by the gamepad; used while a pad is connected.
+	bool  imu_external = false;
+	float pad_accel[3]     = {0.0f, 9.81f, 0.0f};
+	float pad_gyro[3]      = {0.0f, 0.0f, 0.0f};
+	float pad_orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+	// Mouse-driven IMU integration state.
+	VrPose last_pose;
+	float  imu_quat[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+	uint64_t last_ms = 0;
+	float    gyro[3]        = {0.0f, 0.0f, 0.0f};
+	float    accel[3]       = {0.0f, 9.81f, 0.0f};
+
+	// Persistent button state written by mouse events for the selected hand.
+	struct UiButtons {
+		bool primary = false, secondary = false, grip = false;
+	};
+	UiButtons ui {};
+
+	float fingers[5]        = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+	int   trigger_resistance = 0;
+};
+
+struct VirtualState {
+	Mode  mode = Mode::Camera;
+	float sensitivity = DEFAULT_SENSITIVITY;
+
+	Entity head;
+	Entity hands[2];
+
+	// Gamepad snapshot of player 0, refreshed on demand.
+	Controller::PadData pad {};
+	uint64_t pad_stamp_ms = 0;
+
+	// Edge detection for the mode-switch bindings, refreshed on every head poll.
+	static constexpr int MODE_BINDS = 7; // Next, Prev, Recenter, Camera, LHand, RHand, Lifted
+	bool     mode_was[MODE_BINDS] = {};
+	uint64_t camera_down_ms       = 0;
+	bool     camera_recentered    = false;
+
+	std::mutex mutex;
+	bool       ready = false;
+};
+
+VirtualState g;
+
+// ---- math helpers -----------------------------------------------------------
+
+float Clamp(float v, float lo, float hi) { return std::clamp(v, lo, hi); }
+
+void EulerToQuat(float yaw, float pitch, float roll, float q[4]) {
+	const float cy = std::cos(yaw * 0.5f),   sy = std::sin(yaw * 0.5f);
+	const float cp = std::cos(pitch * 0.5f), sp = std::sin(pitch * 0.5f);
+	const float cr = std::cos(roll * 0.5f),  sr = std::sin(roll * 0.5f);
+	// q = qy * qx * qz
+	q[0] = sy * cp * sr + cy * sp * cr;
+	q[1] = sy * cp * cr - cy * sp * sr;
+	q[2] = cy * cp * sr - sy * sp * cr;
+	q[3] = cy * cp * cr + sy * sp * sr;
+}
+
+VrPose MakePose(const Entity& e) {
+	VrPose pose {};
+	pose.valid = true;
+	EulerToQuat(e.yaw, e.pitch, e.roll, pose.orientation);
+	pose.position[0] = e.x;
+	pose.position[1] = e.y;
+	pose.position[2] = e.z;
+	return pose;
+}
+
+// Rotates a vector by a quaternion (x,y,z,w).
+void RotateVec(const float q[4], float v[3]) {
+	const float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+	const float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+	const float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+	v[0] += q[3] * tx + q[1] * tz - q[2] * ty;
+	v[1] += q[3] * ty + q[2] * tx - q[0] * tz;
+	v[2] += q[3] * tz + q[0] * ty - q[1] * tx;
+}
+
+void Forward(const VrPose& pose, float out[3]) {
+	out[0] = 0.0f; out[1] = 0.0f; out[2] = -1.0f;
+	RotateVec(pose.orientation, out);
+}
+
+// Quaternion delta -> angular velocity in rad/s.
+void AngularVelocity(const float prev[4], const float next[4], float dt_s, float out[3]) {
+	// q_delta = next * conj(prev)
+	const float px = -prev[0], py = -prev[1], pz = -prev[2], pw = prev[3];
+	float dx = next[3] * px + next[0] * pw + next[1] * pz - next[2] * py;
+	float dy = next[3] * py - next[0] * pz + next[1] * pw + next[2] * px;
+	float dz = next[3] * pz + next[0] * py - next[1] * px + next[2] * pw;
+	float dw = next[3] * pw - next[0] * px - next[1] * py - next[2] * pz;
+	if (dw < 0.0f) { dx = -dx; dy = -dy; dz = -dz; dw = -dw; }
+	const float len   = std::sqrt(dx * dx + dy * dy + dz * dz);
+	if (len < 1e-6f || dt_s <= 0.0f) {
+		out[0] = out[1] = out[2] = 0.0f;
+		return;
+	}
+	const float angle = 2.0f * std::atan2(len, dw);
+	const float scale = angle / (len * dt_s);
+	out[0] = dx * scale;
+	out[1] = dy * scale;
+	out[2] = dz * scale;
+}
+
+void StepRamp(Ramp& ramp, uint64_t now_ms) {
+	if (now_ms <= ramp.stamp_ms) {
+		return;
+	}
+	const uint64_t duration = ramp.target > ramp.value ? RAMP_UP_MS : RAMP_DOWN_MS;
+	const float    dt       = static_cast<float>(now_ms - ramp.stamp_ms) /
+                            static_cast<float>(duration);
+	ramp.value             = Clamp(ramp.value + (ramp.target - ramp.value) * std::min(dt, 1.0f),
+                                0.0f, 1.0f);
+	ramp.stamp_ms          = now_ms;
+	if (ramp.value == ramp.target) {
+		ramp.value = ramp.target;
+	}
+}
+
+// ---- bindings ---------------------------------------------------------------
+
+enum class BindTarget : uint8_t {
+	None,
+	HeadFunctionButton,
+	LeftTrigger, LeftGrip, LeftPrimary, LeftSecondary, LeftStickClick, LeftMenu,
+	LeftTouchpad,
+	RightTrigger, RightGrip, RightPrimary, RightSecondary, RightStickClick, RightMenu,
+	RightTouchpad,
+	ModeNext, ModePrev, ModeRecenter,
+	ModeCamera, ModeLeftHand, ModeRightHand, ModeLifted,
+	EyeBlink, // Prepared for future implementation; no-op for now.
+};
+
+// Built-in defaults, used for every control the user did not rebind. Bindings are
+// additive: a "Vr*" entry adds a source, it does not remove the default.
+const std::pair<std::string_view, BindTarget> DEFAULT_BINDINGS[] = {
+    {"VrHead:FunctionButton", BindTarget::HeadFunctionButton},
+    {"VrLeft:Trigger", BindTarget::LeftTrigger},
+    {"VrLeft:Grip", BindTarget::LeftGrip},
+    {"VrLeft:Primary", BindTarget::LeftPrimary},
+    {"VrLeft:Secondary", BindTarget::LeftSecondary},
+    {"VrLeft:StickClick", BindTarget::LeftStickClick},
+    {"VrRight:Trigger", BindTarget::RightTrigger},
+    {"VrRight:Grip", BindTarget::RightGrip},
+    {"VrRight:Primary", BindTarget::RightPrimary},
+    {"VrRight:Secondary", BindTarget::RightSecondary},
+    {"VrRight:StickClick", BindTarget::RightStickClick},
+    {"VrRight:Menu", BindTarget::RightMenu},
+    {"VrMode:Next", BindTarget::ModeNext},
+    {"VrMode:Prev", BindTarget::ModePrev},
+    {"VrMode:Recenter", BindTarget::ModeRecenter},
+    {"VrMode:Camera", BindTarget::ModeCamera},
+    {"VrMode:LeftHand", BindTarget::ModeLeftHand},
+    {"VrMode:RightHand", BindTarget::ModeRightHand},
+    {"VrMode:Lifted", BindTarget::ModeLifted},
+    {"VrEye:Blink", BindTarget::EyeBlink},
+};
+
+struct Binding {
+	SDL_Keycode key         = SDLK_UNKNOWN;
+	uint8_t     mouse_button = 0; // SDL_BUTTON_*
+};
+
+BindTarget TargetFromName(std::string_view name);
+
+// Maps Gamepad control names to PSVR2 bind targets for DualSense mode.
+BindTarget GamepadToVrTarget(std::string_view control) {
+	if (control == "Cross") return BindTarget::LeftPrimary;
+	if (control == "Circle") return BindTarget::RightPrimary;
+	if (control == "Square") return BindTarget::LeftSecondary;
+	if (control == "Triangle") return BindTarget::RightSecondary;
+	if (control == "L2") return BindTarget::LeftTrigger;
+	if (control == "R2") return BindTarget::RightTrigger;
+	if (control == "L1") return BindTarget::LeftGrip;
+	if (control == "R1") return BindTarget::RightGrip;
+	if (control == "L3") return BindTarget::LeftStickClick;
+	if (control == "R3") return BindTarget::RightStickClick;
+	if (control == "Options") return BindTarget::RightMenu;
+	if (control == "TouchPad") return BindTarget::LeftTouchpad;
+	if (control == "Up") return BindTarget::ModeNext;
+	if (control == "Down") return BindTarget::ModePrev;
+	if (control == "Left") return BindTarget::ModeLeftHand;
+	if (control == "Right") return BindTarget::ModeRightHand;
+	if (control == "LeftStickUp") return BindTarget::ModeCamera;
+	if (control == "LeftStickDown") return BindTarget::ModeRecenter;
+	if (control == "LeftStickLeft") return BindTarget::ModeLifted;
+	if (control == "LeftStickRight") return BindTarget::EyeBlink; // Placeholder, will be refined
+	return BindTarget::None;
+}
+
+struct BindingTable {
+	std::unordered_map<uint8_t, std::vector<Binding>> map;
+
+	BindingTable() {
+		const auto vr_input_mode = Config::GetVrInputMode();
+
+		if (vr_input_mode == Config::VrInputMode::DualSense) {
+			// Inherit bindings from Gamepad/Keyboard mappings.
+			for (const auto& value: Config::GetKeymap()) {
+				const std::string_view entry = value;
+				// Skip VR-specific entries and pad-specific entries.
+				if (entry.starts_with("Vr") || entry.starts_with("Pad:")) {
+					continue;
+				}
+				const auto split = entry.find('=');
+				if (split == std::string_view::npos) {
+					continue;
+				}
+				const auto control = entry.substr(0, split);
+				const auto host_input = entry.substr(split + 1);
+				const auto vr_target = GamepadToVrTarget(control);
+				if (vr_target == BindTarget::None) {
+					continue;
+				}
+				// Parse host input (same logic as Custom mode).
+				uint8_t    mouse_button = 0;
+				if (host_input == "Mouse:Left") mouse_button = SDL_BUTTON_LEFT;
+				else if (host_input == "Mouse:Middle") mouse_button = SDL_BUTTON_MIDDLE;
+				else if (host_input == "Mouse:Right") mouse_button = SDL_BUTTON_RIGHT;
+				else if (host_input == "Mouse:X1") mouse_button = SDL_BUTTON_X1;
+				else if (host_input == "Mouse:X2") mouse_button = SDL_BUTTON_X2;
+				const SDL_Keycode key = mouse_button == 0
+				                             ? SDL_GetKeyFromName(std::string(host_input).c_str())
+				                             : SDLK_UNKNOWN;
+				if (key == SDLK_UNKNOWN && mouse_button == 0) {
+					continue;
+				}
+				Add(vr_target, key, mouse_button);
+			}
+			return;
+		}
+
+		// Custom mode: use VR-specific bindings.
+		// "VrUseDefaults=0" drops the built-in bindings so a fully custom map can
+		// leave controls unbound.
+		bool use_defaults = true;
+		for (const auto& value: Config::GetKeymap()) {
+			if (value == "VrUseDefaults=0") {
+				use_defaults = false;
+				break;
+			}
+		}
+		static constexpr SDL_Keycode DEFAULT_KEYS[] = {
+		    SDLK_F13, // HeadFunctionButton
+		    SDLK_Z, SDLK_X, SDLK_I, SDLK_K, SDLK_LSHIFT, // left
+		    SDLK_C, SDLK_V, SDLK_J, SDLK_L, SDLK_LCTRL, SDLK_RETURN, // right
+		    SDLK_RIGHT, SDLK_LEFT, SDLK_UP, // mode cycle
+		    SDLK_F9, SDLK_F10, SDLK_F12, SDLK_F14, // mode set: camera, left, right, lifted
+		    SDLK_UNKNOWN, // EyeBlink (no default)
+		};
+		static_assert(std::size(DEFAULT_KEYS) == std::size(DEFAULT_BINDINGS));
+		if (use_defaults) {
+			for (std::size_t i = 0; i < std::size(DEFAULT_BINDINGS); i++) {
+				Add(DEFAULT_BINDINGS[i].second, DEFAULT_KEYS[i], 0);
+			}
+		}
+		for (const auto& value: Config::GetKeymap()) {
+			const std::string_view entry = value;
+			if (entry.starts_with("VrMouseSensitivity=")) {
+				const float s = std::strtof(
+				    value.c_str() + std::string_view("VrMouseSensitivity=").size(), nullptr);
+				if (std::isfinite(s)) {
+					g.sensitivity = Clamp(s, 0.01f, 2.0f) * DEFAULT_SENSITIVITY;
+				}
+				continue;
+			}
+			if (!entry.starts_with("Vr")) {
+				continue;
+			}
+			const auto split = entry.find('=');
+			if (split == std::string_view::npos) {
+				continue;
+			}
+			const auto target = TargetFromName(entry.substr(0, split));
+			if (target == BindTarget::None) {
+				continue;
+			}
+			const auto host = entry.substr(split + 1);
+			uint8_t    mouse_button = 0;
+			if (host == "Mouse:Left") mouse_button = SDL_BUTTON_LEFT;
+			else if (host == "Mouse:Middle") mouse_button = SDL_BUTTON_MIDDLE;
+			else if (host == "Mouse:Right") mouse_button = SDL_BUTTON_RIGHT;
+			else if (host == "Mouse:X1") mouse_button = SDL_BUTTON_X1;
+			else if (host == "Mouse:X2") mouse_button = SDL_BUTTON_X2;
+			const SDL_Keycode key = mouse_button == 0
+			                             ? SDL_GetKeyFromName(std::string(host).c_str())
+			                             : SDLK_UNKNOWN;
+			if (key == SDLK_UNKNOWN && mouse_button == 0) {
+				LOGF("VR: ignoring invalid input mapping: %s\n", value.c_str());
+				continue;
+			}
+			Add(target, key, mouse_button);
+		}
+	}
+
+	void Add(BindTarget target, SDL_Keycode key, uint8_t mouse_button) {
+		if (key == SDLK_UNKNOWN && mouse_button == 0) {
+			return;
+		}
+		map[static_cast<uint8_t>(target)].push_back({key, mouse_button});
+	}
+
+	// Whether the given host key or mouse button is bound to the target.
+	bool Matches(BindTarget target, SDL_Keycode key, uint8_t mouse_button) const {
+		const auto it = map.find(static_cast<uint8_t>(target));
+		if (it == map.end()) {
+			return false;
+		}
+		for (const auto& b: it->second) {
+			if ((key != SDLK_UNKNOWN && b.key == key) ||
+			    (mouse_button != 0 && b.mouse_button == mouse_button)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Down state of a target given held keys and (mouse_index * 256 + button).
+	bool Down(BindTarget target, const std::unordered_map<SDL_Keycode, bool>& keys,
+	          const std::unordered_map<uint64_t, bool>& mouse) const {
+		const auto it = map.find(static_cast<uint8_t>(target));
+		if (it == map.end()) {
+			return false;
+		}
+		for (const auto& b: it->second) {
+			if (b.key != SDLK_UNKNOWN) {
+				const auto k = keys.find(b.key);
+				if (k != keys.end() && k->second) {
+					return true;
+				}
+			} else if (b.mouse_button != 0) {
+				for (const auto& [id, down]: mouse) {
+					if (down && (id & 0xff) == b.mouse_button) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+};
+
+BindTarget TargetFromName(std::string_view name) {
+	for (const auto& [n, t]: DEFAULT_BINDINGS) {
+		if (n == name) {
+			return t;
+		}
+	}
+	return BindTarget::None;
+}
+
+// Built lazily on first use: the constructor reads Config::GetKeymap(), which is
+// only valid after Config::Initialize() — long after static initialization.
+std::optional<BindingTable> g_bindings;
+bool                        g_bindings_ready = false;
+
+const BindingTable& Bindings() {
+	if (!g_bindings_ready) {
+		g_bindings.emplace();
+		g_bindings_ready = true;
+	}
+	return *g_bindings;
+}
+
+// Held host input, fed by the window layer.
+std::unordered_map<SDL_Keycode, bool> g_keys;
+// (mouse_index * 256 + SDL button) -> down
+std::unordered_map<uint64_t, bool>    g_mouse_buttons;
+
+Entity& SelectedEntity(Mode mode) {
+	switch (mode) {
+		case Mode::LeftHand: return g.hands[0];
+		case Mode::RightHand: return g.hands[1];
+		default: return g.head;
+	}
+}
+
+void CycleMode(int delta) {
+	const int count = 4;
+	const int next  = (static_cast<int>(g.mode) + delta + count) % count;
+	g.mode          = static_cast<Mode>(next);
+	LOGF("VR mode: %s\n", ModeName(g.mode));
+}
+
+void Recenter();
+
+void SetMode(Mode mode) {
+	if (g.mode != mode) {
+		g.mode = mode;
+		LOGF("VR mode: %s\n", ModeName(mode));
+	}
+}
+
+// Polls the mode-switch bindings (keys and mouse buttons) for rising edges. Holding
+// the camera-mode key for two seconds recenters the playspace instead.
+void UpdateModeSwitches(uint64_t now_ms) {
+	static constexpr BindTarget TARGETS[VirtualState::MODE_BINDS] = {
+	    BindTarget::ModeNext,   BindTarget::ModePrev,   BindTarget::ModeRecenter,
+	    BindTarget::ModeCamera, BindTarget::ModeLeftHand, BindTarget::ModeRightHand,
+	    BindTarget::ModeLifted,
+	};
+	const auto& bindings = Bindings();
+	for (int i = 0; i < VirtualState::MODE_BINDS; i++) {
+		const bool down = bindings.Down(TARGETS[i], g_keys, g_mouse_buttons);
+		if (down && !g.mode_was[i]) {
+			switch (TARGETS[i]) {
+				case BindTarget::ModeNext: CycleMode(+1); break;
+				case BindTarget::ModePrev: CycleMode(-1); break;
+				case BindTarget::ModeRecenter: Recenter(); break;
+				case BindTarget::ModeCamera: SetMode(Mode::Camera); break;
+				case BindTarget::ModeLeftHand: SetMode(Mode::LeftHand); break;
+				case BindTarget::ModeRightHand: SetMode(Mode::RightHand); break;
+				case BindTarget::ModeLifted: SetMode(Mode::Lifted); break;
+				default: break;
+			}
+		}
+		g.mode_was[i] = down;
+	}
+	const bool camera_held = g.mode_was[3];
+	if (camera_held) {
+		if (g.camera_down_ms == 0) {
+			g.camera_down_ms    = now_ms;
+			g.camera_recentered = false;
+		} else if (!g.camera_recentered && now_ms - g.camera_down_ms >= 2000) {
+			Recenter();
+			g.camera_recentered = true;
+		}
+	} else {
+		g.camera_down_ms = 0;
+	}
+}
+
+void Recenter() {
+	g.ready    = true;
+	g.head     = Entity {};
+	g.head.y   = EYE_HEIGHT;
+	g.hands[0] = Entity {};
+	g.hands[1] = Entity {};
+	// Rest the controllers at the sides, slightly forward.
+	g.hands[0].x    = -0.25f; g.hands[0].y = EYE_HEIGHT - 0.4f; g.hands[0].z = -0.35f;
+	g.hands[0].roll = 0.35f;
+	g.hands[1].x    = 0.25f;  g.hands[1].y = EYE_HEIGHT - 0.4f; g.hands[1].z = -0.35f;
+	g.hands[1].roll = -0.35f;
+	LOGF("VR: recentered\n");
+}
+
+// Which hand a physical mouse drives: 0 left, 1 right, -1 none/selected.
+// mouse_index comes from the SDL mouse instance order. --vr-mouse-left/right pick
+// the mice explicitly; -1 falls back to the first two.
+int MouseHand(int mouse_index) {
+	if (!Config::VrTwoMiceEnabled()) {
+		return -1;
+	}
+	const int left  = Config::GetVrMouseLeft() >= 0 ? Config::GetVrMouseLeft() : 0;
+	const int right = Config::GetVrMouseRight() >= 0 ? Config::GetVrMouseRight() : 1;
+	if (mouse_index == left) {
+		return 0;
+	}
+	if (mouse_index == right && right != left) {
+		return 1;
+	}
+	return -2;
+}
+
+// ---- gamepad -> hands -------------------------------------------------------
+
+void RefreshPad(uint64_t now_ms) {
+	if (now_ms - g.pad_stamp_ms < 8) {
+		return;
+	}
+	g.pad_stamp_ms = now_ms;
+	if (!Controller::GetPlayerStateSnapshot(0, &g.pad)) {
+		g.pad = {};
+	}
+}
+
+// The player-0 pad snapshot onto a hand: the left half of the pad drives the left
+// controller and the right half the right one.
+void ApplyPad(Entity& hand, const Controller::PadData& pad, int hand_index) {
+	const bool left = hand_index == 0;
+	const auto stick = [](int v) {
+		return Clamp(static_cast<float>(v - 128) / 127.0f, -1.0f, 1.0f);
+	};
+	const auto axis01 = [](int v) { return Clamp(static_cast<float>(v) / 255.0f, 0.0f, 1.0f); };
+	hand.pad_stick_x  = stick(left ? pad.left_stick_x : pad.right_stick_x);
+	hand.pad_stick_y  = stick(128 - (left ? pad.left_stick_y : pad.right_stick_y));
+	hand.pad_trigger  = axis01(left ? pad.analog_buttons_l2 : pad.analog_buttons_r2);
+	hand.imu_external = pad.connected;
+	if (pad.connected) {
+		// PS layout: left X/Y on Triangle/Square, right A/B on Cross/Circle.
+		const uint32_t b = pad.buttons;
+		hand.pad_primary   = left ? (b & Controller::PAD_BUTTON_TRIANGLE) != 0
+		                         : (b & Controller::PAD_BUTTON_CROSS) != 0;
+		hand.pad_secondary = left ? (b & Controller::PAD_BUTTON_SQUARE) != 0
+		                         : (b & Controller::PAD_BUTTON_CIRCLE) != 0;
+		hand.pad_menu      = !left && (b & Controller::PAD_BUTTON_OPTIONS) != 0;
+		hand.pad_stick_click =
+		    (b & (left ? Controller::PAD_BUTTON_L3 : Controller::PAD_BUTTON_R3)) != 0;
+		hand.pad_touchpad = left && (b & Controller::PAD_BUTTON_TOUCH_PAD) != 0;
+		hand.pad_grip = (b & (left ? Controller::PAD_BUTTON_L1 : Controller::PAD_BUTTON_R1)) != 0;
+		std::memcpy(hand.pad_accel, &pad.acceleration_x, sizeof(hand.pad_accel));
+		std::memcpy(hand.pad_gyro, &pad.angular_velocity_x, sizeof(hand.pad_gyro));
+		std::memcpy(hand.pad_orientation, &pad.orientation_x, sizeof(hand.pad_orientation));
+	} else {
+		hand.pad_primary = hand.pad_secondary = hand.pad_menu = hand.pad_stick_click =
+		    hand.pad_touchpad = hand.pad_grip = false;
+		hand.pad_stick_x = hand.pad_stick_y = hand.pad_trigger = 0.0f;
+	}
+}
+
+// Simulated finger curl: the grip closes every finger and the trigger extends the
+// index.
+void ApplyFingers(Entity& hand, float trigger, float grip) {
+	hand.fingers[0] = grip * 0.5f;                            // thumb
+	hand.fingers[1] = Clamp(grip - trigger * 0.9f, 0.0f, 1.0f); // index follows the trigger
+	hand.fingers[2] = Clamp(grip + 0.25f, 0.0f, 1.0f);
+	hand.fingers[3] = Clamp(grip + 0.25f, 0.0f, 1.0f);
+	hand.fingers[4] = grip;                                   // pinky
+}
+
+// Integrate IMU for entities driven by the mouse.
+void UpdateImu(Entity& e, const VrPose& pose, uint64_t now_ms) {
+	if (e.last_ms == 0) {
+		e.last_pose = pose;
+		std::memcpy(e.imu_quat, pose.orientation, sizeof(e.imu_quat));
+		e.last_ms = now_ms;
+		return;
+	}
+	const float dt = static_cast<float>(now_ms - e.last_ms) * 0.001f;
+	if (dt <= 0.0f || dt > 0.5f) {
+		e.last_pose = pose;
+		std::memcpy(e.imu_quat, pose.orientation, sizeof(e.imu_quat));
+		e.last_ms = now_ms;
+		return;
+	}
+	// Linear acceleration: differentiate a lightly smoothed velocity, then add
+	// gravity so a resting controller reads about +9.81 m/s^2 on y.
+	constexpr float k = 0.35f;
+	for (int i = 0; i < 3; i++) {
+		const float v = (pose.position[i] - e.last_pose.position[i]) / dt;
+		const float prev_v = e.accel[i] - (i == 1 ? 9.81f : 0.0f);
+		const float a     = (v - prev_v) / dt;
+		e.accel[i]        = e.accel[i] * (1.0f - k) + (a + (i == 1 ? 9.81f : 0.0f)) * k;
+	}
+	AngularVelocity(e.imu_quat, pose.orientation, dt, e.gyro);
+	std::memcpy(e.imu_quat, pose.orientation, sizeof(e.imu_quat));
+	e.last_pose = pose;
+	e.last_ms   = now_ms;
+}
+
+// ---- backend ----------------------------------------------------------------
+
+class VirtualBackend final : public VrBackend {
+public:
+	VirtualBackend() = default;
+
+	bool IsActive() const override { return Config::VrEnabled(); }
+
+	VrHeadState GetHead() override {
+		const uint64_t now = SDL_GetTicks();
+		std::lock_guard lock(g.mutex);
+		if (!g.ready) {
+			Recenter();
+		}
+		Bindings();
+		RefreshPad(now);
+		UpdateModeSwitches(now);
+		const bool function =
+		    Bindings().Down(BindTarget::HeadFunctionButton, g_keys, g_mouse_buttons);
+
+		VrHeadState head {};
+		head.pose      = MakePose(g.head);
+		head.proximity = true; // The emulated user always wears the headset.
+		head.function_button = function;
+		// Gaze is the head forward ray, one metre out. Without eye tracking the
+		// guest falls back to the screen centre.
+		if (Config::VrEyeTrackingEnabled()) {
+			head.gaze      = head.pose;
+			float fwd[3];
+			Forward(head.pose, fwd);
+			for (int i = 0; i < 3; i++) {
+				head.gaze.position[i] += fwd[i];
+			}
+			head.gaze_valid = true;
+		}
+		return head;
+	}
+
+	VrPose GetOriginInStage() override {
+		// No room-scale stage: the local floor sits at y = 0 under the head.
+		return {};
+	}
+
+	VrSenseState GetController(int hand) override {
+		const uint64_t now = SDL_GetTicks();
+		std::lock_guard lock(g.mutex);
+		if (!g.ready) {
+			Recenter();
+		}
+		Bindings();
+		RefreshPad(now);
+		if (hand < 0 || hand > 1) {
+			return {};
+		}
+		Entity& e = g.hands[hand];
+
+		ApplyPad(e, g.pad, hand);
+		// Analog targets combine the pad's values with the digital sources
+		// (key bindings and mouse buttons); the ramps turn them into trigger pulls.
+		const auto& bindings = Bindings();
+		const BindTarget trig = hand == 0 ? BindTarget::LeftTrigger : BindTarget::RightTrigger;
+		const BindTarget grip = hand == 0 ? BindTarget::LeftGrip : BindTarget::RightGrip;
+		const BindTarget prim = hand == 0 ? BindTarget::LeftPrimary : BindTarget::RightPrimary;
+		const BindTarget sec  = hand == 0 ? BindTarget::LeftSecondary : BindTarget::RightSecondary;
+		const BindTarget click = hand == 0 ? BindTarget::LeftStickClick : BindTarget::RightStickClick;
+		const BindTarget menu  = hand == 0 ? BindTarget::LeftMenu : BindTarget::RightMenu;
+		const BindTarget touch = hand == 0 ? BindTarget::LeftTouchpad : BindTarget::RightTouchpad;
+		e.trigger.target = std::max(
+		    e.pad_trigger, bindings.Down(trig, g_keys, g_mouse_buttons) ? 1.0f : 0.0f);
+		e.grip.target = std::max(e.pad_grip ? 1.0f : 0.0f,
+		                          (bindings.Down(grip, g_keys, g_mouse_buttons) || e.ui.grip)
+		                              ? 1.0f
+		                              : 0.0f);
+		const bool bind_primary   = bindings.Down(prim, g_keys, g_mouse_buttons);
+		const bool bind_secondary = bindings.Down(sec, g_keys, g_mouse_buttons);
+		const bool bind_click     = bindings.Down(click, g_keys, g_mouse_buttons);
+		const bool bind_menu      = bindings.Down(menu, g_keys, g_mouse_buttons);
+		const bool bind_touch     = bindings.Down(touch, g_keys, g_mouse_buttons);
+		StepRamp(e.trigger, now);
+		StepRamp(e.grip, now);
+
+		if (g.mode == Mode::Lifted) {
+			// Inspection pose: both controllers held up in front of the face.
+			e.x = g.head.x + (hand == 0 ? -0.18f : 0.18f);
+			e.y = g.head.y + 0.05f;
+			e.z = g.head.z - 0.45f;
+			e.yaw = g.head.yaw;
+			e.pitch = g.head.pitch;
+		}
+		ApplyFingers(e, e.trigger.value, e.grip.value);
+
+		VrSenseState out {};
+		out.connected          = true;
+		out.pose               = MakePose(e);
+		out.trigger            = e.trigger.value;
+		out.grip               = e.grip.value;
+		out.stick_x            = e.pad_stick_x;
+		out.stick_y            = e.pad_stick_y;
+		out.stick_click        = e.pad_stick_click || bind_click;
+		out.primary            = e.pad_primary || e.ui.primary || bind_primary;
+		out.secondary          = e.pad_secondary || e.ui.secondary || bind_secondary;
+		out.menu               = e.pad_menu || bind_menu;
+		out.touchpad_down      = e.pad_touchpad || bind_touch;
+		out.touchpad_x         = 0.5f;
+		out.touchpad_y         = 0.5f;
+		out.trigger_resistance = e.trigger_resistance;
+		std::memcpy(out.fingers, e.fingers, sizeof(out.fingers));
+
+		if (e.imu_external) {
+			std::memcpy(out.acceleration, e.pad_accel, sizeof(out.acceleration));
+			std::memcpy(out.angular_velocity, e.pad_gyro, sizeof(out.angular_velocity));
+			// The pad quaternion stays zero until its sensors report; fall back to
+			// the pose orientation then.
+			if (e.pad_orientation[3] != 0.0f) {
+				std::memcpy(out.orientation, e.pad_orientation, sizeof(out.orientation));
+			} else {
+				std::memcpy(out.orientation, out.pose.orientation, sizeof(out.orientation));
+			}
+		} else {
+			UpdateImu(e, out.pose, now);
+			std::memcpy(out.acceleration, e.accel, sizeof(out.acceleration));
+			std::memcpy(out.angular_velocity, e.gyro, sizeof(out.angular_velocity));
+			std::memcpy(out.orientation, out.pose.orientation, sizeof(out.orientation));
+		}
+		out.timestamp = LibKernel::KernelGetProcessTime();
+		return out;
+	}
+
+	void SetHaptics(int hand, float amplitude, float frequency) override {
+		(void)hand;
+		(void)frequency;
+		const auto level = Clamp(amplitude, 0.0f, 1.0f);
+		Controller::SetPlayerVibration(0, static_cast<uint8_t>(level * 160.0f),
+		                               static_cast<uint8_t>(level * 255.0f));
+	}
+
+	void SetTriggerResistance(int hand, int mode) override {
+		if (hand >= 0 && hand < 2) {
+			std::lock_guard lock(g.mutex);
+			g.hands[hand].trigger_resistance = mode;
+		}
+	}
+};
+
+VirtualBackend g_backend;
+
+// ---- input events -----------------------------------------------------------
+
+// Position of a physical mouse in SDL_GetMice order, or -1 for touch/pen/unknown.
+int MouseIndex(int which) {
+	if (which < 0 || static_cast<SDL_MouseID>(which) == SDL_TOUCH_MOUSEID ||
+	    static_cast<SDL_MouseID>(which) == SDL_PEN_MOUSEID) {
+		return -1;
+	}
+	int              count = 0;
+	const SDL_MouseID* mice = SDL_GetMice(&count);
+	for (int i = 0; i < count; i++) {
+		if (mice[i] == static_cast<SDL_MouseID>(which)) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+void ApplyLook(Entity& e, float dx, float dy) {
+	e.yaw   -= dx * g.sensitivity;
+	e.pitch -= dy * g.sensitivity;
+	e.pitch  = Clamp(e.pitch, -1.55f, 1.55f);
+}
+
+void ApplyDolly(Entity& e, float forward, float up) {
+	const VrPose pose = MakePose(e);
+	float        fwd[3] = {0.0f, 0.0f, -1.0f};
+	float        upv[3] = {0.0f, 1.0f, 0.0f};
+	RotateVec(pose.orientation, fwd);
+	if (&e != &g.head) {
+		upv[0] = 0.0f; upv[1] = 1.0f; upv[2] = 0.0f;
+		RotateVec(pose.orientation, upv);
+	}
+	for (int i = 0; i < 3; i++) {
+		e.x += fwd[i] * forward * POSITION_SPEED + upv[i] * up * HEIGHT_SPEED;
+	}
+}
+
+} // namespace
+
+VrBackend& VirtualBackend() {
+	return g_backend;
+}
+
+void VirtualInputKey(int key_code, bool down) {
+	if (!Config::VrEnabled()) {
+		return;
+	}
+	std::lock_guard lock(g.mutex);
+	Bindings();
+	const SDL_Keycode key = static_cast<SDL_Keycode>(key_code);
+	const bool was_down  = g_keys[key];
+	g_keys[key]          = down;
+	if (!down || was_down) {
+		return;
+	}
+}
+
+void VirtualInputMouseMotion(int which, float delta_x, float delta_y) {
+	if (!Config::VrEnabled() || (delta_x == 0.0f && delta_y == 0.0f)) {
+		return;
+	}
+	std::lock_guard lock(g.mutex);
+	Bindings();
+	const int index = MouseIndex(which);
+	if (index < 0) {
+		return;
+	}
+	const int hand = MouseHand(index);
+	if (hand == -2) {
+		return; // Third mouse or more: ignored.
+	}
+	Entity& target = hand >= 0 ? g.hands[hand] : SelectedEntity(g.mode);
+	ApplyLook(target, delta_x, delta_y);
+}
+
+void VirtualInputMouseButton(int which, uint8_t button, bool down) {
+	if (!Config::VrEnabled() || button == 0) {
+		return;
+	}
+	std::lock_guard lock(g.mutex);
+	Bindings();
+	const int     index = MouseIndex(which);
+	if (index < 0) {
+		return;
+	}
+	const int     hand  = MouseHand(index);
+	const uint64_t id   = static_cast<uint64_t>(index) * 256 + button;
+	g_mouse_buttons[id] = down;
+	if (hand == -2) {
+		return;
+	}
+	// In two-mice mode each mouse owns its hand; otherwise the selected entity.
+	Entity& target = hand >= 0 ? g.hands[hand] : SelectedEntity(g.mode);
+	if (g.mode == Mode::Camera && hand < 0) {
+		return; // Mouse buttons are hand inputs; the camera has none.
+	}
+	if (button == SDL_BUTTON_LEFT) {
+		target.ui.primary = down;
+	} else if (button == SDL_BUTTON_RIGHT) {
+		target.ui.secondary = down;
+	} else if (button == SDL_BUTTON_MIDDLE) {
+		target.ui.grip = down;
+	}
+}
+
+void VirtualInputMouseWheel(int which, float delta_x, float delta_y) {
+	if (!Config::VrEnabled() || (delta_x == 0.0f && delta_y == 0.0f)) {
+		return;
+	}
+	std::lock_guard lock(g.mutex);
+	Bindings();
+	const int index = MouseIndex(which);
+	if (index < 0) {
+		return;
+	}
+	const int hand = MouseHand(index);
+	if (hand == -2) {
+		return;
+	}
+	Entity& target = hand >= 0 ? g.hands[hand] : SelectedEntity(g.mode);
+	// Camera mode wheels move up/down; hand modes dolly along the view direction.
+	if (hand < 0 && g.mode == Mode::Camera) {
+		ApplyDolly(target, 0.0f, delta_y);
+	} else {
+		ApplyDolly(target, delta_y, 0.0f);
+	}
+}
+
+} // namespace Libs::Vr

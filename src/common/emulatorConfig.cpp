@@ -121,6 +121,38 @@ bool VrEnabled() {
 	return g_config->vr_enabled;
 }
 
+bool VrTwoMiceEnabled() {
+	return g_config->vr_two_mice;
+}
+
+int32_t GetVrMouseLeft() {
+	return g_config->vr_mouse_left;
+}
+
+int32_t GetVrMouseRight() {
+	return g_config->vr_mouse_right;
+}
+
+VrScreenView GetVrScreenView() {
+	return g_config->vr_screen_view;
+}
+
+uint32_t GetVrEyeScale() {
+	return std::clamp(g_config->vr_eye_scale, 25u, 400u);
+}
+
+float GetVrFocalDistance() {
+	return g_config->vr_focal_distance;
+}
+
+bool VrEyeTrackingEnabled() {
+	return g_config->vr_eye_tracking;
+}
+
+VrInputMode GetVrInputMode() {
+	return g_config->vr_input_mode;
+}
+
 bool Ps5ProEnabled() {
 	return g_config->pro_enabled;
 }

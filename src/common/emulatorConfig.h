@@ -28,6 +28,12 @@ enum class PresentMode { Fifo, Mailbox, Immediate };
 
 enum class PssrUpscaler { Linear, DLSS, FSR };
 
+// Which eye image the flat window mirrors while the headset port is active.
+enum class VrScreenView { LeftEye, RightEye, SideBySide, Off };
+
+// VR input mode: inherit bindings from Gamepad/Keyboard or use custom PSVR2 bindings.
+enum class VrInputMode { DualSense, Custom };
+
 // Values are the speaker types games read.
 enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 
@@ -72,6 +78,15 @@ struct ConfigOptions {
 	bool                   stretch_enabled             = false;
 	bool                   splash_enabled              = true;
 	bool                   vr_enabled                  = false;
+	bool                   vr_two_mice                 = false;
+	// Indices into SDL's mouse list for the two-mice mode (-1 picks automatically).
+	int32_t                vr_mouse_left               = -1;
+	int32_t                vr_mouse_right              = -1;
+	VrScreenView           vr_screen_view              = VrScreenView::SideBySide;
+	uint32_t               vr_eye_scale                = 100; // Percent of the recommended eye size.
+	float                  vr_focal_distance           = 0.0f; // Metres; 0 picks the headset default.
+	bool                   vr_eye_tracking             = false;
+	VrInputMode            vr_input_mode               = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
 	std::filesystem::path  dlss_folder;
@@ -147,6 +162,14 @@ bool     HdrEnabled();
 bool     HideCursorEnabled();
 bool     StretchEnabled();
 bool     VrEnabled();
+bool     VrTwoMiceEnabled();
+int32_t  GetVrMouseLeft();
+int32_t  GetVrMouseRight();
+VrScreenView GetVrScreenView();
+uint32_t GetVrEyeScale();
+float    GetVrFocalDistance();
+bool     VrEyeTrackingEnabled();
+VrInputMode GetVrInputMode();
 bool     Ps5ProEnabled();
 PssrUpscaler GetPssrUpscaler();
 const std::filesystem::path& GetDlssFolder();

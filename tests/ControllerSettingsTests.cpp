@@ -101,12 +101,22 @@ bool GetBooleanProperty(SDL_PropertiesID pad, const char* name, bool) {
 #undef SDL_GetGamepadProperties
 #undef SDL_GetBooleanProperty
 
-#include "graphics/presentation/vrInput.h"
+#include "graphics/presentation/vrDevice.h"
 
 namespace Libs::Vr {
-// No headset runtime: each Sense controller reads the first player.
-VrControllerInput OpenXrGetController(int) {
-	return {};
+// No headset runtime: every controller reads as disconnected.
+namespace {
+class NullBackend final : public VrBackend {
+public:
+	bool        IsActive() const override { return false; }
+	VrHeadState GetHead() override { return {}; }
+	VrPose      GetOriginInStage() override { return {}; }
+	VrSenseState GetController(int) override { return {}; }
+};
+NullBackend g_null_backend;
+} // namespace
+VrBackend& ActiveBackend() {
+	return g_null_backend;
 }
 } // namespace Libs::Vr
 

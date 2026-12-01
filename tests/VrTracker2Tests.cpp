@@ -1,5 +1,5 @@
 #include "common/abi.h"
-#include "graphics/presentation/vrInput.h"
+#include "graphics/presentation/vrDevice.h"
 #include "kernel/pthread.h"
 #include "libs/hmd2.h"
 #include "loader/symbolDatabase.h"
@@ -18,15 +18,22 @@ namespace Libs::Vr {
 namespace {
 VrPose head_pose;
 VrPose origin_in_stage;
+
+class FakeBackend final : public VrBackend {
+public:
+	bool IsActive() const override { return true; }
+	VrHeadState GetHead() override {
+		VrHeadState head {};
+		head.pose = head_pose;
+		return head;
+	}
+	VrPose GetOriginInStage() override { return origin_in_stage; }
+	VrSenseState GetController(int) override { return {}; }
+};
+FakeBackend g_fake_backend;
 } // namespace
-VrPose OpenXrGetHeadPose() {
-	return head_pose;
-}
-VrPose OpenXrGetOriginInStage() {
-	return origin_in_stage;
-}
-VrControllerInput OpenXrGetController(int) {
-	return {};
+VrBackend& ActiveBackend() {
+	return g_fake_backend;
 }
 } // namespace Libs::Vr
 

@@ -71,6 +71,15 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(red_zone_protection_enabled);
 #endif
 	KYTY_CFG_SET(elf);
+	values.insert(QStringLiteral("vr_screen_view"), QVariant::fromValue(vr_screen_view).toString());
+	values.insert(QStringLiteral("vr_eye_scale"), QVariant::fromValue(vr_eye_scale).toString());
+	values.insert(QStringLiteral("vr_focal_distance"), QVariant::fromValue(vr_focal_distance).toString());
+	values.insert(QStringLiteral("vr_eye_tracking"), QVariant::fromValue(vr_eye_tracking).toString());
+	values.insert(QStringLiteral("vr_force"), QVariant::fromValue(vr_force).toString());
+	values.insert(QStringLiteral("vr_two_mice"), QVariant::fromValue(vr_two_mice).toString());
+	values.insert(QStringLiteral("vr_mouse_left"), QVariant::fromValue(vr_mouse_left).toString());
+	values.insert(QStringLiteral("vr_mouse_right"), QVariant::fromValue(vr_mouse_right).toString());
+	values.insert(QStringLiteral("vr_input_mode"), QVariant::fromValue(vr_input_mode).toString());
 #undef KYTY_CFG_SET
 	return values;
 }
@@ -140,6 +149,21 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	    s.value("red_zone_protection_enabled", red_zone_protection_enabled).toBool();
 #endif
 	elf = s.value("elf", elf).toString();
+	KYTY_CFG_GET(vr_screen_view);
+	if (EnumToText(vr_screen_view).isEmpty()) {
+		vr_screen_view = VrScreenView::SideBySide;
+	}
+	vr_eye_scale = qBound(25, s.value("vr_eye_scale", vr_eye_scale).toInt(), 400);
+	vr_focal_distance = qBound(0.0, s.value("vr_focal_distance", vr_focal_distance).toDouble(), 20.0);
+	KYTY_CFG_GET(vr_eye_tracking);
+	KYTY_CFG_GET(vr_force);
+	KYTY_CFG_GET(vr_two_mice);
+	vr_mouse_left  = qMax(-1, s.value("vr_mouse_left", vr_mouse_left).toInt());
+	vr_mouse_right = qMax(-1, s.value("vr_mouse_right", vr_mouse_right).toInt());
+	KYTY_CFG_GET(vr_input_mode);
+	if (EnumToText(vr_input_mode).isEmpty()) {
+		vr_input_mode = VrInputMode::DualSense;
+	}
 #undef KYTY_CFG_GET
 }
 
@@ -153,6 +177,8 @@ void Configuration::WriteSettings(QSettings* s) const {
 	s->setValue("game_path", game_path);
 	s->setValue("custom_settings", QVariant::fromValue(custom_settings).toString());
 	s->setValue("host_input_mapping", host_input_mapping);
+	s->setValue("vr_input_mapping", vr_input_mapping);
+	s->setValue("vr_input_mode", EnumToText(vr_input_mode));
 }
 
 void Configuration::ReadSettings(QSettings* s) {
@@ -162,6 +188,11 @@ void Configuration::ReadSettings(QSettings* s) {
 	game_path          = s->value("game_path").toString();
 	custom_settings    = s->value("custom_settings").toBool();
 	host_input_mapping = s->value("host_input_mapping", host_input_mapping).toStringList();
+	vr_input_mapping   = s->value("vr_input_mapping", vr_input_mapping).toStringList();
+	vr_input_mode      = TextToEnum<VrInputMode>(s->value("vr_input_mode", EnumToText(vr_input_mode)).toString());
+	if (EnumToText(vr_input_mode).isEmpty()) {
+		vr_input_mode = VrInputMode::DualSense;
+	}
 }
 
 bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error) {

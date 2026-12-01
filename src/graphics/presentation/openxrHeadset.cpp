@@ -7,7 +7,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/vrDevice.h"
 #include "graphics/presentation/vrInput.h"
+#include "kernel/pthread.h"
 #include "libs/hmd2.h"
 
 #define XR_USE_GRAPHICS_API_VULKAN
@@ -30,22 +32,27 @@ namespace {
 
 using namespace Libs::Graphics;
 
-enum Action { TRIGGER, SQUEEZE, STICK, STICK_CLICK, PRIMARY, SECONDARY, MENU, GRIP, ACTION_COUNT };
+enum Action {
+	TRIGGER, SQUEEZE, STICK, STICK_CLICK, PRIMARY, SECONDARY, MENU, GRIP, HAPTIC,
+	ACTION_COUNT
+};
 
-// Touch controller bindings: the path under /user/hand/<side>/input/ per hand, or null.
+// Touch controller bindings: the path under /user/hand/<side>/ per hand, or null.
 constexpr struct {
 	const char*  name;
 	XrActionType type;
 	const char*  path[2];
 } ACTIONS[ACTION_COUNT] = {
-    {"trigger", XR_ACTION_TYPE_FLOAT_INPUT, {"trigger/value", "trigger/value"}},
-    {"squeeze", XR_ACTION_TYPE_FLOAT_INPUT, {"squeeze/value", "squeeze/value"}},
-    {"thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, {"thumbstick", "thumbstick"}},
-    {"thumbstick_click", XR_ACTION_TYPE_BOOLEAN_INPUT, {"thumbstick/click", "thumbstick/click"}},
-    {"primary", XR_ACTION_TYPE_BOOLEAN_INPUT, {"x/click", "a/click"}},
-    {"secondary", XR_ACTION_TYPE_BOOLEAN_INPUT, {"y/click", "b/click"}},
-    {"menu", XR_ACTION_TYPE_BOOLEAN_INPUT, {"menu/click", nullptr}},
-    {"grip_pose", XR_ACTION_TYPE_POSE_INPUT, {"grip/pose", "grip/pose"}},
+    {"trigger", XR_ACTION_TYPE_FLOAT_INPUT, {"input/trigger/value", "input/trigger/value"}},
+    {"squeeze", XR_ACTION_TYPE_FLOAT_INPUT, {"input/squeeze/value", "input/squeeze/value"}},
+    {"thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT, {"input/thumbstick", "input/thumbstick"}},
+    {"thumbstick_click", XR_ACTION_TYPE_BOOLEAN_INPUT,
+     {"input/thumbstick/click", "input/thumbstick/click"}},
+    {"primary", XR_ACTION_TYPE_BOOLEAN_INPUT, {"input/x/click", "input/a/click"}},
+    {"secondary", XR_ACTION_TYPE_BOOLEAN_INPUT, {"input/y/click", "input/b/click"}},
+    {"menu", XR_ACTION_TYPE_BOOLEAN_INPUT, {"input/menu/click", nullptr}},
+    {"grip_pose", XR_ACTION_TYPE_POSE_INPUT, {"input/grip/pose", "input/grip/pose"}},
+    {"haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, {"output/haptic", "output/haptic"}},
 };
 
 constexpr const char* HANDS[2] = {"left", "right"};
@@ -97,6 +104,9 @@ struct State {
 	XrPath      hand_path[2] {};
 	XrSpace     grip_space[2] {};
 
+	// Haptic output requested through VrBackend::SetHaptics; applied every frame.
+	float haptic_applied[2] = {0.0f, 0.0f};
+
 	std::mutex        input_mutex;
 	VrControllerInput input[2];
 	VrPose            head;
@@ -105,6 +115,10 @@ struct State {
 };
 
 State g;
+
+std::atomic<float> g_haptic_amplitude[2] {0.0f, 0.0f};
+std::atomic<float> g_haptic_frequency[2] {30.0f, 30.0f};
+std::atomic<int>   g_trigger_resistance[2] {0, 0};
 
 bool Ok(XrResult result, const char* what) {
 	if (XR_SUCCEEDED(result)) {
@@ -270,8 +284,7 @@ bool CreateInput() {
 				XrPath path = XR_NULL_PATH;
 				xrStringToPath(
 				    g.instance,
-				    fmt::format("/user/hand/{}/input/{}", HANDS[hand], ACTIONS[i].path[hand])
-				        .c_str(),
+				    fmt::format("/user/hand/{}/{}", HANDS[hand], ACTIONS[i].path[hand]).c_str(),
 				    &path);
 				bindings.push_back({g.actions[i], path});
 			}
@@ -508,6 +521,39 @@ void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
 	layer.views     = views;
 }
 
+void ApplyHaptic(int hand, float amplitude, float frequency) {
+	if (g.session == XR_NULL_HANDLE || g.actions[HAPTIC] == XR_NULL_HANDLE ||
+	    g.hand_path[hand] == XR_NULL_PATH) {
+		return;
+	}
+	XrHapticActionInfo info {XR_TYPE_HAPTIC_ACTION_INFO};
+	info.action        = g.actions[HAPTIC];
+	info.subactionPath = g.hand_path[hand];
+	XrHapticVibration vibration {XR_TYPE_HAPTIC_VIBRATION};
+	// Re-applied every frame while active, so a short duration is enough.
+	vibration.duration  = 100000000; // 100 ms
+	vibration.frequency = std::max(1.0f, frequency);
+	vibration.amplitude = std::clamp(amplitude, 0.0f, 1.0f);
+	const auto* header = reinterpret_cast<const XrHapticBaseHeader*>(&vibration);
+	(void)xrApplyHapticFeedback(g.session, &info, header);
+}
+
+void PollHaptics() {
+	for (int hand = 0; hand < 2; hand++) {
+		const float amplitude = g_haptic_amplitude[hand].load(std::memory_order_relaxed);
+		const float frequency = g_haptic_frequency[hand].load(std::memory_order_relaxed);
+		if (amplitude <= 0.0f) {
+			if (g.haptic_applied[hand] > 0.0f) {
+				ApplyHaptic(hand, 0.0f, frequency);
+				g.haptic_applied[hand] = 0.0f;
+			}
+			continue;
+		}
+		ApplyHaptic(hand, amplitude, frequency);
+		g.haptic_applied[hand] = amplitude;
+	}
+}
+
 void ThreadMain() {
 	while (g.running) {
 		HandleEvents();
@@ -518,6 +564,7 @@ void ThreadMain() {
 			continue;
 		}
 		PollInput(frame.predictedDisplayTime);
+		PollHaptics();
 		XrFrameBeginInfo begin {XR_TYPE_FRAME_BEGIN_INFO};
 		{
 			Common::LockGuard queue_lock(g.graphics->queue_mutex);
@@ -541,6 +588,82 @@ void ThreadMain() {
 		(void)Ok(xrEndFrame(g.session, &end), "xrEndFrame");
 	}
 }
+
+// The VrBackend view of the OpenXR session, registered while it runs.
+class OpenXrBackend final : public VrBackend {
+public:
+	bool IsActive() const override { return g.running; }
+
+	VrHeadState GetHead() override {
+		VrHeadState head {};
+		if (!g.running) {
+			return head;
+		}
+		std::lock_guard lock(g.input_mutex);
+		head.pose      = g.head;
+		head.proximity = g.session_running;
+		return head;
+	}
+
+	VrPose GetOriginInStage() override {
+		if (!g.running) {
+			return {};
+		}
+		std::lock_guard lock(g.input_mutex);
+		return g.origin_in_stage;
+	}
+
+	VrSenseState GetController(int hand) override {
+		VrSenseState out {};
+		if (!g.running || hand < 0 || hand > 1) {
+			return out;
+		}
+		std::lock_guard lock(g.input_mutex);
+		const auto&    in = g.input[hand];
+		out.connected      = in.connected;
+		out.pose           = in.pose;
+		out.trigger        = in.trigger;
+		out.grip           = in.squeeze;
+		out.stick_x        = in.stick_x;
+		out.stick_y        = in.stick_y;
+		out.stick_click    = in.stick_click;
+		out.primary        = in.primary;
+		out.secondary      = in.secondary;
+		out.menu           = in.menu;
+		// Simple finger model: the grip closes the fingers, the trigger extends
+		// the index.
+		out.fingers[0] = in.squeeze * 0.5f;
+		out.fingers[1] = std::max(0.0f, in.squeeze - in.trigger * 0.9f);
+		out.fingers[2] = in.squeeze;
+		out.fingers[3] = in.squeeze;
+		out.fingers[4] = in.squeeze;
+		out.trigger_resistance = g_trigger_resistance[hand].load(std::memory_order_relaxed);
+		out.timestamp          = LibKernel::KernelGetProcessTime();
+		return out;
+	}
+
+	void SubmitEyeImage(Graphics::CommandBuffer& command,
+	                    const Graphics::VulkanImage& source) override {
+		OpenXrQueueEyeSource(command, source);
+	}
+
+	void SetHaptics(int hand, float amplitude, float frequency) override {
+		if (hand < 0 || hand > 1) {
+			return;
+		}
+		g_haptic_amplitude[hand].store(std::clamp(amplitude, 0.0f, 1.0f),
+		                               std::memory_order_relaxed);
+		g_haptic_frequency[hand].store(std::max(1.0f, frequency), std::memory_order_relaxed);
+	}
+
+	void SetTriggerResistance(int hand, int mode) override {
+		if (hand >= 0 && hand < 2) {
+			g_trigger_resistance[hand].store(mode, std::memory_order_relaxed);
+		}
+	}
+};
+
+OpenXrBackend g_backend;
 
 } // namespace
 
@@ -600,6 +723,12 @@ void OpenXrInit() {
 	xrEnumerateViewConfigurationViews(g.instance, g.system,
 	                                  XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 2, &count, views);
 	g.eye = {views[0].recommendedImageRectWidth, views[0].recommendedImageRectHeight};
+	// --vr-eye-scale renders each eye below (or above) the runtime recommendation.
+	const auto scale = Config::GetVrEyeScale();
+	if (scale != 100) {
+		g.eye.width  = std::max(16u, g.eye.width * scale / 100);
+		g.eye.height = std::max(16u, g.eye.height * scale / 100);
+	}
 	XrSystemProperties properties {XR_TYPE_SYSTEM_PROPERTIES};
 	xrGetSystemProperties(g.instance, g.system, &properties);
 	Log::WriteToConsoleAndLog(fmt::format("OpenXR: headset '{}' ready\n", properties.systemName));
@@ -684,6 +813,7 @@ void OpenXrStartSession(GraphicContext& graphics) {
 
 	g.running = true;
 	g.thread  = std::thread(ThreadMain);
+	SetBackend(&g_backend);
 }
 
 void OpenXrShutdown() {
@@ -691,6 +821,7 @@ void OpenXrShutdown() {
 	if (g.thread.joinable()) {
 		g.thread.join();
 	}
+	SetBackend(nullptr);
 	DestroyInstance(nullptr);
 	if (g.graphics == nullptr) {
 		return;
@@ -707,33 +838,6 @@ void OpenXrShutdown() {
 	g.graphics->device.destroyFence(g.fence, nullptr);
 	g.graphics->device.destroyCommandPool(g.pool, nullptr);
 	g.graphics = nullptr;
-}
-
-VrPose OpenXrGetHeadPose() {
-	if (!g.running) {
-		return {};
-	}
-	std::lock_guard lock(g.input_mutex);
-	if (g.head.valid) {
-		g.last_head_read = g.head;
-	}
-	return g.head;
-}
-
-VrPose OpenXrGetOriginInStage() {
-	if (!g.running) {
-		return {};
-	}
-	std::lock_guard lock(g.input_mutex);
-	return g.origin_in_stage;
-}
-
-VrControllerInput OpenXrGetController(int hand) {
-	if (!g.running) {
-		return {};
-	}
-	std::lock_guard lock(g.input_mutex);
-	return g.input[hand];
 }
 
 void OpenXrQueueEyeSource(CommandBuffer& command, const VulkanImage& source) {

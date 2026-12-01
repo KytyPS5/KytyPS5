@@ -317,6 +317,34 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	for (const auto& binding: info.host_input_mapping) {
 		args << "--keymap" << binding;
 	}
+	// VR runs on games that declare support, or everywhere with "use VR in
+	// unsupported games". The PSVR pages are experimental.
+	const bool vr_enabled = info.vr_supported || info.vr_force;
+	AddFlag(args, vr_enabled, "--vr");
+	if (vr_enabled) {
+		args << "--vr-view" << EnumToText(info.vr_screen_view);
+		if (info.vr_eye_scale != 100) {
+			args << "--vr-eye-scale" << QString::number(info.vr_eye_scale);
+		}
+		if (info.vr_focal_distance > 0.0) {
+			args << "--vr-focal" << QString::number(info.vr_focal_distance, 'f', 2);
+		}
+		AddFlag(args, info.vr_eye_tracking, "--vr-eye-tracking");
+		AddFlag(args, info.vr_two_mice, "--vr-2-mice");
+		if (info.vr_mouse_left >= 0) {
+			args << "--vr-mouse-left" << QString::number(info.vr_mouse_left);
+		}
+		if (info.vr_mouse_right >= 0) {
+			args << "--vr-mouse-right" << QString::number(info.vr_mouse_right);
+		}
+		args << "--vr-input-mode" << EnumToText(info.vr_input_mode);
+		// Custom VR input only; DualSense inherits from host_input_mapping.
+		if (info.vr_input_mode == Configuration::VrInputMode::Custom) {
+			for (const auto& binding: info.vr_input_mapping) {
+				args << "--keymap" << binding;
+			}
+		}
+	}
 	AddFlag(args, info.renderdoc_enabled, "--rd");
 
 	QString game = info.basedir;

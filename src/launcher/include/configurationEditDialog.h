@@ -2,19 +2,28 @@
 #define CONFIGURATION_EDIT_DIALOG_H
 
 #include <QDialog>
+#include <QHash>
 #include <QString>
 #include <QStringList>
 class QByteArray;
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QGridLayout;
 class QGroupBox;
+class QLabel;
+class QPushButton;
 class QLineEdit;
 class QListWidget;
 class QMoveEvent;
 class QResizeEvent;
+class QSpinBox;
 class QToolButton;
 class QSettings;
 class QWidget;
 
 class Configuration;
+class VrInputMappingDialog;
 namespace Ui {
 class ConfigurationEditDialog;
 } // namespace Ui
@@ -48,9 +57,22 @@ private:
 	bool                         m_global_settings        = false;
 	bool                         m_geometry_restored      = false;
 
+	// PSVR settings page (experimental). Input mapping handled by VrInputMappingDialog.
+	QComboBox*      m_vr_view         = nullptr;
+	QSpinBox*       m_vr_eye_scale    = nullptr;
+	QComboBox*      m_vr_focal_mode   = nullptr;
+	QDoubleSpinBox* m_vr_focal        = nullptr;
+	QCheckBox*      m_vr_eye_tracking = nullptr;
+	QCheckBox*      m_vr_force        = nullptr;
+	bool            m_vr_touched      = false;
+	VrInputMappingDialog* m_vr_input_widget = nullptr;
+
 protected:
 	void Init(const Configuration& info);
 	void InitGameDirectories();
+	void InitVrTabs();
+	void LoadVrInfo(const Configuration& info);
+	void UpdateVrInfo(Configuration& info);
 	void AddGameDirectoryItem(const QString& dir);
 	void MakeTabsScrollable();
 	void GrowToFitContents();

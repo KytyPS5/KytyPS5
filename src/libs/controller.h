@@ -99,6 +99,12 @@ enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity }
 void  CycleSetting(Setting setting);
 float GetSettingScale(Setting setting);
 
+// Virtual headset support: vibrate the host device of a player (0..MAX_PLAYERS-1).
+void SetPlayerVibration(int player, uint8_t large_motor, uint8_t small_motor);
+// Copies the player's latest input state into PadData regardless of open ports;
+// returns false for an invalid player.
+bool GetPlayerStateSnapshot(int player, PadData* data);
+
 int  PadCheckHandle(int handle);
 bool PadInitialized();
 
@@ -131,13 +137,19 @@ struct PadVrControllerDeviceInformation {
 };
 
 int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data);
+int KYTY_SYSV_ABI PadVrControllerRead(int handle, PadVrControllerData* data, int32_t count);
+int KYTY_SYSV_ABI PadVrControllerReadCombinedState(int left_handle, int right_handle,
+                                                   void* state);
 int KYTY_SYSV_ABI PadVrControllerGetDeviceInformation(int                               handle,
                                                       PadVrControllerDeviceInformation* info);
+int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity);
 int KYTY_SYSV_ABI PadVrControllerSetVibrationMode(int handle, int mode);
+int KYTY_SYSV_ABI PadVrControllerSetTriggerEffect(int handle, const void* effect);
 int KYTY_SYSV_ABI PadVrControllerSetTriggerEffects(int left_handle, int right_handle,
                                                    const PadTriggerEffectParam* param);
 int KYTY_SYSV_ABI PadVrControllerGetTriggerEffectStates(int left_handle, int right_handle,
                                                         PadTriggerEffectStateInformation* info);
+int KYTY_SYSV_ABI PadVrControllerGetPhysicalUsbConnectionStatus(void* status);
 
 int KYTY_SYSV_ABI PadInit();
 int KYTY_SYSV_ABI PadOpen(int user_id, int type, int index, const void* param);

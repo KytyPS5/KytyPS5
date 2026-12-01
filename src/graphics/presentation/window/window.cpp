@@ -17,6 +17,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/vrDevice.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -523,6 +524,31 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type >= SDL_EVENT_DISPLAY_FIRST && event->type <= SDL_EVENT_DISPLAY_LAST) {
 		ProcessDisplayEvent(event->display);
 		return;
+	}
+
+	// The virtual headset consumes raw input even while a guest has the keyboard.
+	if (Config::VrEnabled()) {
+		switch (event->type) {
+			case SDL_EVENT_KEY_DOWN:
+			case SDL_EVENT_KEY_UP:
+				Vr::InputKey(static_cast<int>(event->key.key),
+				             event->type == SDL_EVENT_KEY_DOWN);
+				break;
+			case SDL_EVENT_MOUSE_BUTTON_DOWN:
+			case SDL_EVENT_MOUSE_BUTTON_UP:
+				Vr::InputMouseButton(static_cast<int>(event->button.which), event->button.button,
+				                     event->button.down);
+				break;
+			case SDL_EVENT_MOUSE_WHEEL:
+				Vr::InputMouseWheel(static_cast<int>(event->wheel.which), event->wheel.x,
+				                    event->wheel.y);
+				break;
+			case SDL_EVENT_MOUSE_MOTION:
+				Vr::InputMouseMotion(static_cast<int>(event->motion.which), event->motion.xrel,
+				                     event->motion.yrel);
+				break;
+			default: break;
+		}
 	}
 
 	switch (event->type) {

@@ -90,6 +90,14 @@ public:
 	enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 	Q_ENUM(AudioOutput)
 
+	// Which eye image the flat window mirrors while VR is active (experimental).
+	enum class VrScreenView { LeftEye, RightEye, SideBySide, Off };
+	Q_ENUM(VrScreenView)
+
+	// VR input mode: inherit bindings from Gamepad/Keyboard or use custom PSVR2 bindings.
+	enum class VrInputMode { DualSense, Custom };
+	Q_ENUM(VrInputMode)
+
 	enum class GameStatus { Unknown, InGame, Logo, DoesntBoot, MainMenu };
 	Q_ENUM(GameStatus)
 
@@ -166,6 +174,18 @@ public:
 #endif
 	QStringList host_input_mapping;
 
+	// PSVR settings (experimental). vr_input_mapping holds "Vr*" keymap entries.
+	VrScreenView vr_screen_view   = VrScreenView::SideBySide;
+	int          vr_eye_scale      = 100;   // Per-eye render scale, percent.
+	double       vr_focal_distance = 0.0;   // Metres; 0 picks the headset default.
+	bool         vr_eye_tracking   = false; // Off falls back to the screen centre.
+	bool         vr_force          = false; // Allow VR in games without the vr flag.
+	bool         vr_two_mice       = false;
+	int          vr_mouse_left     = -1;    // SDL mouse order index; -1 is automatic.
+	int          vr_mouse_right    = -1;
+	QStringList  vr_input_mapping;
+	VrInputMode  vr_input_mode     = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
+
 	QString elf = QStringLiteral("eboot.bin");
 
 	void CopyEmulatorSettingsFrom(const Configuration& other) {
@@ -219,6 +239,16 @@ public:
 		red_zone_protection_enabled = other.red_zone_protection_enabled;
 #endif
 		host_input_mapping = other.host_input_mapping;
+		vr_screen_view     = other.vr_screen_view;
+		vr_eye_scale        = other.vr_eye_scale;
+		vr_focal_distance   = other.vr_focal_distance;
+		vr_eye_tracking     = other.vr_eye_tracking;
+		vr_force            = other.vr_force;
+		vr_two_mice         = other.vr_two_mice;
+		vr_mouse_left       = other.vr_mouse_left;
+		vr_mouse_right      = other.vr_mouse_right;
+		vr_input_mapping    = other.vr_input_mapping;
+		vr_input_mode       = other.vr_input_mode;
 	}
 
 	void CopyGameInfoFrom(const Configuration& other) {

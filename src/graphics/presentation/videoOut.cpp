@@ -1021,7 +1021,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
 		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
-		if (headset) {
+		if (headset && Config::GetVrScreenView() != Config::VrScreenView::Off) {
 			g_headset_mirror = true;
 		}
 	}
@@ -1122,6 +1122,10 @@ bool FlipQueue::Flip() {
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
 	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
+	// Eye images dropped because the on-screen VR view is off.
+	std::array<Graphics::Presenter::Frame*, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> dropped {};
+	size_t dropped_count = 0;
+	const bool mirror_off = Config::GetVrScreenView() == Config::VrScreenView::Off;
 	for (size_t i = 0; i < count; i++) {
 		auto&             r = requests[i];
 		Common::LockGuard lock(r.cfg->mutex);
@@ -1129,11 +1133,14 @@ bool FlipQueue::Flip() {
 		if (r.id == group) {
 			due &= IsFlipDueLocked(*r.cfg);
 		}
-		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
-		    g_headset_mirror.load(std::memory_order_relaxed)) {
+		const bool headset = r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
+		if (headset && mirror_off && r.frame != nullptr) {
+			EXIT_IF(dropped_count == dropped.size());
+			dropped[dropped_count++] = r.frame;
+		} else if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
+		           g_headset_mirror.load(std::memory_order_relaxed)) {
 			hidden = r.frame;
 		} else {
-			const bool headset    = r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
 			layers[layer_count++] = {r.frame, headset ? VIDEO_OUT_BUS_TYPE_MAIN : r.cfg->bus,
 			                         r.premultiplied_alpha};
 		}
@@ -1141,6 +1148,9 @@ bool FlipQueue::Flip() {
 	if (due) {
 		if (hidden != nullptr) {
 			m_presenter.Discard(*hidden);
+		}
+		for (size_t i = 0; i < dropped_count; i++) {
+			m_presenter.Discard(*dropped[i]);
 		}
 		if (layer_count != 0) {
 			m_presenter.Present(std::span(layers.data(), layer_count));

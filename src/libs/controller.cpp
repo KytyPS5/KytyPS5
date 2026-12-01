@@ -1173,6 +1173,26 @@ bool IsPlayerConnected(int player) {
 	return g_players[player]->GetActiveControllerId() != -1;
 }
 
+void SetPlayerVibration(int player, uint8_t large_motor, uint8_t small_motor) {
+	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
+		return;
+	}
+	g_players[player]->SetVibration(large_motor, small_motor);
+}
+
+bool GetPlayerStateSnapshot(int player, PadData* data) {
+	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr ||
+	    data == nullptr) {
+		return false;
+	}
+	ControllerState state {};
+	bool            connected       = false;
+	int             connected_count = 0;
+	g_players[player]->ReadState(&state, &connected, &connected_count);
+	pad_fill_data(data, state, connected, connected_count);
+	return true;
+}
+
 bool GameController::PadOpenArgsAreValid(int user_id, int type, int index) const {
 	return user_id == Config::GetPlayerUserId(m_player) && type == m_type && index == 0;
 }

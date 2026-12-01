@@ -3,6 +3,7 @@
 #include "common/emulatorConfig.h"
 #include "configuration.h"
 #include "mandatoryLineEdit.h"
+#include "vrInputMappingDialog.h"
 #include <SDL3/SDL.h>
 
 #include <QAbstractItemView>
@@ -13,6 +14,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -128,6 +130,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
     : QDialog(parent, Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint),
       m_ui(new Ui::ConfigurationEditDialog), m_info(info) {
 	m_ui->setupUi(this);
+	InitVrTabs();
 	MakeTabsScrollable();
 	InitGameDirectories();
 	m_ui->controller_group->setVisible(false);
@@ -365,6 +368,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->lineEdit_printf_file->setEnabled(info.printf_direction ==
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
+	LoadVrInfo(info);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -641,6 +645,7 @@ void ConfigurationEditDialog::save() {
 	}
 
 	UpdateInfo(m_info, *m_ui, m_global_settings);
+	UpdateVrInfo(m_info);
 
 	emit accept();
 }
@@ -704,4 +709,166 @@ void ConfigurationEditDialog::remove_selected_game_directories() {
 
 void ConfigurationEditDialog::update_game_directory_buttons() {
 	m_remove_game_dir_button->setEnabled(!m_game_dirs_list->selectedItems().isEmpty());
+}
+
+namespace {
+
+// VR binding targets shown in the PSVR input tab, grouped head / right hand /
+// left hand. fallback is the built-in emulator default.
+struct VrControl {
+	const char* target;
+	const char* label;
+	const char* fallback;
+};
+
+
+
+
+
+} // namespace
+
+void ConfigurationEditDialog::InitVrTabs() {
+	auto* tabs = m_ui->settings_tabs;
+
+	// ---- PSVR settings page ----
+	auto* page        = new QWidget(this);
+	auto* page_layout = new QVBoxLayout(page);
+	page_layout->setSpacing(10);
+
+	auto* experimental = new QLabel(tr("PSVR support is experimental."), page);
+	experimental->setWordWrap(true);
+	page_layout->addWidget(experimental);
+
+	auto* view_row = new QHBoxLayout;
+	view_row->addWidget(new QLabel(tr("Screen view"), page));
+	m_vr_view = new QComboBox(page);
+	m_vr_view->addItem(tr("Left eye"),
+	                   static_cast<int>(Configuration::VrScreenView::LeftEye));
+	m_vr_view->addItem(tr("Right eye"),
+	                   static_cast<int>(Configuration::VrScreenView::RightEye));
+	m_vr_view->addItem(tr("Side-by-side"),
+	                   static_cast<int>(Configuration::VrScreenView::SideBySide));
+	m_vr_view->addItem(tr("Off"), static_cast<int>(Configuration::VrScreenView::Off));
+	m_vr_view->setToolTip(
+	    tr("Which eye image the window mirrors while the headset port is active. "
+	       "Off keeps showing the normal game output."));
+	view_row->addWidget(m_vr_view);
+	view_row->addStretch(1);
+	page_layout->addLayout(view_row);
+
+	auto* scale_row = new QHBoxLayout;
+	scale_row->addWidget(new QLabel(tr("Per-eye render scale"), page));
+	m_vr_eye_scale = new QSpinBox(page);
+	m_vr_eye_scale->setRange(25, 400);
+	m_vr_eye_scale->setSuffix(QStringLiteral(" %"));
+	m_vr_eye_scale->setToolTip(
+	    tr("Renders each eye at this percentage of the recommended resolution. "
+	       "Experimental; applies to OpenXR headsets."));
+	scale_row->addWidget(m_vr_eye_scale);
+	scale_row->addStretch(1);
+	page_layout->addLayout(scale_row);
+
+	auto* focal_row = new QHBoxLayout;
+	focal_row->addWidget(new QLabel(tr("Focal distance"), page));
+	m_vr_focal_mode = new QComboBox(page);
+	m_vr_focal_mode->addItem(tr("Auto"), 0.0);
+	m_vr_focal_mode->addItem(tr("Custom"), 1.0);
+	focal_row->addWidget(m_vr_focal_mode);
+	m_vr_focal = new QDoubleSpinBox(page);
+	m_vr_focal->setRange(0.1, 20.0);
+	m_vr_focal->setSingleStep(0.1);
+	m_vr_focal->setDecimals(2);
+	m_vr_focal->setSuffix(QStringLiteral(" m"));
+	m_vr_focal->setValue(2.0);
+	m_vr_focal->setEnabled(false);
+	m_vr_focal->setToolTip(
+	    tr("Virtual image distance reported to the game. Experimental."));
+	focal_row->addWidget(m_vr_focal);
+	focal_row->addStretch(1);
+	page_layout->addLayout(focal_row);
+	connect(m_vr_focal_mode, &QComboBox::currentIndexChanged, this,
+	        [this](int index) { m_vr_focal->setEnabled(index == 1); });
+
+	m_vr_eye_tracking = new QCheckBox(tr("Eye tracking"), page);
+	m_vr_eye_tracking->setToolTip(
+	    tr("Report gaze from eye tracking. When off, games fall back to the "
+	       "screen centre. Experimental."));
+	page_layout->addWidget(m_vr_eye_tracking);
+
+	m_vr_force = new QCheckBox(tr("Use VR in unsupported games"), page);
+	m_vr_force->setToolTip(
+	    tr("Allow the VR stack in games that do not declare VR support. "
+	       "Experimental."));
+	page_layout->addWidget(m_vr_force);
+
+	page_layout->addStretch(1);
+	tabs->addTab(page, tr("PSVR"));
+
+	// ---- PSVR input mapping page ----
+	auto* vr_input_page = m_ui->vr_input_tab;
+	// Remove placeholder label
+	auto* layout = vr_input_page->layout();
+	if (layout != nullptr) {
+	    while (layout->count() > 0) {
+		    auto* item = layout->takeAt(0);
+		    if (item->widget() != nullptr) {
+			    delete item->widget();
+		    }
+		    delete item;
+	    }
+	}
+
+	// Create VR input mapping widget
+	m_vr_input_widget = new VrInputMappingDialog(m_info.vr_input_mapping,
+	                                              m_info.vr_input_mode,
+	                                              nullptr, // No controller preview here
+	                                              vr_input_page);
+	layout->addWidget(m_vr_input_widget);
+
+	// Load two mice settings from info
+	m_vr_input_widget->setTwoMiceEnabled(m_info.vr_two_mice);
+	m_vr_input_widget->setLeftMouseIndex(m_info.vr_mouse_left);
+	m_vr_input_widget->setRightMouseIndex(m_info.vr_mouse_right);
+	// Sensitivity is stored in vr_input_mapping, not as separate field
+}
+
+
+
+void ConfigurationEditDialog::LoadVrInfo(const Configuration& info) {
+	const int view_index =
+	    qMax(0, m_vr_view->findData(static_cast<int>(info.vr_screen_view)));
+	m_vr_view->setCurrentIndex(view_index);
+	m_vr_eye_scale->setValue(info.vr_eye_scale);
+	const bool focal_auto = info.vr_focal_distance <= 0.0;
+	m_vr_focal_mode->setCurrentIndex(focal_auto ? 0 : 1);
+	m_vr_focal->setValue(focal_auto ? 2.0 : info.vr_focal_distance);
+	m_vr_focal->setEnabled(!focal_auto);
+	m_vr_eye_tracking->setChecked(info.vr_eye_tracking);
+	m_vr_force->setChecked(info.vr_force);
+	m_vr_touched = false;
+
+	// Load VR input mapping widget if it exists
+	if (m_vr_input_widget != nullptr) {
+	    // The widget is already initialized with info in InitVrTabs
+	}
+}
+
+
+void ConfigurationEditDialog::UpdateVrInfo(Configuration& info) {
+	info.vr_screen_view = static_cast<Configuration::VrScreenView>(
+	    m_vr_view->currentData().toInt());
+	info.vr_eye_scale      = m_vr_eye_scale->value();
+	info.vr_focal_distance = m_vr_focal_mode->currentIndex() == 0 ? 0.0 : m_vr_focal->value();
+	info.vr_eye_tracking   = m_vr_eye_tracking->isChecked();
+	info.vr_force          = m_vr_force->isChecked();
+
+	// Save VR input mapping from widget
+	if (m_vr_input_widget != nullptr) {
+	    info.vr_input_mapping = m_vr_input_widget->Mapping();
+	    info.vr_input_mode    = m_vr_input_widget->Mode();
+	    info.vr_two_mice      = m_vr_input_widget->twoMiceEnabled();
+	    info.vr_mouse_left    = m_vr_input_widget->leftMouseIndex();
+	    info.vr_mouse_right   = m_vr_input_widget->rightMouseIndex();
+	    // Sensitivity is included in vr_input_mapping
+	}
 }

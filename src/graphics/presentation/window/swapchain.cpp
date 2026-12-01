@@ -16,6 +16,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/vrDevice.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -37,6 +38,8 @@ struct Presenter::Frame {
 	bool          busy         = false;
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
+	// Which half of a side-by-side headset image the window shows: 0 both, 1 left, 2 right.
+	uint32_t      eye_view     = 0;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -606,6 +609,18 @@ bool Swapchain::PrepareSystemOverlay() {
 	return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount());
 }
 
+// 0 shows the whole side-by-side image, 1 only the left eye, 2 only the right one.
+static uint32_t EyeViewCrop(bool headset) {
+	if (!headset) {
+		return 0;
+	}
+	switch (Config::GetVrScreenView()) {
+		case Config::VrScreenView::LeftEye: return 1;
+		case Config::VrScreenView::RightEye: return 2;
+		default: return 0;
+	}
+}
+
 static vk::Rect2D FitAspect(const vk::Extent3D& source, const vk::Extent2D& target) {
 	const uint64_t src_w = std::max(source.width, 1u);
 	const uint64_t src_h = std::max(source.height, 1u);
@@ -792,10 +807,15 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
 	                           nullptr, 0, nullptr, 1, &to_transfer);
 
-	const auto* aspect_source = source != nullptr ? source : overlay.frame;
-	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
-	                               ? FitAspect(aspect_source->image.extent, m_extent)
-	                               : vk::Rect2D {{0, 0}, m_extent};
+	const auto*  aspect_source = source != nullptr ? source : overlay.frame;
+	vk::Extent3D draw_extent   = aspect_source != nullptr ? aspect_source->image.extent
+	                                                      : vk::Extent3D {};
+	if (source != nullptr && source->eye_view != 0) {
+		draw_extent.width /= 2; // A single eye is half of the side-by-side image.
+	}
+	const auto   game_rect = !Config::StretchEnabled() && aspect_source != nullptr
+	                             ? FitAspect(draw_extent, m_extent)
+	                             : vk::Rect2D {{0, 0}, m_extent};
 	if (source == nullptr || game_rect.extent != m_extent) {
 		const vk::ClearColorValue black {};
 		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
@@ -816,7 +836,13 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		region.srcSubresource.mipLevel       = 0;
 		region.srcSubresource.baseArrayLayer = 0;
 		region.srcSubresource.layerCount     = 1;
-		region.srcOffsets[1].x               = static_cast<int>(source->image.extent.width);
+		const int32_t eye_width = static_cast<int32_t>(source->image.extent.width / 2);
+		const int32_t src_x     = source->eye_view == 2 ? eye_width : 0;
+		const int32_t src_w = source->eye_view != 0
+		                          ? eye_width
+		                          : static_cast<int32_t>(source->image.extent.width);
+		region.srcOffsets[0].x               = src_x;
+		region.srcOffsets[1].x               = src_x + src_w;
 		region.srcOffsets[1].y               = static_cast<int>(source->image.extent.height);
 		region.srcOffsets[1].z               = 1;
 		region.dstSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
@@ -947,6 +973,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->source_flags = VideoOutSourceFlags(video_out_format);
 	frame->blank        = false;
+	frame->eye_view     = EyeViewCrop(headset);
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
@@ -959,7 +986,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		// The frame holds the raw display-encoded pixels the headset needs.
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,
 		               vk::AccessFlagBits2::eTransferRead);
-		Vr::OpenXrQueueEyeSource(buffer, frame->image);
+		Vr::ActiveBackend().SubmitEyeImage(buffer, frame->image);
 	}
 	return *frame;
 }
@@ -971,6 +998,7 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	auto*             frame  = m_impl->frames.Acquire({width, height}, format);
 	frame->source_flags = 0;
 	frame->blank        = true;
+	frame->eye_view     = 0;
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
 	vk::ClearColorValue clear {};
 	clear.float32[3] = opaque ? 1.0f : 0.0f;

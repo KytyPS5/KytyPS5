@@ -662,6 +662,15 @@ add_executable(vr_tracker2_tests EXCLUDE_FROM_ALL
 target_link_libraries(vr_tracker2_tests common kyty_test_gtest)
 target_include_directories(vr_tracker2_tests PRIVATE ${inc_headers})
 
+add_executable(hmd2_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Hmd2Tests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libHmd2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(hmd2_tests common kyty_test_gtest)
+target_include_directories(hmd2_tests PRIVATE ${inc_headers}
+	"${KYTY_THIRD_PARTY_DIR}/Vulkan-Headers/include")
+
 add_executable(font_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/FontTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libFont.cpp"

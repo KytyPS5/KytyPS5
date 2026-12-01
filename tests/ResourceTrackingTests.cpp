@@ -8191,15 +8191,19 @@ void TestPackedDescriptorWaterfall() {
 
 void TestQueryOnlyImageWaterfall() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
-  enum class Variant { Query, QueryThenSample, WiderExec };
+  enum class Variant { Query, QueryThenSample, WiderExec, SelectedLane };
+  constexpr uint32_t SelectedKey = 1u;
+  constexpr uint32_t MaskedSentinel = 0xffffu;
   const auto make = [](Variant variant, bool loop) {
     auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
     auto &f = *fixture;
     const auto index = f.Emit(ValueOpcode::GetInterpolationParameter, {Value(1u), Value(1u), Value(2u)});
     const auto enabled = f.Emit(ValueOpcode::INotEqual32,
         {Value(0u), f.Emit(ValueOpcode::GetInterpolationParameter, {Value(0u), Value(1u), Value(2u)})});
-    const auto local = f.Emit(ValueOpcode::SelectU32,
-        {enabled, f.Emit(ValueOpcode::UMin32, {Value(0x3fffu), index}), index});
+    const auto local = variant == Variant::SelectedLane
+        ? f.Emit(ValueOpcode::SelectU32, {enabled, Value(SelectedKey), Value(MaskedSentinel)})
+        : f.Emit(ValueOpcode::SelectU32,
+            {enabled, f.Emit(ValueOpcode::UMin32, {Value(0x3fffu), index}), index});
     const auto table = f.Address(f.UserData(0u), f.UserData(1u));
     const MemoryInfo memory{.kind = ResourceKind::Image, .image_dimension = Decoder::ImageDimension::Dim2D};
     const auto waterfall = [&](const auto &access) {
@@ -8253,6 +8257,44 @@ void TestQueryOnlyImageWaterfall() {
       });
     return fixture;
   };
+  for (const bool loop : {false, true}) {
+    auto fixture = make(Variant::SelectedLane, loop);
+    fixture->PlanAndTrack();
+    const auto plan = ExtractResourcePlan(fixture->program);
+    Check(plan.info.images.size() == 1u, "selected-lane query lost its image");
+    const auto &table = plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
+    Check(loop ? table && !table->selector && table->table_stride == 32u &&
+                     table->key_count == Value(SelectedKey + 1u)
+               : !table,
+          "a masked lane's sentinel key widened the selected-lane query");
+    constexpr uint32_t TableOffset = 256u;
+    constexpr uint32_t RowBytes = 32u;
+    LinearTestMemory memory;
+    std::array<uint32_t, 2> user_data{uint32_t(memory.base) + TableOffset, 0u};
+    std::array<uint32_t, 8> selected{};
+    for (uint32_t row = 0; row <= SelectedKey; ++row) {
+      std::array<uint32_t, 8> descriptor{};
+      descriptor[0] = 0x100u * (row + 1u);
+      descriptor[1] = static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k32_32_32_32Float) << 20u;
+      descriptor[2] = 3u | (3u << 14u);
+      descriptor[3] = Libs::Graphics::DstSel(4, 5, 6, 7) |
+                      (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
+      std::ranges::copy(descriptor, memory.words.begin() + (TableOffset + row * RowBytes) / 4u);
+      if (row == SelectedKey) selected = descriptor;
+    }
+    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+        .read_specialization_memory = ReadLinearTestMemory};
+    FakeGuestMemory fake(ReadRuntimeMemory, &runtime);
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              snapshot.images.size() == (loop ? SelectedKey + 1u : 1u) && snapshot.images.back().dwords == selected &&
+              std::ranges::all_of(snapshot.specialization_reads, [&](const auto &span) {
+                return span.first >= memory.base + TableOffset &&
+                       span.first + span.second <= memory.base + TableOffset + (SelectedKey + 1u) * RowBytes;
+              }),
+          "selected-lane query did not materialize only the selected key's rows");
+  }
   for (const bool loop : {false, true}) {
     for (const auto variant : {Variant::Query, Variant::QueryThenSample}) {
       auto fixture = make(variant, loop);

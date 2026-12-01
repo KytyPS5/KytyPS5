@@ -26,7 +26,8 @@ public:
 	enum class FirstSampleClass : uint8_t { Float, Uint, Sint };
 
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
-	void CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric);
+	void CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric,
+	                     uint32_t base_layer, uint32_t layer_count);
 
 private:
 	enum class Pass : uint8_t {

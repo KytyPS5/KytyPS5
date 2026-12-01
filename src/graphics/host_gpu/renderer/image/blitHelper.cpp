@@ -213,7 +213,8 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	m_scheduler.GetDynamicState().Invalidate();
 }
 
-void BlitHelper::CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric) {
+void BlitHelper::CopyFirstSample(Image& source, Image& destination, FirstSampleClass numeric,
+                                 uint32_t base_layer, uint32_t layer_count) {
 	const auto& source_info      = source.info;
 	const auto& destination_info = destination.info;
 	EXIT_IF(source_info.samples <= 1 || destination_info.samples != 1 ||
@@ -225,49 +226,15 @@ void BlitHelper::CopyFirstSample(Image& source, Image& destination, FirstSampleC
 	        source.backing.image == nullptr || destination.backing.image == nullptr);
 	m_scheduler.EndRendering();
 
-	ImageViewInfo source_view_info {};
-	source_view_info.format = source_info.pixel_format;
-	const auto source_view  = source.FindView(source_view_info);
-
-	ImageViewInfo destination_view_info {};
-	destination_view_info.format = destination_info.pixel_format;
-	destination_view_info.usage  = vk::ImageUsageFlagBits::eColorAttachment;
-	const auto destination_view  = destination.FindView(destination_view_info);
-
 	auto command = m_scheduler.Current().Handle();
 	source.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},
 	               command);
 	destination.Transit(vk::ImageLayout::eColorAttachmentOptimal,
 	                    vk::AccessFlagBits2::eColorAttachmentWrite, {}, command);
 
-	vk::RenderingAttachmentInfo color_attachment {};
-	color_attachment.imageView   = destination_view;
-	color_attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
-	color_attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
-	color_attachment.storeOp     = vk::AttachmentStoreOp::eStore;
-
-	vk::RenderingInfo rendering {};
-	rendering.renderArea.extent = {destination_info.extent.width, destination_info.extent.height};
-	rendering.layerCount        = 1;
-	rendering.colorAttachmentCount = 1;
-	rendering.pColorAttachments    = &color_attachment;
-	command.beginRendering(&rendering);
-
-	vk::DescriptorImageInfo descriptor_image {};
-	descriptor_image.imageView   = source_view;
-	descriptor_image.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-	vk::WriteDescriptorSet descriptor_write {};
-	descriptor_write.dstBinding      = 0;
-	descriptor_write.descriptorCount = 1;
-	descriptor_write.descriptorType  = vk::DescriptorType::eSampledImage;
-	descriptor_write.pImageInfo      = &descriptor_image;
-	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_pipeline_layout, 0, 1,
-	                             &descriptor_write);
 	const auto pass = numeric == FirstSampleClass::Uint   ? Pass::FirstSampleUint
 	                  : numeric == FirstSampleClass::Sint ? Pass::FirstSampleSint
 	                                                      : Pass::FirstSampleFloat;
-	command.bindPipeline(vk::PipelineBindPoint::eGraphics,
-	                     GetPipeline({pass, 1, destination_info.pixel_format}));
 
 	const vk::Viewport viewport {0.0f,
 	                             0.0f,
@@ -277,10 +244,50 @@ void BlitHelper::CopyFirstSample(Image& source, Image& destination, FirstSampleC
 	                             1.0f};
 	const vk::Rect2D   scissor {{0, 0},
 	                            {destination_info.extent.width, destination_info.extent.height}};
-	command.setViewport(0, 1, &viewport);
-	command.setScissor(0, 1, &scissor);
-	command.draw(3, 1, 0, 0);
-	command.endRendering();
+
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; ++layer) {
+		ImageViewInfo source_view_info {};
+		source_view_info.format     = source_info.pixel_format;
+		source_view_info.base_layer = layer;
+		const auto source_view      = source.FindView(source_view_info);
+
+		ImageViewInfo destination_view_info {};
+		destination_view_info.format     = destination_info.pixel_format;
+		destination_view_info.usage      = vk::ImageUsageFlagBits::eColorAttachment;
+		destination_view_info.base_layer = layer;
+		const auto destination_view      = destination.FindView(destination_view_info);
+
+		vk::RenderingAttachmentInfo color_attachment {};
+		color_attachment.imageView   = destination_view;
+		color_attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+		color_attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
+		color_attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+
+		vk::RenderingInfo rendering {};
+		rendering.renderArea.extent    = {destination_info.extent.width,
+		                                  destination_info.extent.height};
+		rendering.layerCount           = 1;
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachments    = &color_attachment;
+		command.beginRendering(&rendering);
+
+		vk::DescriptorImageInfo descriptor_image {};
+		descriptor_image.imageView   = source_view;
+		descriptor_image.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+		vk::WriteDescriptorSet descriptor_write {};
+		descriptor_write.dstBinding      = 0;
+		descriptor_write.descriptorCount = 1;
+		descriptor_write.descriptorType  = vk::DescriptorType::eSampledImage;
+		descriptor_write.pImageInfo      = &descriptor_image;
+		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_pipeline_layout, 0, 1,
+		                             &descriptor_write);
+		command.bindPipeline(vk::PipelineBindPoint::eGraphics,
+		                     GetPipeline({pass, 1, destination_info.pixel_format}));
+		command.setViewport(0, 1, &viewport);
+		command.setScissor(0, 1, &scissor);
+		command.draw(3, 1, 0, 0);
+		command.endRendering();
+	}
 	m_scheduler.GetDynamicState().Invalidate();
 }
 

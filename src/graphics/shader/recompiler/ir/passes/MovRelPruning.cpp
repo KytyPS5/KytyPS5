@@ -60,9 +60,11 @@ public:
 				m_confined.insert(compare);
 			Locate(compare, false);
 		}
-		while (!m_pending.empty()) {
-			auto* location = m_pending.back();
-			m_pending.pop_back();
+		// A walk reruns whenever a location it reads grows, so walks wait for the rest to settle.
+		while (!m_pending.empty() || !m_walks.empty()) {
+			auto& queue    = m_pending.empty() ? m_walks : m_pending;
+			auto* location = queue.back();
+			queue.pop_back();
 			location->queued = false;
 			m_reader         = location;
 			const auto next  = Evaluate(*location);
@@ -97,7 +99,8 @@ private:
 	}
 
 	void Queue(Location& location) {
-		if (!std::exchange(location.queued, true)) m_pending.push_back(&location);
+		if (!std::exchange(location.queued, true))
+			(location.active ? m_walks : m_pending).push_back(&location);
 	}
 
 	uint32_t Read(const Inst* inst, bool active) {
@@ -115,7 +118,7 @@ private:
 	uint32_t Evaluate(const Location& location) {
 		const auto& inst = *location.inst;
 		if (location.active) {
-			m_memo.assign(1, {});
+			m_memo.clear();
 			return Active(inst.Arg(0), inst.Arg(1).Resolve().TryInstruction(), true);
 		}
 		const auto bound = [&](size_t arg) {
@@ -154,12 +157,13 @@ private:
 		auto* inst = value.TryInstruction();
 		if (inst == nullptr) return Maximum(value);
 		// A Phi arm that is the Phi itself adds no value; another cycle takes the global bound.
-		if (whole && !m_phis.empty() && inst == m_phis.back()) return 0;
+		const auto* innermost = m_phis.empty() ? nullptr : m_phis.back();
+		if (whole && inst == innermost) return 0;
 		if (std::ranges::find(m_phis, inst) != m_phis.end()) return Maximum(value);
-		// Results hold for the Phis being walked, so each Phi keeps its own memo.
-		const auto key = std::tuple {inst, exec, whole};
-		if (const auto found = m_memo.back().find(key); found != m_memo.back().end())
-			return found->second;
+		// Cutting the innermost Phi's own arm makes a result hold only under that Phi; an outer Phi
+		// gives its global bound, which holds anywhere.
+		const auto key = std::tuple {inst, exec, whole, innermost};
+		if (const auto found = m_memo.find(key); found != m_memo.end()) return found->second;
 		const auto arm    = [&](size_t index) { return Active(inst->Arg(index), exec, whole); };
 		uint32_t   result = 0;
 		switch (inst->GetOpcode()) {
@@ -174,12 +178,10 @@ private:
 				break;
 			case ValueOpcode::Phi:
 				m_phis.push_back(inst);
-				m_memo.emplace_back();
 				for (size_t index = 0; index < inst->NumArgs(); ++index) {
 					const bool carried = Dominates(inst->Parent(), inst->PhiBlock(index));
 					result = std::max(result, Active(inst->Arg(index), carried ? nullptr : exec, true));
 				}
-				m_memo.pop_back();
 				m_phis.pop_back();
 				break;
 			default: {
@@ -188,7 +190,7 @@ private:
 				result = combined ? *combined : Maximum(value);
 			}
 		}
-		return m_memo.back()[key] = result;
+		return m_memo[key] = result;
 	}
 
 	// Whether every lane `predicate` enables has `condition`. A loop Phi does when every arm does
@@ -251,9 +253,10 @@ private:
 	std::unordered_set<const Inst*>                                             m_confined;
 	std::map<std::pair<const Inst*, bool>, Location>                            m_locations;
 	std::vector<Location*>                                                      m_pending;
+	std::vector<Location*>                                                      m_walks;
 	Location*                                                                   m_reader = nullptr;
 	std::vector<const Inst*>                                                    m_phis;
-	std::vector<std::map<std::tuple<const Inst*, const Inst*, bool>, uint32_t>> m_memo;
+	std::map<std::tuple<const Inst*, const Inst*, bool, const Inst*>, uint32_t> m_memo;
 	std::vector<const Inst*>                                                    m_assumed;
 	std::map<std::pair<const Block*, const Block*>, bool>                       m_dominance;
 };

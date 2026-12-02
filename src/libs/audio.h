@@ -134,12 +134,6 @@ int KYTY_SYSV_ABI AudioInGetSilentState(int handle);
 
 } // namespace AudioIn
 
-namespace VoiceQoS {
-
-int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_type);
-
-} // namespace VoiceQoS
-
 namespace Ajm {
 
 struct AjmBatchInfo;

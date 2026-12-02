@@ -1104,21 +1104,4 @@ int KYTY_SYSV_ABI AudioInGetSilentState(int handle) {
 
 } // namespace AudioIn
 
-namespace VoiceQoS {
-
-LIB_NAME("VoiceQoS", "VoiceQoS");
-
-int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_type) {
-	PRINT_NAME();
-
-	LOGF("\t mem_block = %016" PRIx64 "\n"
-	     "\t mem_size = %" PRIu32 "\n"
-	     "\t app_type = %" PRId32 "\n",
-	     reinterpret_cast<uint64_t>(mem_block), mem_size, app_type);
-
-	return OK;
-}
-
-} // namespace VoiceQoS
-
 } // namespace Libs::Audio

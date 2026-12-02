@@ -83,6 +83,7 @@ LIB_DEFINE(InitVideoOutVrrStatus_1);
 
 LIB_DEFINE(InitAppContent_1);
 LIB_DEFINE(InitAudio_1);
+LIB_DEFINE(InitVoice_1);
 LIB_DEFINE(InitBluetoothHid_1);
 LIB_DEFINE(InitConvertKeycode_1);
 LIB_DEFINE(InitDbgAddressSanitizer_1);
@@ -114,6 +115,7 @@ LIB_DEFINE(InitWebBrowserDialog_1);
 
 void InitAll(Loader::SymbolDatabase* s) {
 	InitAudio_1(s);
+	InitVoice_1(s);
 	InitConvertKeycode_1(s);
 	LibAmpr::InitAmpr_1(s);
 	InitAppContent_1(s);

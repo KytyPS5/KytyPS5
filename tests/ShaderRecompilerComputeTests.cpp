@@ -13,6 +13,8 @@
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
 #include "gpu_test_shaders/gpu_test_ray_query_spv.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -1668,6 +1670,27 @@ size_t CountText(const std::string &text, const std::string &needle) {
     count++;
   }
   return count;
+}
+
+// Some drivers miscompile an OpSpecConstantOp OpSelect of vectors.
+void CheckTilerSpecConstantSelects() {
+  constexpr const char *name = "TilerSpecConstantSelects";
+  // PRT 3D includes the standard 64 KiB 3D swizzle.
+  const std::array<std::span<const u32>, 2> modules = {GPU_TILER_PRT_SPV, GPU_TILER_PRT_3D_SPV};
+  for (const auto module : modules) {
+    std::set<u32> vectors;
+    for (size_t word = 5; word < module.size(); word += module[word] >> 16u) {
+      const auto opcode = module[word] & 0xffffu;
+      if (opcode == spv::OpTypeVector) {
+        vectors.insert(module[word + 1]);
+      }
+      Require(name, "vector select",
+              opcode != spv::OpSpecConstantOp || module[word + 3] != spv::OpSelect ||
+                  !vectors.contains(module[word + 1]),
+              "a tiler shader selects between vectors of spec constants");
+    }
+  }
+  std::printf("[host]    %-32s ok\n", name);
 }
 
 void CheckPixelParameterAliases() {
@@ -59211,6 +59234,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-tiler-only") == 0) {
+    CheckTilerSpecConstantSelects();
     VulkanHarness vulkan;
     vulkan.CheckGpuTilerCpuParity();
     return 0;
@@ -59787,6 +59811,7 @@ int main(int argc, char **argv) {
   CheckEmbeddedFetchVertexOffset();
   CheckEmbeddedFetchLaneSpill();
   CheckTessellationPrograms();
+  CheckTilerSpecConstantSelects();
   CheckPixelParameterAliases();
   CheckPixelFrontFaceModes();
   CheckRectListShaders();

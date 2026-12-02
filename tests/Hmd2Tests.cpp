@@ -2,6 +2,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/presentation/vrDevice.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/shader/shaderBindings.h"
 #include "libs/hmd2.h"
 #include "loader/symbolDatabase.h"
 
@@ -84,7 +85,12 @@ FunctionTable LoadHmd2() {
 		loaded = true;
 	}
 	const auto find = [&](const char* nid) {
-		return symbols.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
+		const auto* symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+		if (symbol == nullptr) {
+			ADD_FAILURE() << "Hmd2 export missing: NID " << nid;
+			return uint64_t {0};
+		}
+		return symbol->vaddr;
 	};
 	return {
 	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*)>(find("c812oYs7Vsc")),
@@ -110,6 +116,15 @@ void ResetHmd2(const FunctionTable& fns) {
 
 class Hmd2Test : public ::testing::Test {
 protected:
+	void SetUp() override {
+		// A failed assertion in one test must not leak backend state (active flag,
+		// gaze fields) into the next.
+		auto& backend       = Libs::Vr::g_fake_backend;
+		backend.active      = true;
+		backend.gaze_valid  = false;
+		backend.gaze        = {};
+		backend.head        = {};
+	}
 	void TearDown() override {
 		// Hmd2Initialize is sticky across tests in this process; leave no
 		// initialized state or open handle behind for the next test.
@@ -224,28 +239,23 @@ TEST_F(Hmd2Test, InvalidGazeCallsAreRejected) {
 	EXPECT_EQ(fns.gaze_result(nullptr, &result), -1972240376);     // ERROR_PARAMETER_NULL
 }
 
-// Guest layouts mirrored from libHmd2.cpp for GetReprojectionSurface tests.
-struct TestReprojectionSource {
-	uint32_t     layerType;
-	uint32_t     data[73];
-	const void*  option;
-};
-struct TestReprojectionBuffer {
-	const void* src;
-	uint32_t     srcCount;
-};
+// GetReprojectionSurface tests build the production ABI objects declared in hmd2.h.
+using TestReprojectionSource = Libs::Hmd2::SceHmd2ReprojectionSource;
+using TestReprojectionBuffer = Libs::Hmd2::SceHmd2ReprojectionBuffer;
 
 constexpr uint32_t TEST_LAYER_VR3D = 0x10;
 constexpr uint32_t TEST_LAYER_VR2D = 0x12;
+constexpr size_t   kEyeDescriptorDwords =
+    sizeof(Libs::Graphics::ShaderTextureResource) / sizeof(uint32_t);
 
 uint32_t* EyeDescriptor(TestReprojectionSource& src, uint32_t eye) {
-	return src.data + eye * 8;
+	return src.data + eye * kEyeDescriptorDwords;
 }
 
 // An RGBA8 render-target texture descriptor (ShaderTextureResource, 8 dwords).
 void WriteEyeDescriptor(uint32_t* fields, uint64_t base, uint32_t width, uint32_t height,
                         uint32_t base_array, uint32_t depth) {
-	std::memset(fields, 0, 8 * sizeof(uint32_t));
+	std::memset(fields, 0, kEyeDescriptorDwords * sizeof(uint32_t));
 	const uint64_t shifted = base >> 8;
 	fields[0] = static_cast<uint32_t>(shifted);
 	fields[1] = static_cast<uint32_t>((shifted >> 32) & 0xffu) | (130u << 20) |
@@ -321,6 +331,17 @@ TEST(Hmd2Surface, InvalidLayersAreRejected) {
 	Libs::Hmd2::ReprojectionSurface surface {};
 	EXPECT_FALSE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
 	EXPECT_FALSE(Libs::Hmd2::GetReprojectionSurface(nullptr, surface));
+}
+
+TEST(Hmd2Surface, BaseArrayPastDepthIsRejected) {
+	TestReprojectionSource src {};
+	src.layerType = TEST_LAYER_VR3D;
+	// The container declares a single slice (depth 0) but the base array selects slice 1.
+	WriteEyeDescriptor(EyeDescriptor(src, 0), 0x100000, 512, 512, 1, 0);
+	WriteEyeDescriptor(EyeDescriptor(src, 1), 0x200000, 512, 512, 0, 0);
+	TestReprojectionBuffer buffer {&src, 1};
+	Libs::Hmd2::ReprojectionSurface surface {};
+	EXPECT_FALSE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
 }
 
 } // namespace

@@ -72,17 +72,6 @@ struct SceHmd2ReprojectionInitializeParam {
 	uint32_t reserved[5];
 };
 
-struct SceHmd2ReprojectionSource {
-	uint32_t    layerType;
-	uint32_t    data[73]; // VR3D: srcL texture, srcR texture, ...; VR2D: src texture, ...
-	const void* option;
-};
-
-struct SceHmd2ReprojectionBuffer {
-	const SceHmd2ReprojectionSource* src;
-	uint32_t                         srcCount;
-};
-
 struct SceHmd2ReprojectionRenderConfig {
 	uint32_t syncMode;
 	uint32_t phase;
@@ -126,9 +115,6 @@ static_assert(offsetof(SceHmd2ReprojectionInitializeParam, type) == 32);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, pSeeThroughBuff) == 40);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, reprojectionTiming) == 48);
 static_assert(offsetof(SceHmd2ReprojectionInitializeParam, reserved) == 52);
-static_assert(sizeof(SceHmd2ReprojectionSource) == 304);
-static_assert(offsetof(SceHmd2ReprojectionSource, option) == 296);
-static_assert(sizeof(SceHmd2ReprojectionBuffer) == 16);
 static_assert(sizeof(SceHmd2ReprojectionRenderConfig) == 16);
 static_assert(sizeof(SceHmd2ReprojectionParam) == 24);
 static_assert(offsetof(SceHmd2ReprojectionParam, option) == 16);
@@ -279,6 +265,9 @@ Hmd2ReprojectionInitialize(const SceHmd2ReprojectionInitializeParam* param, void
 }
 
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionEnableVrMode(uint64_t output_mode) {
+	// The mutex keeps the state pointer load ordered against ReprojectionTerminate,
+	// which clears it under the same lock.
+	std::scoped_lock lock {g_reprojection_mutex};
 	auto* state = GetReprojectionState();
 	if (state == nullptr) {
 		return ERROR_REPROJECTION_NOT_INITIALIZED;
@@ -520,6 +509,11 @@ bool ParseEyeTexture(const uint32_t* data, EyeTexture& eye) {
 	eye.pixel_format = policy->pixel_format;
 	eye.base_layer   = texture.BaseArray5();
 	eye.depth        = texture.Depth();
+	// The container spans depth + 1 slices and base_layer selects inside it;
+	// a base array past the last slice declares a layer the range does not own.
+	if (eye.base_layer > eye.depth) {
+		return false;
+	}
 	return true;
 }
 
@@ -586,13 +580,13 @@ bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface
 	out.pixel_format = left.pixel_format;
 	out.left_layer   = left.base_layer;
 	// Depth is the last array slice index, so the container spans depth + 1 layers;
-	// base_layer only selects inside it.
-	out.image_layers = std::max<uint32_t>(left.depth + 1u, left.base_layer + 1u);
+	// base_layer only selects inside it (ParseEyeTexture rejects base > depth).
+	out.image_layers = left.depth + 1u;
 	if (stereo) {
 		out.has_right     = true;
 		out.right_address = right.address;
 		out.right_layer   = right.base_layer;
-		out.image_layers2 = std::max<uint32_t>(right.depth + 1u, right.base_layer + 1u);
+		out.image_layers2 = right.depth + 1u;
 		if (right.address == left.address) {
 			// Both eyes are slices of one array image; each side must declare the
 			// union of slices so the shared container resolves identically.
@@ -604,6 +598,7 @@ bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface
 }
 
 static int32_t KYTY_SYSV_ABI Hmd2ReprojectionSetTiming(int32_t timing) {
+	std::scoped_lock lock {g_reprojection_mutex};
 	auto* state = GetReprojectionState();
 	if (state == nullptr) {
 		return ERROR_REPROJECTION_NOT_INITIALIZED;

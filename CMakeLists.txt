@@ -657,6 +657,7 @@ target_include_directories(playgo_tests PRIVATE ${inc_headers})
 add_executable(vr_tracker2_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VrTracker2Tests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libVrTracker2.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/vrDevice.cpp"
 	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
 target_link_libraries(vr_tracker2_tests common kyty_test_gtest)

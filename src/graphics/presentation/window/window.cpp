@@ -526,6 +526,9 @@ void WindowContext::ProcessEvent(double time_s) {
 					Vr::InputMouseButton(static_cast<int>(event->button.which),
 					                     event->button.button, false);
 					break;
+				case SDL_EVENT_MOUSE_REMOVED:
+					Vr::InputMouseRemoved(static_cast<int>(event->mdevice.which));
+					break;
 				default: break;
 			}
 		}
@@ -552,7 +555,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				    event->type == SDL_EVENT_KEY_DOWN &&
 				    (event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER) &&
 				    (event->key.mod & SDL_KMOD_ALT) != 0;
-				if (!alt_enter) {
+				// Key repeats are not new presses: after Alt+Return is swallowed,
+				// a held Return must not reach VR as a fresh key-down.
+				const bool repeat = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat != 0;
+				if (!alt_enter && !repeat) {
 					Vr::InputKey(static_cast<int>(event->key.key),
 					             event->type == SDL_EVENT_KEY_DOWN);
 				}
@@ -570,6 +576,9 @@ void WindowContext::ProcessEvent(double time_s) {
 			case SDL_EVENT_MOUSE_MOTION:
 				Vr::InputMouseMotion(static_cast<int>(event->motion.which), event->motion.xrel,
 				                     event->motion.yrel);
+				break;
+			case SDL_EVENT_MOUSE_REMOVED:
+				Vr::InputMouseRemoved(static_cast<int>(event->mdevice.which));
 				break;
 			default: break;
 		}

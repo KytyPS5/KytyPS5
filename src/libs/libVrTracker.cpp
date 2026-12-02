@@ -183,7 +183,8 @@ static int KYTY_SYSV_ABI RegisterDeviceInternal(int32_t device_type, int32_t han
 		return NOT_INIT;
 	}
 	const auto type = static_cast<uint32_t>(device_type);
-	if (type > DEVICE_GUN || unk0 > 4) {
+	// Negative handles collide with the -1 empty-slot sentinel.
+	if (type > DEVICE_GUN || unk0 > 4 || handle < 0) {
 		return ARGUMENT_INVALID;
 	}
 	std::lock_guard lock(g_devices_mutex);

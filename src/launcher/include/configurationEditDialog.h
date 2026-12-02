@@ -71,7 +71,9 @@ private:
 	QDoubleSpinBox* m_vr_play_w       = nullptr;
 	QDoubleSpinBox* m_vr_play_d       = nullptr;
 	QDoubleSpinBox* m_vr_play_h       = nullptr;
-	bool            m_vr_touched      = false;
+	// Bitmask of VR fields the user edited; untouched fields keep their
+	// configured values so control clamping/rounding cannot corrupt them.
+	uint32_t        m_vr_touched      = 0;
 
 protected:
 	void Init(const Configuration& info);

@@ -97,6 +97,23 @@ static_assert(sizeof(SceHmd2GazeResult) == 56);
 static_assert(offsetof(SceHmd2GazeResult, gazeDirection) == 20);
 static_assert(offsetof(SceHmd2GazeResult, right) == 44);
 
+// Guest ABI layouts shared with the Hmd2 tests; keep the static asserts in
+// sync with the SCE documentation.
+struct SceHmd2ReprojectionSource {
+	uint32_t    layerType;
+	uint32_t    data[73]; // VR3D: srcL texture, srcR texture, ...; VR2D: src texture, ...
+	const void* option;
+};
+
+struct SceHmd2ReprojectionBuffer {
+	const SceHmd2ReprojectionSource* src;
+	uint32_t                         srcCount;
+};
+
+static_assert(sizeof(SceHmd2ReprojectionSource) == 304);
+static_assert(offsetof(SceHmd2ReprojectionSource, option) == 296);
+static_assert(sizeof(SceHmd2ReprojectionBuffer) == 16);
+
 // The headset video-out port registers SceHmd2ReprojectionBuffer objects. A VR3D
 // layer carries a left and a right eye texture; a VR2D layer carries one. Each
 // eye is either its own guest image or a slice of a shared array image.

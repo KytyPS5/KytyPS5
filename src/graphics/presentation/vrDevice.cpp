@@ -18,6 +18,7 @@ void       VirtualInputKey(int key_code, bool down);
 void       VirtualInputMouseMotion(int which, float delta_x, float delta_y);
 void       VirtualInputMouseButton(int which, uint8_t button, bool down);
 void       VirtualInputMouseWheel(int which, float delta_x, float delta_y);
+void       VirtualInputMouseRemoved(int which);
 
 VrBackend& ActiveBackend() {
 	// A registered backend (OpenXR) owns the device even while its session is
@@ -82,6 +83,10 @@ void InputMouseButton(int which, uint8_t button, bool down) {
 
 void InputMouseWheel(int which, float delta_x, float delta_y) {
 	VirtualInputMouseWheel(which, delta_x, delta_y);
+}
+
+void InputMouseRemoved(int which) {
+	VirtualInputMouseRemoved(which);
 }
 
 } // namespace Libs::Vr

@@ -489,13 +489,19 @@ void VrInputMappingDialog::RefreshButtons() {
 
 		if (custom) {
 			const auto binding = EffectiveBinding(id);
-			button->setText(binding.isEmpty() ? tr("Unbound") : binding);
+			// QPushButton reads '&' as a mnemonic marker; escape it for display
+			// while the stored binding keeps the literal character.
+			button->setText(binding.isEmpty()
+			                    ? tr("Unbound")
+			                    : QString(binding).replace(QLatin1Char('&'), QLatin1String("&&")));
 			button->setStyleSheet(m_bindings.contains(id) ? QString() : QStringLiteral("color: #888;"));
 			button->setToolTip(tr("%1: %2. Click to change, right-click for options.")
 			                       .arg(tr(control.label), binding.isEmpty() ? tr("unbound") : binding));
 		} else if (id == QLatin1String(VR_EYE_BLINK)) {
 			const auto binding = m_bindings.value(id);
-			button->setText(binding.isEmpty() ? tr("Inherited") : binding);
+			button->setText(binding.isEmpty()
+			                    ? tr("Inherited")
+			                    : QString(binding).replace(QLatin1Char('&'), QLatin1String("&&")));
 			button->setStyleSheet(binding.isEmpty() ? QStringLiteral("color: #888;") : QString());
 			button->setToolTip(tr("Eye blink key. Click to assign a custom binding."));
 		} else {

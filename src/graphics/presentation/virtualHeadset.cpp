@@ -324,9 +324,28 @@ struct Binding {
 	// stick_player < 0 means no stick source; stick_side 0 = left, 1 = right.
 	int stick_player = -1;
 	int stick_side   = 0;
+	// Inherited host-input bindings match either hand of a modifier pair, like
+	// hostInput's NormalizeKey; explicit VR bindings keep exact matching.
+	bool either_modifier = false;
 };
 
 BindTarget TargetFromName(std::string_view name);
+
+// The opposite hand of a left/right modifier pair, or UNKNOWN for other keys.
+// Mirrors hostInput's NormalizeKey equivalence classes.
+SDL_Keycode OtherHandKey(SDL_Keycode key) {
+	switch (key) {
+		case SDLK_LSHIFT: return SDLK_RSHIFT;
+		case SDLK_RSHIFT: return SDLK_LSHIFT;
+		case SDLK_LCTRL: return SDLK_RCTRL;
+		case SDLK_RCTRL: return SDLK_LCTRL;
+		case SDLK_LALT: return SDLK_RALT;
+		case SDLK_RALT: return SDLK_LALT;
+		case SDLK_LGUI: return SDLK_RGUI;
+		case SDLK_RGUI: return SDLK_LGUI;
+		default: return SDLK_UNKNOWN;
+	}
+}
 
 // A host input string ("Z", "Return", "Mouse:Left", "Pad:1:RightStick", ...)
 // as a binding source.
@@ -450,11 +469,14 @@ struct BindingTable {
 				if (vr_target == BindTarget::None) {
 					continue;
 				}
-				const auto input = ParseHostInput(host_input);
+				auto input = ParseHostInput(host_input);
 				if (input.key == SDLK_UNKNOWN && input.mouse_button == 0 &&
 				    input.stick_player < 0) {
 					continue;
 				}
+				// hostInput treats left/right modifier keys as the same control;
+				// inherited bindings must match the same way.
+				input.either_modifier = OtherHandKey(input.key) != SDLK_UNKNOWN;
 				Add(vr_target, input);
 			}
 			// The eye blink has no DualSense source: an explicit VrEye:Blink
@@ -614,15 +636,27 @@ struct BindingTable {
 		const int want_hand = BindHand(target);
 		for (const auto& b: it->second) {
 			if (b.key != SDLK_UNKNOWN) {
-				const auto k = keys.find(b.key);
-				if (k != keys.end() && k->second.down) {
-					out.held = true;
-					const uint64_t at =
-					    k->second.down_at != 0 ? k->second.down_at : SDL_GetTicks();
-					if (out.down_at == 0) out.down_at = at;
-				} else if (k != keys.end() && k->second.up_at != 0) {
-					out.up_at = out.up_at == 0 ? k->second.up_at
-					                           : std::min(out.up_at, k->second.up_at);
+				// Inherited bindings also match the other hand of a modifier
+				// pair, matching hostInput's left/right normalization.
+				const SDL_Keycode alt =
+				    b.either_modifier ? OtherHandKey(b.key) : SDLK_UNKNOWN;
+				for (const SDL_Keycode code: {b.key, alt}) {
+					if (code == SDLK_UNKNOWN) {
+						continue;
+					}
+					const auto k = keys.find(code);
+					if (k != keys.end() && k->second.down) {
+						out.held = true;
+						const uint64_t at =
+						    k->second.down_at != 0 ? k->second.down_at : SDL_GetTicks();
+						if (out.down_at == 0) out.down_at = at;
+					} else if (k != keys.end() && k->second.up_at != 0) {
+						// The aggregate releases when the last held source does,
+						// so keep the latest release time.
+						out.up_at =
+						    out.up_at == 0 ? k->second.up_at
+						                   : std::max(out.up_at, k->second.up_at);
+					}
 				}
 			} else if (b.mouse_button != 0) {
 				for (const auto& [id, state]: mouse) {
@@ -637,7 +671,8 @@ struct BindingTable {
 							out.held = true;
 							if (out.down_at == 0) out.down_at = state.down_at;
 						} else if (state.up_at != 0) {
-							out.up_at = out.up_at == 0 ? state.up_at : std::min(out.up_at, state.up_at);
+							out.up_at = out.up_at == 0 ? state.up_at
+							                           : std::max(out.up_at, state.up_at);
 						}
 					}
 				}
@@ -787,11 +822,19 @@ void UpdateModeSwitches(uint64_t now_ms) {
 
 void Recenter() {
 	const int resistance[2] = {g.hands[0].trigger_resistance, g.hands[1].trigger_resistance};
+	// Held mouse buttons live in the ui fields; keep them so a button held
+	// across a recenter still releases cleanly instead of sticking.
+	const auto head_ui  = g.head.ui;
+	const auto hand0_ui = g.hands[0].ui;
+	const auto hand1_ui = g.hands[1].ui;
 	g.ready    = true;
 	g.head     = Entity {};
+	g.head.ui  = head_ui;
 	g.head.y   = EYE_HEIGHT;
 	g.hands[0] = Entity {};
+	g.hands[0].ui = hand0_ui;
 	g.hands[1] = Entity {};
+	g.hands[1].ui = hand1_ui;
 	// Rest the controllers at the sides, slightly forward. Hand entities hold
 	// head-relative offsets: x/z are head-local (so -z is forward) and y is the
 	// height offset from the head.
@@ -876,6 +919,30 @@ std::string StableMouseId(SDL_MouseID which) {
 	return LegacyMouseId(which);
 }
 
+// The stable and legacy identifiers of a mouse, cached per SDL_MouseID. The
+// Raw Input and name lookups are too costly for every motion event, so the
+// cache is keyed on the SDL_GetMice enumeration: any device add or remove
+// changes the list and invalidates every entry.
+std::pair<std::string, std::string> MouseIds(SDL_MouseID which) {
+	int              count = 0;
+	const SDL_MouseID* mice = SDL_GetMice(&count);
+	const std::vector<SDL_MouseID> current(mice, mice + count);
+	SDL_free(const_cast<SDL_MouseID*>(mice));
+	static std::vector<SDL_MouseID>              g_mouse_enum;
+	static std::unordered_map<uint32_t, std::pair<std::string, std::string>>
+	    g_mouse_ids;
+	if (current != g_mouse_enum) {
+		g_mouse_enum = current;
+		g_mouse_ids.clear();
+	}
+	const auto key = static_cast<uint32_t>(which);
+	auto [it, inserted] = g_mouse_ids.try_emplace(key);
+	if (inserted) {
+		it->second = {StableMouseId(which), LegacyMouseId(which)};
+	}
+	return it->second;
+}
+
 // Which hand a physical mouse drives: 0 left, 1 right, -1 selected entity,
 // -2 ignored. The configured ids are stable strings; both the current and
 // the legacy "<index>#<name>" forms are matched so saved configurations
@@ -886,8 +953,7 @@ int MouseHand(SDL_MouseID which) {
 	}
 	const auto&  left  = Config::GetVrMouseLeft();
 	const auto&  right = Config::GetVrMouseRight();
-	const auto   id    = StableMouseId(which);
-	const auto   old   = LegacyMouseId(which);
+	const auto   [id, old] = MouseIds(which);
 	const auto   saved = [&](const std::string& configured) {
 		return !configured.empty() && (configured == id || configured == old);
 	};
@@ -924,7 +990,11 @@ void ApplyPad(Entity& hand, const Controller::PadData& pad, int hand_index) {
 	};
 	const auto axis01 = [](int v) { return Clamp(static_cast<float>(v) / 255.0f, 0.0f, 1.0f); };
 	hand.pad_stick_x  = stick(left ? pad.left_stick_x : pad.right_stick_x);
-	hand.pad_stick_y  = stick(128 - (left ? pad.left_stick_y : pad.right_stick_y));
+	// Same conversion as the explicit stick binding: neutral 128 must map to 0
+	// before the Y inversion, not be centred a second time by stick().
+	const int pad_stick_y = left ? pad.left_stick_y : pad.right_stick_y;
+	hand.pad_stick_y  =
+	    Clamp((128.0f - static_cast<float>(pad_stick_y)) / 127.0f, -1.0f, 1.0f);
 	hand.pad_trigger  = axis01(left ? pad.analog_buttons_l2 : pad.analog_buttons_r2);
 	hand.imu_external = pad.connected;
 	if (pad.connected) {
@@ -968,11 +1038,22 @@ void UpdateImu(Entity& e, const VrPose& pose, uint64_t now_ms) {
 		return;
 	}
 	const float dt = static_cast<float>(now_ms - e.last_ms) * 0.001f;
-	if (dt <= 0.0f || dt > 0.5f) {
+	if (dt == 0.0f) {
+		// Same tick: leave the history alone so the next read does not see a
+		// velocity or acceleration pulse from a replaced baseline.
+		return;
+	}
+	if (dt > 0.5f) {
+		// After a gap, reset the published motion state together so the first
+		// read does not return pre-gap velocity, gyro or acceleration.
 		e.last_pose = pose;
 		std::memcpy(e.imu_quat, pose.orientation, sizeof(e.imu_quat));
 		std::memset(e.vel, 0, sizeof(e.vel));
-		e.last_ms = now_ms;
+		std::memset(e.gyro, 0, sizeof(e.gyro));
+		e.accel[0] = 0.0f;
+		e.accel[1] = 9.81f;
+		e.accel[2] = 0.0f;
+		e.last_ms  = now_ms;
 		return;
 	}
 	// Linear acceleration: differentiate the previous frame velocity, then add
@@ -999,8 +1080,10 @@ public:
 	bool IsActive() const override { return Config::VrEnabled(); }
 
 	VrHeadState GetHead() override {
-		const uint64_t now = SDL_GetTicks();
 		std::lock_guard lock(g.mutex);
+		// The clock is sampled under the lock so its timestamp describes the
+		// input state this query actually reads.
+		const uint64_t now = SDL_GetTicks();
 		if (!g.ready) {
 			Recenter();
 		}
@@ -1035,8 +1118,8 @@ public:
 	}
 
 	VrSenseState GetController(int hand) override {
-		const uint64_t now = SDL_GetTicks();
 		std::lock_guard lock(g.mutex);
+		const uint64_t now = SDL_GetTicks();
 		if (!g.ready) {
 			Recenter();
 		}
@@ -1073,14 +1156,6 @@ public:
 		StepRamp(e.trigger, now);
 		StepRamp(e.grip, now);
 
-		if (g.mode == Mode::Lifted) {
-			// Inspection pose: both controllers held up in front of the face,
-			// expressed as head-space offsets (-z is the head's forward).
-			e.x = hand == 0 ? -0.18f : 0.18f;
-			e.y = 0.05f;
-			e.z = -0.45f;
-			e.yaw = e.pitch = 0.0f;
-		}
 		ApplyFingers(e, e.trigger.value, e.grip.value);
 
 		// A "Vr*Stick=Pad:<player>:<side>Stick" binding replaces the default
@@ -1100,7 +1175,19 @@ public:
 
 		VrSenseState out {};
 		out.connected          = true;
-		out.pose               = WorldPoseOf(e);
+		// In Lifted mode the reported pose is an inspection pose computed on the
+		// fly; the saved hand offsets stay untouched so leaving Lifted returns
+		// to the position the user set.
+		VrPose shown_pose = WorldPoseOf(e);
+		if (g.mode == Mode::Lifted) {
+			Entity shown   = e;
+			shown.x        = hand == 0 ? -0.18f : 0.18f;
+			shown.y        = 0.05f;
+			shown.z        = -0.45f;
+			shown.yaw      = shown.pitch = 0.0f;
+			shown_pose     = WorldPoseOf(shown);
+		}
+		out.pose               = shown_pose;
 		out.trigger            = e.trigger.value;
 		out.grip               = e.grip.value;
 		out.stick_x            = stick_x;
@@ -1160,7 +1247,12 @@ VirtualBackend g_backend;
 // ---- input events -----------------------------------------------------------
 
 // Position of a physical mouse in SDL_GetMice order, or -1 for touch/pen/unknown.
+// Outside relative mouse mode SDL reports which == 0 ("the mouse"); that maps
+// to the primary device so single-mouse controls keep working.
 int MouseIndex(int which) {
+	if (which == 0) {
+		return 0;
+	}
 	if (which < 0 || static_cast<SDL_MouseID>(which) == SDL_TOUCH_MOUSEID ||
 	    static_cast<SDL_MouseID>(which) == SDL_PEN_MOUSEID) {
 		return -1;
@@ -1287,7 +1379,11 @@ void VirtualInputMouseButton(int which, uint8_t button, bool down) {
 		return; // Third mouse or more: ignored.
 	}
 	const int     hand        = mouse_hand == -2 ? -1 : mouse_hand;
-	const uint64_t id        = static_cast<uint64_t>(index) * 256 + button;
+	// Press state is keyed by the SDL_MouseID and button, not the enumeration
+	// index: indices shift when a device is removed and would release the wrong
+	// entry. The index is kept only for binding matches.
+	const uint64_t id        = static_cast<uint64_t>(static_cast<uint32_t>(which)) * 256 +
+	                           button;
 	auto& state                = g_mouse_buttons[id];
 	state.index                = index;
 	state.hand                 = hand;
@@ -1337,6 +1433,37 @@ void VirtualInputMouseButton(int which, uint8_t button, bool down) {
 		target.ui.secondary = ui_allowed;
 	} else if (button == SDL_BUTTON_MIDDLE) {
 		target.ui.grip = ui_allowed;
+	}
+}
+
+void VirtualInputMouseRemoved(int which) {
+	if (!Config::VrEnabled()) {
+		return;
+	}
+	std::lock_guard lock(g.mutex);
+	Bindings();
+	// Entries pressed under the global mouse id (which == 0) cannot be tied to
+	// a physical device; clear them too so a removed mouse cannot leave a
+	// button held.
+	const uint64_t which_key = static_cast<uint64_t>(static_cast<uint32_t>(which));
+	for (auto it = g_mouse_buttons.begin(); it != g_mouse_buttons.end();) {
+		const bool match = (it->first / 256) == which_key || (it->first / 256) == 0;
+		if (!match) {
+			++it;
+			continue;
+		}
+		auto& state = it->second;
+		if (state.down) {
+			state.down   = false;
+			state.up_at  = SDL_GetTicks();
+			Entity& pressed = state.entity == 0 ? g.hands[0]
+			                : state.entity == 1 ? g.hands[1]
+			                                   : g.head;
+			if (state.button == SDL_BUTTON_LEFT) pressed.ui.primary = false;
+			if (state.button == SDL_BUTTON_RIGHT) pressed.ui.secondary = false;
+			if (state.button == SDL_BUTTON_MIDDLE) pressed.ui.grip = false;
+		}
+		it = g_mouse_buttons.erase(it);
 	}
 }
 

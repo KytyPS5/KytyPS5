@@ -47,6 +47,26 @@ constexpr char SETTINGS_CFG_DIALOG[]               = "ConfigurationEditDialog";
 constexpr char SETTINGS_CFG_LAST_GEOMETRY[]        = "geometry";
 constexpr int  GLOBAL_SETTINGS_GAME_DIRS_MIN_WIDTH = 400;
 
+// Dirty bits for the PSVR page: a field is written back on save only when the
+// user changed its control, so values the controls cannot represent exactly
+// (out-of-range focal distance, extra FOV decimals) survive unrelated edits.
+enum VrField : uint32_t {
+	VR_VIEW          = 1u << 0,
+	VR_EYE_SCALE     = 1u << 1,
+	VR_FOCAL         = 1u << 2,
+	VR_EYE_TRACKING  = 1u << 3,
+	VR_FORCE         = 1u << 4,
+	VR_IPD           = 1u << 5,
+	VR_FOV_OUT       = 1u << 6,
+	VR_FOV_IN        = 1u << 7,
+	VR_FOV_TOP       = 1u << 8,
+	VR_FOV_BOTTOM    = 1u << 9,
+	VR_PLAY_W        = 1u << 10,
+	VR_PLAY_D        = 1u << 11,
+	VR_PLAY_H        = 1u << 12,
+	VR_ALL           = 0x1FFFu,
+};
+
 static void UpdateControllerColorButton(QPushButton* button, const QString& hex) {
 	const QColor color(hex);
 	if (!color.isValid()) {
@@ -652,6 +672,8 @@ void ConfigurationEditDialog::save() {
 void ConfigurationEditDialog::clear() {
 	Configuration default_info;
 	Init(default_info);
+	// A reset marks every VR field as edited so the defaults are written back.
+	m_vr_touched = VR_ALL;
 
 	if (m_global_settings) {
 		emit PreviewControllerColor({});
@@ -827,6 +849,35 @@ void ConfigurationEditDialog::InitVrTabs() {
 
 	page_layout->addStretch(1);
 	tabs->addTab(page, tr("PSVR"));
+
+	// Mark each VR field dirty on user edits only; LoadVrInfo resets the mask
+	// after filling the controls.
+	const auto touch = [this](uint32_t bit) {
+		return [this, bit] { m_vr_touched |= bit; };
+	};
+	connect(m_vr_view, &QComboBox::currentIndexChanged, this, touch(VR_VIEW));
+	connect(m_vr_eye_scale, qOverload<int>(&QSpinBox::valueChanged), this,
+	        touch(VR_EYE_SCALE));
+	connect(m_vr_focal_mode, &QComboBox::currentIndexChanged, this, touch(VR_FOCAL));
+	connect(m_vr_focal, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOCAL));
+	connect(m_vr_eye_tracking, &QCheckBox::toggled, this, touch(VR_EYE_TRACKING));
+	connect(m_vr_force, &QCheckBox::toggled, this, touch(VR_FORCE));
+	connect(m_vr_ipd, qOverload<double>(&QDoubleSpinBox::valueChanged), this, touch(VR_IPD));
+	connect(m_vr_fov_out, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_OUT));
+	connect(m_vr_fov_in, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_IN));
+	connect(m_vr_fov_top, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_TOP));
+	connect(m_vr_fov_bottom, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_BOTTOM));
+	connect(m_vr_play_w, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_PLAY_W));
+	connect(m_vr_play_d, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_PLAY_D));
+	connect(m_vr_play_h, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_PLAY_H));
 }
 
 
@@ -850,23 +901,53 @@ void ConfigurationEditDialog::LoadVrInfo(const Configuration& info) {
 	m_vr_play_w->setValue(info.vr_play_area_width);
 	m_vr_play_d->setValue(info.vr_play_area_depth);
 	m_vr_play_h->setValue(info.vr_play_area_height);
-	m_vr_touched = false;
+	// Programmatic fills above fire the change signals; only edits made after
+	// this point count.
+	m_vr_touched = 0;
 }
 
 
 void ConfigurationEditDialog::UpdateVrInfo(Configuration& info) {
-	info.vr_screen_view = static_cast<Configuration::VrScreenView>(
-	    m_vr_view->currentData().toInt());
-	info.vr_eye_scale      = m_vr_eye_scale->value();
-	info.vr_focal_distance = m_vr_focal_mode->currentIndex() == 0 ? 0.0 : m_vr_focal->value();
-	info.vr_eye_tracking   = m_vr_eye_tracking->isChecked();
-	info.vr_force          = m_vr_force->isChecked();
-	info.vr_ipd            = m_vr_ipd->value();
-	info.vr_fov_tan_out    = m_vr_fov_out->value();
-	info.vr_fov_tan_in     = m_vr_fov_in->value();
-	info.vr_fov_tan_top    = m_vr_fov_top->value();
-	info.vr_fov_tan_bottom = m_vr_fov_bottom->value();
-	info.vr_play_area_width  = m_vr_play_w->value();
-	info.vr_play_area_depth  = m_vr_play_d->value();
-	info.vr_play_area_height = m_vr_play_h->value();
+	if (m_vr_touched & VR_VIEW) {
+		info.vr_screen_view = static_cast<Configuration::VrScreenView>(
+		    m_vr_view->currentData().toInt());
+	}
+	if (m_vr_touched & VR_EYE_SCALE) {
+		info.vr_eye_scale = m_vr_eye_scale->value();
+	}
+	if (m_vr_touched & VR_FOCAL) {
+		// Explicit Auto selection still saves 0.0.
+		info.vr_focal_distance =
+		    m_vr_focal_mode->currentIndex() == 0 ? 0.0 : m_vr_focal->value();
+	}
+	if (m_vr_touched & VR_EYE_TRACKING) {
+		info.vr_eye_tracking = m_vr_eye_tracking->isChecked();
+	}
+	if (m_vr_touched & VR_FORCE) {
+		info.vr_force = m_vr_force->isChecked();
+	}
+	if (m_vr_touched & VR_IPD) {
+		info.vr_ipd = m_vr_ipd->value();
+	}
+	if (m_vr_touched & VR_FOV_OUT) {
+		info.vr_fov_tan_out = m_vr_fov_out->value();
+	}
+	if (m_vr_touched & VR_FOV_IN) {
+		info.vr_fov_tan_in = m_vr_fov_in->value();
+	}
+	if (m_vr_touched & VR_FOV_TOP) {
+		info.vr_fov_tan_top = m_vr_fov_top->value();
+	}
+	if (m_vr_touched & VR_FOV_BOTTOM) {
+		info.vr_fov_tan_bottom = m_vr_fov_bottom->value();
+	}
+	if (m_vr_touched & VR_PLAY_W) {
+		info.vr_play_area_width = m_vr_play_w->value();
+	}
+	if (m_vr_touched & VR_PLAY_D) {
+		info.vr_play_area_depth = m_vr_play_d->value();
+	}
+	if (m_vr_touched & VR_PLAY_H) {
+		info.vr_play_area_height = m_vr_play_h->value();
+	}
 }

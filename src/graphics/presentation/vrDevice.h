@@ -120,6 +120,8 @@ void InputKey(int key_code, bool down);
 void InputMouseMotion(int which, float delta_x, float delta_y);
 void InputMouseButton(int which, uint8_t button, bool down);
 void InputMouseWheel(int which, float delta_x, float delta_y);
+// A mouse device went away; the virtual backend drops its held-button state.
+void InputMouseRemoved(int which);
 
 // True when the virtual headset backend exists and is enabled (--vr without a
 // real headset session). Guest libraries use it to decide between "no device"

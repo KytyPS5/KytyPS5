@@ -39,18 +39,24 @@ static int KYTY_SYSV_ABI Initialize() {
 static int KYTY_SYSV_ABI Open(const void* param) {
 	PRINT_NAME();
 
-	const int status = g_status.load();
-	if (status == STATUS_NONE) {
-		return ERROR_NOT_INITIALIZED;
+	// The status check and the transition to FINISHED are one atomic step so a
+	// concurrent Terminate cannot be overwritten back to FINISHED.
+	for (;;) {
+		const int status = g_status.load();
+		if (status == STATUS_NONE) {
+			return ERROR_NOT_INITIALIZED;
+		}
+		if (status == STATUS_RUNNING) {
+			return ERROR_INVALID_STATE;
+		}
+		if (param == nullptr) {
+			return ERROR_ARG_NULL;
+		}
+		int expected = status;
+		if (g_status.compare_exchange_strong(expected, STATUS_FINISHED)) {
+			return OK;
+		}
 	}
-	if (status == STATUS_RUNNING) {
-		return ERROR_INVALID_STATE;
-	}
-	if (param == nullptr) {
-		return ERROR_ARG_NULL;
-	}
-	g_status = STATUS_FINISHED;
-	return OK;
 }
 
 static int KYTY_SYSV_ABI UpdateStatus() {
@@ -77,11 +83,16 @@ static int KYTY_SYSV_ABI GetResult(int32_t* result) {
 }
 
 static int KYTY_SYSV_ABI Close() {
-	if (g_status.load() == STATUS_NONE) {
-		return ERROR_NOT_INITIALIZED;
+	for (;;) {
+		const int status = g_status.load();
+		if (status == STATUS_NONE) {
+			return ERROR_NOT_INITIALIZED;
+		}
+		int expected = status;
+		if (g_status.compare_exchange_strong(expected, STATUS_FINISHED)) {
+			return OK;
+		}
 	}
-	g_status = STATUS_FINISHED;
-	return OK;
 }
 
 static int KYTY_SYSV_ABI Terminate() {

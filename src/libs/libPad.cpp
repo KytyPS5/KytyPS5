@@ -686,7 +686,12 @@ static int32_t KYTY_SYSV_ABI PadGetVersionInfo(int32_t p0, void* p1) {
 		if (p1 == nullptr) {
 			return Controller::PAD_ERROR_INVALID_ARG;
 		}
-		return OK;
+		if (!PadHandleConnected(p0)) {
+			return Controller::PAD_ERROR_INVALID_HANDLE;
+		}
+		// The version-info layout is not known; report the query as unavailable
+		// rather than leaving the caller's buffer unchanged behind an OK.
+		return Controller::PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
 
@@ -776,7 +781,15 @@ static int32_t KYTY_SYSV_ABI PadGetTriggerEffectInternalState(int32_t p0, void* 
 	if (!Controller::PadInitialized()) {
 			return Controller::PAD_ERROR_NOT_INITIALIZED;
 		}
-		return OK;
+		if (p1 == nullptr) {
+			return Controller::PAD_ERROR_INVALID_ARG;
+		}
+		if (!PadHandleConnected(p0)) {
+			return Controller::PAD_ERROR_INVALID_HANDLE;
+		}
+		// The internal-state layout differs from PadTriggerEffectStateInformation
+		// and is not known; report the query as unavailable.
+		return Controller::PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
 
@@ -1234,7 +1247,9 @@ static int32_t KYTY_SYSV_ABI PadGetInfoByPortType(int32_t p0, void* p1) {
 		if ((static_cast<uint32_t>(p0) & ~2u) != 0) {
 			return Controller::PAD_ERROR_INVALID_ARG;
 		}
-		return OK;
+	// The port-info layout is not known; report the query as unavailable
+	// rather than leaving the caller's buffer unchanged behind an OK.
+	return Controller::PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
 

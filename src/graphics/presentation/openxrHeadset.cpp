@@ -121,6 +121,9 @@ struct State {
 	float haptic_applied[2] = {0.0f, 0.0f};
 
 	std::mutex        input_mutex;
+	// Serializes guest device-info queries against OpenXrShutdown so xrLocateViews
+	// never runs on a session that teardown already destroyed.
+	std::mutex        lifecycle_mutex;
 	VrControllerInput input[2];
 	VrPose            head;
 	VrPose            gaze;
@@ -385,11 +388,13 @@ bool CreateInput() {
 	               &suggested.interactionProfile);
 	suggested.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
 	suggested.suggestedBindings      = bindings.data();
-	if (!Ok(xrSuggestInteractionProfileBindings(g.instance, &suggested), "suggest bindings")) {
-		g.action_set        = XR_NULL_HANDLE;
-		g.eye_gaze_action   = XR_NULL_HANDLE;
-		for (auto& action : g.actions) action = XR_NULL_HANDLE;
-		return false;
+	// A rejected Touch suggestion only disables the controllers: the actions stay
+	// valid but unbound, so they report inactive and gaze can still attach.
+	const bool controllers_bound =
+	    Ok(xrSuggestInteractionProfileBindings(g.instance, &suggested), "suggest bindings");
+	if (!controllers_bound) {
+		Log::WriteToConsoleAndLog(
+		    "OpenXR: Touch controller bindings rejected; controllers disabled\n");
 	}
 	// The eye gaze profile bindings must also be suggested before the attach;
 	// a failure only disables gaze, the controllers keep working.
@@ -451,8 +456,12 @@ bool LocatePrimaryViews(XrTime time, XrViewState& state, XrView (&located)[2],
 	locate.displayTime           = time;
 	locate.space                 = g.view_space;
 	count                        = 0;
+	// OpenXR 1.0 forbids reading orientations while ORIENTATION_VALID is unset;
+	// both bits and both views are required before the poses may be used.
+	constexpr XrViewStateFlags VALID = XR_VIEW_STATE_POSITION_VALID_BIT |
+	                                  XR_VIEW_STATE_ORIENTATION_VALID_BIT;
 	return XR_SUCCEEDED(xrLocateViews(g.session, &locate, &state, 2, &count, located)) &&
-	       (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+	       count >= 2 && (state.viewStateFlags & VALID) == VALID;
 }
 
 // The located eye views carry the real IPD and per-eye FOV; they feed the
@@ -610,6 +619,7 @@ void HandleEvents() {
 	for (XrEventDataBuffer event {XR_TYPE_EVENT_DATA_BUFFER};
 	     xrPollEvent(g.instance, &event) == XR_SUCCESS; event = {XR_TYPE_EVENT_DATA_BUFFER}) {
 		if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+			g.session_running.store(false);
 			g.running = false;
 			continue;
 		}
@@ -645,12 +655,19 @@ void HandleEvents() {
 					g.gaze_valid = false;
 					g.input[0]   = {};
 					g.input[1]   = {};
+					g.origin_in_stage = {};
+					g.boundary_count  = 0;
 				}
 				break;
 			}
 			case XR_SESSION_STATE_EXITING:
 			case XR_SESSION_STATE_LOSS_PENDING:
 				g.session_running.store(false);
+				{
+					std::lock_guard lock(g.input_mutex);
+					g.origin_in_stage = {};
+					g.boundary_count  = 0;
+				}
 				g.running = false;
 				break;
 			default: break;
@@ -755,10 +772,30 @@ void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
 	const float top    = std::atan(device.fov_tan[2]);
 	const float bottom = std::atan(device.fov_tan[3]);
 	const float eye_offset = device.ipd_m * 0.5f;
+	// The located views carry the runtime's own eye separation; keep their
+	// orientations and midpoint but re-space them to the reported IPD so the
+	// submitted projection matches what the game rendered with.
+	XrPosef tracked[2];
+	if (valid && count >= 2) {
+		tracked[0] = located[0].pose;
+		tracked[1] = located[1].pose;
+		const auto& p0 = located[0].pose.position;
+		const auto& p1 = located[1].pose.position;
+		const float dx = p1.x - p0.x, dy = p1.y - p0.y, dz = p1.z - p0.z;
+		const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+		if (len > 1e-5f && device.ipd_m > 0.0f) {
+			const float ux = dx / len, uy = dy / len, uz = dz / len;
+			const XrVector3f mid {(p0.x + p1.x) * 0.5f, (p0.y + p1.y) * 0.5f,
+			                      (p0.z + p1.z) * 0.5f};
+			const float half = device.ipd_m * 0.5f;
+			tracked[0].position = {mid.x - ux * half, mid.y - uy * half, mid.z - uz * half};
+			tracked[1].position = {mid.x + ux * half, mid.y + uy * half, mid.z + uz * half};
+		}
+	}
 	for (int eye = 0; eye < 2; eye++) {
 		const float side = eye == 0 ? -eye_offset : eye_offset;
 		auto&       view = views[eye];
-		view.pose        = valid ? located[eye].pose : XrPosef {{0, 0, 0, 1}, {side, 0, 0}};
+		view.pose = valid ? tracked[eye] : XrPosef {{0, 0, 0, 1}, {side, 0, 0}};
 		if (head.valid) {
 			view.pose = ToXr(Compose(head, FromXr(view.pose)));
 		}
@@ -932,6 +969,9 @@ public:
 	}
 
 	VrDeviceInfo GetDeviceInfo() override {
+		// The lifecycle lock keeps xrLocateViews from racing OpenXrShutdown,
+		// which clears session_running and destroys the session under it.
+		std::lock_guard lifecycle(g.lifecycle_mutex);
 		// Populate the measured IPD/FOV before the first submit when a display
 		// time is already known.
 		if (!g.device_info_valid.load(std::memory_order_acquire) &&
@@ -1179,13 +1219,19 @@ void OpenXrStartSession(GraphicContext& graphics) {
 }
 
 void OpenXrShutdown() {
-	g.session_running.store(false);
 	g.running = false;
 	if (g.thread.joinable()) {
 		g.thread.join();
 	}
-	SetBackend(nullptr);
-	DestroyInstance(nullptr);
+	{
+		// Hold the lifecycle lock while the session handles are cleared so a
+		// concurrent GetDeviceInfo either finishes its locate first or sees
+		// session_running already false.
+		std::lock_guard lifecycle(g.lifecycle_mutex);
+		g.session_running.store(false);
+		SetBackend(nullptr);
+		DestroyInstance(nullptr);
+	}
 	if (g.graphics == nullptr) {
 		return;
 	}

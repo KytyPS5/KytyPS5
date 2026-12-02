@@ -89,7 +89,18 @@ int PadVrCheckHandle(int handle) {
 
 int PadVrClose(int handle) {
 	const int hand = PadVrHand(handle);
-	return hand >= 0 && g_open[hand].exchange(false) ? OK : PAD_ERROR_INVALID_HANDLE;
+	if (hand < 0) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	std::lock_guard lock(g_vibration_mutex);
+	if (!g_open[hand].exchange(false)) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	// Backends that re-apply the stored amplitude every frame keep vibrating
+	// after the port closes unless an explicit zero is sent. The disable flag
+	// is left alone so a reopen is not silently muted.
+	Vr::ActiveBackend().SetHaptics(hand, 0.0f, 1.0f);
+	return OK;
 }
 
 static uint8_t ToByte(float value) {
@@ -203,10 +214,15 @@ int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity) {
 	PRINT_NAME();
 
 	const int hand = PadVrHand(handle);
-	if (hand < 0 || !g_open[hand].load()) {
+	if (hand < 0) {
 		return PAD_ERROR_INVALID_HANDLE;
 	}
+	// The open check runs under the vibration lock so a request already in
+	// flight cannot store an amplitude after PadVrClose cleared the port.
 	std::lock_guard lock(g_vibration_mutex);
+	if (!g_open[hand].load()) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
 	if (!g_vibration_disabled[hand].load()) {
 		Vr::ActiveBackend().SetHaptics(hand, intensity / 255.0f, 1.0f);
 	}

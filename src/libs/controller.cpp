@@ -538,7 +538,9 @@ void GameController::SetDevices(int active_id) {
 	m_next_touch_id = 1;
 	m_vibration                = {};
 	m_vibration_until          = 0;
-	m_vibration_disabled       = false;
+	// m_vibration_disabled intentionally survives device changes: the guest
+	// disabled vibration until it re-enables it, and a replacement pad must
+	// not start rumbling from an old request.
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
 }
@@ -1546,6 +1548,13 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	LOGF("\t large_motor = %d\n"
 	     "\t small_motor = %d\n",
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
+
+	// Sense controller handles share the per-hand vibration gate with
+	// PadVrControllerSetVibration, so PadDisableVibration covers this path too.
+	if (PadVrHand(handle) >= 0) {
+		return PadVrControllerSetVibration(
+		    handle, static_cast<uint8_t>(std::max(param->large_motor, param->small_motor)));
+	}
 
 	PlayerForHandle(handle)->SetVibration(param->large_motor, param->small_motor);
 

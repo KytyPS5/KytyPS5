@@ -1014,8 +1014,8 @@ static int AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Comm
 	}
 
 	auto& state = it->second;
-	if (const int result = CheckCommandBufferRecordSpace(state, record_size); result != OK) {
-		return result;
+	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
+		return LibKernel::KERNEL_ERROR_EBUSY;
 	}
 	void* dest = reinterpret_cast<void*>(state.buffer + state.write_offset);
 	if (record != nullptr) {
@@ -1024,8 +1024,8 @@ static int AppendCommandRecord(uint64_t command_buffer, CommandBufferState::Comm
 		std::memset(dest, 0, record_size);
 	}
 	state.commands.push_back({state.write_offset, std::move(command)});
-	CommitCommandBufferRecord(command_buffer, state, record_size);
-	return OK;
+	return CommitCommandBufferRecord(command_buffer, &state, record_size) ? OK
+	                                                                    : LibKernel::KERNEL_ERROR_EBUSY;
 }
 
 static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_t id,

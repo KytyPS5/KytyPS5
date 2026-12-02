@@ -550,19 +550,12 @@ constexpr uint64_t APR_MAP_END_RECORD_SIZE       = 0x04;
 constexpr uint64_t AMM_MAP_RECORD_SIZE           = 0x20;
 constexpr uint64_t AMM_MAP_DIRECT_RECORD_SIZE    = 0x30;
 constexpr uint64_t AMM_UNMAP_RECORD_SIZE         = 0x20;
+constexpr uint64_t AMM_MAP_AS_PRT_RECORD_SIZE    = 0x0c;
 constexpr uint64_t AMM_PAGE_SIZE                 = 0x4000;
 constexpr int      AMM_MAP_FIXED                 = 0x10;
 constexpr int      AMM_USAGE_DIRECT              = 0;
 constexpr int      AMM_USAGE_AUTO                = 1;
-constexpr int      PROT_CPU_READ                 = 0x01;
-constexpr int      PROT_CPU_WRITE                = 0x02;
 constexpr int      PROT_CPU_EXEC                 = 0x04;
-constexpr int      PROT_GPU_READ                 = 0x10;
-constexpr int      PROT_GPU_WRITE                = 0x20;
-constexpr int      PROT_AMPR_READ                = 0x40;
-constexpr int      PROT_AMPR_WRITE               = 0x80;
-constexpr int      PROT_ACP_READ                 = 0x100;
-constexpr int      PROT_ACP_WRITE                = 0x200;
 constexpr uint64_t APR_MAX_READ_LENGTH           = 0x0000000100000000ull;
 constexpr uint64_t APR_MAX_FILE_OFFSET           = 0x0000010000000000ull;
 constexpr uint64_t APR_MAX_APP_ADDRESS           = 0x0000f00000000000ull;
@@ -573,6 +566,9 @@ constexpr uint32_t APR_TYPE_MAP_ACTIVE           = 0x00020000;
 enum class AmmCommandKind : uint32_t {
 	MapAuto,
 	MapDirect,
+	MapAsPrt,
+	RemapIntoPrt,
+	AllocatePaForPrt,
 	Unmap,
 };
 
@@ -610,6 +606,7 @@ struct CommandBufferState {
 	struct AmmMapCommand {
 		AmmCommandKind kind        = AmmCommandKind::MapAuto;
 		uint64_t       va          = 0;
+		uint64_t       old_va      = 0;
 		uint64_t       dmem_offset = 0;
 		uint64_t       size        = 0;
 		int32_t        type        = 0;
@@ -1008,6 +1005,29 @@ static bool AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32
 	return true;
 }
 
+static int AppendCommandRecord(uint64_t command_buffer, CommandBufferState::CommandData command,
+                               uint64_t record_size, const void* record = nullptr) {
+	std::scoped_lock      lock(g_command_buffer_mutex);
+	CommandBufferIterator it;
+	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
+		return LibKernel::KERNEL_ERROR_EFAULT;
+	}
+
+	auto& state = it->second;
+	if (const int result = CheckCommandBufferRecordSpace(state, record_size); result != OK) {
+		return result;
+	}
+	void* dest = reinterpret_cast<void*>(state.buffer + state.write_offset);
+	if (record != nullptr) {
+		std::memcpy(dest, record, record_size);
+	} else {
+		std::memset(dest, 0, record_size);
+	}
+	state.commands.push_back({state.write_offset, std::move(command)});
+	CommitCommandBufferRecord(command_buffer, state, record_size);
+	return OK;
+}
+
 static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_t id,
                                     uint64_t data) {
 	std::array<uint8_t, KERNEL_EVENT_RECORD_SIZE> record {};
@@ -1017,23 +1037,8 @@ static bool AppendKernelEventRecord(uint64_t command_buffer, uint64_t eq, int32_
 	std::memcpy(&record[0x10], &id, sizeof(id));
 	std::memcpy(&record[0x18], &data, sizeof(data));
 
-	std::scoped_lock      lock(g_command_buffer_mutex);
-	CommandBufferIterator it;
-	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
-		return false;
-	}
-
-	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE)) {
-		return false;
-	}
-
-	const auto record_offset = state.write_offset;
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), record.data(),
-	            record.size());
-	state.commands.push_back(
-	    {record_offset, CommandBufferState::KernelEventCommand {eq, id, data}});
-	return CommitCommandBufferRecord(command_buffer, &state, KERNEL_EVENT_RECORD_SIZE);
+	return AppendCommandRecord(command_buffer, CommandBufferState::KernelEventCommand {eq, id, data},
+	                           record.size(), record.data()) == OK;
 }
 
 static bool ValidateAmmMapArgs(uint64_t va, uint64_t size) {
@@ -1055,61 +1060,24 @@ static int KYTY_SYSV_ABI AmmCommandBufferDestructor(void* command_buffer) {
 	return OK;
 }
 
-static int NormalizeAmmProtection(int prot) {
-	constexpr int cpu_gpu_bits =
-	    PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC | PROT_GPU_READ | PROT_GPU_WRITE;
-
-	int normalized = prot & cpu_gpu_bits;
-
-	if ((prot & PROT_AMPR_READ) != 0) {
-		normalized |= PROT_CPU_READ;
-	}
-	if ((prot & PROT_AMPR_WRITE) != 0) {
-		normalized |= PROT_CPU_READ | PROT_CPU_WRITE;
-	}
-	if ((prot & PROT_ACP_READ) != 0) {
-		normalized |= PROT_CPU_READ;
-	}
-	if ((prot & PROT_ACP_WRITE) != 0) {
-		normalized |= PROT_CPU_READ | PROT_CPU_WRITE;
-	}
-
-	return normalized;
-}
-
 static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command) {
-	if (!ValidateAmmMapArgs(command.va, command.size)) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
+	const bool allocate_prt = command.kind == AmmCommandKind::AllocatePaForPrt;
+	if (command.kind == AmmCommandKind::MapAuto || allocate_prt) {
+		return LibKernel::Memory::MapAutomaticMemory(
+		    command.va, command.size, command.type, command.prot, allocate_prt);
 	}
-
-	if (command.kind == AmmCommandKind::MapAuto) {
-		return LibKernel::Memory::MapAutomaticMemory(command.va, command.size, command.type,
-		                                             NormalizeAmmProtection(command.prot));
+	if (command.kind == AmmCommandKind::MapAsPrt) {
+		return LibKernel::Memory::MapPrtMemory(command.va, command.size);
+	}
+	if (command.kind == AmmCommandKind::RemapIntoPrt) {
+		return LibKernel::Memory::RemapIntoPrtMemory(command.va, command.old_va, command.size,
+		                                             command.prot);
 	}
 
 	void* addr = reinterpret_cast<void*>(command.va);
 	return LibKernel::Memory::KernelMapDirectMemory2(
-	    &addr, command.size, command.type, NormalizeAmmProtection(command.prot), AMM_MAP_FIXED,
+	    &addr, command.size, command.type, command.prot, AMM_MAP_FIXED,
 	    static_cast<int64_t>(command.dmem_offset), AMM_PAGE_SIZE);
-}
-
-static bool AppendCommandRecord(uint64_t command_buffer, CommandBufferState::CommandData command,
-                                uint64_t record_size) {
-	std::scoped_lock      lock(g_command_buffer_mutex);
-	CommandBufferIterator it;
-	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
-		return false;
-	}
-
-	auto& state = it->second;
-	if (!EnsureCommandBufferRecordSpace(command_buffer, &state, record_size)) {
-		return false;
-	}
-
-	auto* record_addr    = reinterpret_cast<void*>(state.buffer + state.write_offset);
-	std::memset(record_addr, 0, static_cast<size_t>(record_size));
-	state.commands.push_back({state.write_offset, std::move(command)});
-	return CommitCommandBufferRecord(command_buffer, &state, record_size);
 }
 
 static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
@@ -1884,9 +1852,7 @@ static int KYTY_SYSV_ABI CommandBufferWaitOnAddress(void*              command_b
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {
 	                               reinterpret_cast<uint64_t>(address), value, compare, false},
-	                           0x20)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           0x20);
 }
 
 static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* command_buffer, uint8_t index,
@@ -1900,9 +1866,7 @@ static int KYTY_SYSV_ABI CommandBufferWaitOnCounter(void* command_buffer, uint8_
 	EXIT_NOT_IMPLEMENTED(access != 1 || mask_op != 0 || flush != 0 || value > UINT32_MAX);
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {index, value, compare, true},
-	                           0x20)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           0x20);
 }
 
 static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* address,
@@ -1914,9 +1878,7 @@ static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* ad
 	return AppendCommandRecord(
 	           reinterpret_cast<uint64_t>(command_buffer),
 	           CommandBufferState::WriteAddressCommand {reinterpret_cast<uint64_t>(address), value},
-	           record_size)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	           record_size);
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteAddress(void* command_buffer, volatile uint64_t* address,
@@ -1946,9 +1908,7 @@ static int KYTY_SYSV_ABI CommandBufferWriteCounter(void* command_buffer, uint8_t
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WriteCounterCommand {
 	                               index, static_cast<uint32_t>(value)},
-	                           0x20)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           0x20);
 }
 
 static int KYTY_SYSV_ABI CommandBufferWriteCounterOnCompletion(void* command_buffer, uint8_t,
@@ -2183,9 +2143,7 @@ static int KYTY_SYSV_ABI AmmCommandBufferMap(void* command_buffer, uint64_t va, 
 	command.prot = prot;
 
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
-	                           AMM_MAP_RECORD_SIZE)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           AMM_MAP_RECORD_SIZE);
 }
 
 static int KYTY_SYSV_ABI AmmCommandBufferMapWithGpuMaskId(void* command_buffer, uint64_t va,
@@ -2206,9 +2164,7 @@ static int KYTY_SYSV_ABI AmmCommandBufferMapWithGpuMaskId(void* command_buffer, 
 	command.gpu_mask_id = gpu_mask_id;
 
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
-	                           AMM_MAP_RECORD_SIZE)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           AMM_MAP_RECORD_SIZE);
 }
 
 static int KYTY_SYSV_ABI AmmCommandBufferMapDirect(void* command_buffer, uint64_t va,
@@ -2230,9 +2186,7 @@ static int KYTY_SYSV_ABI AmmCommandBufferMapDirect(void* command_buffer, uint64_
 	command.prot        = prot;
 
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
-	                           AMM_MAP_DIRECT_RECORD_SIZE)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           AMM_MAP_DIRECT_RECORD_SIZE);
 }
 
 static int KYTY_SYSV_ABI AmmCommandBufferMapDirectWithGpuMaskId(void* command_buffer, uint64_t va,
@@ -2256,9 +2210,89 @@ static int KYTY_SYSV_ABI AmmCommandBufferMapDirectWithGpuMaskId(void* command_bu
 	command.gpu_mask_id = gpu_mask_id;
 
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
-	                           AMM_MAP_DIRECT_RECORD_SIZE)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           AMM_MAP_DIRECT_RECORD_SIZE);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferMapAsPrt(void* command_buffer, uint64_t va,
+                                                  uint64_t size) {
+	PRINT_NAME();
+
+	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size)) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	CommandBufferState::AmmMapCommand command {};
+	command.kind = AmmCommandKind::MapAsPrt;
+	command.va   = va;
+	command.size = size;
+
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
+	                           AMM_MAP_AS_PRT_RECORD_SIZE);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferAllocatePaForPrt(void* command_buffer, uint64_t va,
+                                                          uint64_t size, int32_t type, int32_t prot) {
+	PRINT_NAME();
+
+	if (command_buffer == nullptr || !LibKernel::Memory::IsAmmMemoryRange(va, size) ||
+	    type < 11 || type > 20 || (prot & ~0x3f3) != 0) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	// CPU, AMPR and ACP writes also grant the corresponding read access.
+	prot |= (prot >> 1) & 0x141;
+	const uint32_t record[] = {
+	    0x326u | static_cast<uint32_t>(type) << 27 | static_cast<uint32_t>(prot) << 12,
+	    static_cast<uint32_t>(va >> 14),
+	    0x40000000u | static_cast<uint32_t>((size >> 12) & 0x1ffffffc) |
+	        static_cast<uint32_t>((va >> 46) & 3),
+	    0x3fbu};
+	CommandBufferState::AmmMapCommand command {.kind = AmmCommandKind::AllocatePaForPrt,
+	                                           .va = va, .size = size, .type = type, .prot = prot};
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
+	                           sizeof(record), record);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferRemapIntoPrt(void* command_buffer, uint64_t va,
+                                                      uint64_t old_va, uint64_t size, int32_t prot,
+                                                      int32_t prot_mask) {
+	PRINT_NAME();
+
+	uint32_t record[4];
+	if (command_buffer == nullptr || (prot & PROT_CPU_EXEC) != 0 ||
+	    LibKernel::Memory::KernelWriteRemapIntoPrtCommand(record, va, old_va, size, prot,
+	                                                      prot_mask, nullptr) != OK) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	CommandBufferState::AmmMapCommand command {};
+	command.kind   = AmmCommandKind::RemapIntoPrt;
+	command.va     = va;
+	command.old_va = old_va;
+	command.size   = size;
+	command.prot   = prot;
+
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
+	                           sizeof(record), record);
+}
+
+static int KYTY_SYSV_ABI AmmCommandBufferUnmapToPrt(void* command_buffer, uint64_t va,
+                                                    uint64_t size) {
+	PRINT_NAME();
+
+	uint32_t record[3];
+	if (command_buffer == nullptr ||
+	    LibKernel::Memory::KernelWriteUnmapToPrtCommand(record, va, size, nullptr) != OK) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+
+	// The range ends in the state MapAsPrt leaves it in.
+	CommandBufferState::AmmMapCommand command {};
+	command.kind = AmmCommandKind::MapAsPrt;
+	command.va   = va;
+	command.size = size;
+
+	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
+	                           sizeof(record), record);
 }
 
 static int KYTY_SYSV_ABI AmmCommandBufferUnmap(void* command_buffer, uint64_t va, uint64_t size) {
@@ -2274,9 +2308,7 @@ static int KYTY_SYSV_ABI AmmCommandBufferUnmap(void* command_buffer, uint64_t va
 	command.size = size;
 
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer), command,
-	                           AMM_UNMAP_RECORD_SIZE)
-	           ? OK
-	           : LibKernel::KERNEL_ERROR_EBUSY;
+	                           AMM_UNMAP_RECORD_SIZE);
 }
 
 static int KYTY_SYSV_ABI AmmGiveDirectMemory(int64_t search_start, int64_t search_end,
@@ -2368,18 +2400,6 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetResult(void*    command_buf
 static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id) {
 	PRINT_NAME();
 	return AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH;
-}
-
-static int KYTY_SYSV_ABI AmmCommandBufferMapAsPrt(void* command_buffer, uint64_t va,
-                                                  uint64_t size) {
-	PRINT_NAME();
-	return OK;
-}
-
-static int KYTY_SYSV_ABI AmmCommandBufferAllocatePaForPrt(void* command_buffer, uint64_t va,
-                                                          uint64_t size, int32_t type, int32_t prot) {
-	PRINT_NAME();
-	return OK;
 }
 
 } // namespace Ampr
@@ -2475,6 +2495,8 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("kOfZlhbVAkc", Ampr::AmmCommandBufferMapDirectWithGpuMaskId);
 	LIB_FUNC("ZJCgt+aPHAU", Ampr::AmmCommandBufferMapAsPrt);
 	LIB_FUNC("d3lKWPM6odc", Ampr::AmmCommandBufferAllocatePaForPrt);
+	LIB_FUNC("0Xo9g4goDXU", Ampr::AmmCommandBufferRemapIntoPrt);
+	LIB_FUNC("3A2X6OCHtnA", Ampr::AmmCommandBufferUnmapToPrt);
 	LIB_FUNC("M-VFI2DJWQA", Ampr::AmmCommandBufferUnmap);
 	LIB_FUNC("lwS-7y3jcBI", Ampr::AmmSubmitCommandBuffer);
 	LIB_FUNC("NnKhlMJtIsI", Ampr::AmmSubmitCommandBufferAndGetId);

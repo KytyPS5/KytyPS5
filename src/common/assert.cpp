@@ -24,6 +24,9 @@ SoftExitScope::~SoftExitScope() {
 static void ThrowIfSoft([[maybe_unused]] const std::string& text) {
 #if defined(__cpp_exceptions)
 	if (t_soft_exit && std::getenv("KTYTY_NO_SOFT_EXIT") == nullptr) {
+		// A soft exit that escapes its catch (e.g. thrown during another unwind) ends in
+		// std::terminate with no message; leave the text in the log before throwing.
+		Log::WriteToConsoleAndLog(fmt::format("SoftExitError: {}\n", text));
 		throw SoftExitError(text);
 	}
 #endif

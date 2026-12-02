@@ -116,7 +116,12 @@ static vk::StencilOpState ConvertStencilState(
 	const auto required_samples = vulkan_sample_count(samples);
 	const auto supports         = [&](vk::Format format) {
 		vk::ImageFormatProperties properties {};
+		// vkGetPhysicalDeviceImageFormatProperties can succeed for a format whose optimal
+		// tiling features lack depth/stencil attachment (e.g. D24S8 on Polaris): check both.
 		return format != vk::Format::eUndefined &&
+		       (graphics.GetFormatProperties(format).optimalTilingFeatures &
+		        vk::FormatFeatureFlagBits::eDepthStencilAttachment) ==
+		           vk::FormatFeatureFlagBits::eDepthStencilAttachment &&
 		       graphics.GetImageFormatProperties(
 		           format, vk::ImageType::e2D, vk::ImageTiling::eOptimal, DepthTargetImageUsage(),
 		           vk::ImageCreateFlags {}, &properties) == vk::Result::eSuccess &&

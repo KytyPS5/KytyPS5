@@ -13,6 +13,7 @@ LIB_VERSION("VideoOut", 1, "VideoOut", 1, 1);
 LIB_DEFINE(InitVideoOut_1) {
 	PRINT_NAME_ENABLE(true);
 
+	LIB_FUNC("pA8xxaySl7A", VideoOut::VideoOutSetGlobalBlendSpace);
 	LIB_FUNC("Up36PTk687E", VideoOut::VideoOutOpen);
 	LIB_FUNC("uquVH4-Du78", VideoOut::VideoOutClose);
 	LIB_FUNC("WkYtyOg30do", VideoOut::VideoOutSetFlipMaster);

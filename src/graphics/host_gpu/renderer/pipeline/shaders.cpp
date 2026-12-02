@@ -287,6 +287,18 @@ static int GraphicsPipelineCrashFilter(EXCEPTION_POINTERS* info) {
 	return EXCEPTION_EXECUTE_HANDLER;
 }
 
+#if defined(_WIN32)
+static vk::Result CreateComputePipelineImpl(vk::Device device, vk::PipelineCache cache,
+                                            const vk::ComputePipelineCreateInfo& info,
+                                            vk::Pipeline& out) {
+	__try {
+		return device.createComputePipelines(cache, 1, &info, nullptr, &out);
+	} __except (GraphicsPipelineCrashFilter(GetExceptionInformation())) {
+		return vk::Result::eErrorUnknown;
+	}
+}
+#endif
+
 static vk::Result CreateGraphicsPipelineImpl(vk::Device device, vk::PipelineCache cache,
                                              const vk::GraphicsPipelineCreateInfo& info,
                                              vk::Pipeline& out) {
@@ -747,7 +759,12 @@ static vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache:
 
 	const ScopedDriverCreation creation({"cs", nullptr, nullptr, nullptr},
 	                                    {module.info.shader_hash, 0, 0, 0});
+#if defined(_WIN32)
+	Common::HostException::GuardedRegion guarded;
+	return CreateComputePipelineImpl(graphics.device, driver_cache, info, pipeline.pipeline);
+#else
 	return graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
+#endif
 }
 
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,

@@ -1,7 +1,12 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include "common/assert.h"
+#include "common/hostException.h"
 #include "common/logging/log.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
@@ -130,12 +135,37 @@ void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	}
 }
 
+#if defined(_WIN32)
+// Adrenalin can fault inside vkCreateShaderModule (observed on Polaris after a failed pipeline
+// compile): report a driver fault as a normal error so the caller's soft-exit path drops the
+// shader instead of the process dying on an access violation.
+static int ShaderModuleCrashFilter(EXCEPTION_POINTERS* info) {
+	const auto code = info->ExceptionRecord->ExceptionCode;
+	if (code != EXCEPTION_ACCESS_VIOLATION && code != STATUS_GUARD_PAGE_VIOLATION) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
 vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device) {
 	vk::ShaderModuleCreateInfo create_info {};
 	create_info.codeSize    = code.size_bytes();
 	create_info.pCode       = code.data();
 	vk::ShaderModule module = nullptr;
-	const auto        result = device.createShaderModule(&create_info, nullptr, &module);
+	vk::Result        result;
+#if defined(_WIN32)
+	{
+		Common::HostException::GuardedRegion guarded;
+		__try {
+			result = device.createShaderModule(&create_info, nullptr, &module);
+		} __except (ShaderModuleCrashFilter(GetExceptionInformation())) {
+			result = vk::Result::eErrorUnknown;
+		}
+	}
+#else
+	result = device.createShaderModule(&create_info, nullptr, &module);
+#endif
 	if (result != vk::Result::eSuccess) {
 		LOGF("CompileSPV: createShaderModule failed: %s (%d), words=%zu\n",
 		     vk::to_string(result).c_str(), static_cast<int>(result), code.size());

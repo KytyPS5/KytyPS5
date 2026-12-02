@@ -3989,12 +3989,16 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop) {
 			}
 			state.running++;
 		}
-		if (pipeline) {
-			CreateManifestPipeline(index);
-		} else {
-			BuildManifestModule(index, *code,
-			                    back_code ? std::span<const uint32_t>(*back_code)
-			                              : std::span<const uint32_t> {});
+		try {
+			if (pipeline) {
+				CreateManifestPipeline(index);
+			} else {
+				BuildManifestModule(index, *code,
+				                    back_code ? std::span<const uint32_t>(*back_code)
+				                              : std::span<const uint32_t> {});
+			}
+		} catch (const std::exception& error) {
+			ManifestLog("Pipeline manifest: module build escaped: {}", error.what());
 		}
 		{
 			std::scoped_lock lock(state.mutex);

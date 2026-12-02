@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
@@ -128,8 +129,12 @@ vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device) {
 	create_info.codeSize    = code.size_bytes();
 	create_info.pCode       = code.data();
 	vk::ShaderModule module = nullptr;
-	RequireVulkanSuccess(device.createShaderModule(&create_info, nullptr, &module),
-	                     "create SPIR-V shader module");
+	const auto        result = device.createShaderModule(&create_info, nullptr, &module);
+	if (result != vk::Result::eSuccess) {
+		LOGF("CompileSPV: createShaderModule failed: %s (%d), words=%zu\n",
+		     vk::to_string(result).c_str(), static_cast<int>(result), code.size());
+	}
+	RequireVulkanSuccess(result, "create SPIR-V shader module");
 	return module;
 }
 

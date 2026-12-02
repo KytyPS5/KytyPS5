@@ -29,6 +29,11 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <excpt.h>
+#include <windows.h>
+#endif
+
 namespace Libs::Graphics {
 
 namespace {
@@ -262,6 +267,34 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
 	                                                          &pipeline.pipeline_layout) !=
 	                     vk::Result::eSuccess);
+}
+
+// Adrenalin sometimes crashes inside vkCreateGraphicsPipelines (observed: access violation in
+// amdvlk64.dll on Polaris). These record the fault so the pipeline can drop like any other driver
+// failure instead of ending the process; CreateGraphicsPipelineGuarded writes them.
+static thread_local std::uint32_t t_pipeline_crash_code    = 0;
+static thread_local uintptr_t   t_pipeline_crash_address = 0;
+
+#if defined(_WIN32)
+static int GraphicsPipelineCrashFilter(EXCEPTION_POINTERS* info) {
+	t_pipeline_crash_code    = info->ExceptionRecord->ExceptionCode;
+	t_pipeline_crash_address = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+	return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
+static vk::Result CreateGraphicsPipelineGuarded(vk::Device device, vk::PipelineCache cache,
+                                                const vk::GraphicsPipelineCreateInfo& info,
+                                                vk::Pipeline& out) {
+#if defined(_WIN32)
+	__try {
+		return device.createGraphicsPipelines(cache, 1, &info, nullptr, &out);
+	} __except (GraphicsPipelineCrashFilter(GetExceptionInformation())) {
+		return vk::Result::eErrorUnknown;
+	}
+#else
+	return device.createGraphicsPipelines(cache, 1, &info, nullptr, &out);
+#endif
 }
 
 // Manifest records and driver caches can carry a host depth/stencil format this device cannot
@@ -538,8 +571,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		const ScopedDriverCreation creation(
 		    {name(0, mesh ? "ms" : "vs"), name(1, "hs"), name(2, "ds"), name(3, "ps")},
 		    {hash(0), hash(1), hash(2), hash(3)});
-		result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
-		                                                 &pipeline.pipeline);
+		result = CreateGraphicsPipelineGuarded(graphics.device, driver_cache, pipeline_info,
+		                                       pipeline.pipeline);
 	}
 	if (result != vk::Result::eSuccess) {
 		// Dump every input of vkCreateGraphicsPipelines so the failure can be replayed
@@ -548,6 +581,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			std::vector<std::string> lines;
 			lines.push_back(fmt::format("vs={:016x} hs={:016x} ds={:016x} ps={:016x}", hash(0),
 			                            hash(1), hash(2), hash(3)));
+			if (t_pipeline_crash_code != 0) {
+				lines.push_back(fmt::format("driver crash code=0x{:08x} address=0x{:x}",
+				                            t_pipeline_crash_code, t_pipeline_crash_address));
+				t_pipeline_crash_code    = 0;
+				t_pipeline_crash_address = 0;
+			}
 			lines.push_back(fmt::format("mesh={} rect_list={} with_depth={} push_desc={} "
 			                            "native={} heap={} push_stages={}",
 			                            mesh, rect_list, with_depth, pipeline.uses_push_descriptors,

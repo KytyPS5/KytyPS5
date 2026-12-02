@@ -8920,6 +8920,85 @@ public:
                   ReadCachedTexel(name, context, prefix_id, {}, {1, 1, 1}, htile_layers - 1) ==
                       std::vector<u32>{std::bit_cast<u32>(0.25f)},
               "rebinding a depth prefix discarded the remaining storage layers");
+      Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000),
+              "the depth prefix did not register its HTile range");
+      const auto prefix_alias = texture_cache.FindImage(htile_storage);
+      Require(name, "HTile array storage alias layers",
+              prefix_alias != prefix_id &&
+                  ReadCachedTexel(name, context, prefix_alias) ==
+                      std::vector<u32>{std::bit_cast<u32>(0.25f)},
+              "a storage alias applied array clear bits outside the HTile surface");
+
+      // PPSA20955: a compute shader stores only some tiles of a depth target through an R32F alias
+      // after a consumed HTile clear; the tiles it skips read the depth clear value.
+      constexpr uint64_t cleared_htile_address = base + 0x2b01000;
+      DrawTargets cleared_targets{};
+      auto &cleared_depth = cleared_targets.depth;
+      cleared_depth.desc = MakeLinearDesc(
+          base + 0x2b00000, 2 * sizeof(float), vk::Format::eD32Sfloat,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {2, 1, 1}, 1,
+          sizeof(float), 1);
+      cleared_depth.desc.type = BindingType::DepthTarget;
+      cleared_depth.desc.info.metadata.kind = ImageMetadataKind::Htile;
+      cleared_depth.desc.info.metadata.range = {cleared_htile_address, 0x200};
+      cleared_depth.desc.info.htile_initial_clear = false;
+      cleared_depth.desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      cleared_depth.desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      cleared_depth.depth_clear_value = 0.75f;
+      cleared_depth.image_id = texture_cache.FindImage(cleared_depth.desc);
+      vk::ClearValue stale_depth{};
+      stale_depth.depthStencil.depth = 0.5f;
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), cleared_depth.image_id,
+                                         {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
+                                         stale_depth);
+      texture_cache.MarkGpuWritten(cleared_depth.image_id);
+      RenderExecutorTestAccess::BindRenderTarget(context.GetRenderExecutor(),
+                                                 cleared_depth.image_id);
+      (void)RenderExecutorTestAccess::AcquireRenderTargets(
+          context.GetRenderExecutor(), scheduler.Current(), cleared_targets.colors, 0,
+          cleared_depth);
+      RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
+      Require(name, "HTile clear pending before storage",
+              texture_cache.ClearMeta(cleared_htile_address),
+              "the bound depth target did not register its HTile range");
+      auto cleared_storage = cleared_depth.desc;
+      cleared_storage.type = BindingType::Storage;
+      cleared_storage.info.pixel_format = vk::Format::eR32Sfloat;
+      cleared_storage.info.metadata = {};
+      cleared_storage.view_info.format = vk::Format::eR32Sfloat;
+      cleared_storage.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      cleared_storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      const auto cleared_alias = texture_cache.FindImage(cleared_storage);
+      Require(name, "HTile clear before storage alias",
+              !texture_cache.IsMeta(cleared_htile_address) &&
+                  ReadCachedTexel(name, context, cleared_alias, {}, {2, 1, 1}) ==
+                      std::vector<u32>(2, std::bit_cast<u32>(0.75f)),
+              "a depth-to-storage conversion dropped the pending HTile clear");
+
+      constexpr uint64_t stencil_only_htile_address = base + 0x2b11000;
+      auto stencil_only = MakeLinearDesc(
+          base + 0x2b10000, 2, vk::Format::eS8Uint, Prospero::BufferFormat::k8UInt,
+          Prospero::ImageType::kColor2D, {2, 1, 1}, 1, 1, 1);
+      stencil_only.type = BindingType::DepthTarget;
+      stencil_only.info.stencil = stencil_only.info.data;
+      stencil_only.info.metadata.kind = ImageMetadataKind::Htile;
+      stencil_only.info.metadata.range = {stencil_only_htile_address, 0x200};
+      stencil_only.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+      stencil_only.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto stencil_only_image = texture_cache.FindImage(stencil_only);
+      (void)texture_cache.FindDepthTarget(stencil_only_image, stencil_only);
+      auto stencil_storage = stencil_only;
+      stencil_storage.type = BindingType::Storage;
+      stencil_storage.info.pixel_format = vk::Format::eR8Uint;
+      stencil_storage.info.stencil = {};
+      stencil_storage.info.metadata = {};
+      stencil_storage.view_info.format = vk::Format::eR8Uint;
+      stencil_storage.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      stencil_storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      Require(name, "stencil-only HTile storage alias",
+              texture_cache.IsMetaCleared(stencil_only_htile_address, 0) &&
+                  texture_cache.FindImage(stencil_storage) != stencil_only_image,
+              "a stencil-only HTile target did not convert to storage");
 
       auto layered_stencil_desc = MakeLinearDesc(
           base + 0x27d4000, 6 * 4 * sizeof(float),

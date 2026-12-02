@@ -29,6 +29,7 @@
 #include <tuple>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -37,6 +38,15 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+
+// Hashes at most one tracker page of guest backing.
+[[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
+	std::array<uint8_t, TRACKER_PAGE_SIZE> bytes;
+	if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), size)) {
+		EXIT("TextureCache: failed to hash guest backing\n");
+	}
+	return XXH3_64bits(bytes.data(), size);
+}
 
 [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
                                   vk::ClearColorValue& clear) {
@@ -308,52 +318,21 @@ void TextureCache::TrackImage(ImageId id) {
 		return;
 	}
 	if (!image.IsTracked()) {
-		image.track_addr     = image_begin;
-		image.track_addr_end = image_end;
 		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size);
-		return;
+	} else {
+		if (image_begin < image.track_addr) {
+			m_page_manager.UpdatePageWatchers<true>(image_begin, image.track_addr - image_begin);
+		}
+		if (image.track_addr_end < image_end) {
+			m_page_manager.UpdatePageWatchers<true>(image.track_addr_end,
+			                                        image_end - image.track_addr_end);
+		}
 	}
-	if (image_begin < image.track_addr) {
-		TrackImageHead(id);
-	}
-	if (image.track_addr_end < image_end) {
-		TrackImageTail(id);
-	}
-}
-
-void TextureCache::TrackImageHead(ImageId id) {
-	auto& image = m_slot_images[id];
-	if (!image.registered) {
-		return;
-	}
-	const auto image_begin = image.info.data.address;
-	if (image_begin == image.track_addr) {
-		return;
-	}
-	if (!image.IsTracked() || image_begin > image.track_addr) {
-		EXIT("TextureCache: invalid image head tracking range\n");
-	}
-	const auto size  = image.track_addr - image_begin;
-	image.track_addr = image_begin;
-	m_page_manager.UpdatePageWatchers<true>(image_begin, size);
-}
-
-void TextureCache::TrackImageTail(ImageId id) {
-	auto& image = m_slot_images[id];
-	if (!image.registered) {
-		return;
-	}
-	const auto image_end = image.info.data.End();
-	if (image_end == image.track_addr_end) {
-		return;
-	}
-	if (!image.IsTracked() || image.track_addr_end > image_end) {
-		EXIT("TextureCache: invalid image tail tracking range\n");
-	}
-	const auto address   = image.track_addr_end;
-	const auto size      = image_end - address;
+	image.track_addr     = image_begin;
 	image.track_addr_end = image_end;
-	m_page_manager.UpdatePageWatchers<true>(address, size);
+	MarkDirtyIfEdgesModified(image);
+	image.head_hash = 0;
+	image.tail_hash = 0;
 }
 
 void TextureCache::UntrackImage(ImageId id) {
@@ -378,6 +357,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	}
 	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 	const auto size    = address - begin;
+	image.head_hash    = HashBackingMemory(begin, size);
 	image.track_addr   = address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
@@ -396,6 +376,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
 	const auto size      = end - address;
+	image.tail_hash      = HashBackingMemory(address, size);
 	image.track_addr_end = address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
@@ -403,6 +384,28 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	if (size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(address, size);
+	}
+}
+
+void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
+	// PS5: readback writes a GPU-written image's own bytes over its edge pages without a fault.
+	if (image.IsGpuModified() &&
+	    (m_readback_linear_images || m_readback_tiled_images || m_readback_storage_images)) {
+		return;
+	}
+	const auto begin = image.info.data.address;
+	const auto end   = image.info.data.End();
+	if (image.head_hash != 0) {
+		const auto head_end = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+		if (HashBackingMemory(begin, head_end - begin) != image.head_hash) {
+			image.MarkCpuDirty();
+		}
+	}
+	if (image.tail_hash != 0) {
+		const auto tail_begin = Common::AlignDown(end, TRACKER_PAGE_SIZE);
+		if (HashBackingMemory(tail_begin, end - tail_begin) != image.tail_hash) {
+			image.MarkCpuDirty();
+		}
 	}
 }
 
@@ -2173,6 +2176,8 @@ void TextureCache::RunGarbageCollector() {
 				TouchImage(*owner);
 				continue;
 			}
+			// An edge write means the guest reused the memory: free the image without download.
+			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
 			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
 				continue;

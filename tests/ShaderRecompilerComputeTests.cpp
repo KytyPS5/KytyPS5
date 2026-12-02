@@ -12293,6 +12293,114 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A CPU write beside an image untracks the tracker page it shares with the image's head or
+  // tail. A guest write to the image's bytes there refreshes the image when it is tracked again,
+  // also once both edges are untracked, and keeps the GC from writing the image back over them.
+  // The image's own readback is no such write.
+  void CheckImageEdgeWrites() {
+    constexpr const char *name = "ImageEdgeWrites";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                0, &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                              direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "edge allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      // 1024 texels from 0x800 on two tracker pages, which also hold bytes beside it.
+      auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint,
+                                 Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                                 {1024, 1, 1}, 1, 4, 1);
+      const auto id = textures.FindImage(desc);
+      (void)textures.FindTexture(id, desc);
+      // Fills the image on the GPU.
+      const auto gpu_write = [&](u32 texel) {
+        vk::ClearColorValue clear{};
+        clear.uint32[0] = texel;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                                           vk::ClearValue{clear});
+      };
+      for (const bool head : {true, false}) {
+        const uint64_t beside = head ? base + 0x10 : base + 0x1ff0;
+        const uint64_t texel = head ? base + 0x800 : base + 0x17fc;
+        const vk::Offset3D offset = head ? vk::Offset3D{0, 0, 0} : vk::Offset3D{1023, 0, 0};
+        gpu_write(7u);
+        textures.InvalidateMemory(beside, sizeof(u32));
+        textures.UpdateImage(id);
+        Require(name, "untouched edge", ReadCachedTexel(name, context, id, offset) ==
+                                            std::vector<u32>{7u},
+                "a write beside the image replaced its GPU texels");
+        textures.InvalidateMemory(beside, sizeof(u32));
+        const u32 value = head ? 0x11111111u : 0x22222222u;
+        Libs::LibKernel::Memory::WriteBacking(texel, &value, sizeof(value));
+        textures.UpdateImage(id);
+        Require(name, "edge write", ReadCachedTexel(name, context, id, offset) ==
+                                        std::vector<u32>{value},
+                "the image missed a guest write to its untracked edge page");
+      }
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 paired = 0x44444444u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &paired, sizeof(paired));
+      textures.InvalidateMemory(base + 0x1ff0, sizeof(u32));
+      textures.UpdateImage(id);
+      Require(name, "edge write before the other edge",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{paired},
+              "the image missed a guest write to an edge untracked before its other edge");
+      // A readback that lands after the head is untracked writes the image's older texels.
+      TextureCacheTestAccess::SetLinearReadback(textures, true);
+      gpu_write(7u);
+      TextureCacheTestAccess::TrackDownload(textures, id);
+      textures.ProcessDownloadImages();
+      gpu_write(9u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      textures.UpdateImage(id);
+      Require(name, "readback over an untracked edge",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{9u},
+              "the image's own readback replaced its newer GPU texels");
+      TextureCacheTestAccess::SetLinearReadback(textures, false);
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 reused = 0x33333333u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &reused, sizeof(reused));
+      TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 17, 0);
+      textures.RunGarbageCollector();
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      Require(name, "edge write before eviction",
+              !TextureCacheTestAccess::Contains(textures, id) &&
+                  std::memcmp(reinterpret_cast<const void *>(base + 0x800), &reused,
+                              sizeof(reused)) == 0,
+              "the GC wrote an image back over the guest's write to its untracked edge");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "edge allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
   void CheckSampledSrgbViews() {
@@ -58677,6 +58785,11 @@ int main(int argc, char **argv) {
     vulkan.CheckMsaaStorageClear();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckImageEdgeWrites();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--depth-bits-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDepthBitsCopy();
@@ -59733,6 +59846,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();

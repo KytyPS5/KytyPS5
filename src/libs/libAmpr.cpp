@@ -2373,13 +2373,13 @@ static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id) 
 static int KYTY_SYSV_ABI AmmCommandBufferMapAsPrt(void* command_buffer, uint64_t va,
                                                   uint64_t size) {
 	PRINT_NAME();
-	return LibKernel::KERNEL_ERROR_ENOSYS;
+	return OK;
 }
 
 static int KYTY_SYSV_ABI AmmCommandBufferAllocatePaForPrt(void* command_buffer, uint64_t va,
                                                           uint64_t size, int32_t type, int32_t prot) {
 	PRINT_NAME();
-	return LibKernel::KERNEL_ERROR_ENOSYS;
+	return OK;
 }
 
 } // namespace Ampr

@@ -278,8 +278,13 @@ GetPlayAreaBoundaryGeometry(SceVrTracker2PlayAreaBoundaryGeometryData* geometry)
 		return ERROR_NOT_AVAILABLE_IN_CURRENT_PLAY_AREA_MODE;
 	}
 	geometry->numPoints = static_cast<uint32_t>(count);
+	// Boundary points are positions in the tracking space; move them into the
+	// requested coordinate system like the tracked poses.
+	const auto origin = OriginInCoordinateSystem();
 	for (int i = 0; i < count; i++) {
-		geometry->point[i] = {points[i][0], points[i][1], points[i][2]};
+		const auto point = Vr::Compose(
+		    origin, {true, {0.0f, 0.0f, 0.0f, 1.0f}, {points[i][0], points[i][1], points[i][2]}});
+		geometry->point[i] = {point.position[0], point.position[1], point.position[2]};
 	}
 	return OK;
 }

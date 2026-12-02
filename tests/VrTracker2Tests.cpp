@@ -35,6 +35,17 @@ FakeBackend g_fake_backend;
 VrBackend& ActiveBackend() {
 	return g_fake_backend;
 }
+VrDeviceInfo ConfigVrDeviceInfo() {
+	return {};
+}
+VrDeviceInfo ActiveDeviceInfo() {
+	return {};
+}
+int PlayAreaBoundary(float points[][3], int max_points) {
+	(void)points;
+	(void)max_points;
+	return 0;
+}
 } // namespace Libs::Vr
 
 namespace Libs::LibKernel {

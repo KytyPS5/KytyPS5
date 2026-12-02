@@ -234,7 +234,7 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 	if (!g_initialized.load()) {
 		return ERROR_NOT_INITIALIZED;
 	}
-	if (Config::VrEnabled()) {
+	if (Config::VrEnabled() && Vr::ActiveBackend().IsActive()) {
 		// Virtual headset defaults: READY, MOUNT, lens separation from the
 		// active backend (runtime-measured or the configured stub).
 		info->hmuMount = 1;
@@ -353,9 +353,11 @@ static int32_t KYTY_SYSV_ABI Hmd2ReprojectionEnableVrMode(uint64_t output_mode) 
 	return OK;
 }
 
+static int32_t KYTY_SYSV_ABI ReprojectionTerminate();
+
 static int32_t KYTY_SYSV_ABI Hmd2Terminate() {
 	PRINT_NAME();
-	std::scoped_lock lock {g_lifecycle_mutex, g_reprojection_mutex};
+	std::scoped_lock lock {g_lifecycle_mutex};
 	if (!g_initialized.load()) {
 		return ERROR_NOT_INITIALIZED;
 	}

@@ -91,9 +91,11 @@ public:
 
 	// Headset characteristics; the default reports the configured PSVR2 stubs.
 	[[nodiscard]] virtual VrDeviceInfo GetDeviceInfo() { return ConfigVrDeviceInfo(); }
-	// Play-area boundary polygon on the floor plane (y = 0) in the local tracking
-	// space. Returns the point count; 0 means "no boundary", the caller then
-	// falls back to the configured stub area.
+	// Play-area boundary polygon on the floor plane, in the same tracking space
+	// the head poses are reported in; the floor's height in that space is
+	// whatever the backend reports, not necessarily y = 0. Returns the point
+	// count; 0 means "no boundary", the caller then falls back to the
+	// configured stub area.
 	virtual int GetPlayAreaBoundary(float points[][3], int max_points) { return 0; }
 };
 

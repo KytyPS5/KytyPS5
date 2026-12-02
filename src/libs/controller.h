@@ -92,6 +92,8 @@ void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ToggleGyroEmulation(int id);
 void ResetInputState();
 int  GetActiveControllerId();
+// Disables host vibration on the player routing the given host device id.
+bool SetVibrationDisabledForDevice(int id, bool disabled);
 // True when the player has a keyboard or gamepad assigned.
 bool IsPlayerConnected(int player);
 

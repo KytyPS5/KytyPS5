@@ -20,6 +20,7 @@ void       VirtualInputMouseButton(int which, uint8_t button, bool down);
 void       VirtualInputMouseWheel(int which, float delta_x, float delta_y);
 
 VrBackend& ActiveBackend() {
+	auto* backend = g_override.load(std::memory_order_acquire);
 	if (backend != nullptr && !backend->IsActive()) {
 		backend = nullptr;
 	}

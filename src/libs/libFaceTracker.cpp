@@ -314,7 +314,7 @@ static int KYTY_SYSV_ABI GetDefaultConfig(void* config) {
 		return kErrInvalid;
 	}
 	// Detection defaults mapped into the tracker config layout.
-	uint32_t words[30] = {
+	uint32_t words[31] = {
 	    0x3f574bc7, 0,         13200,      0,         0,          2,
 	    2,         0,          0,          0x3f000000, 1,          0,
 	    0x20,      4,          0x3f574bc7, 0x40000000, 0x40000000, 2,

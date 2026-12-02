@@ -334,17 +334,7 @@ Binding ParseHostInput(std::string_view host) {
 			return out;
 		}
 	}
-	if (host.starts_with("Mouse:")) {
-		int count = 0;
-		const SDL_MouseID* mice = SDL_GetMice(&count);
-		for (int i = 0; i < count; i++) {
-			if (mice[i] == SDL_GetMouseID()) {
-				out.mouse_index = i;
-				break;
-			}
-		}
-		SDL_free(mice);
-	}
+	// "Mouse:*" bindings apply to every mouse (mouse_index stays -1, a wildcard).
 	if (host == "Mouse:Left") out.mouse_button = SDL_BUTTON_LEFT;
 	else if (host == "Mouse:Middle") out.mouse_button = SDL_BUTTON_MIDDLE;
 	else if (host == "Mouse:Right") out.mouse_button = SDL_BUTTON_RIGHT;
@@ -352,9 +342,6 @@ Binding ParseHostInput(std::string_view host) {
 	else if (host == "Mouse:X2") out.mouse_button = SDL_BUTTON_X2;
 	if (out.mouse_button == 0) {
 		out.key = SDL_GetKeyFromName(std::string(host).c_str());
-	}
-	if (!host.starts_with("Mouse:")) {
-		out.mouse_index = -1;
 	}
 	return out;
 }
@@ -529,7 +516,7 @@ struct BindingTable {
 		for (const auto& b: it->second) {
 			if ((key != SDLK_UNKNOWN && b.key == key) ||
 			    (mouse_button != 0 && b.mouse_button == mouse_button &&
-			     b.mouse_index == mouse_index)) {
+			     (b.mouse_index < 0 || b.mouse_index == mouse_index))) {
 				return true;
 			}
 		}
@@ -564,7 +551,8 @@ struct BindingTable {
 				}
 			} else if (b.mouse_button != 0) {
 				for (const auto& [id, state]: mouse) {
-					if (state.index == b.mouse_index && (id & 0xff) == b.mouse_button) {
+					if ((b.mouse_index < 0 || state.index == b.mouse_index) &&
+					    (id & 0xff) == b.mouse_button) {
 						if (state.down) {
 							out.held = true;
 							if (out.down_at == 0) out.down_at = state.down_at;
@@ -731,9 +719,13 @@ void Recenter() {
 	g.hands[1].roll = -0.35f;
 	g.hands[0].trigger_resistance = resistance[0];
 	g.hands[1].trigger_resistance = resistance[1];
-	g.pads = {};
+	for (int i = 0; i < Config::MAX_PLAYERS; i++) {
+		std::memset(&g.pads[i], 0, sizeof(g.pads[i]));
+	}
 	std::memset(g.pad_valid, 0, sizeof(g.pad_valid));
-	g.mode_was = {};
+	for (int i = 0; i < VirtualState::MODE_BINDS; i++) {
+		g.mode_was[i] = false;
+	}
 	g.camera_down_ms = 0;
 	g.camera_recentered = false;
 	LOGF("VR: recentered\n");
@@ -1029,7 +1021,7 @@ int MouseIndex(int which) {
 			break;
 		}
 	}
-	SDL_free(mice);
+	SDL_free(const_cast<SDL_MouseID*>(mice));
 	return result;
 }
 

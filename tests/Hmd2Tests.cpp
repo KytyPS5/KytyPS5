@@ -36,6 +36,12 @@ FakeBackend g_fake_backend;
 VrBackend& ActiveBackend() {
 	return g_fake_backend;
 }
+VrDeviceInfo ConfigVrDeviceInfo() {
+	return {};
+}
+VrDeviceInfo ActiveDeviceInfo() {
+	return {};
+}
 } // namespace Libs::Vr
 
 namespace Libs::LibKernel {
@@ -137,10 +143,11 @@ void UseConfig(Config::ConfigOptions& options) {
 }
 
 void ResetHmd2(const FunctionTable& fns) {
+	InitializeParam param {};
 	fns.terminate();
 	fns.close(HMD_HANDLE);
-	fns.initialize(&InitializeParam {});
-	fns.open(0, 0, 0, nullptr);
+	fns.initialize(&param);
+	fns.open(Config::GetUserId(), 0, 0, nullptr);
 }
 
 TEST(Hmd2, DeviceIsAbsentWithoutTheVrFlag) {

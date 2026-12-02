@@ -130,10 +130,12 @@ struct State {
 
 	// Runtime-measured headset characteristics, valid once the views are
 	// located; until then the configured stubs are reported.
-	float device_ipd_m      = 0.0f;
-	float device_fov_tan[4] = {};
-	bool  device_info_valid = false;
-	// Play-area boundary polygon on the floor plane, in the local tracking space.
+	float            device_ipd_m      = 0.0f;
+	float            device_fov_tan[4] = {};
+	std::atomic<bool> device_info_valid {false};
+	// Play-area boundary polygon on the stage floor, expressed in the local
+	// tracking space like the head poses (its y is the stage floor height
+	// there, not necessarily 0).
 	float boundary[4][3] = {};
 	int   boundary_count = 0;
 };
@@ -398,6 +400,51 @@ bool CreateInput() {
 	return true;
 }
 
+// Locate the primary stereo views at a display time; false while the runtime
+// has no valid pose yet.
+bool LocatePrimaryViews(XrTime time, XrViewState& state, XrView (&located)[2],
+                        uint32_t& count) {
+	XrViewLocateInfo locate {XR_TYPE_VIEW_LOCATE_INFO};
+	locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+	locate.displayTime           = time;
+	locate.space                 = g.view_space;
+	count                        = 0;
+	return XR_SUCCEEDED(xrLocateViews(g.session, &locate, &state, 2, &count, located)) &&
+	       (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+}
+
+// The located eye views carry the real IPD and per-eye FOV; they feed the
+// device info the guest libraries report. Ignored until both eyes report a
+// sane IPD.
+void RecordDeviceInfo(const XrView* located) {
+	const float ipd = located[1].pose.position.x - located[0].pose.position.x;
+	if (ipd <= 0.03f || ipd >= 0.12f) {
+		return;
+	}
+	std::lock_guard lock(g.input_mutex);
+	g.device_ipd_m = ipd;
+	for (int eye = 0; eye < 2; eye++) {
+		const auto& f = located[eye].fov;
+		// The temporal side is the outer edge of each eye.
+		const float out = std::tan(std::fabs(eye == 0 ? f.angleLeft : f.angleRight));
+		const float in  = std::tan(std::fabs(eye == 0 ? f.angleRight : f.angleLeft));
+		if (eye == 0) {
+			g.device_fov_tan[0] = out;
+			g.device_fov_tan[1] = in;
+			g.device_fov_tan[2] = std::tan(std::fabs(f.angleUp));
+			g.device_fov_tan[3] = std::tan(std::fabs(f.angleDown));
+		} else {
+			g.device_fov_tan[0] = (g.device_fov_tan[0] + out) * 0.5f;
+			g.device_fov_tan[1] = (g.device_fov_tan[1] + in) * 0.5f;
+			g.device_fov_tan[2] =
+			    (g.device_fov_tan[2] + std::tan(std::fabs(f.angleUp))) * 0.5f;
+			g.device_fov_tan[3] =
+			    (g.device_fov_tan[3] + std::tan(std::fabs(f.angleDown))) * 0.5f;
+		}
+	}
+	g.device_info_valid.store(true, std::memory_order_release);
+}
+
 // The head is tracked while the frame loop runs; the controllers only while the session has focus.
 void PollInput(XrTime time) {
 	const auto head = Locate(g.view_space, time);
@@ -468,6 +515,16 @@ void PollInput(XrTime time) {
 					gaze_valid = true;
 				}
 			}
+		}
+	}
+	// Report the runtime-measured IPD/FOV as soon as the views locate, so guest
+	// queries made before the first submitted frame already see them.
+	if (!g.device_info_valid.load(std::memory_order_acquire)) {
+		XrViewState state {XR_TYPE_VIEW_STATE};
+		XrView      located[2] {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+		uint32_t    count      = 0;
+		if (LocatePrimaryViews(time, state, located, count) && count >= 2) {
+			RecordDeviceInfo(located);
 		}
 	}
 	// The STAGE bounds rect becomes the boundary polygon; without room-scale
@@ -641,44 +698,12 @@ bool UpdateSwapchain() {
 // and the runtime reprojects it as the head moves. Eye offsets come from the runtime.
 void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
                 XrCompositionLayerProjectionView (&views)[2]) {
-	XrViewLocateInfo locate {XR_TYPE_VIEW_LOCATE_INFO};
-	locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-	locate.displayTime           = time;
-	locate.space                 = g.view_space;
 	XrViewState state {XR_TYPE_VIEW_STATE};
 	XrView      located[2] {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
 	uint32_t    count = 0;
-	const bool  valid =
-	    XR_SUCCEEDED(xrLocateViews(g.session, &locate, &state, 2, &count, located)) &&
-	    (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
+	const bool  valid = LocatePrimaryViews(time, state, located, count);
 	if (valid && count >= 2) {
-		// The located eye views carry the real IPD and per-eye FOV; they feed
-		// the device info the guest libraries report.
-		const float ipd = located[1].pose.position.x - located[0].pose.position.x;
-		if (ipd > 0.03f && ipd < 0.12f) {
-			std::lock_guard lock(g.input_mutex);
-			g.device_ipd_m = ipd;
-			for (int eye = 0; eye < 2; eye++) {
-				const auto& f = located[eye].fov;
-				// The temporal side is the outer edge of each eye.
-				const float out = std::tan(std::fabs(eye == 0 ? f.angleLeft : f.angleRight));
-				const float in  = std::tan(std::fabs(eye == 0 ? f.angleRight : f.angleLeft));
-				if (eye == 0) {
-					g.device_fov_tan[0] = out;
-					g.device_fov_tan[1] = in;
-					g.device_fov_tan[2] = std::tan(std::fabs(f.angleUp));
-					g.device_fov_tan[3] = std::tan(std::fabs(f.angleDown));
-				} else {
-					g.device_fov_tan[0] = (g.device_fov_tan[0] + out) * 0.5f;
-					g.device_fov_tan[1] = (g.device_fov_tan[1] + in) * 0.5f;
-					g.device_fov_tan[2] =
-					    (g.device_fov_tan[2] + std::tan(std::fabs(f.angleUp))) * 0.5f;
-					g.device_fov_tan[3] =
-					    (g.device_fov_tan[3] + std::tan(std::fabs(f.angleDown))) * 0.5f;
-				}
-			}
-			g.device_info_valid = true;
-		}
+		RecordDeviceInfo(located);
 	}
 	const auto& head = g.shown_head;
 	// The submitted projection matches the FOV the guest libraries report.
@@ -854,7 +879,18 @@ public:
 		}
 	}
 
-	VrDeviceInfo GetDeviceInfo() override { return EffectiveDeviceInfo(); }
+	VrDeviceInfo GetDeviceInfo() override {
+		// Wait for the runtime-measured values so guest queries agree with the
+		// projection the compositor submits; the configured stubs answer on
+		// timeout or when the session stops.
+		const auto deadline = std::chrono::steady_clock::now() +
+		                      std::chrono::milliseconds(500);
+		while (g.session_running.load() && !g.device_info_valid.load() &&
+		       std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return EffectiveDeviceInfo();
+	}
 
 	int GetPlayAreaBoundary(float points[][3], int max_points) override {
 		if (!g.running) {

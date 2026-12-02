@@ -749,6 +749,13 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	    handle->NumArgs() == 0u) {
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
+	// Specialization found no other candidate for this indirect access: it can only name
+	// the root image itself, so no flattened-SRT lookup is needed.
+	if (image.indirect_resources.size() == 1u && image.indirect_resources[0] == mem.resource) {
+		std::fprintf(stderr, "INDDBG hash=%llx res=%u lowered to direct access\n",
+		             (unsigned long long)state.program.shader_hash, mem.resource);
+		return emit(mem.resource, 0u);
+	}
 	const auto key = key_override != 0u ? key_override : ctx.Def(handle->Arg(0));
 	if (state.flattened_srt_variable == 0) {
 		std::fprintf(stderr,

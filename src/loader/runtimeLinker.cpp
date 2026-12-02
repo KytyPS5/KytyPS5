@@ -765,6 +765,11 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			return true;
 		}
 	}
+	// A thread inside a GuardedRegion (a host call with its own SEH handler, e.g. a driver
+	// known to fault) leaves the exception to it instead of reporting and terminating.
+	if (Common::HostException::InGuardedRegion()) {
+		return false;
+	}
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.
 	{

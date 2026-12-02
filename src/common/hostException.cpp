@@ -271,6 +271,20 @@ static bool InstallPlatformHandler() {
 	return true;
 }
 
+static thread_local uint32_t t_guarded_regions = 0;
+
+GuardedRegion::GuardedRegion() {
+	++t_guarded_regions;
+}
+
+GuardedRegion::~GuardedRegion() {
+	--t_guarded_regions;
+}
+
+bool InGuardedRegion() {
+	return t_guarded_regions != 0;
+}
+
 // The first handler stays installed; later calls only report whether it is theirs.
 bool InstallHandler(Handler handler) {
 	static const bool installed = [handler] {

@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/hostException.h"
 #include "common/emulatorConfig.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
@@ -277,9 +278,23 @@ static thread_local uintptr_t   t_pipeline_crash_address = 0;
 
 #if defined(_WIN32)
 static int GraphicsPipelineCrashFilter(EXCEPTION_POINTERS* info) {
-	t_pipeline_crash_code    = info->ExceptionRecord->ExceptionCode;
+	const auto code = info->ExceptionRecord->ExceptionCode;
+	if (code != EXCEPTION_ACCESS_VIOLATION && code != STATUS_GUARD_PAGE_VIOLATION) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	t_pipeline_crash_code    = code;
 	t_pipeline_crash_address = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
 	return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static vk::Result CreateGraphicsPipelineImpl(vk::Device device, vk::PipelineCache cache,
+                                             const vk::GraphicsPipelineCreateInfo& info,
+                                             vk::Pipeline& out) {
+	__try {
+		return device.createGraphicsPipelines(cache, 1, &info, nullptr, &out);
+	} __except (GraphicsPipelineCrashFilter(GetExceptionInformation())) {
+		return vk::Result::eErrorUnknown;
+	}
 }
 #endif
 
@@ -287,11 +302,10 @@ static vk::Result CreateGraphicsPipelineGuarded(vk::Device device, vk::PipelineC
                                                 const vk::GraphicsPipelineCreateInfo& info,
                                                 vk::Pipeline& out) {
 #if defined(_WIN32)
-	__try {
-		return device.createGraphicsPipelines(cache, 1, &info, nullptr, &out);
-	} __except (GraphicsPipelineCrashFilter(GetExceptionInformation())) {
-		return vk::Result::eErrorUnknown;
-	}
+	// The process-wide vectored handler would report and terminate on a driver fault; the
+	// guarded region leaves it to the SEH handler above instead.
+	Common::HostException::GuardedRegion guarded;
+	return CreateGraphicsPipelineImpl(device, cache, info, out);
 #else
 	return device.createGraphicsPipelines(cache, 1, &info, nullptr, &out);
 #endif

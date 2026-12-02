@@ -39,6 +39,19 @@ using Handler = bool (*)(const ExceptionInfo&);
 
 bool InstallHandler(Handler handler);
 
+// Marks the calling thread while a host call that installs its own SEH handler runs (a driver
+// that is known to fault, e.g. vkCreateGraphicsPipelines on some Adrenalin builds). An exception
+// no handler resolves is then left to SEH instead of being reported and terminating the process.
+class GuardedRegion {
+public:
+	GuardedRegion();
+	~GuardedRegion();
+	GuardedRegion(const GuardedRegion&)            = delete;
+	GuardedRegion& operator=(const GuardedRegion&) = delete;
+};
+
+bool InGuardedRegion();
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();
 // The host signal that delivers guest signals. Fault handling blocks it, so a guest handler runs

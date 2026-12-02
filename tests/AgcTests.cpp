@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/shader/shader.h"
 #include "libs/agc.h"
 #include "loader/symbolDatabase.h"
@@ -5,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <tuple>
 
 namespace Libs {
 void InitAgcDriver_1(Loader::SymbolDatabase*);
@@ -75,11 +77,33 @@ TEST(Agc, FixedPacketSizeExportsReturnBytes) {
 	                               std::pair {"ca4KPvp0qLQ", 12u}, std::pair {"j4emHHndCPY", 12u},
 	                               std::pair {"mljzuGDZRQ4", 8u}, std::pair {"mStuvI0zOtc", 20u},
 	                               std::pair {"pYoKs3lPy88", 64u}, std::pair {"r98I08t+LOg", 64u},
-	                               std::pair {"rUuVjyR+Rd4", 20u}}) {
+	                               std::pair {"rUuVjyR+Rd4", 20u}, std::pair {"KjPeVduz6jU", 20u},
+	                               std::pair {"eCjKaqeeQ5s", 20u}}) {
 		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
 		ASSERT_NE(symbol, nullptr) << nid;
 		EXPECT_EQ(reinterpret_cast<GetSize>(symbol->vaddr)(), bytes) << nid;
 	}
+}
+
+TEST(Agc, PrimeUtcl2WritesPacketTheCpSkips) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using PrimeUtcl2    = uint32_t*(KYTY_SYSV_ABI*)(Agc::CommandBuffer*, uint8_t, uint8_t,
+	                                                const volatile void*, uint32_t);
+	const auto* address = reinterpret_cast<const volatile void*>(0x123456789abcull);
+	for (const auto [nid, mode, word1]:
+	     {std::tuple {"jt3pl7EN17o", 0xffu, 0x4000000au}, std::tuple {"szG7hz2yEhA", 0x2u, 0x2u}}) {
+		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
+		ASSERT_NE(symbol, nullptr) << nid;
+		Packet<5> cb;
+		EXPECT_EQ(
+		    reinterpret_cast<PrimeUtcl2>(symbol->vaddr)(cb.Buf(), 0xfa, mode, address, 0xffffffffu),
+		    cb.dw.data())
+		    << nid;
+		EXPECT_EQ(cb.dw, (std::array {0xc0035d00u, word1, 0x56788000u, 0x1234u, 0x3fffu})) << nid;
+	}
+	EXPECT_EQ(g_cp_op_func[Pm4::IT_PRIME_UTCL2], &CpOpNop);
+	EXPECT_TRUE(g_cp_op_keeps_draw_window[Pm4::IT_PRIME_UTCL2]);
 }
 
 TEST(Agc, AcquireMemDbFlushIsGlobal) {

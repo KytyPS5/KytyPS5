@@ -56,6 +56,7 @@ constexpr uint32_t IT_RELEASE_MEM               = 0x49;
 constexpr uint32_t IT_DMA_DATA                  = 0x50;
 constexpr uint32_t IT_ACQUIRE_MEM               = 0x58;
 constexpr uint32_t IT_REWIND                    = 0x59;
+constexpr uint32_t IT_PRIME_UTCL2               = 0x5D;
 constexpr uint32_t IT_SET_SH_REG_INDIRECT       = 0x63;
 constexpr uint32_t IT_SET_UCONFIG_REG_INDIRECT  = 0x64;
 constexpr uint32_t IT_SET_CONFIG_REG            = 0x68;

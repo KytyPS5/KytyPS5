@@ -233,6 +233,12 @@ uint32_t* KYTY_SYSV_ABI AgcAcbWaitRegMem(CommandBuffer* buf, uint8_t size, uint8
 uint64_t KYTY_SYSV_ABI  AgcAcbWaitOnAddressGetSize(uint8_t size);
 uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
                                            uint8_t mailbox, uint8_t signal_type, uint8_t op);
+uint32_t* KYTY_SYSV_ABI AgcDcbPrimeUtcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                                         const volatile void* address, uint32_t num_4k_pages);
+uint64_t KYTY_SYSV_ABI  AgcDcbPrimeUtcl2GetSize();
+uint32_t* KYTY_SYSV_ABI AgcAcbPrimeUtcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                                         const volatile void* address, uint32_t num_4k_pages);
+uint64_t KYTY_SYSV_ABI  AgcAcbPrimeUtcl2GetSize();
 uint32_t* KYTY_SYSV_ABI AgcAcbDmaData(CommandBuffer* buf, uint8_t dst, uint8_t dst_cache_policy,
                                       uint64_t dst_address_or_offset, uint8_t src,
                                       uint8_t  src_cache_policy,

@@ -3116,6 +3116,43 @@ uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile vo
 	return cmd;
 }
 
+static uint32_t* prime_utcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                             const volatile void* address, uint32_t num_4k_pages,
+                             uint32_t engine_pfp) {
+	auto* cmd = buf->AllocateDW(5);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+
+	const auto address_value = reinterpret_cast<uint64_t>(address);
+
+	cmd[0] = KYTY_PM4(5, Pm4::IT_PRIME_UTCL2, 0u);
+	cmd[1] = (perm & 0x7u) | ((mode & 0x1u) << 3u) | (engine_pfp << 30u);
+	cmd[2] = static_cast<uint32_t>(address_value) & 0xffffc000u;
+	cmd[3] = static_cast<uint32_t>(address_value >> 32u);
+	cmd[4] = num_4k_pages & 0x3fffu;
+
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbPrimeUtcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                                         const volatile void* address, uint32_t num_4k_pages) {
+	return prime_utcl2(buf, perm, mode, address, num_4k_pages, 1u);
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbPrimeUtcl2GetSize() {
+	return 5 * sizeof(uint32_t);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbPrimeUtcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                                         const volatile void* address, uint32_t num_4k_pages) {
+	return prime_utcl2(buf, perm, mode, address, num_4k_pages, 0u);
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbPrimeUtcl2GetSize() {
+	return AgcDcbPrimeUtcl2GetSize();
+}
+
 uint64_t KYTY_SYSV_ABI AgcAcbWaitOnAddressGetSize(uint8_t size) {
 	PRINT_NAME();
 

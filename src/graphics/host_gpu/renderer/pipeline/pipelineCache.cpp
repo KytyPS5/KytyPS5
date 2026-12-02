@@ -1159,7 +1159,8 @@ ShaderModule PipelineCache::BuildModule(const ProgramKey&                       
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	if (key.hash == 0x8997d5df018eb429ull || key.hash == 0x6a8f451ad553b2e1ull ||
-	    key.hash == 0xad5039bf1558a79cull || key.hash == 0x4945f0422d3a83d8ull) {
+	    key.hash == 0xad5039bf1558a79cull || key.hash == 0x4945f0422d3a83d8ull ||
+	    key.hash == 0x6f9e978243267b71ull || key.hash == 0x35062359573ec117ull) {
 		const auto fail_path = Config::GetShaderLogFolder() / fmt::format("fail_{}_{:016x}.spv", stage, key.hash);
 		Common::File::CreateDirectories(fail_path.parent_path());
 		Common::File fail_file(fail_path);

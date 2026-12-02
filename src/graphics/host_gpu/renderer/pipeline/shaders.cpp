@@ -596,8 +596,31 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto name = [&](size_t stage, const char* stage_name) {
 		return stages[stage] != nullptr ? stage_name : nullptr;
 	};
+	// amdvlk on Polaris is known to fail vkCreateGraphicsPipelines for these shader
+	// hashes and to corrupt the process heap while doing so (detected later as
+	// 0xc0000374 inside an unrelated driver allocation). Skip the driver call
+	// entirely; the failure path below drops the pipeline as usual.
+	static const uint64_t kDriverHeapCorruptShaders[] = {0x6f9e978243267b71ull,
+	                                                     0x35062359573ec117ull};
+	bool driver_heap_corrupt = false;
+	for (const auto* stage: stages) {
+		if (stage == nullptr) {
+			continue;
+		}
+		for (const auto bad: kDriverHeapCorruptShaders) {
+			if (stage->info.shader_hash == bad) {
+				driver_heap_corrupt = true;
+				break;
+			}
+		}
+		if (driver_heap_corrupt) {
+			break;
+		}
+	}
 	vk::Result result = vk::Result::eSuccess;
-	{
+	if (driver_heap_corrupt) {
+		result = vk::Result::eErrorUnknown;
+	} else {
 		const ScopedDriverCreation creation(
 		    {name(0, mesh ? "ms" : "vs"), name(1, "hs"), name(2, "ds"), name(3, "ps")},
 		    {hash(0), hash(1), hash(2), hash(3)});

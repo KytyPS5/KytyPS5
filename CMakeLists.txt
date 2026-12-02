@@ -428,6 +428,7 @@ list(APPEND check_headers
 # A test that passes the emulator sources compiles its own copy of them.
 function(add_kyty_full_emulator_test target source)
 	add_executable(${target} EXCLUDE_FROM_ALL ${source} ${ARGN})
+	target_link_options(${target} PRIVATE ${KYTY_LD_OPTIONS})
 	if(ARGN)
 		configure_macos_guest_address_space(${target})
 		target_link_libraries(${target} ${kyty_emulator_link_libraries})

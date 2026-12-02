@@ -19,6 +19,11 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 // The virtual PS VR2: a software headset driven by the mouse, the keyboard and a
 // gamepad. A state machine selects which entity the mouse controls: CAMERA moves
@@ -801,9 +806,49 @@ void Recenter() {
 	LOGF("VR: recentered\n");
 }
 
-// Stable across processes: the position in SDL_GetMice order plus the device
-// name, matching the identifier the launcher saves ("<index>#<name>").
-std::string StableMouseId(SDL_MouseID which) {
+#ifdef _WIN32
+// The Raw Input device path identifies the physical mouse independently of
+// enumeration order; empty when the device has no Raw Input entry.
+std::string PersistentMousePath(SDL_MouseID which) {
+	UINT count = 0;
+	if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) ==
+	        static_cast<UINT>(-1) ||
+	    count == 0) {
+		return {};
+	}
+	std::vector<RAWINPUTDEVICELIST> devices(count);
+	if (GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST)) ==
+	    static_cast<UINT>(-1)) {
+		return {};
+	}
+	for (const auto& device : devices) {
+		// SDL_MouseID is the truncated Raw Input handle, like SDL itself uses.
+		if (device.dwType != RIM_TYPEMOUSE ||
+		    static_cast<SDL_MouseID>(reinterpret_cast<uintptr_t>(device.hDevice)) != which) {
+			continue;
+		}
+		wchar_t path[1024];
+		UINT    size = sizeof(path);
+		if (GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICENAME, path, &size) ==
+		    static_cast<UINT>(-1)) {
+			return {};
+		}
+		const int needed = WideCharToMultiByte(CP_UTF8, 0, path, -1, nullptr, 0, nullptr,
+		                                       nullptr);
+		if (needed <= 1) {
+			return {};
+		}
+		std::string utf8(static_cast<size_t>(needed - 1), '\0');
+		WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8.data(), needed, nullptr, nullptr);
+		return utf8;
+	}
+	return {};
+}
+#endif
+
+// "<index>#<name>", the identifier saved before persistent device paths
+// existed; still matched so old configurations keep working.
+std::string LegacyMouseId(SDL_MouseID which) {
 	int              count = 0;
 	const SDL_MouseID* mice = SDL_GetMice(&count);
 	std::string      result;
@@ -818,9 +863,22 @@ std::string StableMouseId(SDL_MouseID which) {
 	return result;
 }
 
+// Stable across processes: the Raw Input device path on Windows, the
+// "<index>#<name>" form elsewhere or when the lookup fails. The launcher
+// saves the same string.
+std::string StableMouseId(SDL_MouseID which) {
+#ifdef _WIN32
+	if (const auto path = PersistentMousePath(which); !path.empty()) {
+		return path;
+	}
+#endif
+	return LegacyMouseId(which);
+}
+
 // Which hand a physical mouse drives: 0 left, 1 right, -1 selected entity,
-// -2 ignored. The configured ids are stable strings resolved against the
-// current SDL_GetMice order; empty leaves that hand unassigned.
+// -2 ignored. The configured ids are stable strings; both the current and
+// the legacy "<index>#<name>" forms are matched so saved configurations
+// keep working. Empty leaves that hand unassigned.
 int MouseHand(SDL_MouseID which) {
 	if (!Config::VrTwoMiceEnabled()) {
 		return -1;
@@ -828,10 +886,14 @@ int MouseHand(SDL_MouseID which) {
 	const auto&  left  = Config::GetVrMouseLeft();
 	const auto&  right = Config::GetVrMouseRight();
 	const auto   id    = StableMouseId(which);
-	if (!left.empty() && id == left) {
+	const auto   old   = LegacyMouseId(which);
+	const auto   saved = [&](const std::string& configured) {
+		return !configured.empty() && (configured == id || configured == old);
+	};
+	if (saved(left)) {
 		return 0;
 	}
-	if (!right.empty() && right != left && id == right) {
+	if (right != left && saved(right)) {
 		return 1;
 	}
 	return -2;

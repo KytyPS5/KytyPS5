@@ -33,8 +33,9 @@ public:
 	[[nodiscard]] QStringList Mapping() const;
 	[[nodiscard]] Configuration::VrInputMode Mode() const { return m_mode; }
 
-	// Two mice mode accessors; mouse ids are stable "<index>#<name>" strings,
-	// empty when unset. SDL_MouseID values are only valid inside one process.
+	// Two mice mode accessors; mouse ids are stable device-path strings (the
+	// "<index>#<name>" fallback elsewhere), empty when unset. SDL_MouseID
+	// values are only valid inside one process.
 	[[nodiscard]] bool     twoMiceEnabled() const;
 	[[nodiscard]] QString  leftMouseId() const;
 	[[nodiscard]] QString  rightMouseId() const;
@@ -44,7 +45,7 @@ private:
 	struct MouseDevice {
 		QString name;
 		int     id        = -1; // SDL_MouseID, valid in this process only.
-		QString stable_id;       // "<index>#<name>", stable across processes.
+		QString stable_id;       // Device path (or "<index>#<name>"), stable across processes.
 	};
 
 	void                BuildUi();

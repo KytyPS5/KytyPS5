@@ -21,6 +21,12 @@
 
 #include <QtAlgorithms>
 
+#include <vector>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+
 namespace {
 
 constexpr char VR_MOUSE_SENSITIVITY[] = "VrMouseSensitivity=";
@@ -142,11 +148,57 @@ QString ComboMouseStableId(const QComboBox* combo) {
 
 } // namespace
 
-// Stable across processes: the position in SDL_GetMice order plus the device
-// name. The emulator rebuilds the same string before comparing.
-static QString StableMouseId(int index, const char* name) {
+#ifdef Q_OS_WIN
+// The Raw Input device path identifies the physical mouse independently of
+// enumeration order; empty when the device has no Raw Input entry. Must match
+// PersistentMousePath in virtualHeadset.cpp.
+QString PersistentMousePath(SDL_MouseID which) {
+	UINT count = 0;
+	if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) ==
+	        static_cast<UINT>(-1) ||
+	    count == 0) {
+		return {};
+	}
+	std::vector<RAWINPUTDEVICELIST> devices(count);
+	if (GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST)) ==
+	    static_cast<UINT>(-1)) {
+		return {};
+	}
+	for (const auto& device : devices) {
+		// SDL_MouseID is the truncated Raw Input handle, like SDL itself uses.
+		if (device.dwType != RIM_TYPEMOUSE ||
+		    static_cast<SDL_MouseID>(reinterpret_cast<uintptr_t>(device.hDevice)) != which) {
+			continue;
+		}
+		wchar_t path[1024];
+		UINT    size = sizeof(path);
+		if (GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICENAME, path, &size) ==
+		    static_cast<UINT>(-1)) {
+			return {};
+		}
+		return QString::fromWCharArray(path);
+	}
+	return {};
+}
+#endif
+
+// "<index>#<name>", kept as the fallback for platforms without a persistent
+// device path and when the Raw Input lookup fails.
+QString StableMouseId(int index, const char* name) {
 	return QString::number(index) + QLatin1Char('#') +
 	       QString::fromUtf8(name != nullptr ? name : "mouse");
+}
+
+// Stable across processes: the Raw Input device path on Windows, the
+// "<index>#<name>" form elsewhere. The emulator rebuilds the same string
+// before comparing.
+QString MouseStableId(SDL_MouseID id, int index, const char* name) {
+#ifdef Q_OS_WIN
+	if (const auto path = PersistentMousePath(id); !path.isEmpty()) {
+		return path;
+	}
+#endif
+	return StableMouseId(index, name);
 }
 
 QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
@@ -160,7 +212,7 @@ QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
 	for (int i = 0; i < count; i++) {
 		const char* name = SDL_GetMouseNameForID(mice[i]);
 		devices.append({QString::fromUtf8(name != nullptr ? name : "Mouse"),
-		                static_cast<int>(mice[i]), StableMouseId(i, name)});
+		                static_cast<int>(mice[i]), MouseStableId(mice[i], i, name)});
 	}
 	SDL_free(mice);
 	if (!video_initialized) {

@@ -217,9 +217,10 @@ void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source, ui
 	               command);
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
 	// A flipped surface is one layer of the cached image holding it, which can be an array.
+	// The prepared frame has a single layer, so only the source selects one.
 	vk::ImageCopy copy {};
 	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
-	copy.dstSubresource = copy.srcSubresource;
+	copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
 	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
 	                       std::min(source.backing.extent.height, image.extent.height), 1};
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
@@ -242,7 +243,7 @@ void Presenter::Frame::CopyEyes(CommandBuffer& command_buffer, Image& left, uint
 		    dst_x < image.extent.width ? image.extent.width - dst_x : 0u;
 		vk::ImageCopy copy {};
 		copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
-		copy.dstSubresource = copy.srcSubresource;
+		copy.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
 		copy.dstOffset      = {static_cast<int32_t>(dst_x), 0, 0};
 		copy.extent         = {std::min(source.backing.extent.width, dst_remaining),
 		                       std::min(source.backing.extent.height, image.extent.height), 1};
@@ -1005,7 +1006,6 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->source_flags = VideoOutSourceFlags(video_out_format);
 	frame->blank        = false;
-	frame->eye_view     = EyeViewCrop(headset);
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
 	Image*            right = nullptr;
@@ -1022,6 +1022,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 			compose = false;
 		}
 	}
+	// Only a composed frame holds two eyes side by side; a single-image
+	// fallback (VR2D or a lone eye texture) is shown whole.
+	frame->eye_view = compose ? EyeViewCrop(headset) : 0;
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
 	}

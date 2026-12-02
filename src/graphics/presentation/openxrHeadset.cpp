@@ -133,6 +133,11 @@ struct State {
 	float            device_ipd_m      = 0.0f;
 	float            device_fov_tan[4] = {};
 	std::atomic<bool> device_info_valid {false};
+	// The device info frozen at the first guest query; the runtime submission
+	// uses the same values so reprojection matches what games rendered with.
+	// Written under input_mutex.
+	VrDeviceInfo reported_info;
+	bool         reported_valid = false;
 	// Newest predicted display time seen by the frame loop; lets guest-side
 	// device queries populate the measured IPD/FOV before the first submit.
 	std::atomic<XrTime> last_display_time {0};
@@ -227,9 +232,8 @@ XrPosef ToXr(const VrPose& pose) {
 }
 
 // Runtime-measured device characteristics once the views are located, the
-// configured stubs until then.
-VrDeviceInfo EffectiveDeviceInfo() {
-	std::lock_guard lock(g.input_mutex);
+// configured stubs until then. The caller holds g.input_mutex.
+VrDeviceInfo EffectiveDeviceInfoLocked() {
 	if (g.device_info_valid) {
 		VrDeviceInfo info;
 		info.ipd_m = g.device_ipd_m;
@@ -237,6 +241,24 @@ VrDeviceInfo EffectiveDeviceInfo() {
 		return info;
 	}
 	return ConfigVrDeviceInfo();
+}
+
+// The FOV/IPD reported to guest libraries, frozen at the first query so the
+// values a game renders with cannot change underneath it.
+VrDeviceInfo ReportedDeviceInfo() {
+	std::lock_guard lock(g.input_mutex);
+	if (!g.reported_valid) {
+		g.reported_info  = EffectiveDeviceInfoLocked();
+		g.reported_valid = true;
+	}
+	return g.reported_info;
+}
+
+// The projection submitted to the runtime: the frozen guest values once a
+// game has queried them, the best known values until then.
+VrDeviceInfo SubmittedDeviceInfo() {
+	std::lock_guard lock(g.input_mutex);
+	return g.reported_valid ? g.reported_info : EffectiveDeviceInfoLocked();
 }
 
 VrPose Locate(XrSpace space, XrTime time, XrSpace base = g.local_space,
@@ -727,7 +749,7 @@ void PlaceViews(XrTime time, XrCompositionLayerProjection& layer,
 	}
 	const auto& head = g.shown_head;
 	// The submitted projection matches the FOV the guest libraries report.
-	const auto  device = EffectiveDeviceInfo();
+	const auto  device = SubmittedDeviceInfo();
 	const float out    = std::atan(device.fov_tan[0]);
 	const float in     = std::atan(device.fov_tan[1]);
 	const float top    = std::atan(device.fov_tan[2]);
@@ -861,6 +883,11 @@ public:
 		const auto&    in = g.input[hand];
 		out.connected      = in.connected;
 		out.pose           = in.pose;
+		// Pad VR reads the rotation from a separate field; report the tracked
+		// orientation there as well.
+		if (in.pose.valid) {
+			std::memcpy(out.orientation, in.pose.orientation, sizeof(out.orientation));
+		}
 		out.trigger        = in.trigger;
 		out.grip           = in.squeeze;
 		out.stick_x        = in.stick_x;
@@ -868,7 +895,9 @@ public:
 		out.stick_click    = in.stick_click;
 		out.primary        = in.primary;
 		out.secondary      = in.secondary;
-		out.menu           = in.menu;
+		// The menu binding exists on the left hand only, but the PSVR2 Options
+		// button is on the right controller.
+		out.menu           = hand == 1 ? g.input[0].menu : in.menu;
 		// Simple finger model: the grip closes the fingers, the trigger extends
 		// the index.
 		out.fingers[0] = in.squeeze * 0.5f;
@@ -903,9 +932,8 @@ public:
 	}
 
 	VrDeviceInfo GetDeviceInfo() override {
-		// Measure the runtime IPD/FOV as soon as a display time is known, so
-		// guest queries made before the first submitted frame already see the
-		// same latched values PlaceViews submits through EffectiveDeviceInfo.
+		// Populate the measured IPD/FOV before the first submit when a display
+		// time is already known.
 		if (!g.device_info_valid.load(std::memory_order_acquire) &&
 		    g.session_running.load() && g.last_display_time.load() != 0) {
 			XrViewState state {XR_TYPE_VIEW_STATE};
@@ -916,7 +944,7 @@ public:
 				RecordDeviceInfo(located);
 			}
 		}
-		return EffectiveDeviceInfo();
+		return ReportedDeviceInfo();
 	}
 
 	int GetPlayAreaBoundary(float points[][3], int max_points) override {
@@ -1140,6 +1168,7 @@ void OpenXrStartSession(GraphicContext& graphics) {
 		g.device_ipd_m      = 0.0f;
 		g.device_fov_tan[0] = g.device_fov_tan[1] = 0.0f;
 		g.device_fov_tan[2] = g.device_fov_tan[3] = 0.0f;
+		g.reported_valid    = false;
 		g.last_head_read    = {};
 	}
 	g.last_display_time.store(0, std::memory_order_release);

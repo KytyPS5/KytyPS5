@@ -295,10 +295,11 @@ void VrInputMappingDialog::BuildUi() {
 	sens_row->addStretch(1);
 	mice_layout->addLayout(sens_row);
 
-	// Two mice needs two distinct devices; without them the section is inert,
-	// but a saved selection is kept so it survives the mouse being unplugged.
+	// Two mice needs two distinct devices; without them the mode cannot be
+	// enabled, but a saved selection is kept (and can still be switched off)
+	// so it survives the mouse being unplugged.
 	const bool enough_mice = m_mice.size() >= 2;
-	m_two_mice_checkbox->setEnabled(enough_mice);
+	m_two_mice_checkbox->setEnabled(enough_mice || m_two_mice_checkbox->isChecked());
 	auto update_mice_state = [this] {
 		const bool checked = m_two_mice_checkbox->isChecked();
 		m_devices_list->setEnabled(checked);

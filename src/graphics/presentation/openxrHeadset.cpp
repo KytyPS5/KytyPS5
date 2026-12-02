@@ -133,6 +133,9 @@ struct State {
 	float            device_ipd_m      = 0.0f;
 	float            device_fov_tan[4] = {};
 	std::atomic<bool> device_info_valid {false};
+	// Newest predicted display time seen by the frame loop; lets guest-side
+	// device queries populate the measured IPD/FOV before the first submit.
+	std::atomic<XrTime> last_display_time {0};
 	// Play-area boundary polygon on the stage floor, expressed in the local
 	// tracking space like the head poses (its y is the stage floor height
 	// there, not necessarily 0).
@@ -790,6 +793,7 @@ void ThreadMain() {
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			continue;
 		}
+		g.last_display_time.store(frame.predictedDisplayTime, std::memory_order_release);
 		PollInput(frame.predictedDisplayTime);
 		PollHaptics();
 		XrFrameBeginInfo begin {XR_TYPE_FRAME_BEGIN_INFO};
@@ -899,8 +903,19 @@ public:
 	}
 
 	VrDeviceInfo GetDeviceInfo() override {
-		// PollInput records the runtime-measured values as soon as the views
-		// locate; until then the configured stubs answer immediately.
+		// Measure the runtime IPD/FOV as soon as a display time is known, so
+		// guest queries made before the first submitted frame already see the
+		// same latched values PlaceViews submits through EffectiveDeviceInfo.
+		if (!g.device_info_valid.load(std::memory_order_acquire) &&
+		    g.session_running.load() && g.last_display_time.load() != 0) {
+			XrViewState state {XR_TYPE_VIEW_STATE};
+			XrView      located[2] {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+			uint32_t    count = 0;
+			if (LocatePrimaryViews(g.last_display_time.load(), state, located, count) &&
+			    count >= 2) {
+				RecordDeviceInfo(located);
+			}
+		}
 		return EffectiveDeviceInfo();
 	}
 
@@ -1127,6 +1142,7 @@ void OpenXrStartSession(GraphicContext& graphics) {
 		g.device_fov_tan[2] = g.device_fov_tan[3] = 0.0f;
 		g.last_head_read    = {};
 	}
+	g.last_display_time.store(0, std::memory_order_release);
 	g.user_present.store(true);
 	g.running      = true;
 	g.thread       = std::thread(ThreadMain);

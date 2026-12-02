@@ -1250,6 +1250,11 @@ static int32_t KYTY_SYSV_ABI PadResetLightBarAllByPortType(uint32_t p0) {
 	if (!Controller::PadInitialized()) {
 			return OK;
 		}
+	// Port type 1 is the remote-play port, which is not implemented: there is
+	// nothing to reset and the standard ports must not be touched for it.
+	if (p0 == 1) {
+			return OK;
+		}
 	Controller::ResetLightBarByPortType(static_cast<int>(p0));
 	return OK;
 }

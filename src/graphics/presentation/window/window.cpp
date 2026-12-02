@@ -545,8 +545,11 @@ void WindowContext::ProcessEvent(double time_s) {
 		switch (event->type) {
 			case SDL_EVENT_KEY_DOWN:
 			case SDL_EVENT_KEY_UP: {
-				// Alt+Return is the fullscreen toggle, not a VR input.
+				// Alt+Return is the fullscreen toggle, not a VR input. Only the
+				// press is swallowed: a release must always reach the virtual
+				// headset or a Return pressed before Alt would stay held.
 				const bool alt_enter =
+				    event->type == SDL_EVENT_KEY_DOWN &&
 				    (event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER) &&
 				    (event->key.mod & SDL_KMOD_ALT) != 0;
 				if (!alt_enter) {

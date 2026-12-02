@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 
 // Virtual headset only: the PS VR2 Sense controller ports. A headset runtime drives them when one
 // is running; otherwise each hand reads its half of the first player's keyboard or gamepad.
@@ -57,6 +58,9 @@ static_assert(sizeof(PadVrControllerDeviceInformation) == 32);
 
 static std::atomic<bool> g_open[2];
 static std::atomic<bool> g_vibration_disabled[2];
+// Serializes vibration requests with the disable switch so a request already
+// in flight cannot restore haptics after the backend was told to stop.
+static std::mutex        g_vibration_mutex;
 
 int PadVrPortHand(int type) {
 	const bool vr =
@@ -202,6 +206,7 @@ int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity) {
 	if (hand < 0 || !g_open[hand].load()) {
 		return PAD_ERROR_INVALID_HANDLE;
 	}
+	std::lock_guard lock(g_vibration_mutex);
 	if (!g_vibration_disabled[hand].load()) {
 		Vr::ActiveBackend().SetHaptics(hand, intensity / 255.0f, 1.0f);
 	}
@@ -209,8 +214,15 @@ int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity) {
 }
 
 void PadVrSetVibrationDisabled(int hand, bool disabled) {
-	if (hand >= 0 && hand < 2) {
-		g_vibration_disabled[hand].store(disabled);
+	if (hand < 0 || hand >= 2) {
+		return;
+	}
+	std::lock_guard lock(g_vibration_mutex);
+	g_vibration_disabled[hand].store(disabled);
+	if (disabled) {
+		// Backends keep applying the last amplitude every frame, so stopping
+		// requires an explicit zero request.
+		Vr::ActiveBackend().SetHaptics(hand, 0.0f, 1.0f);
 	}
 }
 

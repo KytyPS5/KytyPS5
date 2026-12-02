@@ -59,8 +59,9 @@ static void PrintUsage() {
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
 	::printf("  --vr-2-mice                         With --vr, assign the mouse ids below to the\n"
 	         "                                       left and right controllers directly.\n");
-	::printf("  --vr-mouse-left <num>               SDL mouse id for the left controller (-1 none).\n");
-	::printf("  --vr-mouse-right <num>              SDL mouse id for the right controller (-1 none).\n");
+	::printf("  --vr-mouse-left <index>#<name>      Stable mouse id for the left controller.\n"
+	         "                                      Assign mice in the launcher VR input settings.\n");
+	::printf("  --vr-mouse-right <index>#<name>     Stable mouse id for the right controller.\n");
 	::printf("  --vr-view <value>                   Screen mirror of the headset image:\n"
 	         "                                       LeftEye, RightEye, SideBySide, or Off.\n");
 	::printf("  --vr-eye-scale <percent>            Per-eye render scale. Default: 100.\n");

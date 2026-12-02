@@ -375,15 +375,19 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	key.rendering.stencil_format =
 	    SupportedDepthFormat(graphics, key.rendering.stencil_format);
 
-	vk::ShaderModule tess_control_shader_module = nullptr;
-	vk::ShaderModule tess_eval_shader_module    = nullptr;
-	const auto       task_module =
+	vk::ShaderModule              tess_control_shader_module = nullptr;
+	vk::ShaderModule              tess_eval_shader_module    = nullptr;
+	std::vector<uint32_t>         tess_control_words;
+	std::vector<uint32_t>         tess_eval_words;
+	const auto                    task_module =
 	    vertex.mesh_task ? CompileSPV(GPU_MESH_INDIRECT_SPV, graphics.device) : vk::ShaderModule {};
 
 	if (rect_list) {
 		std::span<const RectListParameter> parameters;
 		if (pixel != nullptr) parameters = pixel->rect_parameters;
 		const auto shaders = BuildRectListShaders(parameters, vertex.info.param_export_mask);
+		tess_control_words    = shaders.control;
+		tess_eval_words       = shaders.evaluation;
 		tess_control_shader_module = CompileSPV(shaders.control, graphics.device);
 		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 	}
@@ -681,6 +685,19 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 					f.Write("\n", 1);
 				}
 			}
+			const auto dump_words = [&](const char* suffix,
+			                             const std::vector<uint32_t>& words) {
+				if (words.empty()) return;
+				const auto spv_path =
+				    Config::GetShaderLogFolder() /
+				    fmt::format("pipefail_{:016x}_{:016x}_{}.spv", hash(0), hash(3), suffix);
+				Common::File spv_file(spv_path);
+				if (!spv_file.IsInvalid()) {
+					spv_file.Write(words.data(), words.size() * sizeof(uint32_t));
+				}
+			};
+			dump_words("tcs", tess_control_words);
+			dump_words("tes", tess_eval_words);
 		} catch (...) {
 		}
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64

@@ -1386,6 +1386,7 @@ void EmitProgram(EmitterState& state) {
 	DefineIndirectBufferLoads(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
+	state.emit_trace.push_back({"helpers", state.builder.FunctionWords()});
 	if (program.info.uses_swizzle) {
 		ctx.scratch_u32_variable = state.builder.AllocateId();
 		if (state.lane_count == 2) {
@@ -1423,6 +1424,7 @@ void EmitProgram(EmitterState& state) {
 		LOGF("ShaderRecompiler hash=0x%016" PRIx64 " outlined %" PRIu64 " inlined call targets into functions\n",
 		     program.shader_hash, static_cast<uint64_t>(regions.size()));
 	}
+	state.emit_trace.push_back({"pre-main", state.builder.FunctionWords()});
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state),
 	                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
@@ -1468,6 +1470,7 @@ void EmitProgram(EmitterState& state) {
 		}
 	}
 	EmitFunctionEntryValues(state); // pixel shaders use no buffer-backed LDS: GDS stays first
+	state.emit_trace.push_back({"main-head", state.builder.FunctionWords()});
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpStore, state.pixel_valid_mask_variable,
 		                          ConstantU32(state, 1));
@@ -1482,12 +1485,15 @@ void EmitProgram(EmitterState& state) {
 	} else {
 		EmitStructuredFunction(ctx, regions);
 	}
+	state.emit_trace.push_back({"body", state.builder.FunctionWords()});
 	state.builder.AddFunction(spv::OpFunctionEnd);
+	state.emit_trace.push_back({"func-end", state.builder.FunctionWords()});
 	state.current_block = nullptr;
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
 	}
 	DefineBdaLoads(state);
+	state.emit_trace.push_back({"done", state.builder.FunctionWords()});
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

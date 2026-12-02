@@ -58010,17 +58010,15 @@ void CheckPm4LodStatsBoundTextures(VulkanHarness &vulkan, bool enabled) {
   std::printf("[gpu]     %-32s ok (--lod-stats %s)\n", name, enabled ? "on" : "off");
 }
 
-void CheckPm4MemSemaphore(RenderContext &renderer) {
-  constexpr const char *name = "Pm4MemSemaphore";
+void CheckPm4MemSemaphore(RenderContext &renderer, const char *name, const char *nid, int queue,
+                          uint32_t end_marker) {
   Loader::SymbolDatabase symbols;
   Libs::InitAgcDriver_1(&symbols);
-  const auto *symbol = symbols.FindByNid("q4VuU-QsLOE", Loader::SymbolType::Func);
-  Require(name, "async export",
-          symbol != nullptr &&
-              symbol->vaddr == reinterpret_cast<uint64_t>(&Agc::AgcAcbMemSemaphore),
-          "async semaphore import did not resolve to the emitter");
+  const auto *symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+  Require(name, "export", symbol != nullptr, "semaphore import did not resolve");
+  const auto emitter = reinterpret_cast<decltype(&Agc::AgcAcbMemSemaphore)>(symbol->vaddr);
 
-  CommandProcessor processor(renderer, 0x20);
+  CommandProcessor processor(renderer, queue);
   const auto execute = [&](std::span<const uint32_t> commands) {
     Pm4Execution execution;
     return processor.Process(execution, commands) == Pm4ProcessResult::Complete;
@@ -58032,22 +58030,22 @@ void CheckPm4MemSemaphore(RenderContext &renderer) {
   const auto high = static_cast<uint32_t>(address >> 32u);
   std::array<uint32_t, 11> packet{};
   auto *const end = packet.data() + packet.size();
-  CommandBufferLayout acb{packet.data(), end, packet.data(), end, nullptr, nullptr, 0};
+  CommandBufferLayout cb{packet.data(), end, packet.data(), end, nullptr, nullptr, 0};
   // A packet header in unwritten DWORDs shows the CP skips the signal's pad by its length.
   constexpr uint32_t poison = 0xc0023900u;
   const auto emit = [&](uint8_t signal_type, uint8_t op) {
     packet.fill(poison);
-    acb.cursor_up = packet.data();
-    return Agc::AgcAcbMemSemaphore(reinterpret_cast<Agc::CommandBuffer *>(&acb), &counter, 1,
-                                    signal_type, op) == packet.data() &&
-           acb.cursor_up == end;
+    cb.cursor_up = packet.data();
+    return emitter(reinterpret_cast<Agc::CommandBuffer *>(&cb), &counter, 1, signal_type, op) ==
+               packet.data() &&
+           cb.cursor_up == end;
   };
 
   Require(name, "wait stream",
           emit(0, 7) &&
               packet == decltype(packet){0xc0027900u, 0x342u, 0xc9020000u | (high & 0xffffu), low,
                                          0xc0023900u, low & ~0x7u, high, 0xe0010000u,
-                                         0xc0017900u, 0x342u, 0xc9000000u} &&
+                                         end_marker, 0x342u, 0xc9000000u} &&
               Agc::AgcIsInternalDataPacket(packet[0], packet.data() + 1) &&
               Agc::AgcIsInternalDataPacket(packet[8], packet.data() + 9),
           "semaphore wait differs from the native stream");
@@ -58076,6 +58074,44 @@ void CheckPm4MemSemaphore(RenderContext &renderer) {
           emit(1, 6) && packet[10] == 0xc0110000u && execute(packet) && counter == 1,
           "semaphore write signal did not set the counter to one");
   std::printf("[host]    %-32s ok\n", name);
+}
+
+void CheckPm4MemSemaphore(RenderContext &renderer) {
+  CheckPm4MemSemaphore(renderer, "Pm4MemSemaphore", "q4VuU-QsLOE", 0x20, 0xc0017900u);
+  CheckPm4MemSemaphore(renderer, "Pm4DcbMemSemaphore", "G0jrLdvEqDw", 0, 0xc0017904u);
+}
+
+void CheckPm4WorkloadBlocks(RenderContext &renderer) {
+  constexpr const char *name = "Pm4WorkloadBlocks";
+  Require(name, "register", Agc::AgcDriverRegisterWorkloadStream(2, "x") == 0,
+          "workload stream registration failed");
+  const std::array<uint32_t, 2> ids{1, 40};
+  for (const auto [queue, active, complete] :
+       {std::tuple{0, &Agc::AgcDcbSetWorkloadsActive, &Agc::AgcDcbSetWorkloadComplete},
+        std::tuple{0x20, &Agc::AgcAcbSetWorkloadsActive, &Agc::AgcAcbSetWorkloadComplete}}) {
+    std::array<uint32_t, 30> packet{};
+    auto *const end = packet.data() + packet.size();
+    CommandBufferLayout cb{packet.data(), end, packet.data(), end, nullptr, nullptr, 0};
+    auto *const buf = reinterpret_cast<Agc::CommandBuffer *>(&cb);
+    CommandProcessor processor(renderer, queue);
+    Pm4Execution execution;
+    Require(name, "blocks",
+            active(buf, 2, ids.data(), 2) == packet.data() &&
+                complete(buf, 2, 40) == packet.data() + 18 && cb.cursor_up == end &&
+                processor.Process(execution, packet) == Pm4ProcessResult::Complete,
+            "a workload block did not run to completion");
+  }
+  std::printf("[host]    %-32s ok\n", name);
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  ExpectFatal("Pm4DcbUserDataNeedsR1", [&] {
+    CommandProcessor processor(renderer, 0);
+    Pm4Execution execution;
+    std::array<uint32_t, Pm4::WORKLOAD_ACTIVE_PACKET_DW> packet{
+        KYTY_PM4(4, Pm4::IT_SET_UCONFIG_REG, 0u), Pm4::SQ_THREAD_TRACE_USERDATA_2,
+        Pm4::USERDATA_TAG_WORKLOAD_ACTIVE};
+    (void)processor.Process(execution, packet);
+  });
+#endif
 }
 
 void CheckPm4WriteDataGds(VulkanHarness &vulkan) {
@@ -59281,6 +59317,7 @@ int main(int argc, char **argv) {
     CheckPm4LodStatsBoundTextures(vulkan, false);
     CheckPm4LodStatsBoundTextures(vulkan, true);
     CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
+    CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--pm4-draw-multi-only") == 0) {
@@ -59613,6 +59650,7 @@ int main(int argc, char **argv) {
   CheckPm4LodStatsBoundTextures(vulkan, false);
   CheckPm4LodStatsBoundTextures(vulkan, true);
   CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
+  CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
   CheckPm4WriteDataGds(vulkan);
   CheckPm4DmaDataAddress(vulkan.RuntimeRenderer());
   CheckPm4RewindResume(vulkan.RuntimeRenderer());

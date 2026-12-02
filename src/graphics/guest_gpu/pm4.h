@@ -29,6 +29,7 @@ constexpr uint32_t IT_CLEAR_STATE               = 0x12;
 constexpr uint32_t IT_INDEX_BUFFER_SIZE         = 0x13;
 constexpr uint32_t IT_DISPATCH_DIRECT           = 0x15;
 constexpr uint32_t IT_DISPATCH_INDIRECT         = 0x16;
+constexpr uint32_t IT_ATOMIC_MEM                = 0x1E;
 constexpr uint32_t IT_SET_PREDICATION           = 0x20;
 constexpr uint32_t IT_COND_EXEC                 = 0x22;
 constexpr uint32_t IT_DRAW_INDIRECT             = 0x24;
@@ -897,14 +898,19 @@ constexpr uint32_t GDS_OA_ADDRESS           = 0x41F;
 
 constexpr uint32_t UC_NOP = 0xA2;
 
-// A tag written to SQ_THREAD_TRACE_USERDATA_2 names an operation in bits 24..31. A flip and a
-// flip-done wait each open a block of fixed size; a reset carries its operations in bits 0..15.
-constexpr uint32_t SQ_THREAD_TRACE_USERDATA_2  = 0x342;
-constexpr uint32_t USERDATA_TAG_FLIP           = 0xC7000000;
-constexpr uint32_t USERDATA_TAG_WAIT_FLIP_DONE = 0xCB000000;
-constexpr uint32_t USERDATA_TAG_RESET_QUEUE    = 0xCE000000;
-constexpr uint32_t FLIP_PACKET_DW              = 64;
-constexpr uint32_t WAIT_FLIP_DONE_PACKET_DW    = 32;
+// A tag written to SQ_THREAD_TRACE_USERDATA_2 names an operation in bits 24..31. A flip, a
+// flip-done wait, a workload activation and a workload completion each open a block of fixed size;
+// a reset carries its operations in bits 0..15.
+constexpr uint32_t SQ_THREAD_TRACE_USERDATA_2     = 0x342;
+constexpr uint32_t USERDATA_TAG_FLIP              = 0xC7000000;
+constexpr uint32_t USERDATA_TAG_WAIT_FLIP_DONE    = 0xCB000000;
+constexpr uint32_t USERDATA_TAG_WORKLOAD_ACTIVE   = 0xCC000000;
+constexpr uint32_t USERDATA_TAG_WORKLOAD_COMPLETE = 0xCD000000;
+constexpr uint32_t USERDATA_TAG_RESET_QUEUE       = 0xCE000000;
+constexpr uint32_t FLIP_PACKET_DW                 = 64;
+constexpr uint32_t WAIT_FLIP_DONE_PACKET_DW       = 32;
+constexpr uint32_t WORKLOAD_ACTIVE_PACKET_DW      = 18;
+constexpr uint32_t WORKLOAD_COMPLETE_PACKET_DW    = 12;
 
 namespace ResetQueueOp {
 constexpr uint32_t CxState              = 1u << 0u;

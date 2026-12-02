@@ -223,6 +223,44 @@ TEST(Agc, RegisterWorkloadStreamChecksRegistrationFirst) {
 	EXPECT_EQ(Agc::AgcDriverRegisterWorkloadStream(6, nullptr), static_cast<int>(0x8a6c0035u));
 }
 
+TEST(Agc, WorkloadBlocksMatchDriver) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using Active =
+	    uint32_t*(KYTY_SYSV_ABI*)(Agc::CommandBuffer*, uint32_t, const uint32_t*, uint32_t);
+	using Complete  = uint32_t*(KYTY_SYSV_ABI*)(Agc::CommandBuffer*, uint32_t, uint32_t);
+	const auto find = [&](const char* nid) {
+		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
+		return symbol == nullptr ? 0 : symbol->vaddr;
+	};
+	ASSERT_EQ(Agc::AgcDriverRegisterWorkloadStream(3, "x"), 0);
+	const std::array<uint32_t, 2> ids {0, 33};
+	for (const auto [active_nid, complete_nid, r, pfp]:
+	     {std::tuple {"LFSPFmGc9Hg", "hEK26Wdny6s", 4u, 0x40000000u},
+	      std::tuple {"rVOmPz2RBlg", "opR1JeJZCBU", 0u, 0u}}) {
+		ASSERT_NE(find(active_nid), 0u) << active_nid;
+		ASSERT_NE(find(complete_nid), 0u) << complete_nid;
+		Packet<18> active;
+		EXPECT_EQ(reinterpret_cast<Active>(find(active_nid))(active.Buf(), 3, ids.data(), 2),
+		          active.dw.data());
+		const auto lo = active.dw[11];
+		const auto hi = active.dw[12];
+		EXPECT_NE(lo | hi, 0u) << active_nid;
+		EXPECT_EQ(active.dw, (std::array<uint32_t, 18> {0xc0027900u | r, 0x342u, 0xcc000003u, 1u,
+		                                                0xc0033700u | r, 0x06010000u, 0xc343u, 0u,
+		                                                2u, 0xc0071e00u, pfp | 0x267u, lo, hi, 1u,
+		                                                2u, 0u, 0u, 0u}))
+		    << active_nid;
+		Packet<12> complete;
+		EXPECT_EQ(reinterpret_cast<Complete>(find(complete_nid))(complete.Buf(), 3, 33),
+		          complete.dw.data());
+		EXPECT_EQ(complete.dw, (std::array<uint32_t, 12> {0xc0017900u | r, 0x342u, 0xcd000423u,
+		                                                  0xc0071e00u, pfp | 0x275u, lo, hi,
+		                                                  0xffffffffu, 0xfffffffdu, 0u, 0u, 0u}))
+		    << complete_nid;
+	}
+}
+
 TEST(Agc, IndexedMultiDrawsAreTagged) {
 	Packet<15> instanced;
 	EXPECT_EQ(Agc::AgcDcbDrawIndexMultiInstanced(instanced.Buf(), 2, reinterpret_cast<const volatile void*>(0x1000),

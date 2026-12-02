@@ -749,9 +749,13 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
 	const auto key = key_override != 0u ? key_override : ctx.Def(handle->Arg(0));
-	if (state.flattened_srt_variable == 0 ||
-	    image.indirect_resources.size() < 2u) {
-		ctx.Fail(inst, "has no indirect image runtime mapping");
+	if (state.flattened_srt_variable == 0) {
+		ctx.Fail(inst, state.program.table_mode
+		                    ? "has indirect image in table mode without flattened SRT"
+		                    : "has indirect image but uses_flattened_srt was not set");
+	}
+	if (image.indirect_resources.size() < 2u) {
+		ctx.Fail(inst, "has indirect image with fewer than two resources");
 	}
 	if (image.heap) {
 		// The blocks a record-table root's records name hold slots of its list, whose slot count

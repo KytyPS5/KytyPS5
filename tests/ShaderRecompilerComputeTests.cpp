@@ -8033,6 +8033,79 @@ public:
             0, nullptr);
       };
 
+      constexpr uint64_t first_sample_offset = 0x2480000;
+      constexpr uint64_t first_sample_size = 0x10000;
+      auto ms_target = sampled;
+      ms_target.type = BindingType::RenderTarget;
+      ms_target.info.data = {base + first_sample_offset, first_sample_size};
+      ms_target.info.pixel_format = vk::Format::eR32Sfloat;
+      ms_target.info.guest_format = Prospero::BufferFormat::k32Float;
+      ms_target.info.extent = {4, 4, 1};
+      ms_target.info.pitch = 128;
+      ms_target.info.bytes_per_block = 4;
+      ms_target.info.samples = 4;
+      ms_target.info.resources.layers = 2;
+      ms_target.info.tile_mode = Prospero::TileMode::kRenderTarget;
+      ms_target.info.UpdateSize();
+      ms_target.view_info.format = ms_target.info.pixel_format;
+      ms_target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      const auto ms_id = texture_cache.FindImage(ms_target);
+      (void)texture_cache.FindRenderTarget(ms_id, ms_target);
+      Require(name, "first-sample source image",
+              ms_id && texture_cache.GetImage(ms_id).info.samples == 4 &&
+                  texture_cache.GetImage(ms_id).info.resources.layers == 2,
+              "the multisampled array target kept four samples and two layers");
+      vk::ClearValue first_sample_clear{};
+      first_sample_clear.color.float32[0] = 0.25f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), ms_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, first_sample_clear);
+      first_sample_clear.color.float32[0] = 0.75f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), ms_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 1, 1}, first_sample_clear);
+
+      const auto read_first_sample = [&](uint32_t layer) {
+        std::vector<vk::BufferImageCopy> copies(1);
+        copies[0].imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
+        copies[0].imageExtent = {4, 4, 1};
+        auto readback = CreateHostBuffer(name, 16 * sizeof(u32),
+                                         vk::BufferUsageFlagBits::eTransferDst,
+                                         std::vector<u32>(16));
+        texture_cache.GetImage(texture_cache.GetImage(ms_id).first_sample_id)
+            .Download(copies, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size, vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto words = ReadBuffer(name, readback, 16);
+        DestroyBuffer(&readback);
+        return words;
+      };
+      auto first_sample_desc = ms_target;
+      first_sample_desc.type = BindingType::Texture;
+      first_sample_desc.view_info.base_layer = 1;
+      first_sample_desc.view_info.layer_count = 1;
+      first_sample_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      const auto layer_one_view =
+          texture_cache.FindFirstSampleTexture(ms_id, first_sample_desc);
+      const auto companion_id = texture_cache.GetImage(ms_id).first_sample_id;
+      Require(name, "first-sample companion",
+              layer_one_view != nullptr && companion_id &&
+                  texture_cache.GetImage(companion_id).info.samples == 1 &&
+                  texture_cache.GetImage(companion_id).info.extent == vk::Extent3D{4, 4, 1},
+              "a sampled multisampled layer did not get a one-sample companion");
+      const std::vector<u32> layer_one(16, std::bit_cast<u32>(0.75f));
+      Require(name, "first-sample layer copy", read_first_sample(1) == layer_one,
+              "sample 0 of layer 1 was not copied into the companion");
+      auto first_sample_zero_desc = first_sample_desc;
+      first_sample_zero_desc.view_info.base_layer = 0;
+      const auto layer_zero_view =
+          texture_cache.FindFirstSampleTexture(ms_id, first_sample_zero_desc);
+      const std::vector<u32> layer_zero(16, std::bit_cast<u32>(0.25f));
+      Require(name, "first-sample layer zero copy",
+              layer_zero_view != nullptr && read_first_sample(0) == layer_zero,
+              "sample 0 of layer 0 was not copied into the companion");
+
       constexpr uint64_t mip_layout_offset = 0x27f0000;
       std::vector<u32> mip_guest(0x2000 / sizeof(u32));
       std::iota(mip_guest.begin(), mip_guest.end(), 0x51000000u);

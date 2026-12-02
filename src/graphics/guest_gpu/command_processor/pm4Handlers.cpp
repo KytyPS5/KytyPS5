@@ -1835,6 +1835,37 @@ static constexpr auto MakeContextIndirectTable() {
 		cp.GetCtx().SetObjprimIdControl(value);
 	};
 
+	// Stereo control registers are stored for push/pop but not applied to draws yet;
+	// log the decoded fields once so VR titles reveal which stereo mode they use.
+	table[Pm4::PA_STEREO_CNTL] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetStereoCntl(value);
+		static std::atomic<uint32_t> logged {0};
+		if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+			LOGF("\t PA_STEREO_CNTL = 0x%08" PRIx32
+			     " (stereo_mode=%" PRIu32 " rt_slice_mode=%" PRIu32
+			     " rt_slice_offset=%" PRIu32 " vp_id_mode=%" PRIu32 " vp_id_offset=%" PRIu32 ")\n",
+			     value, KYTY_PM4_GET(value, PA_STEREO_CNTL, STEREO_MODE),
+			     KYTY_PM4_GET(value, PA_STEREO_CNTL, RT_SLICE_MODE),
+			     KYTY_PM4_GET(value, PA_STEREO_CNTL, RT_SLICE_OFFSET),
+			     KYTY_PM4_GET(value, PA_STEREO_CNTL, VP_ID_MODE),
+			     KYTY_PM4_GET(value, PA_STEREO_CNTL, VP_ID_OFFSET));
+		}
+	};
+	table[Pm4::PA_STATE_STEREO_X] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetStereoStateX(value);
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed)) {
+			LOGF("\t PA_STATE_STEREO_X = 0x%08" PRIx32 "\n", value);
+		}
+	};
+	table[Pm4::PA_CL_VRS_CNTL] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetClVrsCntl(value);
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed)) {
+			LOGF("\t PA_CL_VRS_CNTL = 0x%08" PRIx32 "\n", value);
+		}
+	};
+
 	for (auto cmd_offset = Pm4::PA_SC_CLIPRECT_RULE; cmd_offset < Pm4::PA_SC_CLIPRECT_0_TL + 8u;
 	     cmd_offset++) {
 		table[cmd_offset] = [](KYTY_HW_REG_ARGS) {

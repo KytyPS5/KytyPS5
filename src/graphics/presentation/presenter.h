@@ -26,8 +26,12 @@ public:
 	~Presenter();
 	KYTY_CLASS_NO_COPY(Presenter);
 
+	// When right_info is set on a headset frame, the two eye images are composed
+	// side by side; left_layer/right_layer select the array slice of each eye.
 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
-	                                          uint64_t video_out_format, bool headset);
+	                                          uint64_t video_out_format, bool headset,
+	                                          const ImageInfo* right_info = nullptr,
+	                                          uint32_t left_layer = 0, uint32_t right_layer = 0);
 	[[nodiscard]] Frame&         PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
 	                                               CommandBuffer* producer = nullptr);
 	[[nodiscard]] bool           PresentLastFrame();

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -483,16 +484,23 @@ static int32_t KYTY_SYSV_ABI Hmd2GazeGetResultForFoveatedRendering(
 	return GazeResult(param, result);
 }
 
-bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface& out) {
-	const auto* buffer = static_cast<const SceHmd2ReprojectionBuffer*>(reprojection_buffer);
-	if (buffer == nullptr || buffer->src == nullptr || buffer->srcCount == 0 ||
-	    buffer->srcCount > REPROJECTION_MAX_SOURCE_COUNT ||
-	    (buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR3D &&
-	     buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR2D)) {
-		return false;
-	}
+namespace {
+
+struct EyeTexture {
+	uint64_t address      = 0;
+	uint32_t width        = 0;
+	uint32_t height       = 0;
+	uint64_t pixel_format = 0;
+	uint32_t base_layer   = 0;
+	uint32_t depth        = 0; // Last array slice index inside the container image.
+};
+
+// One ShaderTextureResource of a reprojection source names an eye texture. The
+// guest range covers the whole array container, so the layer count derives from
+// the descriptor's base array and depth fields.
+bool ParseEyeTexture(const uint32_t* data, EyeTexture& eye) {
 	Graphics::ShaderTextureResource texture;
-	std::memcpy(texture.fields, buffer->src->data, sizeof(texture.fields));
+	std::memcpy(texture.fields, data, sizeof(texture.fields));
 	// Eye textures are RGBA ordered render targets; flip them through the matching SDR format.
 	const auto& policies = Graphics::VIDEO_OUT_FORMAT_POLICIES;
 	const auto  policy   = std::find_if(policies.begin(), policies.end(), [&](const auto& p) {
@@ -506,13 +514,92 @@ bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface
 		     static_cast<uint32_t>(texture.Format()), static_cast<uint32_t>(texture.TileMode()));
 		return false;
 	}
-	if (buffer->src->layerType == REPROJECTION_LAYER_TYPE_VR3D &&
-	    std::memcmp(buffer->src->data, buffer->src->data + std::size(texture.fields),
-	                sizeof(texture.fields)) != 0) {
-		Log::WriteToConsoleAndLog(
-		    "Hmd2: separate eye textures are not supported; showing the left one\n");
+	eye.address      = texture.Base40();
+	eye.width        = texture.Width5() + 1u;
+	eye.height       = texture.Height5() + 1u;
+	eye.pixel_format = policy->pixel_format;
+	eye.base_layer   = texture.BaseArray5();
+	eye.depth        = texture.Depth();
+	return true;
+}
+
+void LogEyeTexture(const char* tag, const uint32_t* data, const EyeTexture& eye) {
+	Graphics::ShaderTextureResource texture;
+	std::memcpy(texture.fields, data, sizeof(texture.fields));
+	LOGF("Hmd2: %s descriptor base=0x%016" PRIx64 " w=%u h=%u format=0x%x tile=%u"
+	     " base_array=%u depth=%u array_pitch=%u last_level=%u meta=0x%016" PRIx64 "\n",
+	     tag, eye.address, eye.width, eye.height,
+	     static_cast<uint32_t>(texture.Format()), static_cast<uint32_t>(texture.TileMode()),
+	     eye.base_layer, eye.depth, static_cast<uint32_t>(texture.ArrayPitch()),
+	     static_cast<uint32_t>(texture.LastLevel()), texture.MetaAddr());
+}
+
+} // namespace
+
+bool GetReprojectionSurface(const void* reprojection_buffer, ReprojectionSurface& out) {
+	const auto* buffer = static_cast<const SceHmd2ReprojectionBuffer*>(reprojection_buffer);
+	if (buffer == nullptr || buffer->src == nullptr || buffer->srcCount == 0 ||
+	    buffer->srcCount > REPROJECTION_MAX_SOURCE_COUNT ||
+	    (buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR3D &&
+	     buffer->src->layerType != REPROJECTION_LAYER_TYPE_VR2D)) {
+		return false;
 	}
-	out = {texture.Base40(), texture.Width5() + 1u, texture.Height5() + 1u, policy->pixel_format};
+	EyeTexture left {};
+	if (!ParseEyeTexture(buffer->src->data, left)) {
+		return false;
+	}
+	constexpr size_t kDescriptorDwords =
+	    sizeof(Graphics::ShaderTextureResource) / sizeof(uint32_t);
+	EyeTexture right {};
+	bool      stereo = false;
+	if (buffer->src->layerType == REPROJECTION_LAYER_TYPE_VR3D) {
+		// The second ShaderTextureResource follows the first in the source data.
+		Graphics::ShaderTextureResource right_probe;
+		std::memcpy(right_probe.fields, buffer->src->data + kDescriptorDwords,
+		            sizeof(right_probe.fields));
+		if (!right_probe.IsNull() &&
+		    ParseEyeTexture(buffer->src->data + kDescriptorDwords, right)) {
+			stereo = right.address != left.address || right.base_layer != left.base_layer;
+			if (stereo && (right.width != left.width || right.height != left.height ||
+			               right.pixel_format != left.pixel_format)) {
+				static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+				if (!warned.test_and_set(std::memory_order_relaxed)) {
+					LOGF("Hmd2: eye textures differ in size or format; showing the left one\n");
+				}
+				stereo = false;
+			}
+		}
+	}
+	static std::once_flag dumped;
+	std::call_once(dumped, [&] {
+		LOGF("Hmd2: reprojection layerType=0x%x srcCount=%u stereo=%d\n",
+		     buffer->src->layerType, buffer->srcCount, stereo ? 1 : 0);
+		LogEyeTexture("left", buffer->src->data, left);
+		if (stereo) {
+			LogEyeTexture("right", buffer->src->data + kDescriptorDwords, right);
+		}
+	});
+	out = {};
+	out.address      = left.address;
+	out.width        = left.width;
+	out.height       = left.height;
+	out.pixel_format = left.pixel_format;
+	out.left_layer   = left.base_layer;
+	// Depth is the last array slice index, so the container spans depth + 1 layers;
+	// base_layer only selects inside it.
+	out.image_layers = std::max<uint32_t>(left.depth + 1u, left.base_layer + 1u);
+	if (stereo) {
+		out.has_right     = true;
+		out.right_address = right.address;
+		out.right_layer   = right.base_layer;
+		out.image_layers2 = std::max<uint32_t>(right.depth + 1u, right.base_layer + 1u);
+		if (right.address == left.address) {
+			// Both eyes are slices of one array image; each side must declare the
+			// union of slices so the shared container resolves identically.
+			const auto span = std::max(out.image_layers, out.image_layers2);
+			out.image_layers = out.image_layers2 = span;
+		}
+	}
 	return true;
 }
 

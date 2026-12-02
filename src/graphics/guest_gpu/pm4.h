@@ -441,6 +441,23 @@ constexpr uint32_t PA_SU_SC_MODE_CNTL_PERSP_CORR_DIS_MASK            = 0x1;
 constexpr uint32_t PA_CL_VTE_CNTL        = 0x206;
 constexpr uint32_t PA_CL_VS_OUT_CNTL     = 0x207;
 constexpr uint32_t PA_CL_OBJPRIM_ID_CNTL = 0x20D;
+
+// GC 10.3.0 mmPA_STEREO_CNTL: hardware stereo routing of primitives to eye
+// slices/viewport indices. Bitfield verified against gc_10_3_0_sh_mask.h.
+constexpr uint32_t PA_STEREO_CNTL                          = 0x210;
+constexpr uint32_t PA_STEREO_CNTL_STEREO_MODE_SHIFT        = 1;
+constexpr uint32_t PA_STEREO_CNTL_STEREO_MODE_MASK         = 0xF;
+constexpr uint32_t PA_STEREO_CNTL_RT_SLICE_MODE_SHIFT      = 5;
+constexpr uint32_t PA_STEREO_CNTL_RT_SLICE_MODE_MASK       = 0x7;
+constexpr uint32_t PA_STEREO_CNTL_RT_SLICE_OFFSET_SHIFT    = 8;
+constexpr uint32_t PA_STEREO_CNTL_RT_SLICE_OFFSET_MASK     = 0xF;
+constexpr uint32_t PA_STEREO_CNTL_VP_ID_MODE_SHIFT         = 16;
+constexpr uint32_t PA_STEREO_CNTL_VP_ID_MODE_MASK          = 0x7;
+constexpr uint32_t PA_STEREO_CNTL_VP_ID_OFFSET_SHIFT       = 19;
+constexpr uint32_t PA_STEREO_CNTL_VP_ID_OFFSET_MASK        = 0xF;
+constexpr uint32_t PA_STATE_STEREO_X                      = 0x211;
+constexpr uint32_t PA_CL_VRS_CNTL                         = 0x212;
+
 constexpr uint32_t PA_SU_POINT_SIZE      = 0x280;
 constexpr uint32_t PA_SU_POINT_MINMAX    = 0x281;
 

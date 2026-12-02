@@ -170,6 +170,14 @@ struct VideoOutBuffer {
 	int      group_index      = -1;
 	uint64_t data_address     = 0;
 	uint64_t metadata_address = 0;
+	// Second eye surface on the headset port: its guest address (equal to
+	// data_address for array-slice stereo), the slice of each eye inside its
+	// image, and the layer count each image container must declare.
+	uint64_t data_address2 = 0;
+	uint32_t left_layer    = 0;
+	uint32_t right_layer   = 0;
+	uint32_t image_layers  = 1;
+	uint32_t image_layers2 = 1;
 
 	[[nodiscard]] bool Occupied() const noexcept { return group_index >= 0; }
 };
@@ -982,6 +990,10 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 
 	bool                special = IsSpecialBufferIndex(index);
 	Graphics::ImageInfo source_info;
+	Graphics::ImageInfo source_info_right;
+	uint32_t            left_layer  = 0;
+	uint32_t            right_layer = 0;
+	bool                stereo      = false;
 	bool                current = false;
 	bool                premultiplied_alpha = false;
 	uint64_t            video_out_format    = 0;
@@ -1000,6 +1012,22 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			}
 			const auto& group   = cfg->groups[surface.group_index];
 			source_info         = group.ImageInfo(surface);
+			if (surface.image_layers > 1) {
+				source_info.resources.layers = surface.image_layers;
+				source_info.UpdateSize();
+			}
+			left_layer = surface.left_layer;
+			if (surface.data_address2 != 0) {
+				VideoOutBuffer right_surface    = surface;
+				right_surface.data_address      = surface.data_address2;
+				source_info_right               = group.ImageInfo(right_surface);
+				if (surface.image_layers2 > 1) {
+					source_info_right.resources.layers = surface.image_layers2;
+					source_info_right.UpdateSize();
+				}
+				right_layer = surface.right_layer;
+				stereo      = true;
+			}
 			video_out_format    = group.attribute.pixel_format;
 			premultiplied_alpha = (group.attribute.option &
 			                       VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
@@ -1020,7 +1048,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset,
+		                                  stereo ? &source_info_right : nullptr, left_layer,
+		                                  right_layer);
 		if (headset && Config::GetVrScreenView() != Config::VrScreenView::Off) {
 			g_headset_mirror = true;
 		}
@@ -1371,9 +1401,10 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 	}
 	VideoOutBufferAttribute2                              headset_attribute {};
 	std::array<VideoOutBuffers, VIDEO_OUT_BUFFER_NUM_MAX> headset_buffers {};
+	std::array<Hmd2::ReprojectionSurface, VIDEO_OUT_BUFFER_NUM_MAX> headset_surfaces {};
 	if (headset) {
 		for (int i = 0; i < buffer_num; i++) {
-			Hmd2::ReprojectionSurface surface {};
+			auto& surface = headset_surfaces[static_cast<size_t>(i)];
 			if (buffers[i].metadata != nullptr ||
 			    !Hmd2::GetReprojectionSurface(buffers[i].data, surface) ||
 			    (i != 0 && (surface.width != headset_attribute.width ||
@@ -1411,11 +1442,22 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		}
 		const auto data_address     = reinterpret_cast<uint64_t>(buffers[i].data);
 		const auto metadata_address = reinterpret_cast<uint64_t>(buffers[i].metadata);
-		registrations.push_back({
+		VideoOutBuffer registration {
 		    .group_index      = set_index,
 		    .data_address     = data_address,
 		    .metadata_address = metadata_address,
-		});
+		};
+		if (headset) {
+			const auto& surface              = headset_surfaces[static_cast<size_t>(i)];
+			registration.left_layer          = surface.left_layer;
+			registration.image_layers        = surface.image_layers;
+			if (surface.has_right) {
+				registration.data_address2 = surface.right_address;
+				registration.right_layer   = surface.right_layer;
+				registration.image_layers2 = surface.image_layers2;
+			}
+		}
+		registrations.push_back(registration);
 		(void)group.ImageInfo(registrations.back());
 	}
 

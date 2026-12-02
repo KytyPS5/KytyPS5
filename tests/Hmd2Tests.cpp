@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
+
 namespace Libs {
 void InitHmd2_1(Loader::SymbolDatabase* symbols);
 } // namespace Libs
@@ -220,6 +222,105 @@ TEST_F(Hmd2Test, InvalidGazeCallsAreRejected) {
 	GazeParam null_param {0, HMD_HANDLE, 0};
 	EXPECT_EQ(fns.gaze_result(&null_param, &result), -1972240375); // ERROR_PARAMETER_INVALID
 	EXPECT_EQ(fns.gaze_result(nullptr, &result), -1972240376);     // ERROR_PARAMETER_NULL
+}
+
+// Guest layouts mirrored from libHmd2.cpp for GetReprojectionSurface tests.
+struct TestReprojectionSource {
+	uint32_t     layerType;
+	uint32_t     data[73];
+	const void*  option;
+};
+struct TestReprojectionBuffer {
+	const void* src;
+	uint32_t     srcCount;
+};
+
+constexpr uint32_t TEST_LAYER_VR3D = 0x10;
+constexpr uint32_t TEST_LAYER_VR2D = 0x12;
+
+uint32_t* EyeDescriptor(TestReprojectionSource& src, uint32_t eye) {
+	return src.data + eye * 8;
+}
+
+// An RGBA8 render-target texture descriptor (ShaderTextureResource, 8 dwords).
+void WriteEyeDescriptor(uint32_t* fields, uint64_t base, uint32_t width, uint32_t height,
+                        uint32_t base_array, uint32_t depth) {
+	std::memset(fields, 0, 8 * sizeof(uint32_t));
+	const uint64_t shifted = base >> 8;
+	fields[0] = static_cast<uint32_t>(shifted);
+	fields[1] = static_cast<uint32_t>((shifted >> 32) & 0xffu) | (130u << 20) |
+	            (((width - 1) & 3u) << 30); // k8_8_8_8Srgb, width high bits
+	fields[2] = (((width - 1) >> 2) & 0xfffu) | ((height - 1) << 14);
+	fields[3] = (0x1bu << 20) | (9u << 28); // kRenderTarget tile mode, kColor2D
+	fields[4] = (depth & 0x1fffu) | ((base_array & 0x1fffu) << 16);
+}
+
+TEST(Hmd2Surface, SeparateEyeTextures) {
+	TestReprojectionSource src {};
+	src.layerType = TEST_LAYER_VR3D;
+	WriteEyeDescriptor(EyeDescriptor(src, 0), 0x100000, 512, 512, 0, 0);
+	WriteEyeDescriptor(EyeDescriptor(src, 1), 0x200000, 512, 512, 0, 0);
+	TestReprojectionBuffer buffer {&src, 1};
+	Libs::Hmd2::ReprojectionSurface surface {};
+	ASSERT_TRUE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
+	EXPECT_EQ(surface.address, 0x100000u);
+	EXPECT_EQ(surface.width, 512u);
+	EXPECT_EQ(surface.height, 512u);
+	EXPECT_EQ(surface.pixel_format, 0x8000000022000000ull);
+	EXPECT_TRUE(surface.has_right);
+	EXPECT_EQ(surface.right_address, 0x200000u);
+	EXPECT_EQ(surface.left_layer, 0u);
+	EXPECT_EQ(surface.right_layer, 0u);
+	EXPECT_EQ(surface.image_layers, 1u);
+	EXPECT_EQ(surface.image_layers2, 1u);
+}
+
+TEST(Hmd2Surface, ArraySliceEyeTextures) {
+	TestReprojectionSource src {};
+	src.layerType = TEST_LAYER_VR3D;
+	// Both eyes are slices of one two-layer array image.
+	WriteEyeDescriptor(EyeDescriptor(src, 0), 0x100000, 512, 512, 0, 1);
+	WriteEyeDescriptor(EyeDescriptor(src, 1), 0x100000, 512, 512, 1, 1);
+	TestReprojectionBuffer buffer {&src, 1};
+	Libs::Hmd2::ReprojectionSurface surface {};
+	ASSERT_TRUE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
+	EXPECT_TRUE(surface.has_right);
+	EXPECT_EQ(surface.right_address, surface.address);
+	EXPECT_EQ(surface.left_layer, 0u);
+	EXPECT_EQ(surface.right_layer, 1u);
+	EXPECT_EQ(surface.image_layers, 2u);
+	EXPECT_EQ(surface.image_layers2, 2u);
+}
+
+TEST(Hmd2Surface, IdenticalEyeDescriptorsStayMono) {
+	TestReprojectionSource src {};
+	src.layerType = TEST_LAYER_VR3D;
+	WriteEyeDescriptor(EyeDescriptor(src, 0), 0x100000, 512, 512, 0, 0);
+	WriteEyeDescriptor(EyeDescriptor(src, 1), 0x100000, 512, 512, 0, 0);
+	TestReprojectionBuffer buffer {&src, 1};
+	Libs::Hmd2::ReprojectionSurface surface {};
+	ASSERT_TRUE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
+	EXPECT_FALSE(surface.has_right);
+	EXPECT_EQ(surface.address, 0x100000u);
+}
+
+TEST(Hmd2Surface, SingleTextureLayerStaysMono) {
+	TestReprojectionSource src {};
+	src.layerType = TEST_LAYER_VR2D;
+	WriteEyeDescriptor(EyeDescriptor(src, 0), 0x100000, 512, 512, 0, 0);
+	TestReprojectionBuffer buffer {&src, 1};
+	Libs::Hmd2::ReprojectionSurface surface {};
+	ASSERT_TRUE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
+	EXPECT_FALSE(surface.has_right);
+}
+
+TEST(Hmd2Surface, InvalidLayersAreRejected) {
+	TestReprojectionSource src {};
+	src.layerType = 0x11;
+	TestReprojectionBuffer buffer {&src, 1};
+	Libs::Hmd2::ReprojectionSurface surface {};
+	EXPECT_FALSE(Libs::Hmd2::GetReprojectionSurface(&buffer, surface));
+	EXPECT_FALSE(Libs::Hmd2::GetReprojectionSurface(nullptr, surface));
 }
 
 } // namespace

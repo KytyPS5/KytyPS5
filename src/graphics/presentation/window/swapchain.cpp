@@ -43,7 +43,9 @@ struct Presenter::Frame {
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
-	void CopyFrom(CommandBuffer& command, Image& source);
+	void CopyFrom(CommandBuffer& command, Image& source, uint32_t layer = 0);
+	void CopyEyes(CommandBuffer& command, Image& left, uint32_t left_layer, Image& right,
+	              uint32_t right_layer);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
 };
 
@@ -208,20 +210,48 @@ void Presenter::Frame::Transit(vk::CommandBuffer command, vk::ImageLayout layout
 	image.state = {stage, access, layout};
 }
 
-void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source) {
+void Presenter::Frame::CopyFrom(CommandBuffer& command_buffer, Image& source, uint32_t layer) {
 	command_buffer.EndRendering();
 	auto command = command_buffer.Handle();
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
-	// A flipped surface is layer 0 of the cached image holding it, which can be an array.
+	// A flipped surface is one layer of the cached image holding it, which can be an array.
 	vk::ImageCopy copy {};
-	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
 	copy.dstSubresource = copy.srcSubresource;
 	copy.extent         = {std::min(source.backing.extent.width, image.extent.width),
 	                       std::min(source.backing.extent.height, image.extent.height), 1};
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
 	                  vk::ImageLayout::eTransferDstOptimal, copy);
+}
+
+void Presenter::Frame::CopyEyes(CommandBuffer& command_buffer, Image& left, uint32_t left_layer,
+                                Image& right, uint32_t right_layer) {
+	command_buffer.EndRendering();
+	auto command = command_buffer.Handle();
+	left.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+	             command);
+	right.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+	              command);
+	Transit(command, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite);
+	// Each eye lands on its half of the composed frame; the array slice selects the eye
+	// when both share one guest image.
+	const auto copy_eye = [&](Image& source, uint32_t layer, uint32_t dst_x) {
+		const auto dst_remaining =
+		    dst_x < image.extent.width ? image.extent.width - dst_x : 0u;
+		vk::ImageCopy copy {};
+		copy.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
+		copy.dstSubresource = copy.srcSubresource;
+		copy.dstOffset      = {static_cast<int32_t>(dst_x), 0, 0};
+		copy.extent         = {std::min(source.backing.extent.width, dst_remaining),
+		                       std::min(source.backing.extent.height, image.extent.height), 1};
+		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, image.image,
+		                  vk::ImageLayout::eTransferDstOptimal, copy);
+		return copy.extent.width;
+	};
+	const auto left_width = copy_eye(left, left_layer, 0);
+	copy_eye(right, right_layer, left_width);
 }
 
 void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColorValue& color) {
@@ -961,7 +991,9 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
 Presenter::~Presenter() = default;
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset) {
+                                          uint64_t video_out_format, bool headset,
+                                          const ImageInfo* right_info, uint32_t left_layer,
+                                          uint32_t right_layer) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto frame_format = info.pixel_format;
@@ -976,12 +1008,33 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->eye_view     = EyeViewCrop(headset);
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
+	Image*            right = nullptr;
+	bool              compose = headset && right_info != nullptr;
+	if (compose) {
+		right = &m_impl->ResolveSurface(*right_info);
+		if (right->backing.format == vk::Format::eUndefined ||
+		    right->backing.extent.height != image.backing.extent.height ||
+		    right->backing.format != image.backing.format) {
+			static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+			if (!warned.test_and_set(std::memory_order_relaxed)) {
+				LOGF("Presenter: incompatible headset eye images; showing the left one\n");
+			}
+			compose = false;
+		}
+	}
 	if (image.backing.format == vk::Format::eUndefined) {
 		EXIT("unsupported presentation source, image=%p\n", static_cast<const void*>(&image));
 	}
-	frame->Configure(m_impl->window.graphic_ctx,
-	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
-	frame->CopyFrom(buffer, image);
+	vk::Extent2D extent {image.backing.extent.width, image.backing.extent.height};
+	if (compose) {
+		extent.width += right->backing.extent.width;
+	}
+	frame->Configure(m_impl->window.graphic_ctx, extent, frame_format);
+	if (compose) {
+		frame->CopyEyes(buffer, image, left_layer, *right, right_layer);
+	} else {
+		frame->CopyFrom(buffer, image, left_layer);
+	}
 	if (headset) {
 		// The frame holds the raw display-encoded pixels the headset needs.
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,

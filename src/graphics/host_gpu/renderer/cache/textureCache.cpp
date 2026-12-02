@@ -442,10 +442,29 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 	}
 }
 
-void TextureCache::RefreshCopySource(ImageId id) {
+void TextureCache::RefreshCopySource(ImageId id, const char* caller) {
 	auto& image = m_slot_images[id];
 	RefreshImage(id);
 	if (image.IsDefinitelyCpuDirty()) {
+		const auto& info = image.info;
+		uint32_t    mips = 0;
+		for (const auto& mip: info.mip_layout) {
+			mips += mip.size != 0;
+		}
+		LOGF("TextureCache: image copy source remained CPU-dirty after refresh\n"
+		     "\t caller=%s id=%u serial=%" PRIu64 " guest=0x%016" PRIx64 "+0x%" PRIx64
+		     " extent=%ux%ux%u pixel_format=%d guest_format=%u tile_mode=%u samples=%u"
+		     " levels=%u layers=%u depth_id=%u buffer_modified=%d gpu_modified=%d"
+		     " cpu_dirty=%d maybe_cpu_dirty=%d compression=%u stencil_compressed=%d"
+		     " mips=%u pitch=%u\n",
+		     caller, id.index, image.serial, info.data.address, info.data.size,
+		     info.extent.width, info.extent.height, info.extent.depth,
+		     static_cast<int>(info.pixel_format), static_cast<uint32_t>(info.guest_format),
+		     static_cast<uint32_t>(info.tile_mode), info.samples, info.resources.levels,
+		     info.resources.layers, image.depth_id.index, image.IsBufferModified(),
+		     image.IsGpuModified(), image.IsCpuDirty(), image.IsMaybeCpuDirty(),
+		     static_cast<uint32_t>(info.metadata.compression),
+		     info.metadata.stencil_compressed ? 1 : 0, mips, info.pitch);
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
 	}
 }
@@ -544,7 +563,7 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 }
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
-	RefreshCopySource(source_id);
+	RefreshCopySource(source_id, "CopyImage");
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
 	TrackImage(destination_id);
@@ -586,7 +605,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
                                 uint32_t layer) {
-	RefreshCopySource(source_id);
+	RefreshCopySource(source_id, "CopyImageMip");
 	if (m_slot_images[destination_id].IsBufferModified()) {
 		RefreshImage(destination_id);
 	}
@@ -708,7 +727,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		}
 	} else if (cached.backing.samples == 1 && replacement.backing.samples > 1 &&
 	           replacement.info.IsDepth()) {
-		RefreshCopySource(cached_id);
+		RefreshCopySource(cached_id, "ResolveDepthOverlap");
 		if (cached.IsBufferModified() || cached.IsDefinitelyCpuDirty()) {
 			EXIT("TextureCache: multisample depth conversion source is not native-current\n");
 		}
@@ -913,7 +932,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
-	RefreshCopySource(source_id);
+	RefreshCopySource(source_id, "ExpandImage");
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
 	if (source.binding.is_bound || source.binding.is_target) {

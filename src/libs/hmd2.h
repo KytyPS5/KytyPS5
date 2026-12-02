@@ -97,13 +97,21 @@ static_assert(sizeof(SceHmd2GazeResult) == 56);
 static_assert(offsetof(SceHmd2GazeResult, gazeDirection) == 20);
 static_assert(offsetof(SceHmd2GazeResult, right) == 44);
 
-// The headset video-out port registers SceHmd2ReprojectionBuffer objects. The first texture of
-// their first source, the left eye of a VR3D layer, is the surface the game flips.
+// The headset video-out port registers SceHmd2ReprojectionBuffer objects. A VR3D
+// layer carries a left and a right eye texture; a VR2D layer carries one. Each
+// eye is either its own guest image or a slice of a shared array image.
 struct ReprojectionSurface {
 	uint64_t address;
 	uint32_t width;
 	uint32_t height;
 	uint64_t pixel_format; // SceVideoOutPixelFormat
+	// Stereo fields; has_right is false for single-texture sources.
+	bool     has_right     = false;
+	uint64_t right_address = 0; // Equals address when both eyes share an array image.
+	uint32_t left_layer    = 0; // First array slice of each eye inside its image.
+	uint32_t right_layer   = 0;
+	uint32_t image_layers  = 1; // Array slices the image at address spans.
+	uint32_t image_layers2 = 1; // Array slices the image at right_address spans.
 };
 
 [[nodiscard]] bool GetReprojectionSurface(const void*          reprojection_buffer,

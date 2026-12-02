@@ -49955,6 +49955,21 @@ GraphicsCase GraphicsSmoothRawInputAlias() {
   return test;
 }
 
+GraphicsCase GraphicsSmoothConstantInput() {
+  auto test = GraphicsSmoothRawInputAlias();
+  test.name = "GraphicsSmoothConstantInput";
+  test.width = 64;
+  // Vertices at x=2 and y=4 give every pixel of the row other weights. An input
+  // equal at every vertex has zero P10 and P20, so it interpolates to P0 exactly.
+  test.vertices[6] = 0x40000000u;
+  test.vertices[13] = 0x40800000u;
+  for (const auto vertex : {3u, 9u, 15u}) {
+    test.vertices[vertex] = 0x3dcccccdu;
+  }
+  test.expected_pixel.assign(test.width * 4u, 0x3dcccccdu);
+  return test;
+}
+
 GraphicsCase GraphicsSmoothFlatInputAlias(bool flat_first, bool provoking_last = false) {
   auto test = GraphicsSmoothRawInputAlias();
   test.name = provoking_last
@@ -51179,6 +51194,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsPackedHalfInputAlias(false),
       GraphicsPackedHalfInputAlias(true),
       GraphicsSmoothRawInputAlias(),
+      GraphicsSmoothConstantInput(),
       GraphicsSmoothFlatInputAlias(false),
       GraphicsSmoothFlatInputAlias(true),
       GraphicsSmoothFlatInputAlias(false, true),
@@ -59042,6 +59058,7 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsPackedHalfInputAlias(false));
     RunGraphicsCase(&vulkan, GraphicsPackedHalfInputAlias(true));
     RunGraphicsCase(&vulkan, GraphicsSmoothRawInputAlias());
+    RunGraphicsCase(&vulkan, GraphicsSmoothConstantInput());
     RunGraphicsCase(&vulkan, GraphicsSmoothFlatInputAlias(false));
     RunGraphicsCase(&vulkan, GraphicsSmoothFlatInputAlias(true));
     RunGraphicsCase(&vulkan, GraphicsSmoothFlatInputAlias(false, true));

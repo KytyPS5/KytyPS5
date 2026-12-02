@@ -312,6 +312,9 @@ struct MouseButtonState {
 	int      hand = -2; // -1 selected entity, 0 left, 1 right.
 	int      entity = -1; // Entity that received the press: -2 head, 0/1 hands.
 	uint8_t  button = 0;
+	// The press was allowed to raise the entity's ui button; a release or
+	// removal of another record must not clear it while this one is held.
+	bool     ui = false;
 	uint64_t down_at = 0;
 	uint64_t up_at = 0;
 };
@@ -1270,6 +1273,30 @@ int MouseIndex(int which) {
 	return result;
 }
 
+Entity& EntityForButtonState(int entity) {
+	return entity == 0 ? g.hands[0] : entity == 1 ? g.hands[1] : g.head;
+}
+
+// ui.* is the OR of every mouse record still held on the entity: releasing or
+// removing one source recomputes it so a button another mouse still holds
+// stays active, and dropping the last contributor releases it.
+void RefreshUiButtons(int entity) {
+	Entity& e = EntityForButtonState(entity);
+	e.ui   = {};
+	for (const auto& [id, state]: g_mouse_buttons) {
+		if (!state.down || state.entity != entity || !state.ui) {
+			continue;
+		}
+		if (state.button == SDL_BUTTON_LEFT) {
+			e.ui.primary = true;
+		} else if (state.button == SDL_BUTTON_RIGHT) {
+			e.ui.secondary = true;
+		} else if (state.button == SDL_BUTTON_MIDDLE) {
+			e.ui.grip = true;
+		}
+	}
+}
+
 void EnsureReady(Entity&) {
 	if (!g.ready) {
 		Recenter();
@@ -1389,18 +1416,14 @@ void VirtualInputMouseButton(int which, uint8_t button, bool down) {
 	state.hand                 = hand;
 	state.button               = button;
 	state.down                 = down;
+	state.ui                   = false;
 	if (down) {
 		state.down_at = SDL_GetTicks();
 	} else {
 		state.up_at = SDL_GetTicks();
 	}
 	if (!down) {
-		Entity& pressed = state.entity == 0 ? g.hands[0]
-		                : state.entity == 1 ? g.hands[1]
-		                                   : g.head;
-		if (state.button == SDL_BUTTON_LEFT) pressed.ui.primary = false;
-		if (state.button == SDL_BUTTON_RIGHT) pressed.ui.secondary = false;
-		if (state.button == SDL_BUTTON_MIDDLE) pressed.ui.grip = false;
+		RefreshUiButtons(state.entity);
 		return;
 	}
 	// In two-mice mode each mouse owns its hand; otherwise the selected entity.
@@ -1427,12 +1450,17 @@ void VirtualInputMouseButton(int which, uint8_t button, bool down) {
 	                                     : BindTarget::None);
 	const bool ui_allowed = ui_target != BindTarget::None &&
 	                        bindings.MouseBindingAllowed(ui_target, button, index);
-	if (button == SDL_BUTTON_LEFT) {
-		target.ui.primary = ui_allowed;
-	} else if (button == SDL_BUTTON_RIGHT) {
-		target.ui.secondary = ui_allowed;
-	} else if (button == SDL_BUTTON_MIDDLE) {
-		target.ui.grip = ui_allowed;
+	// A press only raises its ui button; releases recompute the aggregate so
+	// overlapping presses on different mice stay correct.
+	state.ui = ui_allowed;
+	if (ui_allowed) {
+		if (button == SDL_BUTTON_LEFT) {
+			target.ui.primary = true;
+		} else if (button == SDL_BUTTON_RIGHT) {
+			target.ui.secondary = true;
+		} else if (button == SDL_BUTTON_MIDDLE) {
+			target.ui.grip = true;
+		}
 	}
 }
 
@@ -1454,14 +1482,9 @@ void VirtualInputMouseRemoved(int which) {
 		}
 		auto& state = it->second;
 		if (state.down) {
-			state.down   = false;
-			state.up_at  = SDL_GetTicks();
-			Entity& pressed = state.entity == 0 ? g.hands[0]
-			                : state.entity == 1 ? g.hands[1]
-			                                   : g.head;
-			if (state.button == SDL_BUTTON_LEFT) pressed.ui.primary = false;
-			if (state.button == SDL_BUTTON_RIGHT) pressed.ui.secondary = false;
-			if (state.button == SDL_BUTTON_MIDDLE) pressed.ui.grip = false;
+			state.down  = false;
+			state.up_at = SDL_GetTicks();
+			RefreshUiButtons(state.entity);
 		}
 		it = g_mouse_buttons.erase(it);
 	}

@@ -1536,6 +1536,27 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	PRINT_NAME();
+
+	// The Sense controller path acquires the vibration and headset locks; it
+	// must not run under g_router_mutex. A disable call holds the vibration
+	// lock and reaches the router through SetPlayerVibration, so holding the
+	// router here can deadlock the two threads.
+	if (PadVrHand(handle) >= 0) {
+		if (const auto error = PadCheckHandle(handle); error != OK) {
+			return error;
+		}
+		if (param == nullptr) {
+			return PAD_ERROR_INVALID_ARG;
+		}
+		LOGF("\t large_motor = %d\n"
+		     "\t small_motor = %d\n",
+		     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
+		// Sense controller handles share the per-hand vibration gate with
+		// PadVrControllerSetVibration, so PadDisableVibration covers this path too.
+		return PadVrControllerSetVibration(
+		    handle, static_cast<uint8_t>(std::max(param->large_motor, param->small_motor)));
+	}
+
 	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
@@ -1548,13 +1569,6 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	LOGF("\t large_motor = %d\n"
 	     "\t small_motor = %d\n",
 	     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
-
-	// Sense controller handles share the per-hand vibration gate with
-	// PadVrControllerSetVibration, so PadDisableVibration covers this path too.
-	if (PadVrHand(handle) >= 0) {
-		return PadVrControllerSetVibration(
-		    handle, static_cast<uint8_t>(std::max(param->large_motor, param->small_motor)));
-	}
 
 	PlayerForHandle(handle)->SetVibration(param->large_motor, param->small_motor);
 

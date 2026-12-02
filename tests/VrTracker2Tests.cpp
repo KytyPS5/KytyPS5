@@ -139,6 +139,18 @@ TEST_F(VrTracker2Test, ThreeCoordinateSystemsExistButNoBoundaryGeometryWithoutAR
 	EXPECT_EQ(geometry.num_points, 4u);
 	EXPECT_EQ(geometry.points[0], (std::array<float, 3> {3.0f, 0.0f, -2.0f}));
 	EXPECT_EQ(geometry.points[3], (std::array<float, 3> {3.0f, 0.0f, 2.0f}));
+
+	// Boundary points go through the same coordinate-system transform as the
+	// poses: a stage origin half a metre up lifts every point by 0.5.
+	Libs::Vr::origin_in_stage = {true, {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.5f, 0.0f}};
+	EXPECT_EQ(set_coordinate_system(2), 0);
+	geometry       = {sizeof(geometry)};
+	const int stage_geometry = get_geometry(&geometry);
+	set_coordinate_system(0); // Restore the default for the next test.
+	ASSERT_EQ(stage_geometry, 0);
+	EXPECT_EQ(geometry.num_points, 4u);
+	EXPECT_EQ(geometry.points[0], (std::array<float, 3> {3.0f, 0.5f, -2.0f}));
+	EXPECT_EQ(geometry.points[3], (std::array<float, 3> {3.0f, 0.5f, 2.0f}));
 }
 
 // The tracking origin is turned 90 degrees right on the stage; the head is pitched 90 degrees up.

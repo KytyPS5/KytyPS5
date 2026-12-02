@@ -69,12 +69,12 @@ using GazeParam           = Libs::Hmd2::SceHmd2GazeGetResultParam;
 using GazeResult          = Libs::Hmd2::SceHmd2GazeResult;
 
 struct FunctionTable {
-	int(KYTY_SYSV_ABI* initialize)(const void*);
+	int(KYTY_SYSV_ABI* initialize)(const InitializeParam*);
 	int(KYTY_SYSV_ABI* terminate)();
 	int(KYTY_SYSV_ABI* open)(int32_t, int32_t, int32_t, const void*);
 	int(KYTY_SYSV_ABI* close)(int32_t);
-	int(KYTY_SYSV_ABI* device_info)(void*);
-	int(KYTY_SYSV_ABI* gaze_result)(const void*, void*);
+	int(KYTY_SYSV_ABI* device_info)(DeviceInformation*);
+	int(KYTY_SYSV_ABI* gaze_result)(const GazeParam*, GazeResult*);
 };
 
 FunctionTable LoadHmd2() {
@@ -93,13 +93,14 @@ FunctionTable LoadHmd2() {
 		return symbol->vaddr;
 	};
 	return {
-	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*)>(find("c812oYs7Vsc")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const InitializeParam*)>(find("c812oYs7Vsc")),
 	    reinterpret_cast<int(KYTY_SYSV_ABI*)()>(find("QU2M1pPNbaY")),
 	    reinterpret_cast<int(KYTY_SYSV_ABI*)(int32_t, int32_t, int32_t, const void*)>(
 	        find("f3kPeoTZnIE")),
 	    reinterpret_cast<int(KYTY_SYSV_ABI*)(int32_t)>(find("oPhtjySuHa8")),
-	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*)>(find("bIi4YUfSRys")),
-	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*, void*)>(find("lAoFUedcfqA"))};
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(DeviceInformation*)>(find("bIi4YUfSRys")),
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const GazeParam*, GazeResult*)>(
+	        find("lAoFUedcfqA"))};
 }
 
 void UseConfig(Config::ConfigOptions& options) {

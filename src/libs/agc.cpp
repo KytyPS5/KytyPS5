@@ -2175,6 +2175,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetShRegisterDirect(CommandBuffer* buf, ShaderRegi
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbSetShRegisterDirectGetSize() {
+	return 3 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetCxRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
 	PRINT_NAME();
 
@@ -2217,6 +2221,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetUcRegisterDirect(CommandBuffer* buf, ShaderRegi
 	cmd[2] = reg.value;
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbSetUcRegisterDirectGetSize() {
+	return 3 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetCxRegistersIndirect(CommandBuffer*                 buf,
@@ -2316,6 +2324,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexSize(CommandBuffer* buf, uint8_t index_siz
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbSetIndexSizeGetSize() {
+	return 3 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexBuffer(CommandBuffer* buf, uint64_t index_addr) {
 	PRINT_NAME();
 
@@ -2335,6 +2347,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexBuffer(CommandBuffer* buf, uint64_t index_
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbSetIndexBufferGetSize() {
+	return 3 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexCount(CommandBuffer* buf, uint32_t index_count) {
 	PRINT_NAME();
 
@@ -2350,6 +2366,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexCount(CommandBuffer* buf, uint32_t index_c
 	cmd[1] = std::max(index_count, 1u);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbSetIndexCountGetSize() {
+	return 2 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetNumInstances(CommandBuffer* buf, uint32_t num_instances) {
@@ -2677,6 +2697,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t dat
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbDrawIndexIndirectGetSize() {
+	return 5 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirect(CommandBuffer* buf, uint32_t data_offset_in_bytes,
                                            uint64_t modifier) {
 	PRINT_NAME();
@@ -2752,6 +2776,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirectMulti(CommandBuffer*       buf,
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbDrawIndirectMultiGetSize() {
+	return (10 + 2 * AGC_INTERNAL_DATA_PACKET_SIZE_DW) * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMulti(CommandBuffer*       buf,
                                                      uint32_t             data_offset_in_bytes,
                                                      uint32_t             count_indirect,
@@ -2801,6 +2829,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMulti(CommandBuffer*       buf,
 	draw[9] = decode_draw_index_initiator(modifier);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMultiGetSize() {
+	return AgcDcbDrawIndirectMultiGetSize();
 }
 
 uint32_t KYTY_SYSV_ABI AgcDcbDrawIndirectGetSize() {
@@ -2877,6 +2909,14 @@ uint64_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize() {
 
 uint64_t KYTY_SYSV_ABI AgcAcbAtomicMemGetSize() {
 	return AgcDcbAtomicMemGetSize();
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbAtomicGdsGetSize() {
+	return 11 * sizeof(uint32_t);
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbAtomicGdsGetSize() {
+	return AgcDcbAtomicGdsGetSize();
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
@@ -3125,6 +3165,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDmaData(CommandBuffer* buf, uint8_t dst, uint8_t d
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcAcbDmaDataGetSize() {
+	return 7 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcAcbCopyData(CommandBuffer* buf, uint8_t dst, uint8_t dst_cache_policy,
                                        uint64_t dst_address, uint8_t src, uint8_t src_cache_policy,
                                        uint64_t src_address_or_immediate, uint8_t item_size,
@@ -3186,6 +3230,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDispatchIndirect(CommandBuffer*       buf,
 	cmd[3] = (modifier & 0xa038u) | 0x41u;
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbDispatchIndirectGetSize() {
+	return 4 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbWriteData(CommandBuffer* buf, uint8_t dst, uint8_t cache_policy,
@@ -3694,6 +3742,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbGetLodStats(CommandBuffer* buf, uint8_t cache_poli
 	         ((reporting_interval_in_100k_clocks & 0xffu) << 2u);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbGetLodStatsGetSize() {
+	return 5 * sizeof(uint32_t);
 }
 
 static uint32_t* get_agc_wait_packet(uint32_t* cmd) {

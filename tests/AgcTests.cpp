@@ -68,7 +68,14 @@ TEST(Agc, FixedPacketSizeExportsReturnBytes) {
 	using GetSize = uint64_t(KYTY_SYSV_ABI*)();
 	for (const auto [nid, bytes]: {std::pair {"da1Sm8-QDoU", 36u}, std::pair {"oz6zQq1JwCE", 36u},
 	                               std::pair {"Y-5vneiBtzk", 8u}, std::pair {"0ZOG0jc9nRg", 8u},
-	                               std::pair {"QIXCsbipds0", 8u}, std::pair {"+u6dKSLWM2o", 8u}}) {
+	                               std::pair {"QIXCsbipds0", 8u}, std::pair {"+u6dKSLWM2o", 8u},
+	                               std::pair {"hcIxS8pmXF4", 44u}, std::pair {"1tB0xkLNjcw", 44u},
+	                               std::pair {"M0ttm8h7SKA", 28u}, std::pair {"PxKWV2fVAps", 16u},
+	                               std::pair {"QhPDD513V0w", 12u}, std::pair {"aP1Ki9G3++4", 12u},
+	                               std::pair {"ca4KPvp0qLQ", 12u}, std::pair {"j4emHHndCPY", 12u},
+	                               std::pair {"mljzuGDZRQ4", 8u}, std::pair {"mStuvI0zOtc", 20u},
+	                               std::pair {"pYoKs3lPy88", 64u}, std::pair {"r98I08t+LOg", 64u},
+	                               std::pair {"rUuVjyR+Rd4", 20u}}) {
 		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
 		ASSERT_NE(symbol, nullptr) << nid;
 		EXPECT_EQ(reinterpret_cast<GetSize>(symbol->vaddr)(), bytes) << nid;

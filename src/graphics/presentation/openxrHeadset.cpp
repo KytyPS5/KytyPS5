@@ -895,9 +895,9 @@ public:
 		out.stick_click    = in.stick_click;
 		out.primary        = in.primary;
 		out.secondary      = in.secondary;
-		// The menu binding exists on the left hand only, but the PSVR2 Options
-		// button is on the right controller.
-		out.menu           = hand == 1 ? g.input[0].menu : in.menu;
+		// The menu binding exists on the left hand only, but it is the PSVR2
+		// Options button, which lives on the right controller.
+		out.menu           = hand == 1 && g.input[0].menu;
 		// Simple finger model: the grip closes the fingers, the trigger extends
 		// the index.
 		out.fingers[0] = in.squeeze * 0.5f;

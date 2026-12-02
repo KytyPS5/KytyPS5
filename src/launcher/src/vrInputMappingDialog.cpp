@@ -171,7 +171,8 @@ QString PersistentMousePath(SDL_MouseID which) {
 			continue;
 		}
 		wchar_t path[1024];
-		UINT    size = sizeof(path);
+		// pcbSize counts characters for RIDI_DEVICENAME, not bytes.
+		UINT    size = static_cast<UINT>(sizeof(path) / sizeof(path[0]));
 		if (GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICENAME, path, &size) ==
 		    static_cast<UINT>(-1)) {
 			return {};

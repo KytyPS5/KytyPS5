@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
+#include <cstdio>
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -133,6 +134,14 @@ vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device) {
 	if (result != vk::Result::eSuccess) {
 		LOGF("CompileSPV: createShaderModule failed: %s (%d), words=%zu\n",
 		     vk::to_string(result).c_str(), static_cast<int>(result), code.size());
+		if (FILE* f = std::fopen("spv_fail.txt", "w")) {
+			std::fprintf(f, "result=%d words=%zu\n", static_cast<int>(result), code.size());
+			std::fclose(f);
+		}
+		if (FILE* f = std::fopen("spv_fail.spv", "wb")) {
+			std::fwrite(code.data(), sizeof(uint32_t), code.size(), f);
+			std::fclose(f);
+		}
 	}
 	RequireVulkanSuccess(result, "create SPIR-V shader module");
 	return module;

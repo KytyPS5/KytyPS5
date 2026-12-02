@@ -600,8 +600,17 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	const auto last_level      = descriptor.LastLevel();
 	const auto type            = TextureType(descriptor);
 	const bool multisampled    = IsMultisampledTexture(type);
-	const auto max_mip         = resource.r128 ? last_level : descriptor.MaxMip();
-	const auto physical_levels = multisampled ? 1u : static_cast<uint32_t>(max_mip) + 1u;
+	const auto max_mip = resource.r128 ? last_level : descriptor.MaxMip();
+	auto       physical_levels = multisampled ? 1u : static_cast<uint32_t>(max_mip) + 1u;
+	if (!multisampled) {
+		// Guest descriptors can declare more mips than the extent's chain holds (the hardware
+		// clamps); the host image can only have floor(log2(longest side)) + 1.
+		const auto longest = std::max({width, height,
+		                               type == Prospero::ImageType::kColor3D
+		                                   ? static_cast<uint32_t>(descriptor.Depth()) + 1u
+		                                   : 1u});
+		physical_levels   = std::min(physical_levels, static_cast<uint32_t>(std::bit_width(longest)));
+	}
 	// IMAGE_STORE addresses BASE_LEVEL; only IMAGE_STORE_MIP selects other view mips.
 	const bool single_storage_mip =
 	    storage && resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -750,11 +751,26 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	}
 	const auto key = key_override != 0u ? key_override : ctx.Def(handle->Arg(0));
 	if (state.flattened_srt_variable == 0) {
+		std::fprintf(stderr,
+		             "INDDBG hash=%llx res=%u root=%u nres=%zu table_mode=%d uses_srt=%d "
+		             "heap=%d table=%u cap=%u\n",
+		             (unsigned long long)state.program.shader_hash, mem.resource,
+		             image.indirect_root, image.indirect_resources.size(),
+		             state.program.table_mode ? 1 : 0, state.program.info.uses_flattened_srt ? 1 : 0,
+		             image.heap ? 1 : 0, image.table, image.table_capacity);
 		ctx.Fail(inst, state.program.table_mode
 		                    ? "has indirect image in table mode without flattened SRT"
 		                    : "has indirect image but uses_flattened_srt was not set");
 	}
 	if (image.indirect_resources.size() < 2u) {
+		std::fprintf(stderr,
+		             "INDDBG hash=%llx res=%u root=%u nres=%zu heap=%d table=%u cap=%u mip=%u "
+		             "mapoff=%u iters=%u src=%u dim=%d\n",
+		             (unsigned long long)state.program.shader_hash, mem.resource,
+		             image.indirect_root, image.indirect_resources.size(), image.heap ? 1 : 0,
+		             image.table, image.table_capacity, image.mip_count,
+		             image.indirect_mapping_offset, image.indirect_search_iterations, image.source,
+		             static_cast<int>(image.dimension));
 		ctx.Fail(inst, "has indirect image with fewer than two resources");
 	}
 	if (image.heap) {

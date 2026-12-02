@@ -250,6 +250,11 @@ VrPose Locate(XrSpace space, XrTime time, XrSpace base = g.local_space,
 // game image comes out right. Staging uses the same layout with UNORM, which a blit writes from the
 // raw UNORM or float presentation frame without conversion.
 bool CreateSwapchain() {
+	// The staging image is twice as wide as one eye; keep both inside the
+	// device's 2D image limits.
+	const auto max_dim = g.graphics->physical_device_properties.limits.maxImageDimension2D;
+	g.eye.width        = std::min<uint32_t>(g.eye.width, max_dim / 2);
+	g.eye.height       = std::min<uint32_t>(g.eye.height, max_dim);
 	uint32_t count = 0;
 	xrEnumerateSwapchainFormats(g.session, 0, &count, nullptr);
 	std::vector<int64_t> formats(count);
@@ -355,11 +360,34 @@ bool CreateInput() {
 	               &suggested.interactionProfile);
 	suggested.countSuggestedBindings = static_cast<uint32_t>(bindings.size());
 	suggested.suggestedBindings      = bindings.data();
+	if (!Ok(xrSuggestInteractionProfileBindings(g.instance, &suggested), "suggest bindings")) {
+		g.action_set        = XR_NULL_HANDLE;
+		g.eye_gaze_action   = XR_NULL_HANDLE;
+		for (auto& action : g.actions) action = XR_NULL_HANDLE;
+		return false;
+	}
+	// The eye gaze profile bindings must also be suggested before the attach;
+	// a failure only disables gaze, the controllers keep working.
+	if (g.eye_gaze_action != XR_NULL_HANDLE) {
+		XrPath gaze_path = XR_NULL_PATH, gaze_profile = XR_NULL_PATH;
+		xrStringToPath(g.instance, "/user/eyes_ext/input/gaze_ext/pose", &gaze_path);
+		xrStringToPath(g.instance, "/interaction_profiles/ext/eye_gaze_interaction",
+		               &gaze_profile);
+		XrActionSuggestedBinding binding {g.eye_gaze_action, gaze_path};
+		XrInteractionProfileSuggestedBinding gaze_suggested {
+		    XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+		gaze_suggested.interactionProfile    = gaze_profile;
+		gaze_suggested.countSuggestedBindings = 1;
+		gaze_suggested.suggestedBindings      = &binding;
+		if (!Ok(xrSuggestInteractionProfileBindings(g.instance, &gaze_suggested),
+		        "eye gaze bindings")) {
+			g.eye_gaze_action = XR_NULL_HANDLE;
+		}
+	}
 	XrSessionActionSetsAttachInfo attach {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
 	attach.countActionSets = 1;
 	attach.actionSets      = &g.action_set;
-	if (!Ok(xrSuggestInteractionProfileBindings(g.instance, &suggested), "suggest bindings") ||
-	    !Ok(xrAttachSessionActionSets(g.session, &attach), "attach action sets")) {
+	if (!Ok(xrAttachSessionActionSets(g.session, &attach), "attach action sets")) {
 		g.action_set        = XR_NULL_HANDLE;
 		g.eye_gaze_action   = XR_NULL_HANDLE;
 		for (auto& action : g.actions) action = XR_NULL_HANDLE;
@@ -377,17 +405,6 @@ bool CreateInput() {
 	}
 	// The eye gaze action was created before the attach; only its space needs the session.
 	if (g.eye_gaze_action != XR_NULL_HANDLE) {
-		XrPath gaze_path = XR_NULL_PATH, gaze_profile = XR_NULL_PATH;
-		xrStringToPath(g.instance, "/user/eyes_ext/input/gaze_ext/pose", &gaze_path);
-		xrStringToPath(g.instance, "/interaction_profiles/ext/eye_gaze_interaction",
-		               &gaze_profile);
-		XrActionSuggestedBinding binding {g.eye_gaze_action, gaze_path};
-		XrInteractionProfileSuggestedBinding suggested {
-		    XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-		suggested.interactionProfile    = gaze_profile;
-		suggested.countSuggestedBindings = 1;
-		suggested.suggestedBindings      = &binding;
-		(void)xrSuggestInteractionProfileBindings(g.instance, &suggested);
 		XrActionSpaceCreateInfo space {XR_TYPE_ACTION_SPACE_CREATE_INFO};
 		space.action                   = g.eye_gaze_action;
 		space.subactionPath            = XR_NULL_PATH;
@@ -813,7 +830,9 @@ public:
 		head.pose      = g.head;
 		head.gaze      = g.gaze;
 		head.gaze_valid = g.gaze_valid;
-		g.last_head_read = head.pose;
+		if (head.pose.valid) {
+			g.last_head_read = head.pose;
+		}
 		// Without XR_EXT_user_presence the headset counts as worn whenever the
 		// session runs.
 		head.proximity = !g.user_presence_supported || g.user_present.load();
@@ -822,7 +841,7 @@ public:
 	}
 
 	VrPose GetOriginInStage() override {
-		if (!g.running) {
+		if (!g.session_running.load()) {
 			return {};
 		}
 		std::lock_guard lock(g.input_mutex);
@@ -880,20 +899,13 @@ public:
 	}
 
 	VrDeviceInfo GetDeviceInfo() override {
-		// Wait for the runtime-measured values so guest queries agree with the
-		// projection the compositor submits; the configured stubs answer on
-		// timeout or when the session stops.
-		const auto deadline = std::chrono::steady_clock::now() +
-		                      std::chrono::milliseconds(500);
-		while (g.session_running.load() && !g.device_info_valid.load() &&
-		       std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		}
+		// PollInput records the runtime-measured values as soon as the views
+		// locate; until then the configured stubs answer immediately.
 		return EffectiveDeviceInfo();
 	}
 
 	int GetPlayAreaBoundary(float points[][3], int max_points) override {
-		if (!g.running) {
+		if (!g.session_running.load()) {
 			return 0;
 		}
 		std::lock_guard lock(g.input_mutex);
@@ -997,16 +1009,20 @@ void OpenXrInit() {
 		g.eye.width              = static_cast<uint32_t>(std::max<uint64_t>(16, scaled_width));
 		g.eye.height             = static_cast<uint32_t>(std::max<uint64_t>(16, scaled_height));
 	}
-	g.eye.width  = std::min(g.eye.width, views[0].maxImageRectWidth);
-	g.eye.height = std::min(g.eye.height, views[0].maxImageRectHeight);
+	uint32_t max_eye_w = 0, max_eye_h = 0;
+	for (uint32_t i = 0; i < count && i < 2; i++) {
+		max_eye_w = std::max(max_eye_w, views[i].maxImageRectWidth);
+		max_eye_h = std::max(max_eye_h, views[i].maxImageRectHeight);
+	}
+	g.eye.width  = std::min(g.eye.width, max_eye_w);
+	g.eye.height = std::min(g.eye.height, max_eye_h);
 	XrSystemUserPresencePropertiesEXT   presence_props {
 	    XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT};
 	XrSystemEyeGazeInteractionPropertiesEXT eye_props {
 	    XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};
 	XrSystemProperties properties {XR_TYPE_SYSTEM_PROPERTIES};
 	if (g.user_presence_ext) {
-		presence_props.next = &properties;
-		properties.next     = &presence_props;
+		properties.next = &presence_props;
 	}
 	if (g.eye_gaze_ext) {
 		eye_props.next = properties.next;
@@ -1103,6 +1119,14 @@ void OpenXrStartSession(GraphicContext& graphics) {
 	vk::FenceCreateInfo fence {};
 	(void)graphics.device.createFence(&fence, nullptr, &g.fence);
 
+	{
+		std::lock_guard lock(g.input_mutex);
+		g.device_info_valid.store(false, std::memory_order_release);
+		g.device_ipd_m      = 0.0f;
+		g.device_fov_tan[0] = g.device_fov_tan[1] = 0.0f;
+		g.device_fov_tan[2] = g.device_fov_tan[3] = 0.0f;
+		g.last_head_read    = {};
+	}
 	g.user_present.store(true);
 	g.running      = true;
 	g.thread       = std::thread(ThreadMain);

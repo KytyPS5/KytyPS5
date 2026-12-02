@@ -467,12 +467,12 @@ bool InputMappingDialog::VrTwoMiceEnabled() const {
 	return m_vr_widget != nullptr && m_vr_widget->twoMiceEnabled();
 }
 
-int InputMappingDialog::VrMouseLeftId() const {
-	return m_vr_widget != nullptr ? m_vr_widget->leftMouseId() : -1;
+QString InputMappingDialog::VrMouseLeftId() const {
+	return m_vr_widget != nullptr ? m_vr_widget->leftMouseId() : QString {};
 }
 
-int InputMappingDialog::VrMouseRightId() const {
-	return m_vr_widget != nullptr ? m_vr_widget->rightMouseId() : -1;
+QString InputMappingDialog::VrMouseRightId() const {
+	return m_vr_widget != nullptr ? m_vr_widget->rightMouseId() : QString {};
 }
 
 QStringList InputMappingDialog::Mapping() const {

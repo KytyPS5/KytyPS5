@@ -972,6 +972,7 @@ if(BUILD_TESTING)
 		rtc_tests
 		playgo_tests
 		vr_tracker2_tests
+		hmd2_tests
 		user_service_tests
 	)
 endif()

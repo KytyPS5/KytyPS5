@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_LIBS_HMD2_H_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace Libs::Hmd2 {
@@ -35,6 +36,66 @@ struct SceFVector3 {
 	float y;
 	float z;
 };
+
+// Guest ABI layouts shared with the Hmd2 tests; keep the static asserts in
+// sync with the SCE documentation.
+struct SceHmd2InitializeParam {
+	void*   reserved0;
+	uint8_t reserved[8];
+};
+
+struct SceHmd2DeviceInformation {
+	uint32_t status;
+	uint32_t reserve0;
+	struct {
+		struct {
+			uint32_t width;
+			uint32_t height;
+		} panelResolution;
+		struct {
+			uint16_t refreshRate90Hz;
+			uint16_t refreshRate120Hz;
+		} flipToDisplayLatency;
+	} deviceInfo;
+	uint8_t hmuMount;
+	uint8_t lensSeparationDistance;
+	uint8_t reserve1[2];
+	float   virtualImageDistance;
+};
+
+struct SceHmd2GazeGetResultParam {
+	uint32_t sizeOfThis;
+	int32_t  handle;
+	int64_t  flipArg;
+};
+
+struct SceHmd2GazeEyeResult {
+	int32_t isPupilDiameterValid;
+	float   pupilDiameter;
+	int32_t isBlink;
+};
+
+struct SceHmd2GazeResult {
+	uint32_t             sizeOfThis;
+	int32_t              status;
+	uint64_t             timestamp;
+	int32_t              isGazeValid;
+	SceFVector3          gazeDirection;
+	SceHmd2GazeEyeResult left;
+	SceHmd2GazeEyeResult right;
+};
+
+static_assert(sizeof(SceHmd2InitializeParam) == 16);
+static_assert(offsetof(SceHmd2InitializeParam, reserved) == 8);
+static_assert(sizeof(SceHmd2DeviceInformation) == 28);
+static_assert(offsetof(SceHmd2DeviceInformation, deviceInfo) == 8);
+static_assert(offsetof(SceHmd2DeviceInformation, hmuMount) == 20);
+static_assert(offsetof(SceHmd2DeviceInformation, virtualImageDistance) == 24);
+static_assert(sizeof(SceHmd2GazeGetResultParam) == 16);
+static_assert(offsetof(SceHmd2GazeGetResultParam, flipArg) == 8);
+static_assert(sizeof(SceHmd2GazeResult) == 56);
+static_assert(offsetof(SceHmd2GazeResult, gazeDirection) == 20);
+static_assert(offsetof(SceHmd2GazeResult, right) == 44);
 
 // The headset video-out port registers SceHmd2ReprojectionBuffer objects. The first texture of
 // their first source, the left eye of a VR3D layer, is the surface the game flips.

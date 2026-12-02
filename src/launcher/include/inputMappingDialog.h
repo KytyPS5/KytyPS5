@@ -32,8 +32,8 @@ public:
 	[[nodiscard]] QStringList              VrMapping() const;
 	[[nodiscard]] Configuration::VrInputMode VrMode() const;
 	[[nodiscard]] bool                     VrTwoMiceEnabled() const;
-	[[nodiscard]] int                      VrMouseLeftId() const;
-	[[nodiscard]] int                      VrMouseRightId() const;
+	[[nodiscard]] QString                  VrMouseLeftId() const;
+	[[nodiscard]] QString                  VrMouseRightId() const;
 
 private:
 	QWidget* BuildTab(bool pad);

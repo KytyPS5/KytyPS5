@@ -56,6 +56,7 @@ static_assert(offsetof(PadVrControllerData, timestamp) == 72);
 static_assert(sizeof(PadVrControllerDeviceInformation) == 32);
 
 static std::atomic<bool> g_open[2];
+static std::atomic<bool> g_vibration_disabled[2];
 
 int PadVrPortHand(int type) {
 	const bool vr =
@@ -121,15 +122,14 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 
 	const auto xr = Vr::GetController(hand);
 	if (xr.connected) {
-		// Touch controllers have no button left for the right Options, so the left Menu stands in.
-		const bool options = hand == 1 && Vr::GetController(0).menu;
 		// Each mapping names both hands; HAND_BUTTONS keeps this hand's half.
+		// Only the right Sense controller has an Options button.
 		const uint32_t buttons = (xr.trigger > 0.5f ? PAD_BUTTON_L2 | PAD_BUTTON_R2 : 0u) |
 		                         (xr.grip > 0.5f ? PAD_BUTTON_L1 | PAD_BUTTON_R1 : 0u) |
 		                         (xr.stick_click ? PAD_BUTTON_L3 | PAD_BUTTON_R3 : 0u) |
 		                         (xr.primary ? PAD_BUTTON_SQUARE | PAD_BUTTON_CROSS : 0u) |
 		                         (xr.secondary ? PAD_BUTTON_TRIANGLE | PAD_BUTTON_CIRCLE : 0u) |
-		                         (options ? PAD_BUTTON_OPTIONS : 0u);
+		                         (xr.menu ? PAD_BUTTON_OPTIONS : 0u);
 		data->buttons          = buttons & HAND_BUTTONS[hand];
 		data->stick_x          = ToByte(xr.stick_x * 0.5f + 0.5f);
 		data->stick_y          = ToByte(0.5f - xr.stick_y * 0.5f);
@@ -202,8 +202,16 @@ int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity) {
 	if (hand < 0 || !g_open[hand].load()) {
 		return PAD_ERROR_INVALID_HANDLE;
 	}
-	Vr::ActiveBackend().SetHaptics(hand, intensity / 255.0f, 1.0f);
+	if (!g_vibration_disabled[hand].load()) {
+		Vr::ActiveBackend().SetHaptics(hand, intensity / 255.0f, 1.0f);
+	}
 	return OK;
+}
+
+void PadVrSetVibrationDisabled(int hand, bool disabled) {
+	if (hand >= 0 && hand < 2) {
+		g_vibration_disabled[hand].store(disabled);
+	}
 }
 
 int KYTY_SYSV_ABI PadVrControllerRead(int handle, PadVrControllerData* data, int32_t count) {

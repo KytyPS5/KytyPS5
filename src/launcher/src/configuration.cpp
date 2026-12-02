@@ -157,11 +157,21 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	    s.value("red_zone_protection_enabled", red_zone_protection_enabled).toBool();
 #endif
 	elf = s.value("elf", elf).toString();
-	const auto screen_view = static_cast<VrScreenView>(
-	    s.value("vr_screen_view", static_cast<int>(vr_screen_view)).toInt());
-	if (EnumToText(screen_view).isEmpty()) {
-		vr_screen_view = VrScreenView::SideBySide;
-	} else {
+	// Saved as the enum name like the other game settings; older settings may
+	// still hold the numeric value.
+	const auto screen_view_text = s.value("vr_screen_view").toString();
+	if (!screen_view_text.isEmpty()) {
+		auto screen_view = TextToEnum<VrScreenView>(screen_view_text);
+		if (EnumToText(screen_view).isEmpty()) {
+			bool ok = false;
+			screen_view = static_cast<VrScreenView>(screen_view_text.toInt(&ok));
+			if (!ok) {
+				screen_view = VrScreenView::SideBySide;
+			}
+		}
+		if (EnumToText(screen_view).isEmpty()) {
+			screen_view = VrScreenView::SideBySide;
+		}
 		vr_screen_view = screen_view;
 	}
 	vr_eye_scale = qBound(25, s.value("vr_eye_scale", vr_eye_scale).toInt(), 400);
@@ -169,8 +179,8 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(vr_eye_tracking);
 	KYTY_CFG_GET(vr_force);
 	KYTY_CFG_GET(vr_two_mice);
-	vr_mouse_left  = qMax(-1, s.value("vr_mouse_left", vr_mouse_left).toInt());
-	vr_mouse_right = qMax(-1, s.value("vr_mouse_right", vr_mouse_right).toInt());
+	vr_mouse_left  = s.value("vr_mouse_left", vr_mouse_left).toString();
+	vr_mouse_right = s.value("vr_mouse_right", vr_mouse_right).toString();
 	KYTY_CFG_GET(vr_input_mode);
 	if (EnumToText(vr_input_mode).isEmpty()) {
 		vr_input_mode = VrInputMode::DualSense;

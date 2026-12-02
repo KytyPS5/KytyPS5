@@ -2,6 +2,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/presentation/vrDevice.h"
 #include "graphics/guest_gpu/tile.h"
+#include "libs/hmd2.h"
 #include "loader/symbolDatabase.h"
 
 #include <gtest/gtest.h>
@@ -59,55 +60,10 @@ namespace {
 
 constexpr int32_t HMD_HANDLE = 0x0f000001;
 
-struct InitializeParam {
-	void*   reserved0;
-	uint8_t reserved[8];
-};
-static_assert(sizeof(InitializeParam) == 16);
-
-struct DeviceInformation {
-	uint32_t status;
-	uint32_t reserve0;
-	struct {
-		struct {
-			uint32_t width;
-			uint32_t height;
-		} panelResolution;
-		struct {
-			uint16_t refreshRate90Hz;
-			uint16_t refreshRate120Hz;
-		} flipToDisplayLatency;
-	} deviceInfo;
-	uint8_t hmuMount;
-	uint8_t lensSeparationDistance;
-	uint8_t reserve1[2];
-	float   virtualImageDistance;
-};
-static_assert(sizeof(DeviceInformation) == 28);
-
-struct GazeParam {
-	uint32_t sizeOfThis;
-	int32_t  handle;
-	int64_t  flipArg;
-};
-static_assert(sizeof(GazeParam) == 16);
-
-struct GazeEyeResult {
-	int32_t isPupilDiameterValid;
-	float   pupilDiameter;
-	int32_t isBlink;
-};
-
-struct GazeResult {
-	uint32_t        sizeOfThis;
-	int32_t         status;
-	uint64_t        timestamp;
-	int32_t         isGazeValid;
-	float           gazeDirection[3];
-	GazeEyeResult   left;
-	GazeEyeResult   right;
-};
-static_assert(sizeof(GazeResult) == 56);
+using InitializeParam     = Libs::Hmd2::SceHmd2InitializeParam;
+using DeviceInformation   = Libs::Hmd2::SceHmd2DeviceInformation;
+using GazeParam           = Libs::Hmd2::SceHmd2GazeGetResultParam;
+using GazeResult          = Libs::Hmd2::SceHmd2GazeResult;
 
 struct FunctionTable {
 	int(KYTY_SYSV_ABI* initialize)(const void*);
@@ -150,7 +106,18 @@ void ResetHmd2(const FunctionTable& fns) {
 	fns.open(Config::GetUserId(), 0, 0, nullptr);
 }
 
-TEST(Hmd2, DeviceIsAbsentWithoutTheVrFlag) {
+class Hmd2Test : public ::testing::Test {
+protected:
+	void TearDown() override {
+		// Hmd2Initialize is sticky across tests in this process; leave no
+		// initialized state or open handle behind for the next test.
+		const auto fns = LoadHmd2();
+		fns.close(HMD_HANDLE);
+		fns.terminate();
+	}
+};
+
+TEST_F(Hmd2Test, DeviceIsAbsentWithoutTheVrFlag) {
 	Config::ConfigOptions options {};
 	options.vr_enabled = false;
 	UseConfig(options);
@@ -162,7 +129,7 @@ TEST(Hmd2, DeviceIsAbsentWithoutTheVrFlag) {
 	EXPECT_EQ(info.status, 2u); // SCE_HMD2_DEVICE_STATUS_NOT_DETECTED
 }
 
-TEST(Hmd2, DeviceInformationFollowsTheVirtualHeadsetConfiguration) {
+TEST_F(Hmd2Test, DeviceInformationFollowsTheVirtualHeadsetConfiguration) {
 	Config::ConfigOptions options {};
 	options.vr_enabled        = true;
 	options.vr_focal_distance = 1.5f;
@@ -182,7 +149,7 @@ TEST(Hmd2, DeviceInformationFollowsTheVirtualHeadsetConfiguration) {
 	EXPECT_FLOAT_EQ(info.virtualImageDistance, 1.5f);
 }
 
-TEST(Hmd2, GazeReportsTheScreenCenterWithoutEyeTracking) {
+TEST_F(Hmd2Test, GazeReportsTheScreenCenterWithoutEyeTracking) {
 	Config::ConfigOptions options {};
 	options.vr_enabled        = true;
 	options.vr_eye_tracking   = false;
@@ -196,12 +163,12 @@ TEST(Hmd2, GazeReportsTheScreenCenterWithoutEyeTracking) {
 	ASSERT_EQ(fns.gaze_result(&param, &result), 0);
 	EXPECT_EQ(result.status, -1); // GAZE_TRACKING_STATUS_DISABLE
 	EXPECT_EQ(result.isGazeValid, 0);
-	EXPECT_FLOAT_EQ(result.gazeDirection[0], 0.0f);
-	EXPECT_FLOAT_EQ(result.gazeDirection[1], 0.0f);
-	EXPECT_FLOAT_EQ(result.gazeDirection[2], -1.0f);
+	EXPECT_FLOAT_EQ(result.gazeDirection.x, 0.0f);
+	EXPECT_FLOAT_EQ(result.gazeDirection.y, 0.0f);
+	EXPECT_FLOAT_EQ(result.gazeDirection.z, -1.0f);
 }
 
-TEST(Hmd2, GazeFollowsTheBackendWhenEyeTrackingIsEnabled) {
+TEST_F(Hmd2Test, GazeFollowsTheBackendWhenEyeTrackingIsEnabled) {
 	Config::ConfigOptions options {};
 	options.vr_enabled      = true;
 	options.vr_eye_tracking = true;
@@ -221,12 +188,12 @@ TEST(Hmd2, GazeFollowsTheBackendWhenEyeTrackingIsEnabled) {
 	ASSERT_EQ(fns.gaze_result(&param, &result), 0);
 	EXPECT_EQ(result.status, 0); // GAZE_TRACKING_STATUS_ENABLE
 	EXPECT_EQ(result.isGazeValid, 1);
-	EXPECT_NEAR(result.gazeDirection[0], 0.0f, 1e-5f);
-	EXPECT_NEAR(result.gazeDirection[1], 0.0f, 1e-5f);
-	EXPECT_NEAR(result.gazeDirection[2], 1.0f, 1e-5f);
+	EXPECT_NEAR(result.gazeDirection.x, 0.0f, 1e-5f);
+	EXPECT_NEAR(result.gazeDirection.y, 0.0f, 1e-5f);
+	EXPECT_NEAR(result.gazeDirection.z, 1.0f, 1e-5f);
 }
 
-TEST(Hmd2, GazeStaysDisabledWhileTheBackendIsInactive) {
+TEST_F(Hmd2Test, GazeStaysDisabledWhileTheBackendIsInactive) {
 	Config::ConfigOptions options {};
 	options.vr_enabled      = true;
 	options.vr_eye_tracking = true;
@@ -244,7 +211,7 @@ TEST(Hmd2, GazeStaysDisabledWhileTheBackendIsInactive) {
 	backend.active = true;
 }
 
-TEST(Hmd2, InvalidGazeCallsAreRejected) {
+TEST_F(Hmd2Test, InvalidGazeCallsAreRejected) {
 	const auto fns = LoadHmd2();
 	ResetHmd2(fns);
 	GazeParam     bad_handle {sizeof(GazeParam), 1, 0};

@@ -83,7 +83,7 @@ static int KYTY_SYSV_ABI GetResult() {
 		return ERROR_NOT_INITIALIZED;
 	}
 	LOGF("\t sceVrHandGetResult is not implemented\n");
-	return OK;
+	return ERROR_NOT_SUPPORTED;
 }
 
 static int KYTY_SYSV_ABI Initialize(const InitializeParam* param) {

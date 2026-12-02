@@ -51,30 +51,6 @@ constexpr int32_t  GAZE_TRACKING_STATUS_DISABLE  = -1;
 constexpr int32_t  GAZE_TRACKING_STATUS_ENABLE   = 0;
 constexpr uint32_t VIBRATION_FREQ_MAX            = 25;
 
-struct SceHmd2InitializeParam {
-	void*   reserved0;
-	uint8_t reserved[8];
-};
-
-struct SceHmd2DeviceInformation {
-	uint32_t status;
-	uint32_t reserve0;
-	struct {
-		struct {
-			uint32_t width;
-			uint32_t height;
-		} panelResolution;
-		struct {
-			uint16_t refreshRate90Hz;
-			uint16_t refreshRate120Hz;
-		} flipToDisplayLatency;
-	} deviceInfo;
-	uint8_t hmuMount;
-	uint8_t lensSeparationDistance;
-	uint8_t reserve1[2];
-	float   virtualImageDistance;
-};
-
 struct SceHmd2FieldOfView {
 	float tanOut;
 	float tanIn;
@@ -133,28 +109,6 @@ struct SceHmd2ReprojectionStatus {
 	uint32_t reserved[5];
 };
 
-struct SceHmd2GazeGetResultParam {
-	uint32_t sizeOfThis;
-	int32_t  handle;
-	int64_t  flipArg;
-};
-
-struct SceHmd2GazeEyeResult {
-	int32_t isPupilDiameterValid;
-	float   pupilDiameter;
-	int32_t isBlink;
-};
-
-struct SceHmd2GazeResult {
-	uint32_t             sizeOfThis;
-	int32_t              status;
-	uint64_t             timestamp;
-	int32_t              isGazeValid;
-	SceFVector3          gazeDirection;
-	SceHmd2GazeEyeResult left;
-	SceHmd2GazeEyeResult right;
-};
-
 struct SceHmd2GazeResultForFoveatedRendering {
 	uint32_t    sizeOfThis;
 	int32_t     status;
@@ -162,12 +116,6 @@ struct SceHmd2GazeResultForFoveatedRendering {
 	uint32_t    reserved;
 };
 
-static_assert(sizeof(SceHmd2InitializeParam) == 16);
-static_assert(offsetof(SceHmd2InitializeParam, reserved) == 8);
-static_assert(sizeof(SceHmd2DeviceInformation) == 28);
-static_assert(offsetof(SceHmd2DeviceInformation, deviceInfo) == 8);
-static_assert(offsetof(SceHmd2DeviceInformation, hmuMount) == 20);
-static_assert(offsetof(SceHmd2DeviceInformation, virtualImageDistance) == 24);
 static_assert(sizeof(SceHmd2FieldOfView) == 16);
 static_assert(alignof(SceHmd2FieldOfView) == 4);
 static_assert(sizeof(SceHmd2ReprojectionInitializeParam) == 72);
@@ -183,11 +131,6 @@ static_assert(sizeof(SceHmd2ReprojectionBuffer) == 16);
 static_assert(sizeof(SceHmd2ReprojectionRenderConfig) == 16);
 static_assert(sizeof(SceHmd2ReprojectionParam) == 24);
 static_assert(offsetof(SceHmd2ReprojectionParam, option) == 16);
-static_assert(sizeof(SceHmd2GazeGetResultParam) == 16);
-static_assert(offsetof(SceHmd2GazeGetResultParam, flipArg) == 8);
-static_assert(sizeof(SceHmd2GazeResult) == 56);
-static_assert(offsetof(SceHmd2GazeResult, gazeDirection) == 20);
-static_assert(offsetof(SceHmd2GazeResult, right) == 44);
 static_assert(sizeof(SceHmd2GazeResultForFoveatedRendering) == 24);
 static_assert(offsetof(SceHmd2GazeResultForFoveatedRendering, gazeDirection) == 8);
 static_assert(sizeof(SceHmd2ReprojectionStatus) == 104);

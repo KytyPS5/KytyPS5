@@ -181,8 +181,10 @@ public:
 	bool         vr_eye_tracking   = false; // Off falls back to the screen centre.
 	bool         vr_force          = false; // Allow VR in games without the vr flag.
 	bool         vr_two_mice       = false;
-	int          vr_mouse_left     = -1;    // SDL mouse instance id; -1 unassigned.
-	int          vr_mouse_right    = -1;
+	// Stable "<index>#<name>" mouse ids; empty leaves the hand unassigned.
+	// SDL_MouseID values are only valid inside the process that enumerated them.
+	QString      vr_mouse_left;
+	QString      vr_mouse_right;
 	QStringList  vr_input_mapping;
 	VrInputMode  vr_input_mode     = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
 	// Headset stubs used when the runtime cannot report the real values.

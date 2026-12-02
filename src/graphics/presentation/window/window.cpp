@@ -515,6 +515,20 @@ void WindowContext::ProcessEvent(double time_s) {
 		}
 	}
 	if (ProcessSystemOverlayInput(*event)) {
+		// The overlay swallowed the event, but releases must still reach the
+		// virtual headset so a held VR input cannot stick.
+		if (Config::VrEnabled()) {
+			switch (event->type) {
+				case SDL_EVENT_KEY_UP:
+					Vr::InputKey(static_cast<int>(event->key.key), false);
+					break;
+				case SDL_EVENT_MOUSE_BUTTON_UP:
+					Vr::InputMouseButton(static_cast<int>(event->button.which),
+					                     event->button.button, false);
+					break;
+				default: break;
+			}
+		}
 		return;
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
@@ -530,10 +544,17 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (Config::VrEnabled()) {
 		switch (event->type) {
 			case SDL_EVENT_KEY_DOWN:
-			case SDL_EVENT_KEY_UP:
-				Vr::InputKey(static_cast<int>(event->key.key),
-				             event->type == SDL_EVENT_KEY_DOWN);
+			case SDL_EVENT_KEY_UP: {
+				// Alt+Return is the fullscreen toggle, not a VR input.
+				const bool alt_enter =
+				    (event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER) &&
+				    (event->key.mod & SDL_KMOD_ALT) != 0;
+				if (!alt_enter) {
+					Vr::InputKey(static_cast<int>(event->key.key),
+					             event->type == SDL_EVENT_KEY_DOWN);
+				}
 				break;
+			}
 			case SDL_EVENT_MOUSE_BUTTON_DOWN:
 			case SDL_EVENT_MOUSE_BUTTON_UP:
 				Vr::InputMouseButton(static_cast<int>(event->button.which), event->button.button,

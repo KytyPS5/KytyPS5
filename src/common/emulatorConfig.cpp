@@ -125,11 +125,11 @@ bool VrTwoMiceEnabled() {
 	return g_config->vr_two_mice;
 }
 
-int32_t GetVrMouseLeft() {
+const std::string& GetVrMouseLeft() {
 	return g_config->vr_mouse_left;
 }
 
-int32_t GetVrMouseRight() {
+const std::string& GetVrMouseRight() {
 	return g_config->vr_mouse_right;
 }
 

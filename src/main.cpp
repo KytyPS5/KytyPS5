@@ -418,13 +418,12 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 		} else if (arg == "--vr-mouse-left" || arg == "--vr-mouse-right") {
-			int32_t index = 0;
-			if (!ParseInt32(value, index) || index < -1) {
+			if (value.empty()) {
 				::printf("invalid VR mouse id: %s\n", value.c_str());
 				return false;
 			}
 			(arg == "--vr-mouse-left" ? options.config.vr_mouse_left
-			                          : options.config.vr_mouse_right) = index;
+			                          : options.config.vr_mouse_right) = value;
 		} else if (arg == "--vr-view") {
 			if (!ParseEnum(value, options.config.vr_screen_view)) {
 				::printf("invalid VR screen view: %s\n", value.c_str());

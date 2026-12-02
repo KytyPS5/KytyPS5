@@ -79,9 +79,10 @@ struct ConfigOptions {
 	bool                   splash_enabled              = true;
 	bool                   vr_enabled                  = false;
 	bool                   vr_two_mice                 = false;
-	// SDL mouse instance ids for the two-mice mode (-1 leaves the hand unassigned).
-	int32_t                vr_mouse_left               = -1;
-	int32_t                vr_mouse_right              = -1;
+	// Stable "<index>#<name>" mouse ids for the two-mice mode (empty unassigned).
+	// SDL_MouseID values are only valid inside the process that enumerated them.
+	std::string             vr_mouse_left;
+	std::string             vr_mouse_right;
 	VrScreenView           vr_screen_view              = VrScreenView::SideBySide;
 	uint32_t               vr_eye_scale                = 100; // Percent of the recommended eye size.
 	float                  vr_focal_distance           = 0.0f; // Metres; 0 picks the headset default.
@@ -172,8 +173,8 @@ bool     HideCursorEnabled();
 bool     StretchEnabled();
 bool     VrEnabled();
 bool     VrTwoMiceEnabled();
-int32_t  GetVrMouseLeft();
-int32_t  GetVrMouseRight();
+const std::string& GetVrMouseLeft();
+const std::string& GetVrMouseRight();
 VrScreenView GetVrScreenView();
 uint32_t GetVrEyeScale();
 float    GetVrFocalDistance();

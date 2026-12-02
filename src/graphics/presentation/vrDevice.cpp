@@ -20,14 +20,11 @@ void       VirtualInputMouseButton(int which, uint8_t button, bool down);
 void       VirtualInputMouseWheel(int which, float delta_x, float delta_y);
 
 VrBackend& ActiveBackend() {
+	// A registered backend (OpenXR) owns the device even while its session is
+	// not running: guests then see "no device" instead of simulated poses.
+	// The virtual headset is only the fallback when no backend is registered.
 	auto* backend = g_override.load(std::memory_order_acquire);
-	if (backend != nullptr && !backend->IsActive()) {
-		backend = nullptr;
-	}
-	if (backend != nullptr) {
-		return *backend;
-	}
-	return VirtualBackend();
+	return backend != nullptr ? *backend : VirtualBackend();
 }
 
 void SetBackend(VrBackend* backend) {

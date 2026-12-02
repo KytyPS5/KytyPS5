@@ -4,6 +4,7 @@
 #include "libs/hmd2.h"
 #include "loader/symbolDatabase.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,8 @@ namespace Libs::Vr {
 namespace {
 VrPose head_pose;
 VrPose origin_in_stage;
+std::array<std::array<float, 3>, 256> boundary_points;
+int                                   boundary_count = 0;
 
 class FakeBackend final : public VrBackend {
 public:
@@ -42,9 +45,13 @@ VrDeviceInfo ActiveDeviceInfo() {
 	return {};
 }
 int PlayAreaBoundary(float points[][3], int max_points) {
-	(void)points;
-	(void)max_points;
-	return 0;
+	const int count = std::min(boundary_count, max_points);
+	for (int i = 0; i < count; i++) {
+		for (int j = 0; j < 3; j++) {
+			points[i][j] = boundary_points[static_cast<size_t>(i)][static_cast<size_t>(j)];
+		}
+	}
+	return count;
 }
 } // namespace Libs::Vr
 
@@ -100,6 +107,18 @@ TEST(VrTracker2, ThreeCoordinateSystemsExistButNoBoundaryGeometryWithoutARoomSca
 	EXPECT_EQ(geometry.size, sizeof(geometry));
 	EXPECT_EQ(geometry.num_points, 0u);
 	EXPECT_EQ(geometry.points[255], (std::array<float, 3> {}));
+
+	// With a stage boundary the geometry reports the backend's points.
+	Libs::Vr::boundary_count = 4;
+	Libs::Vr::boundary_points[0] = {1.0f, 0.0f, -1.0f};
+	Libs::Vr::boundary_points[1] = {-1.0f, 0.0f, -1.0f};
+	Libs::Vr::boundary_points[2] = {-1.0f, 0.0f, 1.0f};
+	Libs::Vr::boundary_points[3] = {1.0f, 0.0f, 1.0f};
+	geometry = {sizeof(geometry)};
+	ASSERT_EQ(get_geometry(&geometry), 0);
+	EXPECT_EQ(geometry.num_points, 4u);
+	EXPECT_EQ(geometry.points[0], (std::array<float, 3> {1.0f, 0.0f, -1.0f}));
+	Libs::Vr::boundary_count = 0;
 }
 
 // The tracking origin is turned 90 degrees right on the stage; the head is pitched 90 degrees up.

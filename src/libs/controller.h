@@ -94,6 +94,10 @@ void ResetInputState();
 int  GetActiveControllerId();
 // Disables host vibration on the player routing the given host device id.
 bool SetVibrationDisabledForDevice(int id, bool disabled);
+// Disables vibration for the pad port behind a handle (standard, special or Sense).
+bool SetVibrationDisabledForHandle(int handle, bool disabled);
+// Restores the default light bar colour on every port of the given type.
+void ResetLightBarByPortType(int type);
 // True when the player has a keyboard or gamepad assigned.
 bool IsPlayerConnected(int player);
 
@@ -130,6 +134,8 @@ int PadVrPortHand(int type);
 int PadVrPort(int user_id, int hand, int index, bool open);
 int PadVrCheckHandle(int handle);
 int PadVrClose(int handle);
+// Per-hand vibration gate for the Sense controller ports.
+void PadVrSetVibrationDisabled(int hand, bool disabled);
 
 struct PadVrControllerData;
 struct PadVrControllerDeviceInformation {

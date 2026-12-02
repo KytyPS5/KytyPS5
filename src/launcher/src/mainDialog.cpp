@@ -331,11 +331,11 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 		}
 		AddFlag(args, info.vr_eye_tracking, "--vr-eye-tracking");
 		AddFlag(args, info.vr_two_mice, "--vr-2-mice");
-		if (info.vr_mouse_left >= 0) {
-			args << "--vr-mouse-left" << QString::number(info.vr_mouse_left);
+		if (!info.vr_mouse_left.isEmpty()) {
+			args << "--vr-mouse-left" << info.vr_mouse_left;
 		}
-		if (info.vr_mouse_right >= 0) {
-			args << "--vr-mouse-right" << QString::number(info.vr_mouse_right);
+		if (!info.vr_mouse_right.isEmpty()) {
+			args << "--vr-mouse-right" << info.vr_mouse_right;
 		}
 		args << "--vr-input-mode" << EnumToText(info.vr_input_mode);
 		if (info.vr_ipd != 63.0) {

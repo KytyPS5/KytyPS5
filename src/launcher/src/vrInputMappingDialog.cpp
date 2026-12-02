@@ -136,17 +136,23 @@ double ParseSensitivity(const QStringList& mapping) {
 	return DEFAULT_MOUSE_SENSITIVITY;
 }
 
-int ComboMouseId(const QComboBox* combo) {
-	const auto data = combo->currentData();
-	return data.isValid() ? data.toInt() : -1;
+QString ComboMouseStableId(const QComboBox* combo) {
+	return combo->currentData().toString();
 }
 
 } // namespace
 
+// Stable across processes: the position in SDL_GetMice order plus the device
+// name. The emulator rebuilds the same string before comparing.
+static QString StableMouseId(int index, const char* name) {
+	return QString::number(index) + QLatin1Char('#') +
+	       QString::fromUtf8(name != nullptr ? name : "mouse");
+}
+
 QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
 	QList<MouseDevice> devices;
 	const bool video_initialized = SDL_WasInit(SDL_INIT_VIDEO) != 0;
-	if (!video_initialized && SDL_InitSubSystem(SDL_INIT_VIDEO) == 0) {
+	if (!video_initialized && !SDL_InitSubSystem(SDL_INIT_VIDEO)) {
 		return devices;
 	}
 	int          count = 0;
@@ -154,7 +160,7 @@ QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
 	for (int i = 0; i < count; i++) {
 		const char* name = SDL_GetMouseNameForID(mice[i]);
 		devices.append({QString::fromUtf8(name != nullptr ? name : "Mouse"),
-		                static_cast<int>(mice[i])});
+		                static_cast<int>(mice[i]), StableMouseId(i, name)});
 	}
 	SDL_free(mice);
 	if (!video_initialized) {
@@ -165,7 +171,8 @@ QList<VrInputMappingDialog::MouseDevice> VrInputMappingDialog::ListMice() {
 
 VrInputMappingDialog::VrInputMappingDialog(const QStringList& mapping,
                                            Configuration::VrInputMode mode,
-                                           bool two_mice, int mouse_left, int mouse_right,
+                                           bool two_mice, const QString& mouse_left,
+                                           const QString& mouse_right,
                                            QWidget* parent)
     : QWidget(parent),
       m_bindings(ParseBindings(mapping, &m_cleared)),
@@ -288,13 +295,10 @@ void VrInputMappingDialog::BuildUi() {
 	sens_row->addStretch(1);
 	mice_layout->addLayout(sens_row);
 
-	// Two mice needs two distinct devices; without them the section is inert.
+	// Two mice needs two distinct devices; without them the section is inert,
+	// but a saved selection is kept so it survives the mouse being unplugged.
 	const bool enough_mice = m_mice.size() >= 2;
 	m_two_mice_checkbox->setEnabled(enough_mice);
-	if (!enough_mice) {
-		m_two_mice_checkbox->setChecked(false);
-		m_two_mice = false;
-	}
 	auto update_mice_state = [this] {
 		const bool checked = m_two_mice_checkbox->isChecked();
 		m_devices_list->setEnabled(checked);
@@ -302,12 +306,12 @@ void VrInputMappingDialog::BuildUi() {
 		m_right_mouse_combo->setEnabled(checked);
 		if (checked) {
 			// Pre-fill the first two devices so both hands get an explicit pick.
-			if (leftMouseId() < 0 && !m_mice.isEmpty()) {
+			if (leftMouseId().isEmpty() && !m_mice.isEmpty()) {
 				m_left_mouse_combo->setCurrentIndex(0);
 			}
-			if (rightMouseId() < 0 || rightMouseId() == leftMouseId()) {
+			if (rightMouseId().isEmpty() || rightMouseId() == leftMouseId()) {
 				for (int i = 0; i < m_right_mouse_combo->count(); i++) {
-					if (m_right_mouse_combo->itemData(i).toInt() != leftMouseId()) {
+					if (m_right_mouse_combo->itemData(i).toString() != leftMouseId()) {
 						m_right_mouse_combo->setCurrentIndex(i);
 						break;
 					}
@@ -500,26 +504,27 @@ void VrInputMappingDialog::ShowBindingMenu(const QString& id, QPushButton* butto
 	}
 }
 
-void VrInputMappingDialog::FillMouseCombo(QComboBox* combo, int keep_id) const {
+void VrInputMappingDialog::FillMouseCombo(QComboBox* combo, const QString& keep_id) const {
 	combo->clear();
 	for (const auto& device: m_mice) {
-		combo->addItem(QStringLiteral("%1 — #%2").arg(device.name).arg(device.id), device.id);
+		combo->addItem(QStringLiteral("%1 — #%2").arg(device.name).arg(device.id),
+		               device.stable_id);
 	}
 	// Keep a saved id selectable even when the device is currently unplugged.
-	if (combo->findData(keep_id) < 0 && keep_id >= 0) {
-		combo->insertItem(0, tr("Unavailable device #%1").arg(keep_id), keep_id);
+	if (combo->findData(keep_id) < 0 && !keep_id.isEmpty()) {
+		combo->insertItem(0, tr("Unavailable device %1").arg(keep_id), keep_id);
 	}
 	// No implicit selection: an unset id stays empty until the user picks one.
-	combo->setCurrentIndex(keep_id >= 0 ? qMax(0, combo->findData(keep_id)) : -1);
+	combo->setCurrentIndex(!keep_id.isEmpty() ? qMax(0, combo->findData(keep_id)) : -1);
 }
 
 void VrInputMappingDialog::SyncMouseCombos() {
-	const int left  = ComboMouseId(m_left_mouse_combo);
-	const int right = ComboMouseId(m_right_mouse_combo);
+	const auto left  = ComboMouseStableId(m_left_mouse_combo);
+	const auto right = ComboMouseStableId(m_right_mouse_combo);
 	// A hand cannot drive the same physical mouse as the other hand.
-	if (left >= 0 && left == right) {
+	if (!left.isEmpty() && left == right) {
 		for (int i = 0; i < m_right_mouse_combo->count(); i++) {
-			if (m_right_mouse_combo->itemData(i).toInt() != left) {
+			if (m_right_mouse_combo->itemData(i).toString() != left) {
 				m_right_mouse_combo->setCurrentIndex(i);
 				break;
 			}
@@ -528,16 +533,16 @@ void VrInputMappingDialog::SyncMouseCombos() {
 }
 
 bool VrInputMappingDialog::twoMiceEnabled() const {
-	return m_two_mice_checkbox->isChecked() && leftMouseId() >= 0 && rightMouseId() >= 0 &&
-	       leftMouseId() != rightMouseId();
+	return m_two_mice_checkbox->isChecked() && !leftMouseId().isEmpty() &&
+	       !rightMouseId().isEmpty() && leftMouseId() != rightMouseId();
 }
 
-int VrInputMappingDialog::leftMouseId() const {
-	return ComboMouseId(m_left_mouse_combo);
+QString VrInputMappingDialog::leftMouseId() const {
+	return ComboMouseStableId(m_left_mouse_combo);
 }
 
-int VrInputMappingDialog::rightMouseId() const {
-	return ComboMouseId(m_right_mouse_combo);
+QString VrInputMappingDialog::rightMouseId() const {
+	return ComboMouseStableId(m_right_mouse_combo);
 }
 
 void VrInputMappingDialog::RestoreDefaults() {
@@ -546,8 +551,8 @@ void VrInputMappingDialog::RestoreDefaults() {
 	m_mode = Configuration::VrInputMode::DualSense;
 	m_mode_combo->setCurrentIndex(0);
 	m_two_mice_checkbox->setChecked(false);
-	FillMouseCombo(m_left_mouse_combo, -1);
-	FillMouseCombo(m_right_mouse_combo, -1);
+	FillMouseCombo(m_left_mouse_combo, QString());
+	FillMouseCombo(m_right_mouse_combo, QString());
 	for (auto item = m_stick_combos.begin(); item != m_stick_combos.end(); ++item) {
 		item.value()->setCurrentIndex(0);
 	}
@@ -579,9 +584,15 @@ QStringList VrInputMappingDialog::Mapping() const {
 	} else {
 		// DualSense mode inherits every control; user bindings are kept so they
 		// survive a mode switch. The emulator only honors the eye blink there.
+		// Cleared entries are written too so unbinds survive a round trip.
 		for (auto it = m_bindings.begin(); it != m_bindings.end(); ++it) {
 			if (!it.value().isEmpty()) {
 				result << it.key() + QLatin1Char('=') + it.value();
+			}
+		}
+		for (const QString& id: m_cleared) {
+			if (!id.isEmpty() && !result.contains(id + QLatin1Char('='))) {
+				result << id + QLatin1Char('=') + QStringLiteral("None");
 			}
 		}
 	}

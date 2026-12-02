@@ -27,22 +27,24 @@ class VrInputMappingDialog final: public QWidget {
 
 public:
 	VrInputMappingDialog(const QStringList& mapping, Configuration::VrInputMode mode,
-	                     bool two_mice, int mouse_left, int mouse_right,
+	                     bool two_mice, const QString& mouse_left, const QString& mouse_right,
 	                     QWidget* parent = nullptr);
 
 	[[nodiscard]] QStringList Mapping() const;
 	[[nodiscard]] Configuration::VrInputMode Mode() const { return m_mode; }
 
-	// Two mice mode accessors; mouse ids are SDL_MouseID values, -1 when unset.
-	[[nodiscard]] bool twoMiceEnabled() const;
-	[[nodiscard]] int  leftMouseId() const;
-	[[nodiscard]] int  rightMouseId() const;
-	void               RestoreDefaults();
+	// Two mice mode accessors; mouse ids are stable "<index>#<name>" strings,
+	// empty when unset. SDL_MouseID values are only valid inside one process.
+	[[nodiscard]] bool     twoMiceEnabled() const;
+	[[nodiscard]] QString  leftMouseId() const;
+	[[nodiscard]] QString  rightMouseId() const;
+	void                  RestoreDefaults();
 
 private:
 	struct MouseDevice {
 		QString name;
-		int     id = -1;
+		int     id        = -1; // SDL_MouseID, valid in this process only.
+		QString stable_id;       // "<index>#<name>", stable across processes.
 	};
 
 	void                BuildUi();
@@ -56,7 +58,7 @@ private:
 	[[nodiscard]] bool  IsCustomEditable(const QString& id) const;
 	[[nodiscard]] QString EffectiveBinding(const QString& id) const;
 	void                SyncMouseCombos();
-	void                FillMouseCombo(QComboBox* combo, int keep_id) const;
+	void                FillMouseCombo(QComboBox* combo, const QString& keep_id) const;
 	[[nodiscard]] bool  IsStickControl(const QString& id) const;
 	void                FillStickCombo(QComboBox* combo, const QString& keep) const;
 	[[nodiscard]] static QList<MouseDevice> ListMice();
@@ -65,8 +67,8 @@ private:
 	QHash<QString, QString>     m_bindings; // User-assigned bindings (Custom mode).
 	Configuration::VrInputMode  m_mode;
 	bool                        m_two_mice       = false;
-	int                         m_mouse_left_id  = -1;
-	int                         m_mouse_right_id = -1;
+	QString                     m_mouse_left_id;
+	QString                     m_mouse_right_id;
 	double                      m_sensitivity    = 1.0;
 	QList<MouseDevice>          m_mice;
 	QComboBox*                  m_mode_combo        = nullptr;

@@ -1193,6 +1193,29 @@ bool SetVibrationDisabledForDevice(int id, bool disabled) {
 	return false;
 }
 
+bool SetVibrationDisabledForHandle(int handle, bool disabled) {
+	if (const int hand = PadVrHand(handle); hand >= 0) {
+		PadVrSetVibrationDisabled(hand, disabled);
+		return true;
+	}
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForHandle(handle)) {
+		player->SetVibrationDisabled(disabled);
+		return true;
+	}
+	return false;
+}
+
+void ResetLightBarByPortType(int type) {
+	Common::LockGuard lock(g_router_mutex);
+	const auto&      ports = type == PAD_PORT_TYPE_SPECIAL ? g_special_ports : g_players;
+	for (const auto& port: ports) {
+		if (port != nullptr) {
+			port->SetLightBar(255, 255, 255);
+		}
+	}
+}
+
 bool IsPlayerConnected(int player) {
 	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
 		return false;
@@ -1531,11 +1554,13 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 
 int KYTY_SYSV_ABI PadResetLightBar(int handle) {
 	PRINT_NAME();
+	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
 		return error;
 	}
 
+	PlayerForHandle(handle)->SetLightBar(255, 255, 255);
 	return OK;
 }
 

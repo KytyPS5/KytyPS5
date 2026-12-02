@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/rectListShader.h"
@@ -263,9 +264,50 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	                     vk::Result::eSuccess);
 }
 
+// Manifest records and driver caches can carry a host depth/stencil format this device cannot
+// use as an attachment (e.g. D24S8 recorded on a GPU where it is supported): substitute the
+// first format of the same stencil/depth class the device does support.
+static vk::Format SupportedDepthFormat(GraphicContext& graphics, vk::Format format) {
+	if (format == vk::Format::eUndefined) {
+		return format;
+	}
+	const auto supported = [&](vk::Format candidate) {
+		const auto properties = graphics.GetFormatProperties(candidate);
+		return (properties.optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment) ==
+		       vk::FormatFeatureFlagBits::eDepthStencilAttachment;
+	};
+	if (supported(format)) {
+		return format;
+	}
+	bool stencil = false;
+	for (const auto& policy: DEPTH_FORMAT_POLICIES) {
+		for (const auto candidate: policy.stencil_attachment_formats) {
+			if (candidate == format) {
+				stencil = true;
+			}
+		}
+	}
+	if (!stencil) {
+		for (const auto& policy: DEPTH_FORMAT_POLICIES) {
+			if (supported(policy.depth_attachment_format)) {
+				return policy.depth_attachment_format;
+			}
+		}
+		return vk::Format::eUndefined;
+	}
+	for (const auto& policy: DEPTH_FORMAT_POLICIES) {
+		for (const auto candidate: policy.stencil_attachment_formats) {
+			if (candidate != vk::Format::eUndefined && supported(candidate)) {
+				return candidate;
+			}
+		}
+	}
+	return vk::Format::eUndefined;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const GraphicsPipelineKey&                 key,
+                            GraphicsPipelineKey                        key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache) {
 	const auto& rendering     = key.rendering;
@@ -278,6 +320,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const bool  mesh          = vertex.info.stage == ShaderType::Mesh;
 	EXIT_NOT_IMPLEMENTED(mesh && !graphics.mesh_shader_enabled);
 	const bool rect_list = static_params.patch_control_points != 0 && stages[1] == nullptr;
+
+	// Replayed manifest/store records can name a depth format this device cannot attach:
+	// substitute a supported format of the same class before the driver sees it.
+	key.rendering.depth_format =
+	    SupportedDepthFormat(graphics, key.rendering.depth_format);
+	key.rendering.stencil_format =
+	    SupportedDepthFormat(graphics, key.rendering.stencil_format);
 
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;

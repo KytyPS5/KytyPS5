@@ -939,8 +939,6 @@ void DefineModule(EmitterState& state) {
 	                               32u);
 	if (state.program.info.float16) {
 		state.builder.RequireCapability(spv::CapabilityFloat16);
-		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
-		                               16u);
 	}
 	if (state.program.info.float64) {
 		EXIT_NOT_IMPLEMENTED(state.program.stage == ShaderType::Compute &&

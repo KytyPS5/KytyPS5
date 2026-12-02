@@ -7027,6 +7027,7 @@ public:
     constexpr uint64_t read_only_meta = 0x0000000204201f00ull;
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
+    constexpr uint64_t mixed_meta = 0x0000000204202200ull;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -7038,6 +7039,7 @@ public:
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -7053,9 +7055,11 @@ public:
             texture_cache.IsMeta(read_only_meta) &&
                 texture_cache.IsMeta(read_write_meta) &&
                 texture_cache.IsMeta(write_only_meta) &&
+                texture_cache.IsMeta(mixed_meta) &&
                 !texture_cache.IsMetaCleared(read_only_meta, 0) &&
                 !texture_cache.IsMetaCleared(read_write_meta, 0) &&
-                !texture_cache.IsMetaCleared(write_only_meta, 0),
+                !texture_cache.IsMetaCleared(write_only_meta, 0) &&
+                !texture_cache.IsMetaCleared(mixed_meta, 0),
             "test HTile entries were not registered in their initial state");
 
     const auto MakeInput = [](uint64_t address, bool read, bool written,
@@ -7126,6 +7130,43 @@ public:
             write_only_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
+
+    // PPSA20955 reuses a depth target's memory for counters, so a dispatch
+    // clearing them writes a plain buffer at a stale HTile base.
+    ShaderModule mixed_program;
+    ShaderRecompiler::IR::ResourceSnapshot mixed_snapshot;
+    (void)MakeInput(0x0000000204202300ull, false, true, mixed_program,
+                    mixed_snapshot);
+    const auto mixed_input =
+        MakeInput(mixed_meta, false, true, mixed_program, mixed_snapshot);
+    const bool mixed_consumed =
+        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+            executor, mixed_input, command);
+    Require(name, "plain writes preserved",
+            !mixed_consumed && !texture_cache.IsMetaCleared(mixed_meta, 0),
+            "a dispatch also writing plain memory was replaced by a clear");
+
+    // Image and address writes reach other memory as well.
+    ShaderModule image_program;
+    ShaderRecompiler::IR::ResourceSnapshot image_snapshot;
+    const auto image_input =
+        MakeInput(mixed_meta, false, true, image_program, image_snapshot);
+    image_program.info.info.images.push_back({.written = true});
+    ShaderModule address_program;
+    ShaderRecompiler::IR::ResourceSnapshot address_snapshot;
+    const auto address_input =
+        MakeInput(mixed_meta, false, true, address_program, address_snapshot);
+    address_program.info.has_address_writes = true;
+    const bool image_consumed =
+        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+            executor, image_input, command);
+    const bool address_consumed =
+        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+            executor, address_input, command);
+    Require(name, "image and address writes preserved",
+            !image_consumed && !address_consumed &&
+                !texture_cache.IsMetaCleared(mixed_meta, 0),
+            "a dispatch writing an image or address was replaced by a clear");
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
   }

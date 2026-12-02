@@ -120,6 +120,11 @@ vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
 
 void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	if (result != vk::Result::eSuccess) {
+		if (FILE* f = std::fopen("vulkan_fail.txt", "w")) {
+			std::fprintf(f, "op=%s result=%d (%s)\n", operation,
+			             static_cast<int>(result), vk::to_string(result).c_str());
+			std::fclose(f);
+		}
 		EXIT("%s failed: %s (%d)\n", operation, vk::to_string(result).c_str(),
 		     static_cast<int>(result));
 	}

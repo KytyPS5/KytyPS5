@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/emulatorConfig.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -492,6 +493,94 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		                                                 &pipeline.pipeline);
 	}
 	if (result != vk::Result::eSuccess) {
+		// Dump every input of vkCreateGraphicsPipelines so the failure can be replayed
+		// in a standalone harness (tools/spvtest).
+		try {
+			std::vector<std::string> lines;
+			lines.push_back(fmt::format("vs={:016x} hs={:016x} ds={:016x} ps={:016x}", hash(0),
+			                            hash(1), hash(2), hash(3)));
+			lines.push_back(fmt::format("mesh={} rect_list={} with_depth={} push_desc={} "
+			                            "native={} heap={} push_stages={}",
+			                            mesh, rect_list, with_depth, pipeline.uses_push_descriptors,
+			                            pipeline.native_bindings, pipeline.uses_image_heap,
+			                            static_cast<uint32_t>(pipeline.push_stages)));
+			lines.push_back(fmt::format("rendering colors={} depth={} stencil={}",
+			                            rendering.color_count,
+			                            static_cast<uint32_t>(rendering.depth_format),
+			                            static_cast<uint32_t>(rendering.stencil_format)));
+			for (uint32_t i = 0; i < rendering.color_count; i++) {
+				lines.push_back(fmt::format("colorfmt[{}]={}", i,
+				                            static_cast<uint32_t>(rendering.color_formats[i])));
+			}
+			lines.push_back(fmt::format("vinput nb={} na={}", vertex_input.binding_count,
+			                            vertex_input.attribute_count));
+			for (uint32_t i = 0; i < vertex_input.binding_count; i++) {
+				lines.push_back(fmt::format("vbind[{}] stride={} inst={}", i,
+				                            vertex_input.bindings[i].stride,
+				                            vertex_input.bindings[i].instance));
+			}
+			for (uint32_t i = 0; i < vertex_input.attribute_count; i++) {
+				lines.push_back(fmt::format("vattr[{}] bind={} off={}", i,
+				                            vertex_input.attributes[i].binding,
+				                            vertex_input.attributes[i].offset));
+			}
+			lines.push_back(fmt::format("vformats n={}", vertex.vertex_formats.size()));
+			for (size_t i = 0; i < vertex.vertex_formats.size(); i++) {
+				lines.push_back(fmt::format("vformat[{}]={}", i,
+				                            static_cast<uint32_t>(vertex.vertex_formats[i])));
+			}
+			lines.push_back(fmt::format(
+			    "static topo={} restart={} n2p={} dce={} pvl={} pmode={} ss={} samples={} "
+			    "atc={} pcp={} cmask={:08x}",
+			    static_cast<uint32_t>(static_params.topology),
+			    static_params.primitive_restart_enable, static_params.negative_one_to_one,
+			    static_params.depth_clip_enable, static_params.provoking_vtx_last,
+			    static_cast<uint32_t>(static_params.polygon_mode),
+			    static_params.sample_shading_enable, static_cast<uint32_t>(static_params.samples),
+			    static_params.alpha_to_coverage_enable, static_params.patch_control_points,
+			    static_cast<uint32_t>(static_params.color_mask[0])));
+			// Recompute the descriptor bindings the layout was built from.
+			std::vector<vk::DescriptorSetLayoutBinding> db;
+			for (const auto* stage: stages) {
+				if (stage != nullptr) {
+					AddLayoutBindings(db, stage->info, NativeShaderStage(stage->info.stage),
+					                  pipeline.native_bindings);
+				}
+			}
+			lines.push_back(fmt::format("bindings n={}", db.size()));
+			for (const auto& b: db) {
+				lines.push_back(fmt::format("binding bind={} type={} count={} stages={}",
+				                            b.binding,
+				                            static_cast<uint32_t>(b.descriptorType),
+				                            b.descriptorCount,
+				                            static_cast<uint32_t>(b.stageFlags)));
+			}
+			for (uint32_t i = 0; i < rendering.color_count; i++) {
+				const auto& c = color_blend_attachment[i];
+				lines.push_back(fmt::format(
+				    "blend[{}] mask={} en={} srcC={} dstC={} opC={} srcA={} dstA={} opA={}", i,
+				    static_cast<uint32_t>(c.colorWriteMask), c.blendEnable,
+				    static_cast<uint32_t>(c.srcColorBlendFactor),
+				    static_cast<uint32_t>(c.dstColorBlendFactor),
+				    static_cast<uint32_t>(c.colorBlendOp),
+				    static_cast<uint32_t>(c.srcAlphaBlendFactor),
+				    static_cast<uint32_t>(c.dstAlphaBlendFactor),
+				    static_cast<uint32_t>(c.alphaBlendOp)));
+			}
+			lines.push_back(fmt::format("dyn n={} first={}", dynamic_states.size(),
+			                            static_cast<uint32_t>(dynamic_states[0])));
+			const auto path = Config::GetShaderLogFolder() /
+			                  fmt::format("pipefail_{:016x}_{:016x}.txt", hash(0), hash(3));
+			Common::File::CreateDirectories(path.parent_path());
+			Common::File f(path);
+			if (!f.IsInvalid()) {
+				for (const auto& l: lines) {
+					f.Write(l.data(), l.size());
+					f.Write("\n", 1);
+				}
+			}
+		} catch (...) {
+		}
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64
 		     ", ds 0x%016" PRIx64 ", ps 0x%016" PRIx64 "\n",
 		     vk::to_string(result).c_str(), mesh ? "ms" : "vs", hash(0), hash(1), hash(2), hash(3));

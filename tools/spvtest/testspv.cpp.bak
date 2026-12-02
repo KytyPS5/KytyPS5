@@ -1,0 +1,169 @@
+// Minimal Vulkan pipeline-creation repro for KytyPS5-GTA failing shaders.
+// Usage: testspv <mode>
+//   pairA : VS_8997d5df018eb429 + PS_ad5039bf1558a79c
+//   pairB : VS_6a8f451ad553b2e1 + PS_4945f0422d3a83d8
+//   vsA/vsB/psA/psB : single stage with trivial counterpart
+#include <vulkan/vulkan.hpp>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+namespace vk = vk;
+
+static std::vector<uint32_t> load_spv(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(2); }
+    f.seekg(0, std::ios::end);
+    size_t n = f.tellg() / 4;
+    f.seekg(0);
+    std::vector<uint32_t> out(n);
+    f.read(reinterpret_cast<char*>(out.data()), n * 4);
+    return out;
+}
+
+struct B { uint32_t set, bind; vk::DescriptorType type; uint32_t count; };
+
+static vk::DescriptorSetLayout make_dsl(vk::Device dev, const std::vector<B>& bs) {
+    std::vector<vk::DescriptorSetLayoutBinding> v;
+    for (auto& b : bs)
+        v.push_back({b.set, b.bind, b.type, b.count, vk::ShaderStageFlagBits::eAll});
+    vk::DescriptorSetLayoutCreateInfo ci{.bindingCount = (uint32_t)v.size(), .pBindings = v.data()};
+    vk::DescriptorSetLayout l;
+    auto r = dev.createDescriptorSetLayout(&ci, nullptr, &l);
+    if (r != vk::Result::eSuccess) { fprintf(stderr, "dsl failed %d\n", (int)r); exit(3); }
+    return l;
+}
+
+int main(int argc, char** argv) {
+    const char* dir = argc > 2 ? argv[2] : ".";
+    char vs8997[512], vs6a8[512], psad5[512], ps49[512], tvs[512], tps[512];
+    snprintf(vs8997, 512, "%s/fail_VS_8997d5df018eb429.spv", dir);
+    snprintf(vs6a8, 512, "%s/fail_VS_6a8f451ad553b2e1.spv", dir);
+    snprintf(psad5, 512, "%s/fail_PS_ad5039bf1558a79c.spv", dir);
+    snprintf(ps49, 512, "%s/fail_PS_4945f0422d3a83d8.spv", dir);
+    snprintf(tvs, 512, "%s/trivial.vert.spv", dir);
+    snprintf(tps, 512, "%s/trivial.frag.spv", dir);
+
+    vk::ApplicationInfo app{.pApplicationName = "spvtest", .apiVersion = VK_API_VERSION_1_3};
+    vk::InstanceCreateInfo ici{.pApplicationInfo = &app};
+    vk::Instance inst = vk::createInstance(ici);
+    auto phys = inst.enumeratePhysicalDevices()[0];
+    vk::PhysicalDeviceProperties2 props2{.pNext = nullptr};
+    phys.getProperties2(&props2);
+    printf("device: %s\n", props2.properties.deviceName);
+
+    // enable everything the device supports: query fills 'supported' fields of the
+    // same struct types used for device creation, so reuse them directly.
+    vk::PhysicalDeviceVulkan11Features f11{};
+    vk::PhysicalDeviceVulkan12Features f12{};
+    vk::PhysicalDeviceVulkan13Features f13{};
+    vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary{};
+    vk::PhysicalDeviceShaderSubgroupExtendedTypesFeaturesKHR ext_types{};
+    vk::PhysicalDeviceShaderFloat16FeaturesKHR f16{};
+    vk::PhysicalDeviceFeatures2 feat2{.pNext = &f11};
+    f11.pNext = &f12; f12.pNext = &f13; f13.pNext = &bary;
+    bary.pNext = &ext_types; ext_types.pNext = &f16;
+    phys.getFeatures2(&feat2);
+
+    std::vector<const char*> exts = {
+        VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
+        "VK_AMD_gpu_shader_half_float",
+        VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME,
+        VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
+    };
+    auto avail = phys.enumerateDeviceExtensionProperties();
+    std::vector<const char*> en;
+    for (auto e : exts)
+        for (auto& a : avail)
+            if (!strcmp(a.extensionName, e)) { en.push_back(e); break; }
+    vk::DeviceCreateInfo dci{.pNext = &feat2, .flags = {},
+        .queueCreateInfoCount = 0, .pQueueCreateInfos = nullptr,
+        .ppEnabledExtensionNames = en.data(), .enabledExtensionCount = (uint32_t)en.size()};
+    vk::Device dev = phys.createDevice(dci);
+    printf("enabled exts:");
+    for (auto e : en) printf(" %s", e);
+    printf("\n");
+
+    auto mkmod = [&](const char* p) {
+        auto code = load_spv(p);
+        vk::ShaderModuleCreateInfo mci{.codeSize = code.size() * 4, .pCode = code.data()};
+        vk::ShaderModule m;
+        auto r = dev.createShaderModule(&mci, nullptr, &m);
+        printf("module %s -> %s\n", p, vk::to_string(r).c_str());
+        return m;
+    };
+
+    struct Bind { uint32_t set, bind; vk::DescriptorType t; uint32_t c; };
+
+    const char* mode = argc > 1 ? argv[1] : "pairA";
+
+    auto test = [&](const char* name, const char* vspath, const char* pspath, std::vector<Bind> bs) {
+        auto vs = vspath ? mkmod(vspath) : vk::ShaderModule{};
+        auto ps = pspath ? mkmod(pspath) : vk::ShaderModule{};
+        auto dsl = make_dsl(dev, bs);
+        vk::PipelineLayoutCreateInfo pci{.setLayoutCount = 1, .pSetLayouts = &dsl,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &(vk::PushConstantRange{vk::ShaderStageFlagBits::eAllGraphics, 0, 128})};
+        vk::PipelineLayout pl;
+        dev.createPipelineLayout(&pci, nullptr, &pl);
+        vk::PipelineShaderStageCreateInfo stages[2]{};
+        uint32_t n = 0;
+        if (vs) stages[n++] = {vk::ShaderStageFlagBits::eVertex, vs, "main"};
+        if (ps) stages[n++] = {vk::ShaderStageFlagBits::eFragment, ps, "main"};
+        vk::PipelineVertexInputStateCreateInfo vi{};
+        vk::PipelineInputAssemblyStateCreateInfo ia{.topology = vk::PrimitiveTopology::eTriangleList};
+        vk::Rect2D sc{{0,0},{1,1}}; vk::Viewport vw{0,0,1,1,0,1};
+        vk::PipelineViewportStateCreateInfo vp{.viewportCount = 1, .scissorCount = 1,
+            .pViewports = &vw, .pScissors = &sc};
+        vk::PipelineRasterizationStateCreateInfo rs{};
+        rs.polygonMode = vk::PolygonMode::eFill;
+        rs.cullMode = vk::CullModeFlagBits::eNone;
+        rs.frontFace = vk::FrontFace::eCounterClockwise;
+        vk::PipelineMultisampleStateCreateInfo ms{};
+        ms.rasterizationSamples = vk::SampleCountFlagBits::e1;
+        vk::PipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                             vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+        vk::PipelineColorBlendStateCreateInfo cb{.attachmentCount = 1, .pAttachments = &cba};
+        vk::Format cf = vk::Format::eR8G8B8A8Unorm;
+        vk::PipelineRenderingCreateInfo ri{.colorAttachmentCount = 1,
+            .pColorAttachmentFormats = &cf,
+            .depthAttachmentFormat = vk::Format::eUndefined,
+            .stencilAttachmentFormat = vk::Format::eUndefined};
+        vk::GraphicsPipelineCreateInfo pi{.pNext = &ri, .stageCount = n, .pStages = stages,
+            .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+            .pViewportState = &vp, .pRasterizationState = &rs,
+            .pMultisampleState = &ms, .pColorBlendState = &cb, .layout = pl};
+        vk::Pipeline pipe;
+        auto r = dev.createGraphicsPipelines(vk::PipelineCache{}, 1, &pi, nullptr, &pipe);
+        printf("%-10s -> %s\n", name, vk::to_string(r).c_str());
+        if (vs) dev.destroyShaderModule(vs);
+        if (ps) dev.destroyShaderModule(ps);
+    };
+
+    auto SB = [](uint32_t b, uint32_t c){ return Bind{0,b,vk::DescriptorType::eStorageBuffer,c}; };
+    auto SI = [](uint32_t b, uint32_t c){ return Bind{0,b,vk::DescriptorType::eSampledImage,c}; };
+
+    std::vector<Bind> bA = {SB(0,4), SI(3,1), SI(10,1), SI(17,1), SB(55,1), SB(60,1), SB(115,1)};
+    std::vector<Bind> bB = {SB(0,4), SI(3,1), SB(55,1), SB(60,7), SI(63,3), SI(70,2), SB(115,1)};
+    std::vector<Bind> bTvs = {SB(0,4), SI(3,1), SI(10,1), SI(17,1), SB(55,1)};
+    std::vector<Bind> bTps = {SB(60,7), SI(63,3), SI(70,2), SB(115,1)};
+    std::vector<Bind> bEmpty;
+
+    if (!strcmp(mode, "pairA")) test("pairA", vs8997, psad5, bA);
+    else if (!strcmp(mode, "pairB")) test("pairB", vs6a8, ps49, bB);
+    else if (!strcmp(mode, "vsA")) test("vsA+trivPS", vs8997, tps, bTvs);
+    else if (!strcmp(mode, "vsB")) test("vsB+trivPS", vs6a8, tps, bTvs);
+    else if (!strcmp(mode, "psA")) test("trivVS+psA", tvs, psad5, bTps);
+    else if (!strcmp(mode, "psB")) test("trivVS+psB", tvs, ps49, bTps);
+    else if (!strcmp(mode, "all")) {
+        test("pairA", vs8997, psad5, bA);
+        test("pairB", vs6a8, ps49, bB);
+        test("vsA+trivPS", vs8997, tps, bTvs);
+        test("vsB+trivPS", vs6a8, tps, bTvs);
+        test("trivVS+psA", tvs, psad5, bTps);
+        test("trivVS+psB", tvs, ps49, bTps);
+    }
+    return 0;
+}

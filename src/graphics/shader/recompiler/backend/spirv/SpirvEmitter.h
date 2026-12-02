@@ -26,6 +26,11 @@ struct Profile {
 	bool ray_query = false;
 	// A wave64 program run as halves orders its LDS accesses with a subgroup barrier (KYTY76_LDS_SYNC=0: off).
 	bool lds_lane_sync = true;
+	// AMD Adrenalin fails vkCreateGraphicsPipelines with VK_ERROR_UNKNOWN when a fragment
+	// shader reads BaryCoordKHR/BaryCoordNoPerspKHR and the pipeline uses a strip or fan
+	// topology with two or more color attachments. Emit the AMD-native builtins
+	// (SPV_AMD_shader_explicit_vertex_parameter) instead; they carry the same values.
+	bool amd_barycentrics = false;
 };
 
 inline constexpr Profile DefaultProfile {};

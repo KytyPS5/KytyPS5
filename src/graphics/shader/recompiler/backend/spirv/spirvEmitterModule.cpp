@@ -521,7 +521,7 @@ uint32_t DefineInterfaceVariable(EmitterState& state, uint32_t type, spv::Storag
 
 namespace {
 
-uint32_t BuiltInForInput(IR::StageInputKind kind) {
+uint32_t BuiltInForInput(IR::StageInputKind kind, bool amd_barycentrics) {
 	switch (kind) {
 		case IR::StageInputKind::VertexIndex: return spv::BuiltInVertexIndex;
 		case IR::StageInputKind::InvocationId: return spv::BuiltInInvocationId;
@@ -532,8 +532,10 @@ uint32_t BuiltInForInput(IR::StageInputKind kind) {
 		case IR::StageInputKind::FrontFacing: return spv::BuiltInFrontFacing;
 		case IR::StageInputKind::Layer: return spv::BuiltInLayer;
 		case IR::StageInputKind::SampleId: return spv::BuiltInSampleId;
-		case IR::StageInputKind::BaryCoordSmooth: return spv::BuiltInBaryCoordKHR;
-		case IR::StageInputKind::BaryCoordNoPerspective: return spv::BuiltInBaryCoordNoPerspKHR;
+		case IR::StageInputKind::BaryCoordSmooth:
+			return amd_barycentrics ? spv::BuiltInBaryCoordSmoothAMD : spv::BuiltInBaryCoordKHR;
+		case IR::StageInputKind::BaryCoordNoPerspective:
+			return amd_barycentrics ? spv::BuiltInBaryCoordNoPerspAMD : spv::BuiltInBaryCoordNoPerspKHR;
 		case IR::StageInputKind::WorkgroupId: return spv::BuiltInWorkgroupId;
 		case IR::StageInputKind::NumWorkgroups: return spv::BuiltInNumWorkgroups;
 		case IR::StageInputKind::LocalInvocationId: return spv::BuiltInLocalInvocationId;
@@ -650,7 +652,8 @@ void DefineInputs(EmitterState& state) {
 			}
 			state.builder.AddAnnotation(spv::OpDecorate, input.variable_id, spv::DecorationLocation,
 			                            PixelParameterLocation(state, input.location));
-		} else if (const auto builtin = BuiltInForInput(input.kind); builtin != UINT32_MAX) {
+		} else if (const auto builtin = BuiltInForInput(input.kind, state.profile.amd_barycentrics);
+		           builtin != UINT32_MAX) {
 			state.builder.AddAnnotation(spv::OpDecorate, input.variable_id, spv::DecorationBuiltIn,
 			                            builtin);
 		}
@@ -928,6 +931,9 @@ void DefineModule(EmitterState& state) {
 	if (fragment_barycentric) {
 		state.builder.RequireCapability(spv::CapabilityFragmentBarycentricKHR);
 		state.builder.RequireExtension("SPV_KHR_fragment_shader_barycentric");
+		if (state.profile.amd_barycentrics) {
+			state.builder.RequireExtension("SPV_AMD_shader_explicit_vertex_parameter");
+		}
 	}
 	state.builder.RequireExtension("SPV_KHR_float_controls");
 	state.builder.AddMemoryModel(physical_addresses ? spv::AddressingModelPhysicalStorageBuffer64

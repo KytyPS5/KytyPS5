@@ -56,6 +56,8 @@ static void test_pipe(const char* name, VkDevice dev, const char* vs_path, const
     pci.pushConstantRangeCount = 1; pci.pPushConstantRanges = &pcr;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     vkCreatePipelineLayout(dev, &pci, NULL, &pl);
+    printf("%-14s stages...
+", name);
 
     VkPipelineShaderStageCreateInfo stages[2] = {};
     uint32_t n = 0;
@@ -193,7 +195,92 @@ static void test_emu(const char* name, VkDevice dev, const char* vs_path, const 
     if (ps) vkDestroyShaderModule(dev, ps, NULL);
 }
 
+
+// Exact replay of a dumped pipefail state.
+static void test_real(const char* name, VkDevice dev, const char* vs_path, const char* ps_path,
+                      const Bind* bs, uint32_t nbind,
+                      int ncolors, const VkFormat* cfs, VkFormat df, VkFormat sf,
+                      VkPrimitiveTopology topo) {
+    VkShaderModule vs = vs_path ? mkmod(dev, vs_path) : VK_NULL_HANDLE;
+    VkShaderModule ps = ps_path ? mkmod(dev, ps_path) : VK_NULL_HANDLE;
+    printf("%-14s dsl...
+", name);
+    VkDescriptorSetLayout dsl = make_dsl2(dev, bs, nbind,
+        VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, 0);
+    printf("%-14s layout...
+", name);
+    // g_push_desc=1 gives PUSH_DESCRIPTOR flag like the emulator
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128};
+    VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pci.setLayoutCount = 1; pci.pSetLayouts = &dsl;
+    pci.pushConstantRangeCount = 1; pci.pPushConstantRanges = &pcr;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(dev, &pci, NULL, &pl);
+
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    uint32_t n = 0;
+    if (vs) { stages[n].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+              stages[n].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[n].module = vs; stages[n].pName = "main"; n++; }
+    if (ps) { stages[n].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+              stages[n].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[n].module = ps; stages[n].pName = "main"; n++; }
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = topo};
+    VkViewport vw = {0, 0, 1, 1, 0, 1};
+    VkRect2D sc = {{0, 0}, {1, 1}};
+    VkPipelineViewportDepthClipControlCreateInfoEXT dcc =
+        {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT, NULL, VK_FALSE};
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .pNext = &dcc, .viewportCount = 1, .pViewports = &vw, .scissorCount = 1, .pScissors = &sc};
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT rdc =
+        {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT, NULL, VK_TRUE};
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvs =
+        {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT, &rdc,
+         VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT};
+    rdc.pNext = &pvs;
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .pNext = &rdc, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
+        .depthClampEnable = VK_TRUE};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba[4] = {};
+    for (int i = 0; i < 4; i++)
+        cba[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = ncolors, .pAttachments = cba};
+    VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = ncolors, .pColorAttachmentFormats = cfs,
+        .depthAttachmentFormat = df, .stencilAttachmentFormat = sf};
+    VkDynamicState dyn[18] = {
+        VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
+        VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+        VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+    VkPipelineDynamicStateCreateInfo dsi = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 18, .pDynamicStates = dyn};
+    VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &ri, .flags = 0, .stageCount = n, .pStages = stages,
+        .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+        .pViewportState = &vp, .pRasterizationState = &rs,
+        .pMultisampleState = &ms, .pDepthStencilState = &ds,
+        .pColorBlendState = &cb, .pDynamicState = &dsi, .layout = pl};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult r = vkCreateGraphicsPipelines(dev, g_pc, 1, &pi, NULL, &pipe);
+    printf("%-14s -> %d\n", name, (int)r);
+    if (vs) vkDestroyShaderModule(dev, vs, NULL);
+    if (ps) vkDestroyShaderModule(dev, ps, NULL);
+}
+
 int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     const char* mode = argc > 1 ? argv[1] : "pairA";
     const char* dir = argc > 2 ? argv[2] : ".";
     char vs8997[512], vs6a8[512], psad5[512], ps49[512], tvs[512], tps[512];
@@ -234,9 +321,13 @@ int main(int argc, char** argv) {
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         "VK_AMD_gpu_shader_half_float",
         VK_KHR_SHADER_SUBGROUP_EXTENDED_TYPES_EXTENSION_NAME,
+        VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+        VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
+        VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
     };
     uint32_t next_ = 0; const char* en[8] = {};
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 7; i++) {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(phys[0], NULL, &ne, NULL);
         VkExtensionProperties* ep = malloc(ne * sizeof(*ep));
@@ -294,6 +385,27 @@ int main(int argc, char** argv) {
         {2,60,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,7},{2,63,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3},
         {2,70,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2},{2,115,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};
 
+
+    if (!strcmp(mode, "realA") || !strcmp(mode, "realB") || !strcmp(mode, "realAll")) {
+        g_push_desc = 1; g_pc = VK_NULL_HANDLE;
+        // exact pipefail bindings (stage selector: 1=VS,2=PS)
+        Bind rA[] = {{1,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4},{1,3,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1},
+            {1,55,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1},
+            {2,60,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1},{2,115,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};
+        Bind rB[] = {{1,0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,4},{1,3,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,1},
+            {1,55,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1},
+            {2,60,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,7},{2,63,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3},
+            {2,70,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2},{2,115,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1}};
+        VkFormat cfa[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8_UNORM};
+        if (!strcmp(mode, "realA") || !strcmp(mode, "realAll"))
+            test_real("realA", dev, vs8997, psad5, rA, 5, 0, cfa,
+                      VK_FORMAT_D16_UNORM, VK_FORMAT_UNDEFINED, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+        if (!strcmp(mode, "realB") || !strcmp(mode, "realAll"))
+            test_real("realB", dev, vs6a8, ps49, rB, 7, 2, cfa,
+                      VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+        return 0;
+    }
+
     if (!strncmp(mode, "emu", 3)) {
         int variant = mode[3] ? mode[3] - '0' : 0;
         if (variant > 9) variant = (mode[3]-'0')*10 + (mode[4]-'0');
@@ -327,3 +439,4 @@ int main(int argc, char** argv) {
     }
     return 0;
 }
+// MARKER_TEST

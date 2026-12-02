@@ -1336,62 +1336,69 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	options.native_ray_tracing = RayTracing::NativeTraversals() && !m_guest_traversal;
 	options.ray_stats          = options.native_ray_tracing && Config::RayTracingStatsEnabled();
-	ShaderRecompiler::ShaderSource source;
-	if (entry == m_program_cache.end()) {
-		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
-		                                    ShaderRecompiler::StageName(options.stage), params.hash));
-		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
-		if (source.unsupported_call_pc != UINT32_MAX && !source.expand_calls) {
-			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
-			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
-			                 params.hash, source.unsupported_call_pc);
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
-			return nullptr;
-		}
-	}
-	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
-	ShaderRecompiler::TranslateResult translated;
-	if (current != nullptr) {
-		if (current->HasCalls()) {
-			if (entry == m_program_cache.end()) {
-				ShaderRecompiler::RefreshShaderSource(*current, runtime);
-				if (current->refresh_failed) {
-					SkipCallExpansionFailure(params.hash, *current);
-					m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
-					return nullptr;
-				}
-				runtime.call_words = current->call_words;
+	try {
+		Common::SoftExitScope soft_exit;
+		ShaderRecompiler::ShaderSource source;
+		if (entry == m_program_cache.end()) {
+			DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
+			                                    ShaderRecompiler::StageName(options.stage), params.hash));
+			source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+			if (source.unsupported_call_pc != UINT32_MAX && !source.expand_calls) {
+				PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+				                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
+				                 params.hash, source.unsupported_call_pc);
+				m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+				return nullptr;
 			}
-			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
-			translated.program.source_reads = current->reads;
+		}
+		auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
+		ShaderRecompiler::TranslateResult translated;
+		if (current != nullptr) {
+			if (current->HasCalls()) {
+				if (entry == m_program_cache.end()) {
+					ShaderRecompiler::RefreshShaderSource(*current, runtime);
+					if (current->refresh_failed) {
+						SkipCallExpansionFailure(params.hash, *current);
+						m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+						return nullptr;
+					}
+					runtime.call_words = current->call_words;
+				}
+				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+				translated.program.source_reads = current->reads;
+			} else {
+				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+			}
 		} else {
-			translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+			translated = ShaderRecompiler::TranslateProgram(params.code, options);
 		}
-	} else {
-		translated = ShaderRecompiler::TranslateProgram(params.code, options);
+		if (entry == m_program_cache.end()) {
+			auto retained = source.HasCalls()
+			                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
+			                    : nullptr;
+			entry = m_program_cache.emplace(m_lookup_key, Program {
+			    .call_source   = std::move(retained),
+			    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
+			}).first;
+			auto& program = entry->second;
+			if (!ShaderRecompiler::IR::MaterializeResources(program.resource_plan, runtime,
+			                                                program.resources, program.specialization)) {
+				return skip_failure();
+			}
+		} else if (source_changed) {
+			entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			if (const auto* module = entry->second.FindModule<true>(runtime, push_data_cursor, failed)) {
+				return bind(*module);
+			}
+			if (failed) return skip_failure();
+		}
+		return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
+		                          push_data_cursor, params.code));
+	} catch (const std::exception&) {
+		return skip_failure();
+	} catch (...) {
+		return skip_failure();
 	}
-	if (entry == m_program_cache.end()) {
-		auto retained = source.HasCalls()
-		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
-		                    : nullptr;
-		entry = m_program_cache.emplace(m_lookup_key, Program {
-		    .call_source   = std::move(retained),
-		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
-		}).first;
-		auto& program = entry->second;
-		if (!ShaderRecompiler::IR::MaterializeResources(program.resource_plan, runtime,
-		                                                program.resources, program.specialization)) {
-			return skip_failure();
-		}
-	} else if (source_changed) {
-		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-		if (const auto* module = entry->second.FindModule<true>(runtime, push_data_cursor, failed)) {
-			return bind(*module);
-		}
-		if (failed) return skip_failure();
-	}
-	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data_cursor, params.code));
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,

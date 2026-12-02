@@ -32,9 +32,12 @@ public:
 	static void RegisterLayout(vk::DescriptorSetLayout                         layout,
 	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
 
-	// Sampled images of one pool; bindless image tables take tens of thousands of them per set
-	// (GTA V's ray tracing table: ~82000).
+	// Sampled images of one default pool; bindless image tables take tens of thousands of them
+	// per set (GTA V's ray tracing table: ~82000). Larger sets get a pool sized for them.
 	static constexpr uint32_t MaxSampledImages = 262144;
+	// Sampled images one set layout may declare; sets past MaxSampledImages draw from a pool
+	// sized LargeSetsPerPool times their layout (GTA VI's tables reach ~262000).
+	static constexpr uint32_t MaxSampledImagesPerSet = 1u << 20;
 
 private:
 	static constexpr uint32_t DescriptorSetBatch = 32;

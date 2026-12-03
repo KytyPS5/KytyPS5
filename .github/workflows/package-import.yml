@@ -1,0 +1,17 @@
+name: Package import helpers
+on:
+  push:
+    paths: ['tools/**', 'tests/PackageImportTests.ps1', '.github/workflows/package-import.yml']
+  pull_request:
+    paths: ['tools/**', 'tests/PackageImportTests.ps1', '.github/workflows/package-import.yml']
+jobs:
+  windows-helpers:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Windows PowerShell helpers
+        shell: powershell
+        run: ./tests/PackageImportTests.ps1
+      - name: Test PowerShell 7 helpers
+        shell: pwsh
+        run: ./tests/PackageImportTests.ps1

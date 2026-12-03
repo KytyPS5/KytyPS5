@@ -35,6 +35,49 @@ on Apple Silicon hardware; see [Building on macOS](#building-on-macos).
 Community game test results are available in the
 [KytyPS5 Compatibility List](https://kytyps5.github.io/compatibility).
 
+### Importing PS5 debug packages
+
+The launcher source includes an **Import PS5 PKG...** button. It uses the external
+[Alembic CLI](https://github.com/fthdgn-gh/Alembic/releases) to extract a readable
+PS5 debug FIH package to a new folder and adds that folder to the game library.
+Place `alembic.exe` beside the launcher, add it to PATH, or select it when prompted.
+The original package is retained. Extraction needs enough space for the uncompressed
+game, which can be much larger than the package. A custom debug passcode can be
+entered when prompted. This does not add game compatibility beyond the emulator's
+existing dump support.
+
+For an existing Windows emulator build, use the helper without rebuilding:
+
+```powershell
+& .\tools\Import-Ps5Pkg.ps1 -Package 'D:\Games\game.pkg' -Destination 'D:\Games\ImportedGame' -Emulator 'C:\KytyPS5\kyty_emulator.exe'
+```
+
+Install the external extractor once with `powershell -NoProfile -ExecutionPolicy Bypass -File tools/Setup-PkgExtractor.ps1`.
+This downloads the pinned official Windows release, verifies its SHA-256, and
+retains its license and notices. No extractor binaries or game files are committed
+or bundled in KytyPS5 releases. Linux and macOS users install Alembic separately.
+
+The helper defaults to Alembic v0.7.2 under
+`tools/alembic/alembic-v0.7.2-windows-x64`; `-Extractor` accepts a different CLI path.
+Omit `-Emulator` to extract only, then add the destination in launcher settings.
+Alternatively, double-click **Open PS5 PKG.cmd**, choose the package and library
+folder, and select your emulator executable if it is not beside the script.
+Use a new destination directory. Imports extract into a separate staging directory
+on the destination volume and publish the game folder only after success. Failed
+command-line imports retain staging files for diagnosis; do not add or launch them.
+The launcher removes failed or canceled extraction data automatically.
+
+LIH patch packages require a matching base and cannot be imported as standalone
+games. Patch merging, PS4 packages, and encrypted retail packages are not supported
+by this importer. The source changes require rebuilding to get the new launcher
+button; the PowerShell helper works with existing binaries.
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File tests/PackageImportTests.ps1`
+to test helper validation, argument handling, failure isolation and overwrite
+protection without game files. GitHub Actions also runs these cases under Windows
+PowerShell 5.1 and PowerShell 7. Game compatibility must be tested separately with
+a complete extracted game; successful extraction does not establish gameplay.
+
 ## Bugs and Issues
 
 Compatibility, stability, and performance can vary between versions. You may encounter crashes

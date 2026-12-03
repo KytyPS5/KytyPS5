@@ -281,6 +281,17 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				options.app0_dir = root;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::File::IsFileExisting(path)) {
+				auto extension = Common::PathToGenericString(path.extension());
+				for (auto& ch: extension) {
+					if (ch >= 'A' && ch <= 'Z') {
+						ch += 'a' - 'A';
+					}
+				}
+				if (extension == ".pkg" || extension == ".fpkg") {
+					::printf("PS5 packages must be imported before launch. Use Import PS5 PKG in "
+					         "the launcher or tools/Import-Ps5Pkg.ps1, then --game <extracted-folder>.\n");
+					return false;
+				}
 				options.app0_dir = path.parent_path();
 
 				if (options.app0_dir.empty()) {

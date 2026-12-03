@@ -1,5 +1,13 @@
 
 find_package(Qt6 6.8 COMPONENTS Concurrent Network Widgets REQUIRED)
+if(WIN32)
+	install(FILES "${CMAKE_SOURCE_DIR}/Open PS5 PKG.cmd" DESTINATION .)
+	install(FILES
+		"${CMAKE_SOURCE_DIR}/tools/Import-Ps5Pkg.ps1"
+		"${CMAKE_SOURCE_DIR}/tools/Open-Ps5Pkg.ps1"
+		"${CMAKE_SOURCE_DIR}/tools/Setup-PkgExtractor.ps1"
+		DESTINATION tools)
+endif()
 add_subdirectory("${KYTY_SOURCE_DIR}/updater" "${CMAKE_CURRENT_BINARY_DIR}/updater")
 
 set(CMAKE_AUTOUIC_SEARCH_PATHS forms)

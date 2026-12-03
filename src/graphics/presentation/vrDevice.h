@@ -117,6 +117,7 @@ void SetBackend(VrBackend* backend);
 // Raw input events forwarded by the window layer; the virtual backend consumes them.
 // which is the SDL_MouseID of the mouse, key_code an SDL_Keycode.
 void InputKey(int key_code, bool down);
+void InputPadButton(int sdl_button, bool down);
 void InputMouseMotion(int which, float delta_x, float delta_y);
 void InputMouseButton(int which, uint8_t button, bool down);
 void InputMouseWheel(int which, float delta_x, float delta_y);

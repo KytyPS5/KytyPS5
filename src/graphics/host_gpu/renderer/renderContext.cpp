@@ -161,6 +161,12 @@ void RenderContext::PrepareBda() {
 	}();
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	m_buffer_cache.SynchronizeBda(m_mapped_ranges);
+	if (m_buffer_cache.ForgetAllColorMetadataChecks() && Config::GraphicsDebugDumpEnabled()) {
+		static std::atomic<uint32_t> logged_bda_clears {0};
+		if (logged_bda_clears.fetch_add(1, std::memory_order_relaxed) < 64) {
+			LOGF("RenderContext::PrepareBda: invalidated cached color metadata checks\n");
+		}
+	}
 	m_fault_process_pending = true;
 }
 

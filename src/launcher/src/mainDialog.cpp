@@ -330,6 +330,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 			args << "--vr-focal" << QString::number(info.vr_focal_distance, 'f', 2);
 		}
 		AddFlag(args, info.vr_eye_tracking, "--vr-eye-tracking");
+		AddFlag(args, info.vr_enable_controller, "--vr-enable-controller");
 		AddFlag(args, info.vr_two_mice, "--vr-2-mice");
 		if (!info.vr_mouse_left.isEmpty()) {
 			args << "--vr-mouse-left" << info.vr_mouse_left;

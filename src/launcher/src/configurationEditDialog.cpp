@@ -62,9 +62,10 @@ enum VrField : uint32_t {
 	VR_FOV_TOP       = 1u << 8,
 	VR_FOV_BOTTOM    = 1u << 9,
 	VR_PLAY_W        = 1u << 10,
-	VR_PLAY_D        = 1u << 11,
-	VR_PLAY_H        = 1u << 12,
-	VR_ALL           = 0x1FFFu,
+	VR_PLAY_D            = 1u << 11,
+	VR_PLAY_H            = 1u << 12,
+	VR_ENABLE_CONTROLLER = 1u << 13,
+	VR_ALL               = 0x3FFFu,
 };
 
 static void UpdateControllerColorButton(QPushButton* button, const QString& hex) {
@@ -806,6 +807,12 @@ void ConfigurationEditDialog::InitVrTabs() {
 	       "Experimental."));
 	page_layout->addWidget(m_vr_force);
 
+	m_vr_enable_controller = new QCheckBox(tr("Abilitare emulazione controller mentre si usa il PSVR2"), page);
+	m_vr_enable_controller->setToolTip(
+	    tr("When disabled (default), games only see the PSVR2 Sense controllers. "
+	       "When enabled, games see a connected DualSense instead of the PSVR2 Sense controllers."));
+	page_layout->addWidget(m_vr_enable_controller);
+
 	// Fallback headset values, used when the runtime cannot report the real
 	// ones (for example the virtual headset or a runtime without eye metrics).
 	auto* stubs_group = new QGroupBox(tr("Headset fallback values"), page);
@@ -863,6 +870,7 @@ void ConfigurationEditDialog::InitVrTabs() {
 	        touch(VR_FOCAL));
 	connect(m_vr_eye_tracking, &QCheckBox::toggled, this, touch(VR_EYE_TRACKING));
 	connect(m_vr_force, &QCheckBox::toggled, this, touch(VR_FORCE));
+	connect(m_vr_enable_controller, &QCheckBox::toggled, this, touch(VR_ENABLE_CONTROLLER));
 	connect(m_vr_ipd, qOverload<double>(&QDoubleSpinBox::valueChanged), this, touch(VR_IPD));
 	connect(m_vr_fov_out, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
 	        touch(VR_FOV_OUT));
@@ -893,6 +901,7 @@ void ConfigurationEditDialog::LoadVrInfo(const Configuration& info) {
 	m_vr_focal->setEnabled(!focal_auto);
 	m_vr_eye_tracking->setChecked(info.vr_eye_tracking);
 	m_vr_force->setChecked(info.vr_force);
+	m_vr_enable_controller->setChecked(info.vr_enable_controller);
 	m_vr_ipd->setValue(info.vr_ipd);
 	m_vr_fov_out->setValue(info.vr_fov_tan_out);
 	m_vr_fov_in->setValue(info.vr_fov_tan_in);
@@ -925,6 +934,9 @@ void ConfigurationEditDialog::UpdateVrInfo(Configuration& info) {
 	}
 	if (m_vr_touched & VR_FORCE) {
 		info.vr_force = m_vr_force->isChecked();
+	}
+	if (m_vr_touched & VR_ENABLE_CONTROLLER) {
+		info.vr_enable_controller = m_vr_enable_controller->isChecked();
 	}
 	if (m_vr_touched & VR_IPD) {
 		info.vr_ipd = m_vr_ipd->value();

@@ -165,9 +165,9 @@ static int32_t KYTY_SYSV_ABI Hmd2GetDeviceInformation(SceHmd2DeviceInformation* 
 		return ERROR_NOT_INITIALIZED;
 	}
 	if (Config::VrEnabled() && Vr::ActiveBackend().IsActive()) {
-		// Virtual headset defaults: READY, MOUNT, lens separation from the
-		// active backend (runtime-measured or the configured stub).
-		info->hmuMount = 1;
+		// Virtual headset defaults: READY, MOUNT from head proximity, lens separation
+		// from the active backend (runtime-measured or the configured stub).
+		info->hmuMount = Vr::GetHead().proximity ? 1 : 0;
 		info->lensSeparationDistance = static_cast<uint8_t>(
 		    std::clamp(Vr::ActiveDeviceInfo().ipd_m * 1000.0f + 0.5f, 0.0f, 255.0f));
 		// Headset characteristics: 4000x2040 panel and the configured virtual image
@@ -900,6 +900,8 @@ LIB_DEFINE(InitHmd2_1) {
 	LIB_FUNC("RJNKUeUrmL4", Hmd2::ReprojectionNeedsInit);
 	LIB_FUNC("xOcDEr75sWA", Hmd2::ReprojectionNeedsInit);
 	LIB_FUNC("uv0Ae+jCeWY", Hmd2::ReprojectionSetAllowPositional);
+	LIB_FUNC_IN("Hmd2ReprojectionPositional", "uv0Ae+jCeWY",
+	            Hmd2::ReprojectionSetAllowPositional);
 	LIB_FUNC("wEO+gMHs9NU", Hmd2::ReprojectionMirroringDisplaySize);
 	LIB_FUNC("Pb1d+j-bBSc", Hmd2::ReprojectionMirroringWorkSize);
 	LIB_FUNC("JWBl3Uq6q8k", Hmd2::ReprojectionSeeThroughSize);

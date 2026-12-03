@@ -180,6 +180,7 @@ public:
 	double       vr_focal_distance = 0.0;   // Metres; 0 picks the headset default.
 	bool         vr_eye_tracking   = false; // Off falls back to the screen centre.
 	bool         vr_force          = false; // Allow VR in games without the vr flag.
+	bool         vr_enable_controller = false; // Expose DualSense instead of PSVR2 Sense controllers.
 	bool         vr_two_mice       = false;
 	// Stable "<index>#<name>" mouse ids; empty leaves the hand unassigned.
 	// SDL_MouseID values are only valid inside the process that enumerated them.
@@ -255,6 +256,7 @@ public:
 		vr_focal_distance   = other.vr_focal_distance;
 		vr_eye_tracking     = other.vr_eye_tracking;
 		vr_force            = other.vr_force;
+		vr_enable_controller = other.vr_enable_controller;
 		vr_two_mice         = other.vr_two_mice;
 		vr_mouse_left       = other.vr_mouse_left;
 		vr_mouse_right      = other.vr_mouse_right;

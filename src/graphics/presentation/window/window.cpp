@@ -1,4 +1,4 @@
-﻿#include "graphics/presentation/window.h"
+#include "graphics/presentation/window.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -355,6 +355,9 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 	}
 
 	if (f.down || f.up) {
+		if (Config::VrEnabled()) {
+			Vr::InputPadButton(f.button, f.down);
+		}
 		HostInputPadButton(f.id, f.button, f.down);
 	}
 
@@ -574,8 +577,10 @@ void WindowContext::ProcessEvent(double time_s) {
 				                    event->wheel.y);
 				break;
 			case SDL_EVENT_MOUSE_MOTION:
-				Vr::InputMouseMotion(static_cast<int>(event->motion.which), event->motion.xrel,
-				                     event->motion.yrel);
+				if (Config::VrTwoMiceEnabled() || HostInputIsMouseToJoystickEnabled()) {
+					Vr::InputMouseMotion(static_cast<int>(event->motion.which),
+					                     event->motion.xrel, event->motion.yrel);
+				}
 				break;
 			case SDL_EVENT_MOUSE_REMOVED:
 				Vr::InputMouseRemoved(static_cast<int>(event->mdevice.which));

@@ -1448,7 +1448,9 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 
 	int  connected_count = 0;
 	bool connected       = false;
-	PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	if (!Config::VrEnabled() || Config::VrControllerEnabled() || PadVrHand(handle) >= 0) {
+		PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	}
 
 	std::memset(info, 0, sizeof(*info));
 
@@ -1493,7 +1495,9 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	bool            connected       = false;
 	ControllerState state;
 
-	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	if (!Config::VrEnabled() || Config::VrControllerEnabled() || PadVrHand(handle) >= 0) {
+		PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	}
 
 	pad_fill_data(data, state, connected, connected_count);
 
@@ -1516,6 +1520,11 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	int             connected_count = 0;
 	bool            connected       = false;
 	ControllerState states[64]      = {};
+
+	if (Config::VrEnabled() && !Config::VrControllerEnabled() && PadVrHand(handle) < 0) {
+		pad_fill_data(&data[0], states[0], false, 0);
+		return 1;
+	}
 
 	auto* player  = PlayerForHandle(handle);
 	int   ret_num = player->ReadStates(states, num, &connected, &connected_count);

@@ -35,6 +35,7 @@ constexpr char VR_TWO_MICE[]          = "VrTwoMice=";
 constexpr char VR_LEFT_MOUSE[]        = "VrLeftMouse=";
 constexpr char VR_RIGHT_MOUSE[]       = "VrRightMouse=";
 constexpr char VR_EYE_BLINK[]         = "VrEye:Blink";
+constexpr char VR_STICK_TOGGLE[]      = "VrMode:StickToggle";
 
 constexpr double DEFAULT_MOUSE_SENSITIVITY = 1.0;
 
@@ -51,6 +52,7 @@ struct VrControl {
 constexpr VrControl VR_CONTROLS[] = {
     // Head
     {"VrHead:FunctionButton", "Tasto PS (stub)", nullptr, "F13"},
+    {"VrHead:ToggleWorn", "Toggle headset worn", "Up", nullptr},
     // Left hand
     {"VrLeft:Trigger", "Trigger L2", "L2", "Z"},
     {"VrLeft:Grip", "Grip L1", "L1", "X"},
@@ -67,13 +69,14 @@ constexpr VrControl VR_CONTROLS[] = {
     {"VrRight:Stick", "Right Stick", nullptr, nullptr},
     {"VrRight:StickClick", "R3 (stick click)", "R3", "Left Ctrl"},
     // Mode switching
-    {"VrMode:Next", "Next mode", "Up", "Right"},
-    {"VrMode:Prev", "Previous mode", "Down", "Left"},
-    {"VrMode:Camera", "Headset mode", "Left stick up", "F9"},
+    {"VrMode:Next", "Next mode", nullptr, "Right"},
+    {"VrMode:Prev", "Previous mode", nullptr, "Left"},
+    {"VrMode:Camera", "Headset mode (hold 2s to reset hands)", "Down", "F9"},
     {"VrMode:LeftHand", "Left hand mode", "Left", "F10"},
     {"VrMode:RightHand", "Right hand mode", "Right", "F12"},
-    {"VrMode:Lifted", "Lifted mode", "Left stick left", "F14"},
-    {"VrMode:Recenter", "Recenter", "Left stick down", "Up"},
+    {"VrMode:Lifted", "Lifted mode", nullptr, "F14"},
+    {"VrMode:Recenter", "Recenter", nullptr, "Up"},
+    {"VrMode:StickToggle", "Toggle sticks (camera/hands vs PSVR2)", "Create / Share", nullptr},
     // Eye blink: no DualSense equivalent, always user-assignable.
     {"VrEye:Blink", "Eye blink", nullptr, nullptr},
 };
@@ -226,13 +229,14 @@ VrInputMappingDialog::VrInputMappingDialog(const QStringList& mapping,
                                            Configuration::VrInputMode mode,
                                            bool two_mice, const QString& mouse_left,
                                            const QString& mouse_right,
-                                           QWidget* parent)
+                                           ControllerPreview* preview, QWidget* parent)
     : QWidget(parent),
       m_bindings(ParseBindings(mapping, &m_cleared)),
       m_mode(mode),
       m_two_mice(two_mice),
       m_mouse_left_id(mouse_left),
-      m_mouse_right_id(mouse_right) {
+      m_mouse_right_id(mouse_right),
+      m_preview(preview) {
 	m_sensitivity = ParseSensitivity(mapping);
 	m_mice = ListMice();
 	BuildUi();
@@ -433,8 +437,10 @@ void VrInputMappingDialog::BuildBindingSection(const QString& title, const char*
 
 bool VrInputMappingDialog::IsCustomEditable(const QString& id) const {
 	// In DualSense mode every control inherits the Gamepad/Keyboard mapping,
-	// except the eye blink which has no DualSense equivalent.
-	return m_mode == Configuration::VrInputMode::Custom || id == QLatin1String(VR_EYE_BLINK);
+	// except eye blink and stick-mode toggle which are always assignable.
+	return m_mode == Configuration::VrInputMode::Custom ||
+	       id == QLatin1String(VR_EYE_BLINK) ||
+	       id == QLatin1String(VR_STICK_TOGGLE);
 }
 
 bool VrInputMappingDialog::IsStickControl(const QString& id) const {
@@ -474,8 +480,8 @@ QString VrInputMappingDialog::EffectiveBinding(const QString& id) const {
 void VrInputMappingDialog::RefreshButtons() {
 	const bool custom = (m_mode == Configuration::VrInputMode::Custom);
 	m_info_label->setText(
-	    custom ? tr("Custom mode: every PSVR2 control can be bound to a keyboard key "
-	               "or mouse button. Click a binding, then press the input you want.")
+	    custom ? tr("Custom mode: every PSVR2 control can be bound to a keyboard key, "
+	               "mouse button, or controller button. Click a binding, then press the input you want.")
 	           : tr("DualSense mode: PSVR2 controls inherit the Gamepad/Keyboard "
 	               "mappings. Only the eye blink key can be changed here."));
 
@@ -497,13 +503,16 @@ void VrInputMappingDialog::RefreshButtons() {
 			button->setStyleSheet(m_bindings.contains(id) ? QString() : QStringLiteral("color: #888;"));
 			button->setToolTip(tr("%1: %2. Click to change, right-click for options.")
 			                       .arg(tr(control.label), binding.isEmpty() ? tr("unbound") : binding));
-		} else if (id == QLatin1String(VR_EYE_BLINK)) {
+		} else if (id == QLatin1String(VR_EYE_BLINK) ||
+		           id == QLatin1String(VR_STICK_TOGGLE)) {
 			const auto binding = m_bindings.value(id);
+			const QString fallback =
+			    id == QLatin1String(VR_STICK_TOGGLE) ? tr("Create / Share") : tr("Inherited");
 			button->setText(binding.isEmpty()
-			                    ? tr("Inherited")
+			                    ? fallback
 			                    : QString(binding).replace(QLatin1Char('&'), QLatin1String("&&")));
 			button->setStyleSheet(binding.isEmpty() ? QStringLiteral("color: #888;") : QString());
-			button->setToolTip(tr("Eye blink key. Click to assign a custom binding."));
+			button->setToolTip(tr("%1. Click to assign a custom binding.").arg(tr(control.label)));
 		} else {
 			button->setText(control.dualsense_source != nullptr
 			                    ? tr(control.dualsense_source)
@@ -522,7 +531,7 @@ void VrInputMappingDialog::ChangeBinding(const QString& id) {
 		return;
 	}
 	const auto* control = FindControl(id);
-	InputCaptureDialog dialog(this);
+	InputCaptureDialog dialog(this, m_preview);
 	dialog.setWindowTitle(tr("Set binding — %1")
 	                         .arg(control != nullptr ? tr(control->label) : id));
 	if (dialog.exec() == QDialog::Accepted) {

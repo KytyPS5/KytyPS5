@@ -87,6 +87,7 @@ struct ConfigOptions {
 	uint32_t               vr_eye_scale                = 100; // Percent of the recommended eye size.
 	float                  vr_focal_distance           = 0.0f; // Metres; 0 picks the headset default.
 	bool                   vr_eye_tracking             = false;
+	bool                   vr_enable_controller        = false;
 	VrInputMode            vr_input_mode               = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
 	// Headset stubs used when the runtime cannot report the real values.
 	float                  vr_ipd_mm                   = 63.0f; // Lens separation, millimetres.
@@ -179,6 +180,7 @@ VrScreenView GetVrScreenView();
 uint32_t GetVrEyeScale();
 float    GetVrFocalDistance();
 bool     VrEyeTrackingEnabled();
+bool     VrControllerEnabled();
 VrInputMode GetVrInputMode();
 float    GetVrIpdMm();
 float    GetVrFovTanOut();

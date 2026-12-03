@@ -52,6 +52,7 @@ VrBackend& VirtualBackend() {
 	return g_fake_backend;
 }
 void VirtualInputKey(int, bool) {}
+void VirtualInputPadButton(int, bool) {}
 void VirtualInputMouseMotion(int, float, float) {}
 void VirtualInputMouseButton(int, uint8_t, bool) {}
 void VirtualInputMouseWheel(int, float, float) {}

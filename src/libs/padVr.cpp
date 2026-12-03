@@ -65,7 +65,9 @@ static std::mutex        g_vibration_mutex;
 int PadVrPortHand(int type) {
 	const bool vr =
 	    type == PAD_PORT_TYPE_VR_CONTROLLER_LEFT || type == PAD_PORT_TYPE_VR_CONTROLLER_LEFT + 1;
-	return vr && Config::VrEnabled() ? type - PAD_PORT_TYPE_VR_CONTROLLER_LEFT : -1;
+	return vr && Config::VrEnabled() && !Config::VrControllerEnabled()
+	           ? type - PAD_PORT_TYPE_VR_CONTROLLER_LEFT
+	           : -1;
 }
 
 int PadVrPort(int user_id, int hand, int index, bool open) {

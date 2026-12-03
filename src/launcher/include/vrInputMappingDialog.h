@@ -13,6 +13,7 @@
 #include <QString>
 #include <QStringList>
 
+class ControllerPreview;
 class QGroupBox;
 class QLabel;
 class QPushButton;
@@ -28,7 +29,7 @@ class VrInputMappingDialog final: public QWidget {
 public:
 	VrInputMappingDialog(const QStringList& mapping, Configuration::VrInputMode mode,
 	                     bool two_mice, const QString& mouse_left, const QString& mouse_right,
-	                     QWidget* parent = nullptr);
+	                     ControllerPreview* preview = nullptr, QWidget* parent = nullptr);
 
 	[[nodiscard]] QStringList Mapping() const;
 	[[nodiscard]] Configuration::VrInputMode Mode() const { return m_mode; }
@@ -70,6 +71,7 @@ private:
 	bool                        m_two_mice       = false;
 	QString                     m_mouse_left_id;
 	QString                     m_mouse_right_id;
+	ControllerPreview*          m_preview        = nullptr;
 	double                      m_sensitivity    = 1.0;
 	QList<MouseDevice>          m_mice;
 	QComboBox*                  m_mode_combo        = nullptr;

@@ -1,5 +1,7 @@
 #include "inputCaptureDialog.h"
 
+#include "controllerPreview.h"
+
 #include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
@@ -79,17 +81,38 @@ QString KeyName(const QKeyEvent& event) {
 
 } // namespace
 
-InputCaptureDialog::InputCaptureDialog(QWidget* parent): QDialog(parent) {
+InputCaptureDialog::InputCaptureDialog(QWidget* parent, ControllerPreview* preview)
+    : QDialog(parent) {
 	setWindowTitle(tr("Set Binding"));
 	setModal(true);
 	setMinimumWidth(360);
 
 	auto* layout = new QVBoxLayout(this);
 	m_label      = new QLabel(
-	    tr("Press a key or mouse button.\nF1, F2, F7, F8, and F11 are reserved; Esc cancels."),
+	    preview != nullptr
+	        ? tr("Press a key, mouse button, or controller button.\n"
+	             "F1, F2, F7, F8, and F11 are reserved; Esc cancels.")
+	        : tr("Press a key or mouse button.\n"
+	             "F1, F2, F7, F8, and F11 are reserved; Esc cancels."),
 	    this);
 	m_label->setAlignment(Qt::AlignCenter);
 	layout->addWidget(m_label);
+
+	if (preview != nullptr) {
+		// Inputs already held when the dialog opens must be released before they count.
+		m_held = preview->RawPressed();
+		connect(preview, &ControllerPreview::StateChanged, this, [this, preview] {
+			const auto& pressed = preview->RawPressed();
+			m_held.intersect(pressed);
+			for (const auto& name: pressed) {
+				if (!m_held.contains(name)) {
+					m_binding = QStringLiteral("Pad:") + name;
+					accept();
+					return;
+				}
+			}
+		});
+	}
 }
 
 void InputCaptureDialog::keyPressEvent(QKeyEvent* event) {

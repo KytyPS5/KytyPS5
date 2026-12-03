@@ -149,6 +149,10 @@ bool VrEyeTrackingEnabled() {
 	return g_config->vr_eye_tracking;
 }
 
+bool VrControllerEnabled() {
+	return g_config->vr_enable_controller;
+}
+
 VrInputMode GetVrInputMode() {
 	return g_config->vr_input_mode;
 }

@@ -228,6 +228,8 @@ static constexpr Flag FLAGS[] = {
     {"--vr-2-mice", &ConfigOptions::vr_two_mice},
     {"--vr-eye-tracking", &ConfigOptions::vr_eye_tracking},
     {"--no-vr-eye-tracking", &ConfigOptions::vr_eye_tracking, false},
+    {"--vr-enable-controller", &ConfigOptions::vr_enable_controller},
+    {"--no-vr-enable-controller", &ConfigOptions::vr_enable_controller, false},
     {"--trinity", &ConfigOptions::pro_enabled},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},

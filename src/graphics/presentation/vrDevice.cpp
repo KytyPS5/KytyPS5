@@ -15,6 +15,7 @@ std::atomic<VrBackend*> g_override {nullptr};
 // Implemented in virtualHeadset.cpp.
 VrBackend& VirtualBackend();
 void       VirtualInputKey(int key_code, bool down);
+void       VirtualInputPadButton(int sdl_button, bool down);
 void       VirtualInputMouseMotion(int which, float delta_x, float delta_y);
 void       VirtualInputMouseButton(int which, uint8_t button, bool down);
 void       VirtualInputMouseWheel(int which, float delta_x, float delta_y);
@@ -71,6 +72,10 @@ int PlayAreaBoundary(float points[][3], int max_points) {
 
 void InputKey(int key_code, bool down) {
 	VirtualInputKey(key_code, down);
+}
+
+void InputPadButton(int sdl_button, bool down) {
+	VirtualInputPadButton(sdl_button, down);
 }
 
 void InputMouseMotion(int which, float delta_x, float delta_y) {

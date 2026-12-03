@@ -61,8 +61,9 @@ private:
 	QSpinBox*       m_vr_eye_scale    = nullptr;
 	QComboBox*      m_vr_focal_mode   = nullptr;
 	QDoubleSpinBox* m_vr_focal        = nullptr;
-	QCheckBox*      m_vr_eye_tracking = nullptr;
-	QCheckBox*      m_vr_force        = nullptr;
+	QCheckBox*      m_vr_eye_tracking      = nullptr;
+	QCheckBox*      m_vr_force             = nullptr;
+	QCheckBox*      m_vr_enable_controller = nullptr;
 	QDoubleSpinBox* m_vr_ipd          = nullptr;
 	QDoubleSpinBox* m_vr_fov_out      = nullptr;
 	QDoubleSpinBox* m_vr_fov_in       = nullptr;

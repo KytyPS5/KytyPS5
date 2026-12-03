@@ -76,6 +76,7 @@ QVariantMap Configuration::GameSettings() const {
 	values.insert(QStringLiteral("vr_focal_distance"), QVariant::fromValue(vr_focal_distance).toString());
 	values.insert(QStringLiteral("vr_eye_tracking"), QVariant::fromValue(vr_eye_tracking).toString());
 	values.insert(QStringLiteral("vr_force"), QVariant::fromValue(vr_force).toString());
+	values.insert(QStringLiteral("vr_enable_controller"), QVariant::fromValue(vr_enable_controller).toString());
 	values.insert(QStringLiteral("vr_two_mice"), QVariant::fromValue(vr_two_mice).toString());
 	values.insert(QStringLiteral("vr_mouse_left"), QVariant::fromValue(vr_mouse_left).toString());
 	values.insert(QStringLiteral("vr_mouse_right"), QVariant::fromValue(vr_mouse_right).toString());
@@ -178,6 +179,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	vr_focal_distance = qBound(0.0, s.value("vr_focal_distance", vr_focal_distance).toDouble(), 20.0);
 	KYTY_CFG_GET(vr_eye_tracking);
 	KYTY_CFG_GET(vr_force);
+	KYTY_CFG_GET(vr_enable_controller);
 	KYTY_CFG_GET(vr_two_mice);
 	vr_mouse_left  = s.value("vr_mouse_left", vr_mouse_left).toString();
 	vr_mouse_right = s.value("vr_mouse_right", vr_mouse_right).toString();

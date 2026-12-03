@@ -1,4 +1,4 @@
-﻿#include "inputMappingDialog.h"
+#include "inputMappingDialog.h"
 
 #include "configuration.h"
 #include "controllerPreview.h"
@@ -269,7 +269,8 @@ InputMappingDialog::InputMappingDialog(const QStringList& mapping, ControllerPre
 		                                        vr_settings->vr_input_mode,
 		                                        vr_settings->vr_two_mice,
 		                                        vr_settings->vr_mouse_left,
-		                                        vr_settings->vr_mouse_right, m_tabs);
+		                                        vr_settings->vr_mouse_right,
+		                                        m_preview, m_tabs);
 		m_tabs->addTab(m_vr_widget, tr("PSVR2"));
 	}
 	layout->addWidget(m_tabs, 1);

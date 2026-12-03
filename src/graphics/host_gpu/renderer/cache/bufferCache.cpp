@@ -648,6 +648,17 @@ void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+bool BufferCache::ForgetAllColorMetadataChecks() {
+	bool cleared = false;
+	for (auto& checked: m_checked_color_metadata) {
+		if (!checked.Empty()) {
+			cleared = true;
+			checked.Clear();
+		}
+	}
+	return cleared;
+}
+
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
 }

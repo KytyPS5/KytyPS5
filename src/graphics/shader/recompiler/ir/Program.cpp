@@ -4,6 +4,7 @@
 
 #include <fmt/format.h>
 #include <xbyak/xbyak.h>
+#include <cstdlib>
 #include <map>
 #include <new>
 #include <unordered_map>
@@ -118,15 +119,14 @@ ResourcePlan& ResourcePlan::operator=(ResourcePlan&& other) noexcept {
 }
 
 Program::~Program() {
-	// Planning expressions can refer to block values but outlive block storage in the base class.
+	// Planning expressions can refer to block values but outlive block storage in the base class,
+	// and values cross block boundaries: detach everything before any storage is destroyed.
 	for (auto& inst: value_storage) {
-		inst.Invalidate();
+		inst.DropArgs();
 	}
-	// Values may cross block boundaries. Detach all arguments before any block starts destroying
-	// its instruction storage so reverse-use links always point to live definitions.
 	for (auto* block: blocks) {
 		for (auto& inst: *block) {
-			inst.Invalidate();
+			inst.DropArgs();
 		}
 	}
 }
@@ -141,15 +141,13 @@ Program& Program::operator=(Program&& other) noexcept {
 
 CompiledShaderInfo Program::TakeCompiledInfo() && {
 	CompiledShaderInfo result {
-	    .stage           = stage,
-	    .shader_hash     = shader_hash,
-	    .wave_size       = wave_size,
-	    .user_data_base  = user_data_base,
-	    .user_data_count = user_data_count,
-	    .scratch_dwords  = scratch_dwords,
+	    .stage              = stage,
+	    .shader_hash        = shader_hash,
+	    .wave_size          = wave_size,
+	    .user_data_base     = user_data_base,
 	    .has_address_writes = has_address_writes,
-	    .info            = std::move(info),
-	    .bindings        = std::move(bindings),
+	    .info               = std::move(info),
+	    .bindings           = std::move(bindings),
 	};
 	for (const auto& output: result.info.outputs) {
 		if (output.kind == StageOutputKind::Parameter && output.index < 32) {
@@ -169,6 +167,8 @@ bool EquivalentSelectorDomain(const ResourcePlan& program,
                               const DescriptorSource::IndirectDescriptor& right) {
 	return left.selector == right.selector && left.signed_count == right.signed_count &&
 	       left.workgroup_axis == right.workgroup_axis &&
+	       left.workgroup_multiplier == right.workgroup_multiplier &&
+	       left.workgroup_shift == right.workgroup_shift &&
 	       EquivalentValue(program, left.key_count, right.key_count) &&
 	       EquivalentValue(program, left.selector_first, right.selector_first) &&
 	       EquivalentValue(program, left.selector_mask, right.selector_mask);
@@ -227,23 +227,7 @@ uint32_t StorageBufferElementBits(const Program& program, const MemoryInfo& memo
 	           ? 32u : info.component_bits[0];
 }
 
-bool HasShaderMemoryWrites(const Program& program) {
-	for (const auto* block: program.blocks) {
-		for (const auto& inst: *block) {
-			const auto op     = inst.GetOpcode();
-			const auto buffer = BufferAccessOf(op);
-			const auto image  = ImageOpcodeInfoOf(op).access;
-			if (buffer == BufferAccess::Write || buffer == BufferAccess::Atomic ||
-			    image == ImageAccess::Write || image == ImageAccess::Atomic ||
-			    AddressOpcodeInfoOf(op).access == AddressAccess::Write) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-void ValidateProgram(const Program& program, bool require_ssa) {
+void ValidateProgram(const Program& program) {
 	if (program.blocks.size() != program.block_storage.size()) {
 		return Fail("value IR block storage is inconsistent");
 	}
@@ -399,7 +383,7 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 			} else {
 				saw_non_phi = true;
 			}
-			if (require_ssa && IsRegisterStatePseudo(inst.GetOpcode())) {
+			if (IsRegisterStatePseudo(inst.GetOpcode())) {
 				return Fail(fmt::format("register-state pseudo {} survived SSA rewrite",
 				                        ValueOpcodeName(inst.GetOpcode())));
 			}
@@ -482,7 +466,7 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 				if (memory.kind == ResourceKind::IndirectBuffer &&
 				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) {
 					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					            "or formatted X load");
+					            "or formatted DWORD load");
 				}
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				const bool packed_formatted =

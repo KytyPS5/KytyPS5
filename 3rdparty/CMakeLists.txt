@@ -1,5 +1,35 @@
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
+# Spatial audio renders synchronously to memory. SDL owns playback.
+function(kyty_add_openal)
+	set(LIBTYPE STATIC)
+	set(ALSOFT_UTILS OFF)
+	set(ALSOFT_EXAMPLES OFF)
+	set(ALSOFT_INSTALL OFF)
+	set(ALSOFT_ENABLE_MODULES OFF)
+	# Clang cannot infer nonblocking on libstdc++ 16 std::variant::emplace.
+	set(HAVE_WFUNCTION_EFFECTS OFF)
+	set(ALSOFT_EAX OFF)
+	set(ALSOFT_RTKIT OFF)
+	foreach(backend PIPEWIRE PULSEAUDIO ALSA OSS SOLARIS SNDIO WASAPI DSOUND WINMM JACK
+	                COREAUDIO OBOE OPENSL PORTAUDIO WAVE)
+		set(ALSOFT_BACKEND_${backend} OFF)
+	endforeach()
+	if(MSVC)
+		string(APPEND CMAKE_CXX_FLAGS " /EHsc /GR")
+	else()
+		string(APPEND CMAKE_CXX_FLAGS " -fexceptions -frtti")
+	endif()
+	# OpenAL builds its private copy of fmt.
+	get_directory_property(kyty_includes INCLUDE_DIRECTORIES)
+	set_directory_properties(PROPERTIES INCLUDE_DIRECTORIES "")
+	add_subdirectory(openal-soft EXCLUDE_FROM_ALL)
+	set_directory_properties(PROPERTIES INCLUDE_DIRECTORIES "${kyty_includes}")
+endfunction()
+kyty_add_openal()
+install(FILES openal-soft/COPYING openal-soft/BSD-3Clause openal-soft/LICENSE-pffft
+	DESTINATION licenses/openal-soft)
+
 add_subdirectory(cpuinfo)
 
 include(FetchContent)
@@ -8,7 +38,6 @@ include(FetchContent)
 set(kyty_build_testing_saved "${BUILD_TESTING}")
 set(BUILD_TESTING OFF)
 set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
 	# Opus assumes MSVC accepts SSE4.1 intrinsics without per-file flags, but
@@ -34,13 +63,33 @@ FetchContent_Declare(openxr
 	GIT_TAG f2448a8797c85814aa892efc1ab8707900fbcc78 # release-1.1.63
 	GIT_SHALLOW FALSE)
 FetchContent_MakeAvailable(openxr)
-# Keep the loader's headers and library out of the installed package.
-set_property(DIRECTORY "${openxr_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 # The loader uses exceptions internally.
 if(NOT KYTY_CLANG_CL)
 	target_compile_options(openxr_loader PRIVATE -fexceptions)
 endif()
 install(FILES "${openxr_SOURCE_DIR}/LICENSE" DESTINATION "licenses/openxr")
+
+# Noto Sans v2.015 (SIL Open Font License 1.1) is libFont's fallback font.
+set(KYTY_NOTO_SANS_REPOSITORY "https://raw.githubusercontent.com/notofonts/notofonts.github.io")
+set(KYTY_NOTO_SANS_COMMIT 42af67ccd12bc0e31ed85384bf73e39248265374)
+set(KYTY_NOTO_SANS_BASE_URL "${KYTY_NOTO_SANS_REPOSITORY}/${KYTY_NOTO_SANS_COMMIT}/fonts")
+set(KYTY_NOTO_SANS_DIR "${FETCHCONTENT_BASE_DIR}/noto-sans")
+function(kyty_fetch_noto_sans path sha256)
+	get_filename_component(name "${path}" NAME)
+	file(DOWNLOAD "${KYTY_NOTO_SANS_BASE_URL}/${path}" "${KYTY_NOTO_SANS_DIR}/${name}"
+		EXPECTED_HASH SHA256=${sha256})
+endfunction()
+kyty_fetch_noto_sans(LICENSE f2095b08bed08b23a6fe26112fcd679a2bee3f002eef077eb05d215ed1051bd8)
+kyty_fetch_noto_sans(NotoSans/hinted/ttf/NotoSans-Regular.ttf
+	478c558ea716033cd60c03438f628dfa75694dcf6b5f6d505a2f05fd2b4f3823)
+kyty_fetch_noto_sans(NotoSans/hinted/ttf/NotoSans-Bold.ttf
+	1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913)
+kyty_fetch_noto_sans(NotoSans/hinted/ttf/NotoSans-Italic.ttf
+	467e3f89eeca4108bb8710a2b9e0cf2281ac56d5b0609211a83776d0505eecb5)
+kyty_fetch_noto_sans(NotoSans/hinted/ttf/NotoSans-BoldItalic.ttf
+	1b602a9d6353be42c91df097a4857b69fa2696f26703d7a33b54a15d87c2622c)
+install(FILES "${KYTY_NOTO_SANS_DIR}/LICENSE" DESTINATION "licenses/noto-sans")
+set(KYTY_NOTO_SANS_DIR "${KYTY_NOTO_SANS_DIR}" PARENT_SCOPE)
 
 # The guest instruction patcher needs a decoder/encoder and a small
 # trampoline assembler. Pin the same revisions used by shadPS4's implementation.
@@ -94,6 +143,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(zstd zarchive_source)
 
+# Keep the fetched libraries' install rules out of the package.
+foreach(kyty_dir "${opus_SOURCE_DIR}" "${openxr_SOURCE_DIR}" "${xbyak_SOURCE_DIR}" "${zydis_SOURCE_DIR}"
+		"${zstd_SOURCE_DIR}/build/cmake")
+	set_property(DIRECTORY "${kyty_dir}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+endforeach()
+
 add_library(zarchive STATIC
 	"${zarchive_source_SOURCE_DIR}/src/zarchivereader.cpp"
 	"${zarchive_source_SOURCE_DIR}/src/zarchivewriter.cpp"
@@ -142,15 +197,11 @@ else()
 	target_compile_options(imgui PRIVATE -w)
 endif()
 
-set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
 set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
 set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
 set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
 set(SPIRV-Headers_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/SPIRV-Headers" CACHE PATH "" FORCE)
-add_subdirectory(SPIRV-Tools)
-
-add_library(spirv-tools ALIAS SPIRV-Tools-static)
-add_library(spirv-tools-opt ALIAS SPIRV-Tools-opt)
+add_subdirectory(SPIRV-Tools EXCLUDE_FROM_ALL)
 
 add_subdirectory(xxHash/build/cmake)
 

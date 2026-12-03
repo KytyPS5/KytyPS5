@@ -17,12 +17,7 @@
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
-#undef min
-#undef max
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -213,12 +208,6 @@ struct ProtectionCall {
 std::vector<ProtectionCall> g_protection_log;
 std::mutex g_protection_log_mutex;
 
-struct ProtectionGate {
-  std::binary_semaphore entered{0};
-  std::binary_semaphore resume{0};
-};
-ProtectionGate *g_protection_gate = nullptr;
-
 void ResetProtectionLog() {
   g_protection_calls = 0;
   g_protection_log.clear();
@@ -226,10 +215,6 @@ void ResetProtectionLog() {
 
 bool ProtectAddressSpace(uint64_t vaddr, uint64_t size,
                          Common::VirtualMemory::Mode mode) {
-  if (g_protection_gate != nullptr && mode == Common::VirtualMemory::Mode::ReadWrite) {
-    g_protection_gate->entered.release();
-    g_protection_gate->resume.acquire();
-  }
   uint32_t protection = PAGE_NOACCESS;
   if (mode == Common::VirtualMemory::Mode::Read) {
     protection = PAGE_READONLY;
@@ -275,13 +260,19 @@ uint8_t *AllocateFixedGuestRange(uint64_t size, uintptr_t offset) {
   return nullptr;
 }
 
-uint8_t *Allocate(PageManager &manager, uint64_t pages) {
-  const auto size = manager.GetPageSize() * pages;
+uint8_t *Allocate(uint64_t pages) {
+  const auto size = Libs::Graphics::TRACKER_PAGE_SIZE * pages;
   return AllocateFixedGuestRange(size, 0x10000);
 }
 
 void Release(uint8_t *memory) {
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
+void MarkGpuModified(MemoryTracker &tracker, uint64_t address, uint64_t size) {
+  tracker.ForEachUploadRange(
+      address, size, true, [](uint64_t, uint64_t) noexcept {},
+      []() noexcept {});
 }
 
 void TestRangeSet() {
@@ -345,7 +336,7 @@ void TestGuestRange() {
 void TestQueriesDoNotRequireMappedOwnership() {
   constexpr uint64_t address = 0x0000000203000000ull;
   TrackerHarness harness;
-  const auto page_size = harness.page_manager.GetPageSize();
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   Check(harness.tracker.IsRegionCpuModified(address, page_size) &&
             !harness.tracker.IsRegionGpuModified(address, page_size),
         "unowned tracker range did not expose its initial CPU-dirty state");
@@ -354,9 +345,8 @@ void TestQueriesDoNotRequireMappedOwnership() {
 void TestConcurrentRegionPublication() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 1);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
   const auto address = reinterpret_cast<uint64_t>(memory);
 
   std::binary_semaphore start_first{0};
@@ -379,7 +369,7 @@ void TestConcurrentRegionPublication() {
   first.join();
   second.join();
 
-  tracker.UntrackMemory(address, page_size);
+  tracker.MarkRegionAsCpuModified(address, page_size);
   Release(memory);
   Check(cpu_dirty_results.load(std::memory_order_relaxed) == 2,
         "concurrent region publication lost initial CPU ownership");
@@ -388,9 +378,8 @@ void TestConcurrentRegionPublication() {
 void TestCpuDirtyUpload() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 2);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(2);
   const auto address = reinterpret_cast<uint64_t>(memory);
   Check(tracker.IsRegionCpuModified(address + 16, 32),
         "new region was not CPU dirty");
@@ -413,75 +402,7 @@ void TestCpuDirtyUpload() {
   tracker.MarkRegionAsCpuModified(address + 16, 32);
   Check(tracker.IsRegionCpuModified(address, page_size) && IsWritable(memory),
         "explicit CPU dirtiness did not release write protection");
-  tracker.UntrackMemory(address, page_size * 2);
-  Release(memory);
-}
-
-void TestBdaSyncDirtiness() {
-  constexpr auto page = Libs::Graphics::TRACKER_PAGE_SIZE;
-  TrackerHarness harness;
-  auto &tracker = harness.tracker;
-  auto *memory = Allocate(harness.page_manager, 3);
-  const auto address = reinterpret_cast<uint64_t>(memory);
-  Check(tracker.TakeBdaSync().Empty(), "new tracker queued unowned memory");
-  tracker.QueueBdaSync(address, 3 * page);
-  Check(tracker.IsRegionCpuModified(address, page), "new region was clean");
-  auto pending = tracker.TakeBdaSync();
-  Check(pending.Contains(address, 3 * page) && !pending.Intersects(address + 3 * page, page),
-        "mapped or registered range did not bound initial BDA synchronization");
-  tracker.ForEachUploadRange(address, 3 * page, false,
-                             [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
-  Check(tracker.TakeBdaSync().Empty(), "clean upload queued redundant BDA work");
-
-  tracker.MarkRegionAsCpuModified(address + 17, 1);
-  pending = tracker.TakeBdaSync();
-  Check(pending.Contains(address, page) && !pending.Intersects(address + page, page) &&
-            tracker.TakeBdaSync().Empty(),
-        "byte dirtiness did not drain exactly its whole tracker page");
-  // A write after Take belongs to the next drain, even when its page was just taken.
-  tracker.MarkRegionAsCpuModified(address + 31, 1);
-  Check(tracker.TakeBdaSync().Contains(address, page), "re-dirty event was lost");
-  tracker.ForEachUploadRange(address, page, true,
-                             [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
-  Check(tracker.TakeBdaSync().Empty(), "GPU ownership queued an unnecessary upload");
-  tracker.InvalidateRegion(address + 7, 1, [&] {
-    tracker.UnmarkRegionAsGpuModified(address, page);
-    tracker.MarkRegionAsCpuModified(address, page);
-  });
-  Check(tracker.TakeBdaSync().Contains(address, page),
-        "GPU-to-CPU invalidation did not queue BDA synchronization");
-  tracker.InvalidateRegion(address + page + 7, 1, [] {});
-  Check(tracker.TakeBdaSync().Contains(address + page, page),
-        "CPU invalidation did not queue BDA synchronization");
-  tracker.UntrackMemory(address, 3 * page);
-  Check(tracker.TakeBdaSync().Contains(address, 3 * page),
-        "untracked memory did not queue its newly dirty pages");
-  Release(memory);
-}
-
-void TestBdaSyncConcurrentDrain() {
-  constexpr auto page = Libs::Graphics::TRACKER_PAGE_SIZE;
-  TrackerHarness harness;
-  auto &tracker = harness.tracker;
-  auto *memory = Allocate(harness.page_manager, 1);
-  const auto address = reinterpret_cast<uint64_t>(memory);
-  tracker.ForEachUploadRange(address, page, false,
-                             [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
-  (void)tracker.TakeBdaSync();
-  ProtectionGate gate;
-  g_protection_gate = &gate;
-  std::jthread writer([&] { tracker.MarkRegionAsCpuModified(address + 17, 1); });
-  gate.entered.acquire();
-  // Ownership is still changing. Publishing its event before this point would let
-  // a drain consume it before the writer has finished releasing page protection.
-  Check(tracker.TakeBdaSync().Empty(), "BDA event preceded its state transition");
-  gate.resume.release();
-  writer.join();
-  g_protection_gate = nullptr;
-  Check(tracker.TakeBdaSync().Contains(address, page) &&
-            tracker.IsRegionCpuModified(address, page),
-        "concurrent drain lost a completed CPU dirty transition");
-  tracker.UntrackMemory(address, page);
+  tracker.MarkRegionAsCpuModified(address, page_size * 2);
   Release(memory);
 }
 
@@ -532,7 +453,7 @@ void TestCleanUploadPreservesOwnership() {
           "clean written upload lost GPU ownership or changed dirty neighbors");
     tracker.UnmarkRegionAsGpuModified(start, 2 * page_size);
   }
-  tracker.UntrackMemory(address, region_size * 2);
+  tracker.MarkRegionAsCpuModified(address, region_size * 2);
   Release(memory);
 }
 
@@ -575,7 +496,7 @@ void BenchmarkCleanUploads() {
                 static_cast<double>(elapsed.count()) / sweeps,
                 static_cast<double>(elapsed.count()) / completions);
   }
-  tracker.UntrackMemory(address, size);
+  tracker.MarkRegionAsCpuModified(address, size);
   Release(memory);
 }
 
@@ -605,16 +526,15 @@ void TestRangeInvalidation() {
   tracker.InvalidateRegion(address + 16, size - 32, [&] { flushes++; });
   Check(flushes == 1,
         "clean range invalidation unnecessarily requested a GPU flush");
-  tracker.UntrackMemory(address, size);
+  tracker.MarkRegionAsCpuModified(address, size);
   Release(memory);
 }
 
 void TestGpuReacquisitionAfterInvalidation() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 1);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
   const auto address = reinterpret_cast<uint64_t>(memory);
 
   tracker.ForEachUploadRange(
@@ -652,16 +572,14 @@ void TestGpuReacquisitionAfterInvalidation() {
 
   tracker.UnmarkRegionAsGpuModified(address, page_size);
   tracker.MarkRegionAsCpuModified(address, page_size);
-  tracker.UntrackMemory(address, page_size);
   Release(memory);
 }
 
 void TestGpuDirtyBits() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 2);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(2);
   const auto address = reinterpret_cast<uint64_t>(memory);
 
   tracker.ForEachUploadRange(
@@ -671,21 +589,25 @@ void TestGpuDirtyBits() {
             !tracker.IsRegionGpuModified(address + page_size, page_size) &&
             Protection(memory) == PAGE_NOACCESS,
         "GPU dirty state escaped the requested range");
+  // CPU-dirtying the next page does not conflict with the GPU-dirty one.
+  tracker.MarkRegionAsCpuModified(address + page_size, page_size);
   tracker.UnmarkRegionAsGpuModified(address, page_size);
   Check(!tracker.IsRegionGpuModified(address, page_size) &&
             Protection(memory) == PAGE_READONLY,
         "GPU dirty state did not restore write-only tracking");
+  // Nor does CPU-dirtying the previous page.
+  MarkGpuModified(tracker, address + page_size, page_size);
   tracker.MarkRegionAsCpuModified(address, page_size);
-  tracker.UntrackMemory(address, page_size * 2);
+  tracker.UnmarkRegionAsGpuModified(address + page_size, page_size);
+  tracker.MarkRegionAsCpuModified(address, page_size * 2);
   Release(memory);
 }
 
 void TestExactDirtyIntervalsSharingTrackerPage() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 1);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
   const auto address = reinterpret_cast<uint64_t>(memory);
 
   tracker.ForEachUploadRange(
@@ -696,8 +618,8 @@ void TestExactDirtyIntervalsSharingTrackerPage() {
   exact_dirty.Add(address + 192, 32);
 
   ResetProtectionLog();
-  tracker.MarkRegionAsGpuModified(address + 64, 16);
-  tracker.MarkRegionAsGpuModified(address + 192, 32);
+  MarkGpuModified(tracker, address + 64, 16);
+  MarkGpuModified(tracker, address + 192, 32);
   Check(g_protection_calls == 1 &&
             tracker.IsRegionGpuModified(address, page_size) &&
             Protection(memory) == PAGE_NOACCESS,
@@ -721,23 +643,22 @@ void TestExactDirtyIntervalsSharingTrackerPage() {
             Protection(memory) == PAGE_READONLY,
         "draining the final exact interval did not release its tracker page");
 
-  tracker.UntrackMemory(address, page_size);
+  tracker.MarkRegionAsCpuModified(address, page_size);
   Release(memory);
 }
 
 void TestGpuDownloadProtectionMirrors() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 4);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(4);
   const auto address = reinterpret_cast<uint64_t>(memory);
 
   tracker.ForEachUploadRange(
       address, page_size * 4, false, [](uint64_t, uint64_t) noexcept {},
       []() noexcept {});
-  tracker.MarkRegionAsGpuModified(address + 16, 32);
-  tracker.MarkRegionAsGpuModified(address + page_size * 2 + 16, 32);
+  MarkGpuModified(tracker, address + 16, 32);
+  MarkGpuModified(tracker, address + page_size * 2 + 16, 32);
 
   std::vector<std::pair<uint64_t, uint64_t>> visited;
   ResetProtectionLog();
@@ -797,7 +718,7 @@ void TestGpuDownloadProtectionMirrors() {
           IsWritable(memory) && !IsWritable(memory + page_size),
       "CPU-dirty transition did not release only its write watcher");
 
-  tracker.UntrackMemory(address, page_size * 4);
+  tracker.MarkRegionAsCpuModified(address, page_size * 4);
   Release(memory);
 }
 
@@ -837,7 +758,7 @@ void TestCrossRegionUpload() {
               IsWritable(reinterpret_cast<void *>(boundary + page_size)),
           "cross-region upload changed neighboring pages");
     tracker.UnmarkRegionAsGpuModified(boundary - page_size, 2 * page_size);
-    tracker.UntrackMemory(address, region_size * 2);
+    tracker.MarkRegionAsCpuModified(address, region_size * 2);
   }
   Release(memory);
 }
@@ -887,8 +808,38 @@ void TestConcurrentColdUploads() {
           "concurrent cold upload did not retain GPU ownership");
     tracker.UnmarkRegionAsGpuModified(page, page_size);
   }
-  tracker.UntrackMemory(address, region_size * 2);
+  tracker.MarkRegionAsCpuModified(address, region_size * 2);
   Release(memory);
+}
+
+// Runs probe on a thread while an upload of the page at address is parked in
+// its callback, holding that region's lock, and returns whether the probe
+// finished within 5 s.
+template <typename Probe>
+bool RunDuringParkedUpload(MemoryTracker &tracker, uint64_t address,
+                           Probe &&probe) {
+  std::binary_semaphore upload_entered{0};
+  std::binary_semaphore finish_upload{0};
+  std::binary_semaphore probe_finished{0};
+  std::jthread uploader([&] {
+    tracker.ForEachUploadRange(
+        address, Libs::Graphics::TRACKER_PAGE_SIZE, true,
+        [](uint64_t, uint64_t) noexcept {},
+        [&]() noexcept {
+          upload_entered.release();
+          finish_upload.acquire();
+        });
+  });
+  upload_entered.acquire();
+  std::jthread worker([&] {
+    probe();
+    probe_finished.release();
+  });
+  const bool finished = probe_finished.try_acquire_for(std::chrono::seconds(5));
+  finish_upload.release();
+  uploader.join();
+  worker.join();
+  return finished;
 }
 
 void TestUploadDoesNotSerializeDisjointRegion() {
@@ -896,8 +847,7 @@ void TestUploadDoesNotSerializeDisjointRegion() {
   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  auto *memory = Allocate(page_manager, region_size * 2 / page_size);
+  auto *memory = Allocate(region_size * 2 / page_size);
   const auto allocation_base = reinterpret_cast<uint64_t>(memory);
   const auto second_region =
       (allocation_base & ~(region_size - 1)) + region_size;
@@ -910,38 +860,47 @@ void TestUploadDoesNotSerializeDisjointRegion() {
             tracker.IsRegionCpuModified(second_region, page_size),
         "disjoint upload setup did not initialize both regions");
 
-  std::binary_semaphore upload_entered{0};
-  std::binary_semaphore finish_upload{0};
-  std::binary_semaphore query_finished{0};
-  std::atomic_bool query_result{false};
-  std::jthread uploader([&] {
-    tracker.ForEachUploadRange(
-        allocation_base, page_size, true, [](uint64_t, uint64_t) noexcept {},
-        [&]() noexcept {
-          upload_entered.release();
-          finish_upload.acquire();
-        });
-  });
-  upload_entered.acquire();
-  std::jthread query([&] {
-    query_result.store(tracker.IsRegionCpuModified(second_region, page_size),
-                       std::memory_order_relaxed);
-    query_finished.release();
-  });
-
   const bool completed_while_upload_blocked =
-      query_finished.try_acquire_for(std::chrono::seconds(5));
-  finish_upload.release();
-  uploader.join();
-  query.join();
+      RunDuringParkedUpload(tracker, allocation_base, [&] {
+        MarkGpuModified(tracker, second_region, page_size);
+      });
+  const bool second_marked =
+      tracker.IsRegionGpuModified(second_region, page_size);
 
   tracker.UnmarkRegionAsGpuModified(allocation_base, page_size);
-  tracker.MarkRegionAsCpuModified(allocation_base, page_size);
-  tracker.UntrackMemory(allocation_base, region_size * 2);
+  tracker.UnmarkRegionAsGpuModified(second_region, page_size);
+  tracker.MarkRegionAsCpuModified(allocation_base, region_size * 2);
   Release(memory);
-  Check(completed_while_upload_blocked &&
-            query_result.load(std::memory_order_relaxed),
+  Check(completed_while_upload_blocked && second_marked,
         "upload callback serialized an unrelated tracker region");
+}
+
+void TestQueriesSkipRegionLock() {
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto *memory = Allocate(1);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+
+  bool cpu_modified = true;
+  bool gpu_modified = true;
+  // The upload holds the region lock until its writes are marked.
+  const bool completed_while_upload_blocked =
+      RunDuringParkedUpload(tracker, address, [&] {
+        cpu_modified = tracker.IsRegionCpuModified(address, page_size);
+        gpu_modified = tracker.IsRegionGpuModified(address, page_size);
+        tracker.ForEachUploadRange(
+            address, page_size, false, [](uint64_t, uint64_t) noexcept {},
+            []() noexcept {});
+      });
+
+  const bool marked = tracker.IsRegionGpuModified(address, page_size);
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  tracker.MarkRegionAsCpuModified(address, page_size);
+  Release(memory);
+  Check(completed_while_upload_blocked && !cpu_modified && !gpu_modified &&
+            marked,
+        "dirty queries or a clean read-only upload waited for the region lock");
 }
 
 void TestDownloadDoesNotSerializeDisjointRegion() {
@@ -949,8 +908,7 @@ void TestDownloadDoesNotSerializeDisjointRegion() {
   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  auto *memory = Allocate(page_manager, region_size * 2 / page_size);
+  auto *memory = Allocate(region_size * 2 / page_size);
   const auto allocation_base = reinterpret_cast<uint64_t>(memory);
   const auto second_region =
       (allocation_base & ~(region_size - 1)) + region_size;
@@ -979,7 +937,7 @@ void TestDownloadDoesNotSerializeDisjointRegion() {
   });
   download_entered.acquire();
   std::jthread mutation([&] {
-    tracker.MarkRegionAsGpuModified(second_region, page_size);
+    MarkGpuModified(tracker, second_region, page_size);
     mutation_finished.release();
   });
 
@@ -994,9 +952,7 @@ void TestDownloadDoesNotSerializeDisjointRegion() {
       tracker.IsRegionGpuModified(second_region, page_size);
   tracker.UnmarkRegionAsGpuModified(allocation_base, page_size);
   tracker.UnmarkRegionAsGpuModified(second_region, page_size);
-  tracker.MarkRegionAsCpuModified(allocation_base, page_size);
-  tracker.MarkRegionAsCpuModified(second_region, page_size);
-  tracker.UntrackMemory(allocation_base, region_size * 2);
+  tracker.MarkRegionAsCpuModified(allocation_base, region_size * 2);
   Release(memory);
   Check(completed_while_download_blocked && both_gpu_owned,
         "download callback serialized an unrelated tracker region");
@@ -1007,8 +963,7 @@ void TestGpuUnmarkUsesRegionMask() {
   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  auto *memory = Allocate(page_manager, region_size * 2 / page_size);
+  auto *memory = Allocate(region_size * 2 / page_size);
   const auto allocation_base = reinterpret_cast<uint64_t>(memory);
   const auto region_base =
       (allocation_base + region_size - 1) & ~(region_size - 1);
@@ -1020,8 +975,8 @@ void TestGpuUnmarkUsesRegionMask() {
   tracker.ForEachUploadRange(
       sparse_begin, page_size * 3, false, [](uint64_t, uint64_t) noexcept {},
       []() noexcept {});
-  tracker.MarkRegionAsGpuModified(sparse_begin, page_size);
-  tracker.MarkRegionAsGpuModified(sparse_begin + page_size * 2, page_size);
+  MarkGpuModified(tracker, sparse_begin, page_size);
+  MarkGpuModified(tracker, sparse_begin + page_size * 2, page_size);
   ResetProtectionLog();
   tracker.UnmarkRegionAsGpuModified(sparse_begin, page_size * 3);
   Check(
@@ -1046,7 +1001,7 @@ void TestGpuUnmarkUsesRegionMask() {
   tracker.ForEachUploadRange(
       cross_begin, page_size * 2, false, [](uint64_t, uint64_t) noexcept {},
       []() noexcept {});
-  tracker.MarkRegionAsGpuModified(cross_begin, page_size * 2);
+  MarkGpuModified(tracker, cross_begin, page_size * 2);
   ResetProtectionLog();
   tracker.UnmarkRegionAsGpuModified(cross_begin, page_size * 2);
   Check(g_protection_calls == 2 && g_protection_log.size() == 2 &&
@@ -1059,7 +1014,7 @@ void TestGpuUnmarkUsesRegionMask() {
             !tracker.IsRegionGpuModified(cross_begin, page_size * 2),
         "cross-region GPU unmark did not use one update per 4 MiB region");
 
-  tracker.UntrackMemory(allocation_base, region_size * 2);
+  tracker.MarkRegionAsCpuModified(allocation_base, region_size * 2);
   Release(memory);
 }
 
@@ -1068,8 +1023,7 @@ void TestFullRegionGpuUnmarkBatching() {
   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  auto *memory = Allocate(page_manager, region_size * 2 / page_size);
+  auto *memory = Allocate(region_size * 2 / page_size);
   const auto allocation_base = reinterpret_cast<uint64_t>(memory);
   const auto region_base =
       (allocation_base + region_size - 1) & ~(region_size - 1);
@@ -1079,7 +1033,7 @@ void TestFullRegionGpuUnmarkBatching() {
   tracker.ForEachUploadRange(
       region_base, region_size, false, [](uint64_t, uint64_t) noexcept {},
       []() noexcept {});
-  tracker.MarkRegionAsGpuModified(region_base, region_size);
+  MarkGpuModified(tracker, region_base, region_size);
   Check(tracker.IsRegionGpuModified(region_base, region_size) &&
             Protection(reinterpret_cast<void *>(region_base)) ==
                 PAGE_NOACCESS &&
@@ -1100,16 +1054,15 @@ void TestFullRegionGpuUnmarkBatching() {
                                               page_size)) == PAGE_READONLY,
       "full-region GPU unmark did not use one exact 4 MiB protection request");
 
-  tracker.UntrackMemory(allocation_base, region_size * 2);
+  tracker.MarkRegionAsCpuModified(allocation_base, region_size * 2);
   Release(memory);
 }
 
 [[noreturn]] void RunDeathCase(const char *name) {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
-  auto &page_manager = harness.page_manager;
-  const auto page_size = page_manager.GetPageSize();
-  auto *memory = Allocate(page_manager, 1);
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
   const auto address = reinterpret_cast<uint64_t>(memory);
   if (std::strcmp(name, "gpu-dirty-explicit-cpu") == 0) {
     tracker.ForEachUploadRange(
@@ -1120,7 +1073,7 @@ void TestFullRegionGpuUnmarkBatching() {
     tracker.ForEachUploadRange(
         address, page_size, true, [](uint64_t, uint64_t) noexcept {},
         [&]() noexcept {
-          (void)tracker.IsRegionCpuModified(address, page_size);
+          tracker.MarkRegionAsCpuModified(address, page_size);
         });
   } else if (std::strcmp(name, "recursive-tracking-lock") == 0) {
     Libs::Graphics::TrackingSpinLock lock;
@@ -1280,8 +1233,6 @@ int main(int argc, char **argv) {
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();
-  TestBdaSyncDirtiness();
-  TestBdaSyncConcurrentDrain();
   TestCleanUploadPreservesOwnership();
   TestRangeInvalidation();
   TestGpuReacquisitionAfterInvalidation();
@@ -1291,6 +1242,7 @@ int main(int argc, char **argv) {
   TestCrossRegionUpload();
   TestConcurrentColdUploads();
   TestUploadDoesNotSerializeDisjointRegion();
+  TestQueriesSkipRegionLock();
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();

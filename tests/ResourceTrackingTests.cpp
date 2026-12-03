@@ -5,7 +5,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
-#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "SrtWalkerTestMemory.h"
 
 #include <array>
 #include <bit>
@@ -18,6 +18,10 @@
 #include <tuple>
 #include <type_traits>
 #include <vector>
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+#include <pthread.h>
+#endif
 
 namespace {
 
@@ -181,6 +185,18 @@ bool ReadTestMemory(void *userdata, uint64_t address, std::span<uint32_t> values
   return true;
 }
 
+struct FakeImageHeap final : ImageHeapSource {
+  bool accept = true;
+  std::vector<DescriptorValue> kinds;
+  std::vector<ImageHeapRequest> requests;
+  bool Acquire(const ImageHeapRequest &request, ImageHeapView &view) override {
+    requests.push_back(request);
+    if (!accept) return false;
+    view = {.slots = 0x123456789abcull, .slot_count = 36u, .kinds = kinds};
+    return true;
+  }
+};
+
 struct LinearTestMemory {
   uint64_t base = 0x1000;
   std::vector<uint32_t> words = std::vector<uint32_t>(0x2200 / 4);
@@ -210,6 +226,12 @@ bool ReadLinearTestMemory(void *userdata, uint64_t address, std::span<uint32_t> 
     memory->watched_dwords = values.size();
   }
   return true;
+}
+
+// Serves walker loads from the memory a test runtime currently points at.
+bool ReadRuntimeMemory(void *userdata, uint64_t address, std::span<uint32_t> values) {
+  const auto &runtime = *static_cast<const SrtRuntime *>(userdata);
+  return runtime.read_specialization_memory(runtime.userdata, address, values);
 }
 
 std::unique_ptr<Fixture>
@@ -313,7 +335,7 @@ void TestInvariantIndirectImageMaterialization(bool nested) {
   fixture->PlanAndTrack();
   auto plan = ExtractResourcePlan(fixture->program);
   EliminateDeadCode(fixture->program.blocks);
-  ValidateProgram(fixture->program, true);
+  ValidateProgram(fixture->program);
   const auto &source = *plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
   Check(!source.selector && fixture->program.info.buffers.size() == (nested ? 3u : 2u) &&
             std::ranges::any_of(*fixture->block, [](const Inst &inst) {
@@ -424,9 +446,8 @@ void TestInvariantIndirectImageMaterialization(bool nested) {
     const auto handle = std::ranges::find_if(*wrap->block, [](const Inst &inst) {
       return inst.GetOpcode() == ValueOpcode::GetImageResource;
     });
-    SrtWalker walker(wrap->program, runtime);
     uint32_t offset = 0;
-    Check(walker.Evaluate(handle->Arg(0), offset) && offset == expected,
+    Check(EvaluateSrtValue(wrap->program, runtime, handle->Arg(0), offset) && offset == expected,
           "GPU descriptor offset projection lost U32 wrap or scalar immediate carry");
   }
   auto malformed = MakeIndirectImageFixture(true);
@@ -434,20 +455,19 @@ void TestInvariantIndirectImageMaterialization(bool nested) {
              "noncontiguous descriptor DWORDs entered the table plan");
   Check(!malformed->program.resource_tracking_complete && malformed->program.descriptor_sources.empty(),
         "malformed image table tracking was not transactional");
+  auto aliased = MakeIndirectImageFixture(false, 48u, 0u, 16u, nested);
+  const auto image = std::ranges::find_if(*aliased->block, [](const Inst &inst) {
+    return inst.GetOpcode() == ValueOpcode::GetImageResource;
+  });
+  const auto *read = image->Arg(0).Resolve().TryInstruction();
+  aliased->Emit(ValueOpcode::ReferenceU32,
+                {aliased->Emit(ValueOpcode::ReadConstBuffer, {read->Arg(0), read->Arg(1)},
+                               read->Flags<uint64_t>())});
+  CheckFatal([&] { aliased->PlanAndTrack(); }, "not a valid runtime value",
+             "a descriptor read sharing its memory index entered the table plan");
 }
 
 void TestResidentImageHeap() {
-  struct FakeImageHeap final : ImageHeapSource {
-    bool accept = true;
-    std::vector<DescriptorValue> kinds;
-    std::vector<ImageHeapRequest> requests;
-    bool Acquire(const ImageHeapRequest &request, ImageHeapView &view) override {
-      requests.push_back(request);
-      if (!accept) return false;
-      view = {.slots = 0x123456789abcull, .slot_count = 36u, .kinds = kinds};
-      return true;
-    }
-  };
   auto fixture = MakeIndirectImageFixture(false, 48u, 0u, 16u);
   fixture->PlanAndTrack();
   const auto plan = ExtractResourcePlan(fixture->program);
@@ -628,6 +648,7 @@ void TestBoundedImageViewEligibility() {
     plan.descriptor_sources.push_back(source);
   }
   plan.descriptor_sources[image_source].indirect_descriptor->sources = std::move(selected);
+  CompileSrtWalker(plan);
   Check(!MaterializeResources(plan, runtime, snapshot, specialization),
         "explicitly selected incompatible descriptor was silently normalized to null");
 }
@@ -644,10 +665,13 @@ void TestExactUnfilteredImageCandidates() {
     fixture->PlanAndTrack();
     auto plan = ExtractResourcePlan(fixture->program);
     const bool unfiltered = access == ValueOpcode::ImageRead || access == ValueOpcode::ImageWrite;
+    const bool sample = access == ValueOpcode::ImageSampleRaw;
     Check(plan.info.images[0].unfiltered_access_only == unfiltered,
           "image access classification admitted a sample, query or atomic");
     const auto &source = *plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
-    Check(source.key_count.Resolve() == Value(32u),
+    // A sample keeps its GPU key over an image heap of the key's 32 rows.
+    Check(sample ? source.table_maximum == 31u && source.table_scalar && source.key_count.IsEmpty()
+                 : source.key_count.Resolve() == Value(32u),
           "five-bit image selector did not preserve its exact 32-row domain");
     LinearTestMemory memory;
     memory.fail_address = 0x3000u; // Selector payload stays on the GPU.
@@ -672,8 +696,26 @@ void TestExactUnfilteredImageCandidates() {
                              .read_specialization_memory = ReadLinearTestMemory};
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
-    Check(MaterializeResources(plan, runtime, snapshot, specialization) == unfiltered,
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) == (unfiltered || sample),
           "mixed 1D/2D candidates violated the all-uses access guard");
+    if (sample) {
+      // The table's root and its slots of another type read null, as does a zero-swizzle 2D
+      // placeholder outside depth comparisons.
+      auto volume = first;
+      volume[3] = Libs::Graphics::DstSel(4, 5, 6, 7) | (uint32_t(T::kColor3D) << 28u);
+      second[3] = uint32_t(T::kColor2D) << 28u;
+      fill();
+      std::copy(volume.begin(), volume.end(), memory.words.begin() + 0x1000u / 4u + 7u * 8u);
+      for (const bool depth : {false, true}) {
+        plan.info.images[0].depth_compare = depth;
+        Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                  snapshot.images.size() == (depth ? 3u : 2u) &&
+                  snapshot.images[0].dwords == std::array<uint32_t, 8>{} &&
+                  snapshot.images[1].dwords == first &&
+                  (!depth || snapshot.images[2].dwords == second),
+              "a sampled table slot of another type, or a zero-swizzle placeholder, was kept");
+      }
+    }
     if (!unfiltered) continue;
     Check(snapshot.images.size() == 2u && snapshot.images[1].dwords == placeholder &&
               specialization.images[0].dimension == Decoder::ImageDimension::Dim2D &&
@@ -877,9 +919,8 @@ void TestWaterfallImageTable() {
         std::array{UINT32_MAX, 0x5204u, UINT32_MAX}, std::array{0u, 0u, UINT32_MAX}}) {
     data[4] = index;
     data[3] = format;
-    SrtWalker walker(fixture->program, runtime);
     uint32_t offset = 0;
-    Check(walker.Evaluate(handle->Arg(0), offset) && offset == expected,
+    Check(EvaluateSrtValue(fixture->program, runtime, handle->Arg(0), offset) && offset == expected,
           "VMEM table projection lost record bounds, format disable or multiplication carry");
   }
   auto disabled = make(true, false);
@@ -1117,7 +1158,7 @@ void TestNestedPointerImageTable() {
   memory.fail_address = 0x1800u;
   *at(table) = 0u;
   Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-        "unreadable null pointer row bypassed the strict pointee reader");
+        "unreadable null pointer row bypassed the specialization reader");
   *at(table) = objects;
 
   auto capped = make(4u);
@@ -1281,15 +1322,18 @@ void TestIndexedPointerImageTable() {
           {image, sampler, fixture->ImageAddress(), parent}, fixture->AddMemory(image_memory, 0x8bcu));
     return fixture;
   };
+  const auto nested_geometry = [](const auto& plan, uint32_t count) {
+    const auto& indirect = *plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
+    return indirect.table_maximum == 1u && indirect.pointer_table &&
+           indirect.pointer_table->indexed && indirect.pointer_table->count == count &&
+           indirect.pointer_table->stride == 368u && indirect.pointer_table->offset == 64u;
+  };
   auto fixture = make();
   fixture->PlanAndTrack();
   const auto plan = ExtractResourcePlan(fixture->program);
   Check(plan.info.images.size() == 1u && plan.info.buffers.size() == 1u,
         "indexed nested table expanded IR candidates or discarded the GPU pointer load");
-  const auto& indirect = *plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
-  Check(indirect.table_maximum == 1u && indirect.pointer_table &&
-            indirect.pointer_table->indexed && indirect.pointer_table->count == 3u &&
-            indirect.pointer_table->stride == 368u && indirect.pointer_table->offset == 64u,
+  Check(nested_geometry(plan, 3u),
         "nested table did not preserve separate parent and child geometry");
   constexpr uint64_t high = uint64_t{1} << 32u;
   constexpr uint32_t table = 0x2000u, objects = 0x10000u, row_bytes = 1536u;
@@ -1385,11 +1429,16 @@ void TestIndexedPointerImageTable() {
   *at(table) = 0u;
   *at(table + 4u) = 0u;
   Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-        "explicit null pointer bypassed the strict child reader");
+        "explicit null pointer bypassed the specialization reader");
   auto reversed = make(Case::ReverseSigned);
   reversed->PlanAndTrack();
+  // An inclusive child limit bounds one more child record, never the exclusive count.
+  auto inclusive = make(Case::InclusiveChild);
+  inclusive->PlanAndTrack();
+  Check(nested_geometry(ExtractResourcePlan(inclusive->program), 4u),
+        "an inclusive child limit did not bound one more child record");
   for (const auto variant : {Case::MissingParent, Case::WrongParent, Case::MissingChild,
-          Case::InclusiveChild, Case::MismatchedPair, Case::DifferentLaneMask,
+          Case::MismatchedPair, Case::DifferentLaneMask,
           Case::ExtraUse, Case::UnboundedChoice, Case::MissingOuterWitness, Case::WrongOuterWitness,
           Case::CyclicChoice, Case::ExcessiveDomain}) {
     auto invalid = make(variant);
@@ -1402,8 +1451,9 @@ void TestIndexedPointerImageTable() {
   const auto counted_plan = ExtractResourcePlan(counted->program);
   constexpr uint32_t count_address = 0x1800u;
   std::array<uint32_t, 6> counted_data{table, 1u | (stride << 16u), 2u, 0x5204u, count_address, 1u};
-  const SrtRuntime counted_runtime{.user_data = counted_data, .read_memory = ReadLinearTestMemory, .userdata = &memory,
+  const SrtRuntime counted_runtime{.user_data = counted_data, .userdata = &memory,
                                   .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
   *at(table) = objects;
   *at(table + 4u) = 0xbeef0001u;
   *at(count_address) = *at(count_address + 4u) = 2u;
@@ -1435,9 +1485,11 @@ void TestIndexedPointerImageTable() {
   Check(!MaterializeResources(counted_plan, counted_runtime, snapshot, specialization) && memory.watched_reads == 0u,
         "runtime parent count exceeding V# records was clamped or read candidates");
   *at(count_address) = 2u;
+  // An unreadable parent count reads as zero: an empty domain without candidate reads.
   memory.fail_address = high + count_address;
-  Check(!MaterializeResources(counted_plan, counted_runtime, snapshot, specialization) && memory.watched_reads == 0u,
-        "unreadable parent count was ignored before candidate reads");
+  Check(MaterializeResources(counted_plan, counted_runtime, snapshot, specialization) &&
+            snapshot.images.size() == 1u && memory.watched_reads == 0u,
+        "unreadable parent count did not read as an empty domain");
   memory.fail_address = UINT64_MAX;
   for (const auto variant : {Case::MissingCount, Case::DifferentCount, Case::UnprovenMask}) {
     auto unproved = make(variant);
@@ -1458,7 +1510,7 @@ void TestGuardedDirectImageTable() {
     Bounded, BoundMissing, BoundUnrelated, BoundBypass, BoundAnyLane,
     BoundDiamond, BoundBranchSpecific, BoundMismatched,
     BoundExec, BoundExecUnguarded, BoundExecMismatched, BoundExecAnd, BoundExecUnprovenActive,
-    BoundExecFactored,
+    BoundExecFactored, BoundExecShared,
     BoundExecBranch, BoundExecBranchUnproven, BoundExecBranchUnguarded, BoundExecBranchMismatched,
     Finite, FiniteZero, FiniteMissing, FiniteWrong, FiniteSigned, FiniteAdd, FiniteXor,
     FiniteShared, FiniteSharedBypass, FiniteLate
@@ -1559,11 +1611,16 @@ void TestGuardedDirectImageTable() {
           auto vcc = fixture.Emit(ValueOpcode::LogicalAnd,
               operand_order & 1u ? std::initializer_list<Value>{stopped_lane, previous}
                                  : std::initializer_list<Value>{previous, stopped_lane});
-          if (guard == Guard::BoundExecFactored) {
+          if (guard == Guard::BoundExecFactored || guard == Guard::BoundExecShared) {
             const auto empty = fixture.Emit(ValueOpcode::IEqual32, {key, Value(UINT32_MAX)});
             const auto sentinel = fixture.Emit(ValueOpcode::LogicalAnd,
                 operand_order & 2u ? std::initializer_list<Value>{empty, previous}
                                    : std::initializer_list<Value>{previous, empty});
+            if (guard == Guard::BoundExecShared) {
+              // Ballots of both arms keep their shared lane predicate from being factored out.
+              fixture.Emit(ValueOpcode::Ballot, {vcc});
+              fixture.Emit(ValueOpcode::Ballot, {sentinel});
+            }
             vcc = fixture.Emit(ValueOpcode::LogicalOr,
                 operand_order & 4u ? std::initializer_list<Value>{sentinel, vcc}
                                    : std::initializer_list<Value>{vcc, sentinel});
@@ -1722,7 +1779,8 @@ void TestGuardedDirectImageTable() {
                    fixture.AddMemory(memory, 0x130));
     }
     if (exec_bound || packed_key) ConstantPropagationPass(fixture.program.blocks);
-    if (guard == Guard::BoundExec || guard == Guard::BoundExecFactored) {
+    if (guard == Guard::BoundExec || guard == Guard::BoundExecFactored ||
+        guard == Guard::BoundExecShared) {
       std::vector<const Inst *> pending{active.ResolveInstruction()};
       uint32_t conjunctions = 0;
       for (size_t index = 0; index < pending.size(); ++index) {
@@ -1737,25 +1795,36 @@ void TestGuardedDirectImageTable() {
             pending.push_back(operand);
         }
       }
-      Check(conjunctions == 1u, "EXEC bound retained repeated active-lane conjunctions");
+      Check(conjunctions == (guard == Guard::BoundExecShared ? 3u : 1u),
+            "EXEC bound has unexpected active-lane conjunctions");
     }
     fixture.PlanAndTrack();
     const auto source = fixture.program.info.images[0].source;
     const auto &indirect = fixture.program.descriptor_sources[source].indirect_descriptor;
     Check(indirect && !indirect->selector.has_value() &&
               indirect->table_offset == table_offset && indirect->table_stride == table_stride &&
-              (bounded ? !indirect->key_count.IsEmpty()
-                       : indirect->key_count.Resolve() == Value(guard == Guard::FiniteZero ? 0u :
-                           finite && guard != Guard::FiniteAdd && guard != Guard::FiniteXor ? 12u : 32u)) &&
               fixture.program.descriptor_sources[indirect->table_source].dword_count == 2u,
-          "guarded direct image table lost its pointer or proven selector range");
+          "guarded direct image table lost its pointer or record layout");
+    // A packed key's static five-bit range keeps its sampled GPU key over an image heap.
+    uint32_t rows = 32u;
+    if (guard == Guard::FiniteZero) rows = 0u;
+    else if (finite && guard != Guard::FiniteAdd && guard != Guard::FiniteXor) rows = 12u;
+    if (packed_key)
+      Check(indirect->table_maximum == 31u && indirect->table_scalar && indirect->key_count.IsEmpty(),
+            "packed five-bit selector did not keep its GPU key over a 32-slot heap");
+    else
+      Check(bounded ? !indirect->key_count.IsEmpty() : indirect->key_count.Resolve() == Value(rows),
+            "guarded direct image table lost its proven selector range");
     return ExtractResourcePlan(fixture.program);
   };
 
   auto plan = make_plan(Guard::Nonzero);
   make_plan(Guard::SccNonZero);
   make_plan(Guard::Plain);
-  for (uint32_t order = 0; order < 8u; ++order) make_plan(Guard::BoundExecFactored, order);
+  for (uint32_t order = 0; order < 8u; ++order) {
+    make_plan(Guard::BoundExecFactored, order);
+    make_plan(Guard::BoundExecShared, order);
+  }
   for (const auto guard : {Guard::Zero, Guard::Unrelated, Guard::Bypass,
                            Guard::ExecZero, Guard::VccZero, Guard::BoundMissing,
                            Guard::BoundUnrelated, Guard::BoundBypass, Guard::BoundAnyLane,
@@ -1784,23 +1853,23 @@ void TestGuardedDirectImageTable() {
   };
   fill_table(memory, table);
   std::array<uint32_t, 2> user_data{0x1000u, 0u};
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-                     .userdata = &memory,
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
                      .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadRuntimeMemory, &runtime);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   auto packed = make_plan(Guard::Plain, 0u, true);
   memory.fail_address = table + 32u * 32u;
+  // Without a heap, one table read yields the null root and then each distinct slot.
   Check(MaterializeResources(packed, runtime, snapshot, specialization) &&
-            memory.descriptor_reads == 32u && snapshot.images.size() == 32u,
+            snapshot.images.size() == 33u && snapshot.images[1].dwords[0] == 0x100u &&
+            snapshot.images.back().dwords[0] == 0x11fu,
         "packed five-bit selector did not enumerate exactly its finite domain");
   for (uint32_t key = 0; key < 32u; ++key)
     memory.words[(table - memory.base) / 4u + key * 8u] = 0x100u;
-  memory.descriptor_reads = 0u;
   Check(MaterializeResources(packed, runtime, snapshot, specialization) &&
-            memory.descriptor_reads == 32u && snapshot.images.size() == 1u &&
-            specialization.images[0].indirect_root == ImageResource::NoIndirectImage &&
-            specialization.images[0].indirect_search_iterations == 0u,
+            snapshot.images.size() == 2u && snapshot.images[1].dwords[0] == 0x100u &&
+            specialization.images[1].indirect_root == 0u,
         "packed five-bit selector retained duplicate image bindings or lost keys");
   memory.fail_address = UINT64_MAX;
   memory.reads = 0u;
@@ -1861,7 +1930,7 @@ void TestGuardedDirectImageTable() {
 
   make_plan(Guard::Bounded);
   for (const auto guard : {Guard::BoundDiamond, Guard::BoundExec, Guard::BoundExecFactored,
-                           Guard::BoundExecBranch}) {
+                           Guard::BoundExecShared, Guard::BoundExecBranch}) {
     auto bounded = make_plan(guard);
     Check(bounded.capture_specialization_reads && bounded.info.images[1].written,
           "bounded table with image writes omitted specialization read capture");
@@ -2270,11 +2339,17 @@ void TestBoundedComputeImageLoop() {
     fixture.PlanAndTrack();
     const auto source = fixture.program.info.images[0].source;
     const auto &indirect = fixture.program.descriptor_sources[source].indirect_descriptor;
-    Check(indirect && indirect->selector.has_value() == material &&
-              indirect->table_offset == 0x6b0u &&
-              (post_test || first == 0u ? indirect->key_count.Resolve() == count.Resolve()
-                           : indirect->selector_first == Value(first) && !indirect->signed_count),
-          "bounded compute loop lost its runtime image count");
+    Check(indirect && indirect->selector.has_value() == material && indirect->table_offset == 0x6b0u,
+          "bounded compute loop lost its image table");
+    // A constant post-tested bound limits the key statically, so samples select heap slots.
+    if (post_test)
+      Check(indirect->table_maximum == post_bound - 1u && indirect->table_scalar &&
+                indirect->key_count.IsEmpty(),
+            "post-tested image loop did not bound its heap by the constant count");
+    else
+      Check(first == 0u ? indirect->key_count.Resolve() == count.Resolve()
+                        : indirect->selector_first == Value(first) && !indirect->signed_count,
+            "bounded compute loop lost its runtime image count");
     if (first != 0u)
       for (const auto word : words)
         Check(!word.Instruction()->HasUses() &&
@@ -2356,20 +2431,27 @@ void TestBoundedComputeImageLoop() {
         (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
   }
   std::array<uint32_t, 3> user_data{0x1800u, 0u, 2u};
-  SrtRuntime runtime{.user_data = user_data,
-                     .read_memory = ReadLinearTestMemory,
-                     .userdata = &memory,
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
                      .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   for (const auto post : {PostTest::Signed, PostTest::Unsigned}) {
     for (const auto count : {6u, 1u}) {
       const auto post_plan = post_test_plan(post, count);
-      memory.descriptor_reads = 0u;
       memory.fail_address = table + count * 32u;
+      FakeImageHeap heap;
+      auto resident = runtime;
+      resident.image_heap = &heap;
+      Check(MaterializeResources(post_plan, resident, snapshot, specialization) &&
+                heap.requests.size() == 1u && heap.requests[0].base == table &&
+                heap.requests[0].size == count * 32u && heap.requests[0].step == 32u &&
+                heap.requests[0].first == 0u && heap.requests[0].count == count &&
+                heap.requests[0].root == &post_plan.info.images[0],
+            "post-tested image loop did not request a heap of zero through bound minus one");
+      // Without a heap, the null root precedes each slot.
       Check(MaterializeResources(post_plan, runtime, snapshot, specialization) &&
-                memory.descriptor_reads == count && snapshot.images.size() == count &&
-                snapshot.images.front().dwords[0] == 0x100u &&
+                snapshot.images.size() == count + 1u && snapshot.images[1].dwords[0] == 0x100u &&
                 snapshot.images.back().dwords[0] == 0x100u + count - 1u,
             "post-tested image loop did not enumerate precisely zero through bound minus one");
     }
@@ -2494,11 +2576,15 @@ void TestDescendingImageRange() {
   enum class Variant {
     Valid, WrongStep, IncrementBypass, MissingNonzero, NegativeInitial,
     Bitmap, BitmapAddsBit, BitmapWrongWord, BitmapUnknownInitial,
-    BitmapByteOffset, BitmapScalarOffset, BitmapOuterClobber, BitmapWrongLoadMask
+    BitmapByteOffset, BitmapScalarOffset, BitmapOuterClobber, BitmapWrongLoadMask,
+    Bitmap8, Bitmap8MisplacedLoad, Bitmap8OtherBuffer, Bitmap8OuterClobber, Bitmap8WrongUpperWord,
+    Bitmap8NarrowMask, Bitmap8OtherGuard
   };
   const auto make_plan = [](Variant variant) {
     Fixture fixture;
     const bool bitmap = variant >= Variant::Bitmap;
+    // Eight-word records are two four-word loads of one buffer record.
+    const uint32_t bitmap_words = variant >= Variant::Bitmap8 ? 8u : 4u;
     auto *entry = fixture.block;
     auto *header = fixture.AddBlock();
     auto *guard = fixture.AddBlock();
@@ -2521,11 +2607,11 @@ void TestDescendingImageRange() {
     branch(latch, header);
     auto &induction = header->AppendNewInst(ValueOpcode::Phi);
     induction.SetFlags(Type::U32);
-    std::array<Inst *, 4> outer_words {}, remaining_words {};
-    std::array<Value, 4> loaded_words {};
+    std::array<Inst *, 8> outer_words {}, remaining_words {};
+    std::array<Value, 8> loaded_words {};
     if (bitmap)
-      for (auto& word : outer_words)
-        word = &header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      for (uint32_t word = 0; word < bitmap_words; ++word)
+        outer_words[word] = &header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
     const auto bound = fixture.Emit(ValueOpcode::SGreaterThanEqual32,
         {Value(&induction), Value(0u)}, 0, header);
     choose(header, guard, variant == Variant::IncrementBypass ? latch : exit, bound);
@@ -2542,14 +2628,27 @@ void TestDescendingImageRange() {
       read.idxen = true;
       read.offen = variant == Variant::BitmapByteOffset;
       read.data_dwords = 4u;
-      const auto packed = fixture.Emit(ValueOpcode::LoadBufferU32x4,
-          {buffer, lane,
-           Value(variant == Variant::BitmapByteOffset ? 4u : 0u),
-           Value(variant == Variant::BitmapScalarOffset ? 4u : 0u), load_active},
-          fixture.AddMemory(read, 0x10));
-      for (uint32_t word = 0; word < 4u; ++word) {
+      std::array<Value, 2> packed;
+      for (uint32_t part = 0; part < bitmap_words / 4u; ++part) {
+        read.offset = part * (variant == Variant::Bitmap8MisplacedLoad ? 32u : 16u);
+        const auto source = variant == Variant::Bitmap8OtherBuffer && part != 0u
+            ? fixture.Buffer({fixture.UserData(8), fixture.UserData(9), fixture.UserData(10),
+                              fixture.UserData(11)}) : buffer;
+        const auto guard = variant == Variant::Bitmap8OtherGuard && part != 0u
+            ? fixture.Emit(ValueOpcode::LogicalAnd,
+                  {load_active, fixture.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)})})
+            : load_active;
+        packed[part] = fixture.Emit(ValueOpcode::LoadBufferU32x4,
+            {source, lane,
+             Value(variant == Variant::BitmapByteOffset ? 4u : 0u),
+             Value(variant == Variant::BitmapScalarOffset ? 4u : 0u), guard},
+            fixture.AddMemory(read, 0x10 + part * 8u));
+      }
+      for (uint32_t word = 0; word < bitmap_words; ++word) {
+        const bool wrong_word = variant == Variant::BitmapWrongWord ||
+                                (variant == Variant::Bitmap8WrongUpperWord && word >= 4u);
         auto component = fixture.Emit(ValueOpcode::CompositeExtractU32x4,
-            {packed, Value(variant == Variant::BitmapWrongWord ? (word + 1u) % 4u : word)}, 0, entry);
+            {packed[word / 4u], Value((wrong_word ? word + 1u : word) % 4u)}, 0, entry);
         component = fixture.Emit(ValueOpcode::SelectU32,
             {load_active, component, fixture.Emit(ValueOpcode::UndefU32)});
         loaded_words[word] = component;
@@ -2562,7 +2661,7 @@ void TestDescendingImageRange() {
         remaining_words[word]->AddPhiOperand(header, Value(outer_words[word]));
       }
       auto selected = fixture.Emit(ValueOpcode::UndefU32, {}, 0, guard);
-      for (uint32_t word = 0; word < 4u; ++word) {
+      for (uint32_t word = 0; word < bitmap_words; ++word) {
         selected = fixture.Emit(ValueOpcode::SelectU32,
             {fixture.Emit(ValueOpcode::IEqual32, {Value(&induction), Value(word)}, 0, guard),
              Value(remaining_words[word]), selected}, 0, guard);
@@ -2625,32 +2724,39 @@ void TestDescendingImageRange() {
               {fixture.Emit(ValueOpcode::ShiftLeftLogical32, {Value(1u), bit})})});
       if (variant == Variant::BitmapAddsBit)
         next = fixture.Emit(ValueOpcode::BitwiseOr32, {next, Value(1u << 21u)});
-      for (uint32_t word = 0; word < 4u; ++word) {
+      for (uint32_t word = 0; word < bitmap_words; ++word) {
+        // Relative register writes index with M0 & 0xff; a narrower mask aliases upper words.
+        const auto index = bitmap_words == 4u ? Value(&induction)
+            : fixture.Emit(ValueOpcode::BitwiseAnd32,
+                  {Value(&induction), Value(variant == Variant::Bitmap8NarrowMask ? 3u : 255u)});
         const auto selected_word = fixture.Emit(ValueOpcode::LogicalAnd,
-            {active, fixture.Emit(ValueOpcode::IEqual32, {Value(&induction), Value(word)})});
+            {active, fixture.Emit(ValueOpcode::IEqual32, {index, Value(word)})});
         remaining_words[word]->AddPhiOperand(body, fixture.Emit(ValueOpcode::SelectU32,
             {selected_word, next, Value(remaining_words[word])}));
         auto carried = Value(remaining_words[word]);
-        if (variant == Variant::BitmapOuterClobber)
+        if (variant == Variant::BitmapOuterClobber || variant == Variant::Bitmap8OuterClobber)
           carried = fixture.Emit(ValueOpcode::SelectU32,
               {fixture.Emit(ValueOpcode::IEqual32,
                    {Value(&induction), Value(word + 1u)}, 0, latch),
-               loaded_words[(word + 1u) % 4u], carried}, 0, latch);
+               loaded_words[(word + 1u) % bitmap_words], carried}, 0, latch);
         outer_words[word]->AddPhiOperand(latch, carried);
       }
     }
     const auto step = fixture.Emit(ValueOpcode::IAdd32,
         {Value(&induction), Value(variant == Variant::WrongStep ? UINT32_MAX - 1u : UINT32_MAX)}, 0, latch);
-    induction.AddPhiOperand(entry, Value(variant == Variant::NegativeInitial ? UINT32_MAX : 3u));
+    induction.AddPhiOperand(entry,
+        Value(variant == Variant::NegativeInitial ? UINT32_MAX : bitmap_words - 1u));
     induction.AddPhiOperand(latch, step);
     fixture.PlanAndTrack();
     Check(ordinal.Instruction()->Arg(1).Resolve() == bit.Resolve(),
           "descending range retained impossible relative-register stores");
     const auto &indirect = fixture.program.descriptor_sources[
         fixture.program.info.images[0].source].indirect_descriptor;
-    Check(indirect && indirect->selector.has_value() == (variant == Variant::Bitmap) &&
-              (!indirect->selector || indirect->selector->bitset) &&
-              indirect->key_count == Value(128u) &&
+    const bool selects = variant == Variant::Bitmap || variant == Variant::Bitmap8;
+    Check(indirect && indirect->selector.has_value() == selects &&
+              (!indirect->selector || (indirect->selector->bitset &&
+                                       indirect->selector->stride == bitmap_words * 4u)) &&
+              indirect->key_count == Value(bitmap_words * 32u) &&
               !indirect->selector_first.IsEmpty(),
           "descending bitscan range lost its bound or accepted an unproved bitmap subset");
     return ExtractResourcePlan(fixture.program);
@@ -2672,8 +2778,8 @@ void TestDescendingImageRange() {
   std::array<uint32_t, 4> user_data {0x1000u, 0u, 0u, UINT32_MAX};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
-  const SrtRuntime runtime {.user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  const SrtRuntime runtime {.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory};
   for (const auto count : {0u, 2u, 0u}) {
     user_data[2] = count;
     Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot.images.size() == 2u,
@@ -2690,10 +2796,14 @@ void TestDescendingImageRange() {
   }
 
   auto bitmap_plan = make_plan(Variant::Bitmap);
+  auto wide_plan = make_plan(Variant::Bitmap8);
   for (const auto variant : {Variant::BitmapAddsBit, Variant::BitmapWrongWord,
                              Variant::BitmapUnknownInitial, Variant::BitmapByteOffset,
                              Variant::BitmapScalarOffset, Variant::BitmapOuterClobber,
-                             Variant::BitmapWrongLoadMask})
+                             Variant::BitmapWrongLoadMask, Variant::Bitmap8MisplacedLoad,
+                             Variant::Bitmap8OtherBuffer, Variant::Bitmap8OuterClobber,
+                             Variant::Bitmap8WrongUpperWord, Variant::Bitmap8NarrowMask,
+                             Variant::Bitmap8OtherGuard})
     make_plan(variant);
   // Every descriptor is distinct, so retained keys are visible in the snapshot as well as
   // its lookup table. An unrelated table slot must never be read, even when it is malformed.
@@ -2708,23 +2818,25 @@ void TestDescendingImageRange() {
   const SrtRuntime bitmap_runtime {.user_data = bitmap_data, .userdata = &memory,
       .read_specialization_memory = ReadLinearTestMemory};
   memory.watched_address = bitmap_address;
+  auto *checked_plan = &bitmap_plan;
   const auto check_bitmap = [&](std::initializer_list<uint32_t> ranks, uint32_t count) {
     bitmap_data[2] = count;
     memory.watched_reads = memory.descriptor_reads = 0u;
     std::vector<uint32_t> keys;
     for (const auto rank : ranks) keys.push_back(count - rank);
     std::ranges::sort(keys);
-    Check(MaterializeResources(bitmap_plan, bitmap_runtime, snapshot, specialization) &&
+    const auto dwords = bitmap_data[6] * (bitmap_data[5] >> 18u);
+    Check(MaterializeResources(*checked_plan, bitmap_runtime, snapshot, specialization) &&
               memory.watched_reads == uint32_t(bitmap_data[6] != 0u) &&
               (bitmap_data[6] == 0u || memory.watched_dwords ==
-                  std::min(bitmap_data[6] * 4u, MaxIndirectDescriptorProbes)) &&
+                  std::min(dwords, MaxIndirectDescriptorProbes)) &&
               memory.descriptor_reads == keys.size() &&
               snapshot.images.size() == std::max<size_t>(keys.size(), 1u),
           "bitmap selector lost bounded reads or retained unreachable descriptors");
-    for (uint32_t first = 0; first < bitmap_data[6] * 4u; first += MaxIndirectDescriptorProbes)
+    for (uint32_t first = 0; first < dwords; first += MaxIndirectDescriptorProbes)
       Check(std::ranges::find(snapshot.specialization_reads,
                 std::pair{uint64_t{bitmap_address} + first * 4u,
-                    uint64_t{std::min(bitmap_data[6] * 4u - first, MaxIndirectDescriptorProbes)} * 4u}) !=
+                    uint64_t{std::min(dwords - first, MaxIndirectDescriptorProbes)} * 4u}) !=
                 snapshot.specialization_reads.end(),
             "bitmap chunk was omitted from same-dispatch write-alias protection");
     if (keys.empty()) {
@@ -2776,8 +2888,8 @@ void TestDescendingImageRange() {
   memory.fail_address = UINT64_MAX;
 
   const auto valid_data = bitmap_data;
-  for (const auto [word, value] : std::array<std::pair<uint32_t, uint32_t>, 6>{{
-           {4u, bitmap_address + 1u}, {5u, 8u << 16u}, {5u, (16u << 16u) | (1u << 31u)},
+  for (const auto [word, value] : std::array<std::pair<uint32_t, uint32_t>, 7>{{
+           {4u, bitmap_address + 1u}, {5u, 8u << 16u}, {5u, 32u << 16u}, {5u, (16u << 16u) | (1u << 31u)},
            {7u, 0x5204u | (1u << 23u)}, {7u, 0x5204u | (1u << 28u)},
            {7u, 0x5204u | (1u << 30u)}}}) {
     bitmap_data[word] = value;
@@ -2817,6 +2929,23 @@ void TestDescendingImageRange() {
               return read.first >= memory.fail_address;
             }),
         "a complete bitmap domain read redundant chunks or lost candidate keys");
+
+  // Eight-word records keep their upper words' ranks, and a key below the table is never read.
+  checked_plan = &wide_plan;
+  bitmap_data = valid_data;
+  bitmap_data[5] = 32u << 16u;
+  bitmap_data[6] = 2u;
+  std::fill_n(memory.words.begin() + bitmap_word, 16u, 0u);
+  memory.words[bitmap_word] = 1u | (1u << 2u);
+  memory.words[bitmap_word + 12u] = 1u << 1u;
+  memory.fail_address = 0x2000u - 32u;
+  check_bitmap({0u, 2u, 129u}, 2u);
+  memory.fail_address = UINT64_MAX;
+  for (const auto stride : {16u, 64u}) {
+    bitmap_data[5] = stride << 16u;
+    Check(!MaterializeResources(wide_plan, bitmap_runtime, snapshot, specialization),
+          "an eight-word bitmap selector accepted a different record stride");
+  }
 }
 
 void TestUniformizedMaterialImageKeys() {
@@ -3180,7 +3309,7 @@ void TestUniformizedMaterialImageKeys() {
   make_plan(Variant::FirstLane);
   make_plan(Variant::FirstLaneDirect);
   plan = make_plan(Variant::FirstLaneAndNot);
-  Check(plan.requires_specialization_memory &&
+  Check(plan.capture_specialization_reads &&
             plan.descriptor_sources[plan.info.images[0].source]
                 .indirect_descriptor->selector_mask.Resolve().TryInstruction() != nullptr,
         "uniformized image mask did not survive extraction");
@@ -3211,10 +3340,8 @@ void TestUniformizedMaterialImageKeys() {
   user_data[9] = 16u << 16u;
   user_data[10] = 1u;
   memory.fail_address = base + 0xc00u + 3u * 0x90u;
-  const SrtRuntime runtime{
-      .user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory,
-      .read_specialization_memory = ReadLinearTestMemory};
+  const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                           .read_specialization_memory = ReadLinearTestMemory};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
@@ -3312,7 +3439,8 @@ void TestUniformizedMaterialImageKeys() {
 
 void TestIndexedMaterialImageKeys() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
-  const auto make_program = [](ShaderType stage = ShaderType::Compute, bool shared = false) {
+  const auto make_program = [](ShaderType stage = ShaderType::Compute, bool shared = false,
+                               bool storage = false) {
     Fixture f(stage);
     auto *entry = f.block, *body = f.AddBlock();
     auto *later = shared ? f.AddBlock() : nullptr;
@@ -3388,11 +3516,22 @@ void TestIndexedMaterialImageKeys() {
     f.Emit(ValueOpcode::StoreBufferU32,
         {output, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
         f.AddMemory(store, 0x300u), done);
+    if (storage) {
+      const auto target = f.Image({Value(0x8000u),
+          Value(static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k32UInt) << 20u),
+          Value(0u), Value((static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u) |
+                          Libs::Graphics::DstSel(4, 5, 6, 7)),
+          Value(0u), Value(0u), Value(0u), Value(0u)}, 0x320u);
+      const auto texel = f.Emit(ValueOpcode::CompositeConstructU32x4,
+          {Value(0u), Value(0u), Value(0u), Value(0u)});
+      f.Emit(ValueOpcode::ImageWrite, {target, address, texel, Value(true)},
+          f.AddMemory({.kind = ResourceKind::Image, .image_dimension = Decoder::ImageDimension::Dim2D}, 0x320u));
+    }
     f.PlanAndTrack();
     if (shared) {
       owner_key.ResolveInstruction()->ReplaceUsesWith(Value(12994u));
       uint32_t offset = 0u;
-      Check(SrtWalker(f.program, {}).Evaluate(shared_image.ResolveInstruction()->Arg(0), offset) &&
+      Check(EvaluateSrtValue(f.program, {}, shared_image.ResolveInstruction()->Arg(0), offset) &&
                 offset == 12994u * 32u,
             "inherited indexed selector changed GPU byte offsets into raw material keys");
     }
@@ -3499,6 +3638,10 @@ void TestIndexedMaterialImageKeys() {
           "unsupported geometry or writable selector lost the original heap domain");
   }
   user_data = original;
+  auto storage_program = make_program(ShaderType::Compute, false, true);
+  auto storage = ExtractResourcePlan(storage_program);
+  Check(MaterializeResources(storage, runtime, snapshot, specialization) && memory.selectors == 0u,
+        "storage-image dispatch narrowed the heap to its material selector");
   auto graphics_program = make_program(ShaderType::Pixel);
   auto graphics = ExtractResourcePlan(graphics_program);
   Check(MaterializeResources(graphics, runtime, snapshot, specialization) && memory.selectors == 0u,
@@ -3549,8 +3692,9 @@ void TestIndexedMaterialImageKeys() {
 
 void TestPointerTableIndexedMaterialKeys() {
   namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
-  // A waterfall scalarizes one lane's indexed x3 key; matching lanes sample the
-  // descriptor at the user-data pointer plus key * 32.
+  // A waterfall scalarizes one lane's x3 key from record 2 * lane + 1, clamped at zero;
+  // matching lanes sample the descriptor at the user-data pointer plus key * 32 and write
+  // a storage image.
   Fixture f;
   auto *entry = f.block, *body = f.AddBlock(), *done = f.AddBlock();
   entry->AddBranch(body);
@@ -3563,10 +3707,13 @@ void TestPointerTableIndexedMaterialKeys() {
   MemoryInfo request;
   request.kind = ResourceKind::Buffer;
   request.idxen = true;
+  const auto record = f.Emit(ValueOpcode::IAdd32,
+      {f.Emit(ValueOpcode::ShiftLeftLogical32, {lane, Value(1u)}), Value(1u)});
   const auto loaded = f.Emit(ValueOpcode::LoadBufferU32x3,
-      {material, lane, Value(0u), Value(0u), active}, f.AddMemory(request, 0x28));
+      {material, record, Value(0u), Value(0u), active}, f.AddMemory(request, 0x28));
   const auto selected = f.Emit(ValueOpcode::SelectU32,
-      {active, f.Emit(ValueOpcode::CompositeExtractU32x3, {loaded, Value(2u)}), Value(0u)});
+      {active, f.Emit(ValueOpcode::SMax32,
+          {f.Emit(ValueOpcode::CompositeExtractU32x3, {loaded, Value(2u)}), Value(0u)}), Value(0u)});
   const auto key = f.Emit(ValueOpcode::ReadLane, {selected, f.UserData(6)});
   const auto guard = f.Emit(ValueOpcode::LogicalAnd,
       {active, f.Emit(ValueOpcode::IEqual32, {key, selected})});
@@ -3593,9 +3740,18 @@ void TestPointerTableIndexedMaterialKeys() {
       {f.Image(words, 0x6c), f.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}),
        f.ImageAddress(), guard},
       f.AddMemory(sample, 0x6c));
+  const auto output = f.Image({Value(0x8000u),
+      Value(static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k32UInt) << 20u),
+      Value(0u), Value((static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u) |
+                      Libs::Graphics::DstSel(4, 5, 6, 7)),
+      Value(0u), Value(0u), Value(0u), Value(0u)}, 0x74);
+  const auto texel = f.Emit(ValueOpcode::CompositeConstructU32x4,
+      {Value(0u), Value(0u), Value(0u), Value(0u)});
+  f.Emit(ValueOpcode::ImageWrite, {output, f.ImageAddress(), texel, Value(true)},
+         f.AddMemory(sample, 0x74));
   f.PlanAndTrack();
   const auto plan = ExtractResourcePlan(f.program);
-  Check(plan.info.images.size() == 1u, "pointer-table waterfall image was not tracked");
+  Check(plan.info.images.size() == 2u, "pointer-table waterfall image was not tracked");
   const auto &indirect = *plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
   Check(indirect.selector && indirect.selector->stride == 0u && indirect.selector->offset == 8u &&
             !indirect.selector->global && !indirect.table_scalar && indirect.table_stride == 32u &&
@@ -3614,8 +3770,9 @@ void TestPointerTableIndexedMaterialKeys() {
     texture[3] = (9u << 28u) | Libs::Graphics::DstSel(4, 5, 6, 7);
   };
   for (const uint32_t key : {0u, 5u, 9u}) put(key);
-  for (uint32_t row = 0; row < records; ++row)
-    memory.words[(row * 12u + 8u) / 4u] = row % 2u == 0u ? 9u : 5u;
+  // Even records hold another field, with no descriptor; a negative field selects key 0.
+  const std::array<uint32_t, records> fields{7u, 9u, 7u, 5u, 7u, UINT32_MAX};
+  for (uint32_t row = 0; row < records; ++row) memory.words[(row * 12u + 8u) / 4u] = fields[row];
   const std::array<uint32_t, 7> user_data{base, 12u << 16u, records, 0x5204u, heap, 0u, 0u};
   const auto read = +[](void *data, uint64_t address, std::span<uint32_t> words) {
     auto &m = *static_cast<Memory *>(data);
@@ -3633,9 +3790,9 @@ void TestPointerTableIndexedMaterialKeys() {
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) && memory.descriptors == 3u &&
-            snapshot.images.size() == 3u,
+            snapshot.images.size() == 4u,
         "pointer-table selector did not read exactly the zero and material-key descriptors");
-  Check(std::ranges::find(snapshot.specialization_reads, std::pair<uint64_t, uint64_t>{base + 8u, 64u}) !=
+  Check(std::ranges::find(snapshot.specialization_reads, std::pair<uint64_t, uint64_t>{base + 20u, 52u}) !=
             snapshot.specialization_reads.end(),
         "pointer-table selector rows escaped writable-alias tracking");
   const auto mapping = specialization.images[0].indirect_mapping_offset;
@@ -3643,6 +3800,70 @@ void TestPointerTableIndexedMaterialKeys() {
             snapshot.flattened_srt[mapping] == 3u && snapshot.flattened_srt[mapping + 3u] == 5u &&
             snapshot.flattened_srt[mapping + 5u] == 9u,
         "pointer-table selector lost sorted raw keys or the OOB-zero root descriptor");
+}
+
+void TestGuardedMaterialImageKey() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  const auto make = [](bool foreign_field) {
+    Fixture f(ShaderType::Pixel);
+    auto* entry = f.block;
+    auto* other = f.AddBlock();
+    auto* merge = f.AddBlock();
+    entry->AddBranch(other);
+    entry->AddBranch(merge);
+    other->AddBranch(merge);
+    const auto index = f.Emit(ValueOpcode::LaneId);
+    const auto material = f.Buffer({f.UserData(0), f.UserData(1), f.UserData(2), f.UserData(3)});
+    const auto mapped = f.Emit(ValueOpcode::BitwiseXor32, {index, Value(1u)});
+    const auto record = f.Emit(ValueOpcode::IAdd32, {mapped, Value(UINT32_MAX)});
+    const auto field = f.Emit(ValueOpcode::LoadBufferU32, {material, record, Value(0u), Value(0u), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Buffer, .offset = 4u, .idxen = true}, 0x10u));
+    const auto active = f.Emit(ValueOpcode::IEqual32, {index, Value(0u)});
+    const auto branch = f.Emit(ValueOpcode::IEqual32, {f.UserData(0), Value(0u)});
+    entry->condition = f.Emit(ValueOpcode::ConditionRef, {branch}, CFG::BranchCondition::SccNonZero);
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = other, .false_block = merge};
+    other->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+    merge->terminator.kind = CFG::TerminatorKind::Return;
+    const auto previous = f.Emit(ValueOpcode::SelectU32, {active, field, Value(0u)}, 0, other);
+    f.block = merge;
+    auto& phi = merge->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+    phi.AddPhiOperand(entry, foreign_field ? mapped : field);
+    phi.AddPhiOperand(other, previous);
+    const auto in_range = f.Emit(ValueOpcode::ULessThan32, {Value(&phi), Value(8u)});
+    const auto checked = f.Emit(ValueOpcode::SelectU32, {in_range, Value(&phi), Value(0u)});
+    const auto selected = f.Emit(ValueOpcode::SelectU32, {Value(true), checked, index});
+    const auto key = f.Emit(ValueOpcode::ReadFirstLane, {selected, Value(true)});
+    const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(5u)});
+    const auto table = f.Address(f.UserData(4), f.UserData(5));
+    std::array<Value, 8> words;
+    for (uint32_t i = 0; i < words.size(); ++i)
+      words[i] = f.Emit(ValueOpcode::LoadAddressU32, {table, offset, Value(0u), Value(true)},
+          f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = i * 4u}, 0x20u));
+    const auto sampler = f.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)});
+    f.Emit(ValueOpcode::ImageSampleRaw, {f.Image(words), sampler, f.ImageAddress(), Value(true)},
+        f.AddMemory({.kind = ResourceKind::Image, .image_dimension = Decoder::ImageDimension::Dim2D}, 0x28u));
+    f.PlanAndTrack();
+    return ExtractResourcePlan(f.program);
+  };
+  CheckFatal([&] { make(true); }, "not a valid runtime value",
+             "raw pointer table borrowed another Phi arm's material field");
+  const auto plan = make(false);
+  LinearTestMemory memory;
+  const uint32_t table = uint32_t(memory.base) + 0x100u;
+  const std::array<uint32_t, 6> data{uint32_t(memory.base), 8u << 16u, 1u, 0x5204u, table, 0u};
+  const SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  for (const auto field : {7u, 8u, UINT32_MAX}) {
+    memory.words[1] = field;
+    memory.descriptor_reads = 0u;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              memory.descriptor_reads == (field < 8u ? 2u : 1u) &&
+              std::ranges::find(snapshot.specialization_reads,
+                  std::pair<uint64_t, uint64_t>{table + (field < 8u ? field : 0u) * 32u, 32u}) !=
+                  snapshot.specialization_reads.end(),
+          "guarded material key read the wrong texture row at the cutoff");
+  }
 }
 
 void TestImageDescriptorFields() {
@@ -3815,10 +4036,9 @@ void TestUniformScalarBufferImage() {
               memory.words.begin() + (0x1010u + index * 48u) / 4u);
     memory.words[(0x1010u + index * 48u) / 4u] += index;
   }
-  SrtRuntime runtime{.user_data = user_data,
-                     .read_memory = ReadLinearTestMemory,
-                     .userdata = &memory,
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
                      .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const auto materializes = [&](uint32_t address) {
@@ -3831,9 +4051,10 @@ void TestUniformScalarBufferImage() {
   memory.words[0x44u / 4u] = 0u;
   memory.words[0x1010u / 4u] = 0x30u;
   Check(materializes(0x30u), "changed scalar table memory reused the previous image descriptor");
+  // An unreadable key reads as zero and selects the first record instead of the second.
+  memory.words[0x44u / 4u] = 1u;
   memory.fail_address = 0x1044u;
-  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-        "unavailable nested image table was accepted");
+  Check(materializes(0x30u), "unavailable nested image key did not read as zero");
 }
 
 void TestCompactScalarImageTable() {
@@ -3844,7 +4065,8 @@ void TestCompactScalarImageTable() {
   enum class Sharing { None, SameBlock, Dominating, Sibling, Later, WrongMask, MixedMask };
   const auto make_plan = [&](bool compact, uint32_t invalid = 0u,
                              Domain domain = Domain::Unbounded, Pairing pairing = Pairing::SameKey,
-                             uint32_t member = 0x98u, Sharing sharing = Sharing::None) {
+                             uint32_t member = 0x98u, Sharing sharing = Sharing::None,
+                             uint32_t sample_flags = 0u) {
     Fixture fixture;
     const auto list = invalid == 1u
         ? fixture.Address(fixture.UserData(0), fixture.UserData(1))
@@ -3899,10 +4121,16 @@ void TestCompactScalarImageTable() {
       sampler_words[word] = fixture.Emit(ValueOpcode::ReadConstBuffer, {table, record},
                                           fixture.AddMemory(scalar, 0x590u));
     }
+    if (invalid == 5u) {
+      const auto bit = fixture.Emit(ValueOpcode::BitwiseAnd32, {fixture.Emit(ValueOpcode::LaneId), Value(1u)});
+      const auto scratch = fixture.Emit(ValueOpcode::ShiftLeftLogical32, {bit, Value(12u)});
+      sampler_words[3] = fixture.Emit(ValueOpcode::BitwiseOr32, {sampler_words[3], scratch});
+    }
     MemoryInfo sample;
     sample.kind = ResourceKind::Image;
     sample.image_dimension = Decoder::ImageDimension::Dim2D;
     sample.image_r128 = compact;
+    sample.image_sample_flags = sample_flags;
     const auto sampler = fixture.Sampler(sampler_words, 0x59cu);
     const auto read_unpaired = [&] {
       fixture.Emit(ValueOpcode::ImageRead, {unpaired, fixture.ImageAddress(), Value(true)},
@@ -3967,8 +4195,9 @@ void TestCompactScalarImageTable() {
           {make_image(second_key, 0x16cu), sampler, fixture.ImageAddress(), Value(true)},
           fixture.AddMemory(sample, 0x79cu));
     }
-    if (invalid == 4u) {
+    if (invalid == 4u || invalid == 5u) {
       sample.image_r128 = false;
+      sample.image_sample_flags = 0u;
       fixture.Emit(ValueOpcode::ImageSampleRaw,
           {image, sampler, fixture.ImageAddress(), Value(true)}, fixture.AddMemory(sample, 0x5a0u));
     }
@@ -4004,9 +4233,13 @@ void TestCompactScalarImageTable() {
     }
     return ExtractResourcePlan(fixture.program);
   };
-  struct Case { bool compact; uint32_t member; Pairing pairing; Sharing sharing = Sharing::None; };
-  for (const auto [compact, member, pairing, sharing] : {
+  struct Case {
+    bool compact; uint32_t member; Pairing pairing; Sharing sharing = Sharing::None;
+    uint32_t sample_flags = 0u;
+  };
+  for (const auto [compact, member, pairing, sharing, sample_flags] : {
            Case{false, image_offset, Pairing::SameKey}, Case{true, image_offset, Pairing::SameKey},
+           Case{false, image_offset, Pairing::SameKey, Sharing::None, Decoder::ImageSampleFlagAdjust},
            Case{true, 0x16cu, Pairing::SameKey}, Case{true, 0x16cu, Pairing::DifferentKey},
            Case{true, 0x16cu, Pairing::PairedFirst}, Case{true, 0x16cu, Pairing::UnpairedFirst},
            Case{true, 0x16cu, Pairing::MixedUses},
@@ -4016,7 +4249,7 @@ void TestCompactScalarImageTable() {
            Case{true, 0x16cu, Pairing::SameKey, Sharing::Later},
            Case{true, 0x16cu, Pairing::SameKey, Sharing::WrongMask},
            Case{true, 0x16cu, Pairing::SameKey, Sharing::MixedMask}}) {
-    auto plan = make_plan(compact, 0u, Domain::Unbounded, pairing, member, sharing);
+    auto plan = make_plan(compact, 0u, Domain::Unbounded, pairing, member, sharing, sample_flags);
     const uint32_t width = compact ? 4u : 8u;
     const auto bytes = 2u * stride + member + width * 4u;
     std::array<uint32_t, 9> data{0x1000u, 0u, 8u, 0u, 0x2000u, 0u, bytes, 0u, 0u};
@@ -4183,6 +4416,11 @@ void TestCompactScalarImageTable() {
     memory.fail_address = UINT64_MAX;
     materialize({0x100u, 0x101u, 0x200u, 0x201u}, {0u, 1u});
   }
+  CheckFatal([&] {
+    make_plan(false, 5u, Domain::Unbounded, Pairing::SameKey, image_offset, Sharing::None,
+              Decoder::ImageSampleFlagAdjust);
+  }, "GetSamplerResource dword 0 is not a valid runtime value",
+     "ordinary sample accepted a shared sampler table with per-instruction scratch bits");
   for (uint32_t invalid : {1u, 2u, 3u, 4u})
     CheckFatal([&] { make_plan(true, invalid); }, "not a valid runtime value",
                "compact table accepted an unproved selector or inconsistent descriptor width");
@@ -4222,33 +4460,68 @@ void TestScalarBufferSelectorDomain() {
       words[word] = fixture.Emit(ValueOpcode::LoadAddressU32,
           {table, record, Value(0u), Value(true)}, fixture.AddMemory(scalar, 0x30));
     }
+    // Without a proved selector, the clamp's three rows form an image heap of sampled slots.
+    // A sampler read from the same table has no heap and keeps its per-key candidates.
+    const bool heap = !active && uniformize_first;
+    std::array<Value, 4> sampler_words{Value(0u), Value(0u), Value(0u), Value(0u)};
+    if (heap) {
+      const auto sampler_record = fixture.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+      for (uint32_t word = 0; word < sampler_words.size(); ++word) {
+        scalar.offset = 0x400u + word * 4u;
+        sampler_words[word] = fixture.Emit(ValueOpcode::LoadAddressU32,
+            {table, sampler_record, Value(0u), Value(true)}, fixture.AddMemory(scalar, 0x38));
+      }
+    }
     MemoryInfo sample;
     sample.kind = ResourceKind::Image;
     sample.image_dimension = Decoder::ImageDimension::Dim2D;
+    const auto sampler = fixture.Sampler(sampler_words);
     fixture.Emit(ValueOpcode::ImageSampleRaw,
-        {fixture.Image(words), fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}),
-         fixture.ImageAddress(), Value(true)}, fixture.AddMemory(sample, 0x40));
+        {fixture.Image(words), sampler, fixture.ImageAddress(), Value(true)},
+        fixture.AddMemory(sample, 0x40));
+    if (heap) {
+      // A second table of the same rows lies 0x200 bytes further from the pointer.
+      std::array<Value, 8> other;
+      for (uint32_t word = 0; word < other.size(); ++word) {
+        scalar.offset = 0x200u + word * 4u;
+        other[word] = fixture.Emit(ValueOpcode::LoadAddressU32,
+            {table, record, Value(0u), Value(true)}, fixture.AddMemory(scalar, 0x3c));
+      }
+      fixture.Emit(ValueOpcode::ImageSampleRaw,
+          {fixture.Image(other), sampler, fixture.ImageAddress(), Value(true)},
+          fixture.AddMemory(sample, 0x44));
+    }
     fixture.PlanAndTrack();
     const auto &indirect = fixture.program.descriptor_sources[
         fixture.program.info.images[0].source].indirect_descriptor;
-    if (!active && uniformize_first)
-      Check(indirect && !indirect->selector && indirect->key_count == Value(3u),
+    if (heap) {
+      const auto &sampler_table = fixture.program.descriptor_sources[
+          fixture.program.info.samplers[0].source].indirect_descriptor;
+      // The heap key is the row's byte offset, so no dword-index shift of the key is emitted.
+      Check(indirect && !indirect->selector && indirect->table_maximum == 2u && indirect->table_scalar &&
+                indirect->key_count.IsEmpty() && sampler_table && !sampler_table->table_maximum &&
+                sampler_table->key_count.Resolve() == Value(3u) &&
+                std::ranges::none_of(key.ResolveInstruction()->Uses(), [](const auto &use) {
+                  return use.user->GetOpcode() == ValueOpcode::ShiftLeftLogical32 &&
+                         use.user->Arg(1) == Value(2u);
+                }),
             "scaled empty EXEC lane read retained an unproved selector");
-    else Check(indirect && indirect->selector && indirect->key_count.IsEmpty() &&
+    } else Check(indirect && indirect->selector && indirect->key_count.IsEmpty() &&
               indirect->selector_first.IsEmpty() && indirect->selector->offset == 144u &&
               indirect->selector->stride == (sparse ? 0x80000000u : 32u),
           "scalar selector assumed an unwrapped 160-byte record or combined unaligned offsets");
     Check(key.ResolveInstruction()->Parent() != nullptr &&
+              std::ranges::none_of(words, [](Value word) { return word.Instruction()->HasUses(); }) &&
               std::ranges::count_if(fixture.program.memory_info, [](const MemoryInfo &memory) {
                 return memory.kind == ResourceKind::ScalarAddress && memory.planning_only;
-              }) == 8u,
+              }) == (heap ? 0u : 8u),
           "scalar selector lost its GPU key or retained descriptor-only address loads");
     return ExtractResourcePlan(fixture.program);
   };
   auto plan = make_plan();
   CheckFatal([&] { make_plan(false); }, "not a valid runtime value",
              "scalar selector accepted an empty EXEC lane read");
-  make_plan(false, false, true);
+  const auto heap_plan = make_plan(false, false, true);
   LinearTestMemory memory;
   memory.words[144u / 4u] = 1u;
   memory.words[160u / 4u] = 99u; // This field is outside the affine offset domain.
@@ -4262,10 +4535,21 @@ void TestScalarBufferSelectorDomain() {
         (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
   }
   std::array<uint32_t, 6> user_data {0x1000u, 0u, 180u, 0u, 0x2000u, 0u};
-  const SrtRuntime runtime {.user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  const SrtRuntime runtime {.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
+  FakeImageHeap heap;
+  auto resident = runtime;
+  resident.image_heap = &heap;
+  Check(MaterializeResources(heap_plan, resident, snapshot, specialization) &&
+            heap.requests.size() == 2u && heap.requests[0].base == 0x2000u &&
+            heap.requests[1].base == 0x2200u &&
+            std::ranges::all_of(heap.requests, [](const ImageHeapRequest &request) {
+              return request.size == 3u * 32u && request.step == 32u && request.first == 0u &&
+                     request.count == 3u;
+            }),
+        "address tables at two offsets from one pointer did not request their own heaps");
   memory.watched_address = 0x1000u + 144u;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
             snapshot.images.size() == 3u && memory.watched_reads == 1u &&
@@ -4318,8 +4602,8 @@ void TestScalarBufferSelectorDomain() {
   user_data[1] = 2u << 16u;
   user_data[2] = UINT32_MAX;
   Check(MaterializeResources(plan,
-            {.user_data = user_data, .read_memory = read_sparse, .userdata = &sparse,
-             .read_specialization_memory = read_sparse}, snapshot, specialization) &&
+            {.user_data = user_data, .userdata = &sparse, .read_specialization_memory = read_sparse},
+            snapshot, specialization) &&
             sparse.offsets == std::vector<uint64_t>{144u, 0x80000090u} &&
             snapshot.images.size() == 2u,
         "large V# bounds extended the native U32 domain or invented an OOB zero key");
@@ -4648,7 +4932,8 @@ void TestCountedRowImageSelector() {
   at(MaterialBase + 256u) = 0x200u;
   at(MaterialBase + 260u) = static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k8SScaled) << 20u;
   at(MaterialBase + 268u) = at(MaterialBase + 196u);
-  std::array<uint32_t, 12> user_data{KeyBase, 4u << 16u, 64u, 0x14004u,
+  // The walker needs every user-data DWORD the plan reads, including the zero s12-s14.
+  std::array<uint32_t, 15> user_data{KeyBase, 4u << 16u, 64u, 0x14004u,
       CountBase, 4u << 16u, 4u, 0x14004u, MaterialBase, 396u << 16u, 4u, 0x14004u};
   const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
       .read_specialization_memory = ReadLinearTestMemory};
@@ -4802,7 +5087,8 @@ void TestSharedAppendSelectorBounds() {
     Valid, PayloadOob, MissingInit, InactiveInit, UnknownInit, DuplicateAtomic,
     WrongAtomicGuard, UnguardedCandidate, WrongStep, WrongLocalIndex, Multiwave,
     OuterReentry, InnerAppendCycle, EarlyCounterRead, WrongConsumerBound, ExtraWriter, CounterAlias,
-    PayloadWrap, CounterOob
+    PayloadWrap, CounterOob, Lane, LaneUnimpliedRead, LaneUnimpliedCounter, LaneCounterMask,
+    LaneOtherBypass, LaneInactiveSelect
   };
   const auto make_plan = [](Variant variant, uint32_t first_base = 1032u, uint32_t consumed_base = 8u) {
     Fixture fixture;
@@ -4835,6 +5121,7 @@ void TestSharedAppendSelectorBounds() {
     auto *entry = fixture.block;
     auto *initialize = fixture.AddBlock();
     auto *initialized = fixture.AddBlock();
+    const bool lane = variant >= Variant::Lane;
     const auto material = fixture.Buffer({fixture.UserData(0), fixture.UserData(1),
                                           fixture.UserData(2), fixture.UserData(3)});
     const auto table = fixture.Address(fixture.UserData(4), fixture.UserData(5));
@@ -4853,12 +5140,18 @@ void TestSharedAppendSelectorBounds() {
         {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(1u)});
     const auto local = fixture.Emit(ValueOpcode::IAdd32,
         {x, fixture.Emit(ValueOpcode::ShiftLeftLogical32, {y, Value(3u)})});
-    auto zero_lane = fixture.Emit(ValueOpcode::IEqual32, {local, Value(0u)});
+    // The negated form skips the initializer only when every lane is nonzero.
+    const auto local_is = [&](uint32_t value) {
+      return fixture.Emit(ValueOpcode::LogicalNot,
+          {fixture.Emit(ValueOpcode::INotEqual32, {local, Value(value)})});
+    };
+    auto zero_lane = lane ? local_is(0u) : fixture.Emit(ValueOpcode::IEqual32, {local, Value(0u)});
     if (variant == Variant::InactiveInit) zero_lane = Value(false);
     if (variant == Variant::UnknownInit)
       zero_lane = fixture.Emit(ValueOpcode::LogicalAnd,
           {zero_lane, fixture.Emit(ValueOpcode::IEqual32, {fixture.UserData(8), Value(0u)})});
-    choose(entry, initialize, initialized, zero_lane, CFG::BranchCondition::ExecNonZero);
+    choose(entry, initialize, initialized, variant == Variant::LaneOtherBypass ? local_is(1u) : zero_lane,
+           CFG::BranchCondition::ExecNonZero);
     if (variant != Variant::MissingInit)
       fixture.Emit(ValueOpcode::WriteSharedU32x2,
           {Value(0u), Value(0u), Value(0u), zero_lane}, shared(0u), initialize);
@@ -4927,13 +5220,25 @@ void TestSharedAppendSelectorBounds() {
     if (variant == Variant::ExtraWriter)
       fixture.Emit(ValueOpcode::WriteSharedU32,
           {Value(0u), Value(UINT32_MAX), Value(true)}, shared(12u), previous);
-    if (final_counter.IsEmpty())
-      final_counter = fixture.Emit(ValueOpcode::LoadSharedU32,
-          {Value(0u), Value(true)}, shared(0u), previous);
+    // Lane variants consume under a lane mask, which their counter and record reads use.
+    Value lanes(true), other;
+    if (lane) {
+      lanes = fixture.Emit(ValueOpcode::ULessThan32, {y, fixture.UserData(8)}, 0, previous);
+      other = fixture.Emit(ValueOpcode::ULessThan32, {x, fixture.UserData(8)}, 0, previous);
+    }
+    auto *guarded = lane ? fixture.AddBlock() : previous;
     auto *header = fixture.AddBlock();
     auto *body = fixture.AddBlock();
     auto *latch = fixture.AddBlock();
     auto *exit = fixture.AddBlock();
+    if (lane) choose(previous, guarded, exit, lanes, CFG::BranchCondition::ExecNonZero);
+    previous = guarded;
+    if (final_counter.IsEmpty())
+      final_counter = fixture.Emit(ValueOpcode::LoadSharedU32,
+          {Value(0u), variant == Variant::LaneUnimpliedCounter ? other : lanes}, shared(0u), previous);
+    if (lane)
+      final_counter = fixture.Emit(ValueOpcode::ReadFirstLane,
+          {final_counter, variant == Variant::LaneCounterMask ? other : lanes}, 0, previous);
     branch(previous, header);
     auto &index = header->AppendNewInst(ValueOpcode::Phi);
     index.SetFlags(Type::U32);
@@ -4942,12 +5247,22 @@ void TestSharedAppendSelectorBounds() {
     choose(header, body, exit, in_list, CFG::BranchCondition::VccNonZero);
     fixture.block = body;
     const auto selected = fixture.Emit(ValueOpcode::LoadSharedU32,
-        {fixture.Emit(ValueOpcode::ShiftLeftLogical32, {Value(&index), Value(2u)}), Value(true)},
-        shared(consumed_base));
-    const auto offset32 = fixture.Emit(ValueOpcode::ShiftLeftLogical32, {selected, Value(5u)});
-    const auto offset = fixture.Emit(ValueOpcode::ReadFirstLane,
-        {fixture.Emit(ValueOpcode::IAdd32,
-             {fixture.Emit(ValueOpcode::ShiftLeftLogical32, {offset32, Value(2u)}), offset32}), Value(true)});
+        {fixture.Emit(ValueOpcode::ShiftLeftLogical32, {Value(&index), Value(2u)}),
+         variant == Variant::LaneUnimpliedRead ? other : lanes}, shared(consumed_base));
+    Value offset;
+    if (lane) {
+      // The record is selected from one lane and scaled on the scalar side.
+      const auto mask = variant == Variant::LaneInactiveSelect
+          ? fixture.Emit(ValueOpcode::LogicalAnd, {lanes, other}) : lanes;
+      offset = fixture.Emit(ValueOpcode::IMul32,
+          {fixture.Emit(ValueOpcode::ReadFirstLane, {selected, mask}), Value(160u)});
+    } else {
+      const auto offset32 = fixture.Emit(ValueOpcode::ShiftLeftLogical32, {selected, Value(5u)});
+      offset = fixture.Emit(ValueOpcode::ReadFirstLane,
+          {fixture.Emit(ValueOpcode::IAdd32,
+               {fixture.Emit(ValueOpcode::ShiftLeftLogical32, {offset32, Value(2u)}), offset32}),
+           Value(true)});
+    }
     MemoryInfo scalar;
     scalar.kind = ResourceKind::ScalarBuffer;
     scalar.offset = 144u;
@@ -4976,7 +5291,8 @@ void TestSharedAppendSelectorBounds() {
     fixture.PlanAndTrack({.compute = &compute});
     const auto &indirect = fixture.program.descriptor_sources[
         fixture.program.info.images[0].source].indirect_descriptor;
-    const bool proven = variant == Variant::Valid || variant == Variant::PayloadOob;
+    const bool proven = variant == Variant::Valid || variant == Variant::PayloadOob ||
+                        variant == Variant::Lane;
     Check(indirect && indirect->selector && indirect->selector->offset == 144u &&
               indirect->selector->stride == (proven ? 160u : 32u) &&
               indirect->key_count.IsEmpty() != proven &&
@@ -4993,6 +5309,11 @@ void TestSharedAppendSelectorBounds() {
       Variant::InnerAppendCycle, Variant::EarlyCounterRead, Variant::WrongConsumerBound, Variant::ExtraWriter,
       Variant::CounterAlias, Variant::PayloadWrap, Variant::CounterOob})
     make_plan(variant);
+  auto lane_plan = make_plan(Variant::Lane);
+  for (const auto variant : {Variant::LaneUnimpliedRead, Variant::LaneUnimpliedCounter,
+      Variant::LaneCounterMask, Variant::LaneOtherBypass, Variant::LaneInactiveSelect})
+    CheckFatal([&] { make_plan(variant); }, "not a valid runtime value",
+               "shared append provenance accepted an unimplied lane mask or initializer bypass");
 
   LinearTestMemory memory;
   for (uint32_t index = 0; index < 8u; ++index) memory.words[(144u + 160u * index) / 4u] = index + 1u;
@@ -5005,9 +5326,10 @@ void TestSharedAppendSelectorBounds() {
     memory.words[word + 3u] = Libs::Graphics::DstSel(4, 5, 6, 7) |
         (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
   }
-  std::array<uint32_t, 9> user_data {0x1000u, 160u << 16u, 8u, 0u, 0x2000u, 0u, 0x1800u, 0u, 0u};
-  const SrtRuntime runtime {.user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  std::array<uint32_t, 9> user_data {0x1000u, 160u << 16u, 8u, 0u, 0x2000u, 0u, 0x1800u, 0u, 8u};
+  SrtRuntime runtime {.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadRuntimeMemory, &runtime);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   memory.fail_address = memory.watched_address = 0x1090u;
@@ -5019,10 +5341,11 @@ void TestSharedAppendSelectorBounds() {
     memory.words[0x800u / 4u] = counts[0];
     memory.words[0x804u / 4u] = counts[1];
     const auto expected = counts[1];
-    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
-              snapshot.images.size() == std::max(expected, 1u) &&
-              (expected == 0u || snapshot.images.back().dwords[0] == 0x100u + expected),
-          "disjoint shared append lists or refreshed counts selected unrelated material keys");
+    for (const auto *tested : {&plan, &lane_plan})
+      Check(MaterializeResources(*tested, runtime, snapshot, specialization) &&
+                snapshot.images.size() == std::max(expected, 1u) &&
+                (expected == 0u || snapshot.images.back().dwords[0] == 0x100u + expected),
+            "disjoint shared append lists or refreshed counts selected unrelated material keys");
   }
   memory.words[0x800u / 4u] = 24u;
   memory.words[0x804u / 4u] = 2u;
@@ -5044,9 +5367,14 @@ void TestSharedAppendSelectorBounds() {
   Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
             snapshot.images.size() == 2u && snapshot.images.back().dwords[0] == 0x104u,
         "shared append materialization reused stale selector contents");
+  // Record 1 lies past a one-record V#, so its scalar key reads zero instead of key 4.
   user_data[2] = 1u;
-  Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-        "shared append materialization accepted a range outside its V# bounds");
+  memory.fail_address = 0x1000u + 144u + 160u;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            snapshot.images.size() == 2u && snapshot.images[0].dwords[0] == 0x100u &&
+            snapshot.images[1].dwords[0] == 0x101u,
+        "shared append materialization did not read records past its V# as zero");
+  memory.fail_address = UINT64_MAX;
   user_data[2] = 8u;
   for (const auto too_large : {65537u, UINT32_MAX}) {
     for (uint32_t list = 0; list < 2u; ++list) {
@@ -5089,9 +5417,8 @@ void TestSharedAppendSelectorBounds() {
   user_data[2] = 65536u;
   user_data[4] = 0x50000000u;
   user_data[6] = 0x40000000u;
-  Check(MaterializeResources(plan,
-            {.user_data = user_data, .read_memory = read_boundary, .userdata = &boundary,
-             .read_specialization_memory = read_boundary}, snapshot, specialization) &&
+  runtime = {.user_data = user_data, .userdata = &boundary, .read_specialization_memory = read_boundary};
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
             boundary.keys_read == 65536u && snapshot.images.size() == 1u &&
             snapshot.images[0].dwords[0] == 0x101u,
         "shared append materialization rejected its exact nonwrapping probe limit");
@@ -5107,9 +5434,7 @@ void TestSharedAppendSelectorBounds() {
     for (const auto& test : overlaps) {
       boundary.counts = test.counts;
       boundary.keys_read = 0u;
-      Check(MaterializeResources(overlap_plan,
-                {.user_data = user_data, .read_memory = read_boundary, .userdata = &boundary,
-                 .read_specialization_memory = read_boundary}, snapshot, specialization) &&
+      Check(MaterializeResources(overlap_plan, runtime, snapshot, specialization) &&
                 boundary.keys_read == test.expected[layout] && snapshot.images.size() == 1u &&
                 snapshot.images[0].dwords[0] == (test.expected[layout] != 0u ? 0x101u : 0u),
             "shared append bounds lost overlap, included a touching list or retained stale keys");
@@ -5123,7 +5448,6 @@ void TestComputeBufferFill() {
     bool conditional = false;
     bool shifted = false;
     bool extra_store = false;
-    bool clean = false;
     bool branch = false;
   };
   const auto Run = [](Options options) {
@@ -5192,40 +5516,34 @@ void TestComputeBufferFill() {
       words[0] = memory.words[0];
       return true;
     };
-    Check(MaterializeResources(
-              plan,
-              {.user_data = userdata,
-               .read_memory = Read,
-               .userdata = &memory,
-               .read_specialization_memory = options.clean ? Read : nullptr},
-              snapshot, specialization),
-          "fill fixture did not materialize");
+    const auto materialize = [&](SrtMemoryReader reader) {
+      FakeGuestMemory fake(reader, &memory);
+      return MaterializeResources(plan, {.user_data = userdata}, snapshot, specialization);
+    };
+    Check(materialize(Read), "fill fixture did not materialize");
     const bool expected = !options.conditional && !options.shifted &&
-                          !options.extra_store && !options.branch &&
-                          (!options.scalar || options.clean);
+                          !options.extra_store && !options.branch;
     Check((snapshot.uniform_fill.words != 0) == expected,
-          "fill proof accepted an unsafe store or missed the real GTA3 clear");
+          "fill proof accepted an unsafe store or missed the unmodified clear");
     if (expected) {
       Check(snapshot.uniform_fill.words == 1 &&
                 snapshot.uniform_fill.group_stride[0] == 64 &&
                 snapshot.uniform_fill.value ==
                     (options.scalar ? 0x40404040u : 0u),
             "fill proof lost address coverage or the actual stored scalar");
-      if (options.scalar && options.clean) {
-        Check(MaterializeResources(plan,
-                  {.user_data = userdata, .read_memory = Read, .userdata = &memory},
-                  snapshot, specialization) && snapshot.uniform_fill.words == 0,
-              "an unavailable clean value retained a previous uniform fill");
+      if (options.scalar) {
+        Check(materialize(nullptr) && snapshot.uniform_fill.words == 1 &&
+                  snapshot.uniform_fill.value == 0u,
+              "an unreadable fill value retained a previous uniform fill");
       }
     }
   };
   Run({});
-  Run({.scalar = true, .clean = true});
   Run({.scalar = true});
-  Run({.conditional = true, .clean = true});
-  Run({.shifted = true, .clean = true});
-  Run({.extra_store = true, .clean = true});
-  Run({.clean = true, .branch = true});
+  Run({.conditional = true});
+  Run({.shifted = true});
+  Run({.extra_store = true});
+  Run({.branch = true});
 }
 
 void TestDenseBufferTracking() {
@@ -5318,10 +5636,10 @@ void TestScalarAndVectorBufferAlias() {
         "scalar/vector alias did not share a dense index");
 }
 
-void TestRuntimeUnsignedMinDescriptor() {
+void TestRuntimeClampedDescriptor() {
   Fixture fixture;
-  const auto word3 =
-      fixture.Emit(ValueOpcode::UMin32, {fixture.UserData(0), Value(0x100u)});
+  const auto low = fixture.Emit(ValueOpcode::SMax32, {fixture.UserData(0), Value(0u)});
+  const auto word3 = fixture.Emit(ValueOpcode::UMin32, {low, Value(0x100u)});
   const auto descriptor =
       fixture.Buffer({Value(0u), Value(0u), Value(64u), word3}, 0x330);
   MemoryInfo memory;
@@ -5336,14 +5654,14 @@ void TestRuntimeUnsignedMinDescriptor() {
   SrtRuntime runtime{.user_data = user_data};
   DescriptorValue value;
   const auto source = fixture.program.info.buffers[0].source;
-  Check(SrtWalker(plan, runtime).EvaluateDescriptor(source, value) &&
-            value.dwords[3] == 0x100u,
+  Check(EvaluateSrtDescriptor(plan, runtime, source, value) && value.dwords[3] == 0u,
+        "runtime descriptor signed maximum did not clamp a negative operand");
+  user_data[0] = 0x200u;
+  Check(EvaluateSrtDescriptor(plan, runtime, source, value) && value.dwords[3] == 0x100u,
         "runtime descriptor unsigned minimum did not clamp its first operand");
   user_data[0] = 0x80u;
-  Check(
-      SrtWalker(plan, runtime).EvaluateDescriptor(source, value) &&
-          value.dwords[3] == 0x80u,
-      "runtime descriptor unsigned minimum did not preserve its first operand");
+  Check(EvaluateSrtDescriptor(plan, runtime, source, value) && value.dwords[3] == 0x80u,
+        "runtime descriptor clamp did not preserve an in-range operand");
 }
 
 void TestImagesSamplersAndAliases() {
@@ -5381,14 +5699,6 @@ void TestImagesSamplersAndAliases() {
   fixture.Emit(ValueOpcode::ImageAtomicIAdd32,
                {storage, image_address, Value(1u), Value(true)},
                fixture.AddMemory(storage_memory, 16));
-
-  const auto buffer = fixture.Buffer(
-      {image_words[0], image_words[1], image_words[2], image_words[3]}, 20);
-  MemoryInfo buffer_memory;
-  buffer_memory.kind = ResourceKind::Buffer;
-  fixture.Emit(ValueOpcode::LoadBufferU32,
-               {buffer, Value(0u), Value(0u), Value(0u), Value(true)},
-               fixture.AddMemory(buffer_memory, 20));
   fixture.PlanAndTrack();
 
   Check(fixture.program.info.images.size() == 3 &&
@@ -5406,8 +5716,6 @@ void TestImagesSamplersAndAliases() {
   const auto sampler_source = fixture.program.info.samplers[0].source;
   Check(fixture.program.descriptor_sources[sampler_source].dwords[3].U32() == 0,
         "unused sampler border color was not canonicalized");
-  Check(fixture.program.info.buffers[0].image_alias == 0,
-        "buffer/image descriptor alias was not linked");
 }
 
 void TestIndependentImageSamplerPairs() {
@@ -5492,12 +5800,12 @@ void TestSampleAdjustSamplerScratch() {
   std::array<uint32_t, 4> user_data{4u, 1u, 2u, 0x80000abcu};
   SrtRuntime runtime{.user_data = user_data};
   DescriptorValue descriptor;
-  Check(SrtWalker(plan, runtime).EvaluateDescriptor(source, descriptor) &&
+  Check(EvaluateSrtDescriptor(plan, runtime, source, descriptor) &&
             descriptor.dwords[3] == 0x80000abcu,
         "SampleAdjust canonicalization lost sampler border fields");
   const auto shift_source = fixture.program.info.samplers[
       shift_sampler.Instruction()->Flags<uint32_t>()].source;
-  Check(SrtWalker(plan, runtime).EvaluateDescriptor(shift_source, descriptor) &&
+  Check(EvaluateSrtDescriptor(plan, runtime, shift_source, descriptor) &&
             std::ranges::equal(std::span(descriptor.dwords).first(4),
                                std::array{0x36u, 0xfff000u, 0x02500000u, 0u}),
         "SampleAdjust shift-only scratch was not reduced to its zero border payload");
@@ -5605,11 +5913,11 @@ void TestFmaskLoadSpecialization() {
         "FMASK load did not lower to a value vector");
   result = vector->Arg(0);
   uint32_t value = 0;
-  Check(SrtWalker(fixture.program, {.user_data = user_data}).Evaluate(result, value) &&
+  Check(EvaluateSrtValue(fixture.program, {.user_data = user_data}, result, value) &&
             value == 0x76543210u,
         "FMASK load did not return the native sample-to-fragment mapping");
   user_data[8] = 1;
-  Check(SrtWalker(fixture.program, {.user_data = user_data}).Evaluate(result, value) &&
+  Check(EvaluateSrtValue(fixture.program, {.user_data = user_data}, result, value) &&
             value == 0u,
         "inactive FMASK load did not preserve the execution mask");
   ShaderComputeInputInfo compute{};
@@ -5622,6 +5930,15 @@ void TestFmaskLoadSpecialization() {
   Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, rebound) &&
             rebound != specialization && snapshot.images.size() == 2,
         "rebinding FMASK as a texture reused the metadata specialization");
+}
+
+// An image operation folded away before tracking leaves its memory entry with its T#'s SGPR
+// quad index, here 2 for s[8:15], in a shader with no image.
+void TestFoldedImageOperationMemory() {
+  Fixture fixture;
+  fixture.AddMemory({.kind = ResourceKind::Image, .resource = 2}, 0);
+  fixture.PlanAndTrack();
+  ApplyResourceSpecialization(fixture.program, {});
 }
 
 void TestGatherLodSamplerValidation() {
@@ -5844,8 +6161,7 @@ void TestSrtFlatteningAndRuntimeMemoization() {
 
   Check(fixture.program.srt_reads.size() == 1,
         "shared typed scalar read did not receive one flat SRT slot");
-  Check(fixture.program.info.buffers.size() == 1 &&
-            !fixture.program.info.uses_dma,
+  Check(fixture.program.info.buffers.size() == 1,
         "planning-only scalar reads leaked into resource topology");
   Check(fixture.program.memory_info[0].planning_only,
         "canonical runtime scalar read was not marked planning-only");
@@ -5853,16 +6169,14 @@ void TestSrtFlatteningAndRuntimeMemoization() {
   std::array<uint32_t, 2> user_data{0x1000u, 0u};
   TestMemory memory;
   memory.words[1] = 0xdeadbeefu;
-  SrtRuntime runtime{.user_data = user_data,
-                     .read_memory = ReadTestMemory,
-                     .userdata = &memory};
+  SrtRuntime runtime{.user_data = user_data};
+  FakeGuestMemory fake(ReadTestMemory, &memory);
   auto plan = ExtractResourcePlan(fixture.program);
   DescriptorValue descriptor;
   std::vector<uint32_t> flat;
   const uint32_t request = fixture.program.info.buffers[0].source;
   const auto refresh = [&](const ResourcePlan& plan) {
-    SrtWalker walker(plan, runtime);
-    return walker.EvaluateDescriptor(request, descriptor) && walker.RefreshFlatBuffer(flat);
+    return WalkSrt(plan, runtime, flat, nullptr) && WalkedDescriptor(plan, request, descriptor);
   };
   Check(refresh(plan), "typed runtime source evaluation failed");
   Check(descriptor.dwords[0] == 0xdeadbeefu &&
@@ -5877,10 +6191,11 @@ void TestSrtFlatteningAndRuntimeMemoization() {
 
   memory.reads = 0;
   memory.fail_after = 0;
-  Check(!refresh(plan), "unavailable scalar memory was accepted");
+  Check(refresh(plan) && descriptor.dwords[0] == 0u && flat == std::vector<uint32_t>{0u},
+        "unavailable scalar memory did not read as zero");
   memory.fail_after = UINT32_MAX;
   Check(refresh(plan) && descriptor.dwords[0] == 0x12345678u && memory.reads == 1,
-        "failed runtime evaluation left a value marked as visiting");
+        "a zero read left a stale value in the next walk");
 
   auto moved = std::move(plan);
   memory.reads = 0;
@@ -5928,18 +6243,17 @@ void TestScalarDataReadControlFlow() {
         {address, Value(0u), Value(0u), Value(true)}, fixture.AddMemory(scalar, 4), use);
     fixture.PlanAndTrack();
     auto plan = ExtractResourcePlan(fixture.program);
-    Check(plan.srt_reads.size() == 1 && !fixture.program.info.uses_dma &&
-              bool(plan.srt_code) == (comparison == ValueOpcode::Void),
-          "scalar data lost flattening or conditional reads entered the unconditional JIT");
+    Check(plan.srt_reads.size() == 1 && plan.srt_code,
+          "scalar data lost flattening or its walker");
     uint32_t reads = 0;
     std::array<uint32_t, 2> user_data {};
-    SrtRuntime runtime {.user_data = user_data,
-        .read_memory = +[](void* data, uint64_t address, std::span<uint32_t> words) {
+    SrtRuntime runtime {.user_data = user_data};
+    FakeGuestMemory fake(+[](void* data, uint64_t address, std::span<uint32_t> words) {
           ++*static_cast<uint32_t*>(data);
           if (address == 0) return false;
           words[0] = 42;
           return true;
-        }, .userdata = &reads};
+        }, &reads);
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
     for (const uint64_t pointer : {uint64_t{0}, uint64_t{0x1000}, uint64_t{1} << 32u}) {
@@ -5975,17 +6289,15 @@ void TestDynamicSrtReadRemainsExplicit() {
 
   Check(fixture.program.srt_reads.empty() &&
             read.ResolveInstruction()->GetOpcode() == ValueOpcode::LoadAddressU32 &&
-            !fixture.program.memory_info[0].planning_only &&
-            fixture.program.info.uses_dma,
+            !fixture.program.memory_info[0].planning_only,
         "dynamic scalar read was incorrectly flattened or lost");
   std::array<uint32_t, 3> user_data{0x1000u, 0u, 4u};
   TestMemory memory;
   memory.words[1] = 0xabcdef01u;
-  SrtRuntime runtime{.user_data = user_data,
-                     .read_memory = ReadTestMemory,
-                     .userdata = &memory};
+  SrtRuntime runtime{.user_data = user_data};
+  FakeGuestMemory fake(ReadTestMemory, &memory);
   DescriptorValue value;
-  Check(SrtWalker(plan, runtime).EvaluateDescriptor(fixture.program.info.buffers[0].source, value) &&
+  Check(EvaluateSrtDescriptor(plan, runtime, fixture.program.info.buffers[0].source, value) &&
             value.dwords[0] == 0xabcdef01u && memory.reads == 1,
         "dynamic typed scalar descriptor source was not evaluated");
 
@@ -6095,8 +6407,9 @@ void TestBoundedFormattedBufferStore() {
     memory.words[word + 3u] = static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u | 4u;
   }
   std::array<uint32_t, 2> user_data{static_cast<uint32_t>(memory.base), 0u};
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                     .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
@@ -6320,8 +6633,9 @@ void TestBoundedBufferRecords(uint32_t d32_components) {
   }
   std::array<uint32_t, 6> user_data{uint32_t(memory.base) + table_offset, 8u << 16u,
                                    4u * 192u / 8u, 0x5204u, uint32_t(memory.base), 0u};
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                     .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
@@ -6502,8 +6816,8 @@ void TestGuardedWaterfallBufferRecords() {
   std::copy(poison.begin(), poison.end(), memory.words.begin() + (table_offset + 480u) / 4u);
   std::array<uint32_t, 8> user_data{uint32_t(memory.base) + table_offset, 488u << 16u,
       2u, 0x5204u, 0x9000u, 4u << 16u, 32u, 0x5204u};
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   for (const auto guard : {Guard::Exact, Guard::Reversed, Guard::Greater, Guard::GreaterEqual,
@@ -6516,18 +6830,24 @@ void TestGuardedWaterfallBufferRecords() {
     const auto root = std::ranges::find_if(plan.info.buffers, [&](const auto& buffer) {
       return plan.descriptor_sources[buffer.source].indirect_descriptor.has_value();
     });
-    Check(root != plan.info.buffers.end(), "waterfall buffer lost its indirect resource");
     const bool proven = guard == Guard::Exact || guard == Guard::Reversed || guard == Guard::Greater ||
         guard == Guard::Loop || guard == Guard::LoopReversed || guard == Guard::LoopEntries;
-    const auto& domain = *plan.descriptor_sources[root->source].indirect_descriptor;
-    Check(domain.key_count.IsEmpty() != proven && !domain.selector &&
-              domain.table_stride == 488u && domain.table_immediate == 216u,
-          "waterfall bound mixed different lanes, values or resource uses");
     const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
     if (!proven) {
-      Check(!materialize(), "unproved waterfall bypassed conservative descriptor rejection");
+      const auto& memory_info = fixture->program.memory_info;
+      Check(root == plan.info.buffers.end() &&
+                std::ranges::count(memory_info, ResourceKind::IndirectBuffer, &MemoryInfo::kind) == 2 &&
+                std::ranges::none_of(memory_info, &MemoryInfo::planning_only),
+            "unproved waterfall lost GPU-selected loads or their descriptor words");
+      memory.reads = 0;
+      Check(materialize() && memory.reads == 0u, "unproved waterfall probed unrelated record fields");
       continue;
     }
+    Check(root != plan.info.buffers.end(), "bounded waterfall buffer lost its indirect resource");
+    const auto& domain = *plan.descriptor_sources[root->source].indirect_descriptor;
+    Check(!domain.key_count.IsEmpty() && !domain.selector &&
+              domain.table_stride == 488u && domain.table_immediate == 216u,
+          "waterfall bound mixed different lanes, values or resource uses");
     for (const uint32_t count : {2u, 0u, 1u, 2u}) {
       user_data[2] = count;
       memory.reads = 0;
@@ -6621,8 +6941,8 @@ void TestGpuSelectedBufferRecords() {
     // SMEM aligns the base and dynamic offset independently; its V# format is ignored.
     std::array<uint32_t, 8> user_data{uint32_t(memory.base) + table_offset + 3u, 0u, 0u, 0u,
         uint32_t(memory.fail_address), 12u << 16u, 129600u, 0x5204u};
-    SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-        .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+        .read_specialization_memory = ReadLinearTestMemory};
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
     const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
@@ -6713,8 +7033,8 @@ void TestWorkgroupSelectedBufferRecords() {
   std::array<uint32_t, 8> user_data{uint32_t(memory.base) + table, 192u << 16u, 2u, 0x5204u,
       uint32_t(memory.base) + selector, 12u << 16u, MaxIndirectDescriptorProbes, 0x5204u};
   memory.watched_address = memory.base;
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory,
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory,
       .indirect_args_address = memory.base};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
@@ -6812,6 +7132,84 @@ void TestWorkgroupSelectedBufferRecords() {
   user_data[2] = 0u;
   Check(MaterializeResources(ordinary_plan, runtime, snapshot, specialization),
         "a plan without workgroup counts read the indirect argument pointer");
+}
+
+void TestPackedMaterialBufferStore() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture f;
+  const auto material = f.Buffer({f.UserData(0), f.UserData(1), f.UserData(2), f.UserData(3)});
+  const auto heap = f.Buffer({f.UserData(4), f.UserData(5), f.UserData(6), f.UserData(7)});
+  const auto lane = f.Emit(ValueOpcode::LaneId);
+  const auto active = f.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+  const auto loaded = f.Emit(ValueOpcode::LoadBufferU32x2,
+      {material, lane, Value(0u), Value(0u), active},
+      f.AddMemory({.kind = ResourceKind::Buffer, .offset = 56u, .data_dwords = 2u, .idxen = true}, 0x260u));
+  const auto word = f.Emit(ValueOpcode::CompositeExtractU32x2, {loaded, Value(1u)});
+  const auto field = f.Emit(ValueOpcode::BitwiseAnd32, {Value(0xffffffu), word});
+  const auto selected = f.Emit(ValueOpcode::SelectU32, {active, field, word});
+  auto* body = f.AddBlock();
+  auto* exit = f.AddBlock();
+  f.block->AddBranch(body);
+  f.block->AddBranch(exit);
+  f.block->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = body, .false_block = exit};
+  f.block->condition = f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero);
+  f.block = body;
+  const auto key = f.Emit(ValueOpcode::ReadFirstLane, {selected, active});
+  const auto equal = f.Emit(ValueOpcode::IEqual32, {key, selected});
+  const auto writing = f.Emit(ValueOpcode::LogicalAnd, {active, equal});
+  const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+  std::array<Value, 4> descriptor;
+  for (uint32_t i = 0; i < descriptor.size(); ++i)
+    descriptor[i] = f.Emit(ValueOpcode::ReadConstBuffer, {heap, offset},
+        f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = i * 4u,
+                     .component_index = i, .component_count = 4u}, 0x14f0u));
+  f.Emit(ValueOpcode::StoreBufferU32, {f.Buffer(descriptor), lane, Value(0u), Value(0u), word, writing},
+         f.AddMemory({.kind = ResourceKind::Buffer, .formatted = true, .idxen = true}, 0x6acu));
+  const auto output = f.Buffer({f.UserData(8), f.UserData(9), f.UserData(10), f.UserData(11)});
+  f.Emit(ValueOpcode::StoreBufferU32, {output, Value(0u), Value(0u), Value(0u), word, Value(true)},
+         f.AddMemory({.kind = ResourceKind::Buffer, .offset = 4u}, 0x1504u));
+  f.PlanAndTrack();
+  auto plan = ExtractResourcePlan(f.program);
+  LinearTestMemory memory;
+  const auto material_base = static_cast<uint32_t>(memory.base);
+  const auto heap_base = material_base + 512u;
+  std::array<uint32_t, 12> data{material_base, 176u << 16u, 2u, 0x5204u,
+                               heap_base, 16u << 16u, 196608u, 0x5204u};
+  SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
+  memory.words[15] = 0xab000002u;
+  memory.words[44u + 15u] = 0xcd000002u;
+  const uint32_t row = (heap_base - material_base) / 4u + 2u * 4u;
+  const std::array<uint32_t, 4> target{0x100000u, 4u << 16u, 32u, 0x14204u};
+  std::copy(target.begin(), target.end(), memory.words.begin() + row);
+  Check(materialize() && memory.reads == 3u, "packed material keys did not bound the large V# table");
+  const auto root = std::ranges::find_if(specialization.buffers, [](const auto& buffer) {
+    return buffer.indirect_search_iterations != 0u;
+  });
+  Check(root != specialization.buffers.end() &&
+            snapshot.flattened_srt[root->indirect_mapping_offset + 3u] == 2u * 4u,
+        "sparse buffer map lost the GPU selection's DWORD offset");
+  const auto source = plan.info.buffers[root - specialization.buffers.begin()].source;
+  auto& indirect = *plan.descriptor_sources[source].indirect_descriptor;
+  memory.words[row] = material_base + 60u;
+  Check(!materialize(), "overlapping indirect write specialized mutable material keys");
+  indirect.key_count = Value(3u);
+  Check(materialize(), "a bounded key count in a large heap unnecessarily read mutable material keys");
+  indirect.key_count = {};
+  data[6] = 3u;
+  Check(materialize(), "a small overlapping table lost its complete GPU-selectable domain");
+  data[6] = 196608u;
+  memory.words[row] = target[0];
+  data[8] = material_base + 56u;
+  data[10] = 1u;
+  data[11] = 0x20005204u;
+  Check(!materialize(), "a zero-stride vector store overlapped a key past NumRecords bytes");
+  memory.words[row] = 0u;
+  Check(!materialize(), "an all-null sparse lookup lost its overlapping selector write");
+  data[8] -= 4u;
+  Check(materialize(), "a zero-stride store ending before the key was considered overlapping");
 }
 
 void TestGpuSelectedFormattedRecordStore() {
@@ -6942,8 +7340,9 @@ void TestGpuSelectedFormattedRecordStore() {
   memory.fail_address = memory.base + 0x2000u;
   std::array<uint32_t, 8> user_data{uint32_t(memory.base) + table_offset, 592u << 16u, 6u, 0x5204u,
       uint32_t(memory.fail_address), 4u << 16u, 64u, 0x5204u};
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-      .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+      .read_specialization_memory = ReadLinearTestMemory};
+  FakeGuestMemory fake(ReadRuntimeMemory, &runtime);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
@@ -7131,9 +7530,8 @@ void TestGpuSelectedFormattedRecordStore() {
   std::array<uint32_t, 8> prefix_data{uint32_t(prefix_memory.base) + table_offset - 48u, 0u, 0u, 0u,
       uint32_t(prefix_memory.base) + selector_offset, 8u << 16u, 12u, 0x5204u};
   std::array counts{2u, 1u, 1u};
-  SrtRuntime prefix_runtime{.user_data = prefix_data, .read_memory = read_prefix,
-      .userdata = &prefix_memory, .read_specialization_memory = read_prefix,
-      .workgroup_counts = counts};
+  runtime = {.user_data = prefix_data, .userdata = &prefix_memory,
+      .read_specialization_memory = read_prefix, .workgroup_counts = counts};
   prefix_memory.watched_address = prefix_memory.base + selector_offset + 4u;
   for (const auto prefix : {Prefix::Forward, Prefix::Reversed}) {
     const auto selected = make(16u, 16u, false, true, prefix);
@@ -7147,7 +7545,7 @@ void TestGpuSelectedFormattedRecordStore() {
     const auto refresh = [&] {
       prefix_memory.watched_reads = 0u;
       prefix_memory.read_attempts = 0u;
-      return MaterializeResources(selected_plan, prefix_runtime, snapshot, specialization);
+      return MaterializeResources(selected_plan, runtime, snapshot, specialization);
     };
     for (const uint32_t first : {0u, 2u, 4u, 0u}) {
       prefix_memory.words[first_offset / 4u] = first;
@@ -7159,9 +7557,12 @@ void TestGpuSelectedFormattedRecordStore() {
         Check(std::ranges::find(snapshot.specialization_reads, read) != snapshot.specialization_reads.end(),
               "runtime first or selected prefix escaped specialization read capture");
     }
+    // An unreadable runtime first reads as zero.
+    prefix_memory.words[first_offset / 4u] = 4u;
     prefix_memory.fail_address = prefix_memory.base + first_offset;
-    Check(!refresh() && prefix_memory.read_attempts == 1u,
-          "unreadable runtime first reached the selector payload");
+    Check(refresh() && snapshot.buffers.size() == selected_plan.info.buffers.size() + 1u &&
+              snapshot.buffers[wide_root].dwords[0] == 0x100000u,
+          "unreadable runtime first did not read as zero");
     prefix_memory.fail_address = UINT64_MAX;
     prefix_memory.words[first_offset / 4u] = 6u;
     Check(!refresh(), "an actually selected invalid numeric descriptor was silently omitted");
@@ -7261,8 +7662,8 @@ void TestFiniteBufferSelection() {
   }
   memory.fail_address = memory.base + 32u + 5u * 16u;
   const std::array<uint32_t, 2> user_data{static_cast<uint32_t>(memory.base), 0u};
-  SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-                     .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                     .read_specialization_memory = ReadLinearTestMemory};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot.buffers.size() == 5u,
@@ -7271,6 +7672,65 @@ void TestFiniteBufferSelection() {
     auto invalid = make(variant);
     CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
                "finite buffer selection accepted an unproved EXEC or selector domain");
+  }
+}
+
+void TestGuardedCarriedBufferKey() {
+  enum class Key { Carried, Bypass, Masked };
+  const auto make = [](Key kind) {
+    Fixture f;
+    const auto table = f.Address(f.UserData(0u), f.UserData(1u));
+    const auto count = f.UserData(2u);
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    Value selected;
+    if (kind == Key::Masked) {
+      const auto row = f.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(1u)});
+      const auto below = f.Emit(ValueOpcode::ULessThan32, {row, count});
+      selected = f.Emit(ValueOpcode::SelectU32, {below, row, Value(0u)});
+    } else {
+      auto* entry = f.block;
+      f.block = f.AddBlock();
+      entry->AddBranch(f.block);
+      f.block->AddBranch(f.block);
+      auto& carried = f.block->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      carried.AddPhiOperand(entry, kind == Key::Bypass ? lane : Value(0u));
+      const auto below = f.Emit(ValueOpcode::ULessThan32, {lane, count});
+      carried.AddPhiOperand(f.block, f.Emit(ValueOpcode::SelectU32, {below, lane, Value(&carried)}));
+      selected = Value(&carried);
+      if (kind == Key::Carried) {
+        const auto in_table = f.Emit(ValueOpcode::ULessThan32, {selected, Value(2u)});
+        selected = f.Emit(ValueOpcode::SelectU32, {in_table, selected, Value(0u)});
+      }
+    }
+    const auto key = f.Emit(ValueOpcode::ReadFirstLane, {selected, Value(true)});
+    const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+    std::array<Value, 4> words;
+    for (uint32_t i = 0; i < words.size(); ++i)
+      words[i] = f.Emit(ValueOpcode::LoadAddressU32, {table, offset, Value(0u), Value(true)},
+          f.AddMemory({.kind = ResourceKind::ScalarAddress, .offset = i * 4u,
+                       .component_index = i, .component_count = 4u}, 0x10u));
+    const auto pair = f.Emit(ValueOpcode::CompositeConstructU32x2, {lane, lane});
+    f.Emit(ValueOpcode::StoreBufferU32x2, {f.Buffer(words), lane, Value(0u), Value(0u), pair, Value(true)},
+           f.AddMemory({.kind = ResourceKind::Buffer, .data_dwords = 2u, .idxen = true}, 0x18u));
+    f.PlanAndTrack();
+    return ExtractResourcePlan(f.program);
+  };
+  CheckFatal([&] { make(Key::Bypass); }, "not a valid runtime value",
+             "unchecked incoming lane borrowed the bound of another Phi arm");
+  TestMemory memory;
+  std::array<uint32_t, 3> data{uint32_t(memory.base), 0u, 0u};
+  SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  for (const auto kind : {Key::Carried, Key::Masked}) {
+    auto plan = make(kind);
+    for (auto count : {0u, 1u, UINT32_MAX}) {
+      data[2] = count;
+      memory.reads = 0u;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                memory.reads == std::clamp(count, 1u, 2u),
+            "guarded lane key lost its zero row or read beyond its static range");
+    }
   }
 }
 
@@ -7343,8 +7803,8 @@ void TestPackedScalarBufferSelection() {
   // No descriptor exists after key 18; broad enumeration would read this address.
   memory.fail_address = memory.base + 0x170u;
   const std::array<uint32_t, 2> user_data{static_cast<uint32_t>(memory.base), 0u};
-  const SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-                          .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                          .read_specialization_memory = ReadLinearTestMemory};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const auto materialize = [&] { return MaterializeResources(plan, runtime, snapshot, specialization); };
@@ -7365,14 +7825,16 @@ void TestPackedScalarBufferSelection() {
   Check(materialize() && specialization == initial && memory.reads == 20u,
         "packed table refresh changed shader specialization or repeated scalar reads");
   memory.words[17] = 8u << 16u;
-  Check(!materialize(), "indexed DWORD write accepted an incompatible descriptor stride");
+  Check(materialize() && specialization != initial, "padded record stride was not specialized");
+  memory.words[17] = 6u << 16u;
+  Check(!materialize(), "indexed DWORD write accepted an unaligned record stride");
   memory.words[17] = 4u << 16u;
   memory.words[19] |= 3u << 28u;
   Check(!materialize(), "indexed DWORD write accepted raw byte bounds");
   for (auto bad : {0u, 1u, 2u}) {
-    auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 4u : 0u);
+    auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 2u : 0u);
     CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
-               "packed selector accepted a cross-byte shift, leafless cycle, or indexed byte offset");
+               "packed selector accepted a cross-byte shift, leafless cycle, or unaligned DWORD offset");
   }
   auto mixed = make(24u, false, 0u, true);
   mixed->PlanAndTrack();
@@ -7487,7 +7949,7 @@ ResourcePlan ConditionalSamplerPlan(bool diamond, bool reverse, bool reverse_phi
   Check(sampler_words[0].ResolveInstruction()->GetOpcode() == ValueOpcode::Phi,
         "host descriptor selection changed the GPU Phi");
   EliminateDeadCode(fixture.program.blocks);
-  ValidateProgram(fixture.program, true);
+  ValidateProgram(fixture.program);
   return ExtractResourcePlan(fixture.program);
 }
 
@@ -7501,38 +7963,27 @@ void TestConditionalSamplerPhi() {
         for (uint32_t word = 448 / 4; word < (480 + 16) / 4; ++word) {
           memory.words[word] = 0x400u + word;
         }
-        const SrtRuntime runtime{.read_memory = ReadLinearTestMemory,
-                                 .userdata = &memory,
-                                 .read_specialization_memory =
-                                     ReadLinearTestMemory};
+        FakeGuestMemory fake(ReadLinearTestMemory, &memory);
         // Sampler selection compares a signed value against zero.
         for (const auto flag : {-1, 0, 1, INT32_MIN, INT32_MAX}) {
           memory.words[(0x1000 + 196) / 4] = std::bit_cast<uint32_t>(flag);
           const uint32_t first = (flag < 0) != reverse ? 480 / 4 : 448 / 4;
           memory.fail_address = 0x1000 + (first == 448 / 4 ? 480u : 448u);
           DescriptorValue selected;
-          SrtWalker clean(plan, CleanRuntime(runtime));
-          Check(SrtWalker(plan, runtime, &clean).EvaluateDescriptor(source, selected),
+          Check(EvaluateSrtDescriptor(plan, {}, source, selected),
                 "conditional sampler did not survive detached plan lifetime");
           for (uint32_t word = 0; word < 4; ++word) {
             Check(selected.dwords[word] == memory.words[first + word],
                   "conditional sampler chose the wrong incoming descriptor");
           }
         }
-        DescriptorValue selected;
-        auto no_clean_reader = runtime;
-        no_clean_reader.read_specialization_memory = nullptr;
-        {
-          SrtWalker clean(plan, CleanRuntime(no_clean_reader));
-          Check(!SrtWalker(plan, no_clean_reader, &clean).EvaluateDescriptor(source, selected),
-                "conditional sampler used unchecked memory for its predicate");
-        }
+        // An unreadable negative predicate reads as zero and selects the nonnegative edge.
+        memory.words[(0x1000 + 196) / 4] = UINT32_MAX;
         memory.fail_address = 0x2000 + 196;
-        {
-          SrtWalker clean(plan, CleanRuntime(runtime));
-          Check(!SrtWalker(plan, runtime, &clean).EvaluateDescriptor(source, selected),
-                "conditional sampler ignored unavailable coherent predicate memory");
-        }
+        DescriptorValue selected;
+        Check(EvaluateSrtDescriptor(plan, {}, source, selected) &&
+                  selected.dwords[0] == memory.words[reverse ? 480 / 4 : 448 / 4],
+              "conditional sampler did not read unavailable predicate memory as zero");
       }
     }
     CheckFatal([&] { ConditionalSamplerPlan(diamond, false, false, true); },
@@ -7596,10 +8047,9 @@ void TestFiniteImagePhiCycle() {
         "finite image key did not preserve the loop-carried selection");
   std::array<uint32_t, 16> data;
   for (uint32_t i = 0; i < data.size(); ++i) data[i] = 100u + i;
-  SrtWalker walker(plan, SrtRuntime{.user_data = data});
   for (uint32_t candidate = 0; candidate < 2; ++candidate) {
     DescriptorValue descriptor;
-    Check(walker.EvaluateDescriptor(finite->sources[candidate], descriptor),
+    Check(EvaluateSrtDescriptor(plan, {.user_data = data}, finite->sources[candidate], descriptor),
           "finite image candidate is not host-readable");
     for (uint32_t word = 0; word < 8; ++word)
       Check(descriptor.dwords[word] == data[candidate * 8 + word],
@@ -7608,40 +8058,49 @@ void TestFiniteImagePhiCycle() {
 }
 
 void TestPackedDescriptorWaterfall() {
-  for (const uint32_t variant : {0u, 1u, 2u}) {
+  for (const uint32_t variant : {0u, 1u, 2u, 3u}) {
     Fixture f(ShaderType::Pixel);
     const auto packed = f.Emit(ValueOpcode::GetInterpolationParameter,
                                {Value(1u), Value(1u), Value(2u)});
     const auto active = f.Emit(ValueOpcode::ULessThan32,
                                {f.Emit(ValueOpcode::LaneId), Value(16u)});
     const auto image_key = f.Emit(ValueOpcode::BitwiseAnd32, {packed, Value(65535u)});
-    const auto sampler_key = variant == 2u ? packed :
+    const auto sampler_key = variant >= 2u ? packed :
         f.Emit(ValueOpcode::ShiftRightLogical32, {packed, Value(16u)});
     auto selected_active = active;
+    Value selected_sampler;
     const auto descriptor = [&](Value key, uint32_t first, uint32_t count, uint32_t shift) {
       const auto selected = f.Emit(ValueOpcode::ReadFirstLane, {key, active});
+      if (count == 4u) selected_sampler = selected;
       selected_active = f.Emit(ValueOpcode::LogicalAnd, {selected_active,
           f.Emit(ValueOpcode::IEqual32, {selected, key})});
       const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {selected, Value(shift)});
       const auto table = f.Buffer({f.UserData(first), f.UserData(first + 1u),
                                    f.UserData(first + 2u), f.UserData(first + 3u)});
       std::array<Value, 8> words;
+      const auto member = count == 4u && variant == 3u ? 4u : 0u;
       for (uint32_t word = 0; word < count; ++word)
         words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
-            f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = word * 4u}, 0x58u));
+            f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = member + word * 4u}, 0x58u));
       return words;
     };
     const auto image = f.Image(descriptor(image_key, 0u, 8u, 5u));
-    const auto sampler_words = descriptor(sampler_key, 4u, 4u, 4u);
+    auto sampler_words = descriptor(sampler_key, 4u, 4u, 4u);
+    if (variant == 2u) {
+      const auto scratch = f.Emit(ValueOpcode::ShiftLeftLogical32, {image_key, Value(12u)});
+      sampler_words[3] = f.Emit(ValueOpcode::BitwiseOr32, {sampler_words[3], scratch});
+    }
     const auto sampler = f.Sampler({sampler_words[0], sampler_words[1],
                                    sampler_words[2], sampler_words[3]});
     f.Emit(ValueOpcode::ImageSampleRaw,
         {image, sampler, f.ImageAddress(), variant == 1u ? Value(true) : selected_active},
         f.AddMemory({.kind = ResourceKind::Image,
-                     .image_dimension = Decoder::ImageDimension::Dim2D}, 0x6cu));
-    if (variant != 0u) {
+                     .image_sample_flags = variant == 2u ? uint32_t(Decoder::ImageSampleFlagAdjust) : 0u,
+                     .image_dimension = Decoder::ImageDimension::Dim2D},
+                    0x6cu));
+    if (variant == 3u) {
       CheckFatal([&] { f.PlanAndTrack(); }, "not a valid runtime value",
-                 "packed waterfall accepted widened EXEC or an unbounded sampler key");
+                 "unbounded sampler table accepted a descriptor crossing packed row boundaries");
       continue;
     }
     f.PlanAndTrack();
@@ -7651,11 +8110,12 @@ void TestPackedDescriptorWaterfall() {
       const auto& table = value.indirect_descriptor;
       Check(table && !table->selector && table->table_scalar &&
                 table->table_stride == value.dword_count * 4u &&
-                (value.dword_count != 4u || table->table_maximum == 65535u),
-            "packed waterfall lost its static sampler bit bound or captured the varying key");
+                (value.dword_count != 4u || (variant == 0u ? table->table_maximum == 65535u
+                                                         : !table->table_maximum)),
+            "packed waterfall lost its sampler domain or captured the varying key");
     }
     LinearTestMemory memory;
-    const std::array<uint32_t, 8> user_data{
+    std::array<uint32_t, 8> user_data{
         uint32_t(memory.base) + 256u, 32u << 16u, 2u, 0x5204u,
         uint32_t(memory.base) + 512u, 16u << 16u, 59u, 0x5204u};
     for (uint32_t row = 0; row < 2u; ++row) {
@@ -7669,9 +8129,10 @@ void TestPackedDescriptorWaterfall() {
       memory.words[word] = row;
       memory.words[word + 1u] = 0x00fff000u;
       memory.words[word + 2u] = (row & 1u) ? 0x0a500000u : 0u;
+      memory.words[word + 3u] = 0x80000abcu;
     }
-    const SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-        .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+    const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+        .read_specialization_memory = ReadLinearTestMemory};
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
     Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
@@ -7681,6 +8142,27 @@ void TestPackedDescriptorWaterfall() {
       return (span.first >= memory.base + 256u && span.first + span.second <= memory.base + 320u) ||
           (span.first >= memory.base + 512u && span.first + span.second <= memory.base + 512u + 59u * 16u);
     }), "packed waterfall materialization read outside the descriptor heaps");
+    if (variant == 2u) {
+      // The GPU byte offset wraps to 16; the dense sampler map stores one DWORD per row.
+      selected_sampler.Instruction()->ReplaceUsesWith(Value(0x10000001u));
+      uint32_t offset = 0;
+      const auto& root = specialization.samplers[0];
+      const auto mapping = root.indirect_mapping_offset;
+      Check(EvaluateSrtValue(f.program, runtime, sampler.Instruction()->Arg(0), offset) &&
+                offset == 4u && root.indirect_search_iterations == 0u &&
+                snapshot.flattened_srt[mapping] == 59u &&
+                snapshot.flattened_srt[mapping + 1u + offset / 4u] == 2u &&
+                snapshot.samplers[2].dwords[0] == 1u && snapshot.samplers[2].dwords[2] == 0x0a500000u &&
+                snapshot.samplers[2].dwords[3] == 0x80000abcu,
+            "wrapped packed sampler index selected the wrong descriptor");
+      user_data[5] = 0u;
+      user_data[6] = 24u;
+      memory.fail_address = memory.base + 512u + 24u;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot.samplers.size() == 3u &&
+                std::ranges::equal(std::span(snapshot.samplers[2].dwords).first(4),
+                                   std::array{1u, 0x00fff000u, 0u, 0u}),
+            "partial packed sampler row did not zero its out-of-bounds DWORDs");
+    }
   }
 }
 
@@ -7765,7 +8247,7 @@ void TestFiniteImageWaterfall() {
     fixture->PlanAndTrack();
     const auto plan = ExtractResourcePlan(fixture->program);
     EliminateDeadCode(fixture->program.blocks);
-    ValidateProgram(fixture->program, true);
+    ValidateProgram(fixture->program);
     const auto& finite = plan.descriptor_sources[plan.info.images[0].source].indirect_descriptor;
     Check(finite && finite->sources.size() == 3u,
           "waterfall image selection mixed descriptor words or lost a candidate");
@@ -7799,8 +8281,9 @@ void TestFiniteImageWaterfall() {
           (uint32_t(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
     }
     std::array<uint32_t, 4> user_data{uint32_t(memory.base) + 256u, 8u << 16u, 60u, 0x5204u};
-    SrtRuntime runtime{.user_data = user_data, .read_memory = ReadLinearTestMemory,
-        .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+        .read_specialization_memory = ReadLinearTestMemory};
+    FakeGuestMemory fake(ReadLinearTestMemory, &memory);
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization, populated;
     for (const uint32_t count : {0u, 60u, 0u, 60u}) {
@@ -8052,7 +8535,7 @@ void TestLoopCycleEnteredThroughRuntimeValue() {
   const std::array<uint32_t, 1> user_data{0x4000u};
   DescriptorValue descriptor;
   Check(fixture.program.info.buffers.size() == 1u &&
-            SrtWalker(plan, {.user_data = user_data}).EvaluateDescriptor(
+            EvaluateSrtDescriptor(plan, {.user_data = user_data},
                 fixture.program.info.buffers[0].source, descriptor) &&
             descriptor.dwords[0] == user_data[0],
         "runtime-rooted invariant loop lost its buffer source");
@@ -8083,10 +8566,148 @@ void TestInvariantLoopPhi() {
   std::array<uint32_t, 1> user_data{0x12345678u};
   SrtRuntime runtime{.user_data = user_data};
   DescriptorValue descriptor;
-  Check(SrtWalker(plan, runtime).EvaluateDescriptor(fixture.program.info.buffers[0].source, descriptor) &&
+  Check(EvaluateSrtDescriptor(plan, runtime, fixture.program.info.buffers[0].source, descriptor) &&
             descriptor.dwords[0] == user_data[0],
         "loop-invariant descriptor phi was not evaluated through typed SSA");
 }
+
+void TestLoopExitAtomicBindsCarriedBuffer() {
+  enum class Variant { Bound, Unbound, Ambiguous, Indirect };
+  const auto make = [](Variant variant) {
+    auto fixture = std::make_unique<Fixture>();
+    auto &f = *fixture;
+    auto *entry = f.block;
+    auto *header = f.AddBlock();
+    auto *body = f.AddBlock();
+    auto *latch = f.AddBlock();
+    auto *exit = f.AddBlock();
+    entry->AddBranch(header);
+    header->AddBranch(body);
+    header->AddBranch(latch);
+    body->AddBranch(latch);
+    latch->AddBranch(header);
+    latch->AddBranch(exit);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    const auto atomic = [&](Value handle, uint32_t pc) {
+      return f.Emit(ValueOpcode::BufferAtomicIAdd32,
+                    {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+                    f.AddMemory(memory, pc));
+    };
+    atomic(f.Buffer({f.UserData(8), f.UserData(9), f.UserData(10), f.UserData(11)}), 0x08u);
+    // The pre-loop SGPRs hold data; the body loads the V# its atomic and the exit undo use.
+    std::array<Value, 4> data, descriptor, merged;
+    for (uint32_t word = 0; word < 4u; ++word) {
+      data[word] = variant == Variant::Indirect ? Value(0u) : f.UserData(word);
+      descriptor[word] = f.Emit(ValueOpcode::GetUserData,
+                                {Value(static_cast<ScalarReg>(4u + word))}, 0, body);
+    }
+    if (variant == Variant::Ambiguous) atomic(f.Buffer(data), 0x10u);
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    if (variant == Variant::Indirect) {
+      // A V# read from a lane-selected table entry binds an indirect buffer with zero words.
+      std::array<Value, 4> table, selector, entry_words;
+      for (uint32_t word = 0; word < 4u; ++word) {
+        table[word] = f.UserData(12u + word);
+        selector[word] = f.UserData(16u + word);
+      }
+      const auto key = f.Emit(ValueOpcode::ReadConstBuffer,
+          {f.Buffer(selector), f.Emit(ValueOpcode::IMul32, {lane, Value(12u)})},
+          f.AddMemory({.kind = ResourceKind::ScalarBuffer}, 0x40u));
+      const auto offset = f.Emit(ValueOpcode::IMul32, {key, Value(192u)});
+      for (uint32_t word = 0; word < 4u; ++word)
+        entry_words[word] = f.Emit(ValueOpcode::ReadConstBuffer, {f.Buffer(table), offset},
+            f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = 176u + word * 4u,
+                         .component_index = word, .component_count = 4u}, 0x44u));
+      f.Emit(ValueOpcode::StoreBufferU8,
+          {f.Buffer(entry_words), lane, Value(0u), Value(0u), Value(uint8_t{42u}), Value(true)},
+          f.AddMemory({.kind = ResourceKind::Buffer, .data_bits = 8u, .idxen = true}, 0x48u));
+    }
+    header->condition = f.Emit(ValueOpcode::IEqual32, {lane, Value(0u)}, 0, header);
+    latch->condition = f.Emit(ValueOpcode::IEqual32, {lane, Value(1u)}, 0, latch);
+    for (uint32_t word = 0; word < 4u; ++word) {
+      auto &loop = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      auto &merge = latch->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+      loop.AddPhiOperand(entry, data[word]);
+      loop.AddPhiOperand(latch, Value(&merge));
+      merge.AddPhiOperand(header, Value(&loop));
+      merge.AddPhiOperand(body, descriptor[word]);
+      merged[word] = Value(&merge);
+    }
+    f.block = body;
+    if (variant == Variant::Bound || variant == Variant::Ambiguous)
+      atomic(f.Buffer(descriptor), 0x20u);
+    f.block = exit;
+    const auto undo = atomic(f.Buffer(merged), 0x30u);
+    return std::make_pair(std::move(fixture), undo);
+  };
+  auto [fixture, undo] = make(Variant::Bound);
+  fixture->PlanAndTrack();
+  const auto &program = fixture->program;
+  Check(program.info.buffers.size() == 2u &&
+            program.memory_info[undo.Instruction()->Flags<MemoryFlags>().index].resource == 1u,
+        "loop-exit atomic was not bound to the buffer its descriptor web carries");
+  for (const auto variant : {Variant::Unbound, Variant::Ambiguous, Variant::Indirect}) {
+    auto invalid = make(variant).first;
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x00000030 buffer descriptor is not a valid runtime value",
+               "loop-exit atomic was bound without exactly one carried buffer");
+  }
+}
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+void TestDescriptorBehindLongPhiChain() {
+  // The descriptor word passes through far more loop phis than a 64 KiB stack
+  // holds frames of a recursive walk.
+  constexpr uint32_t depth = 4096;
+  Fixture fixture;
+  auto word = fixture.UserData(0);
+  for (uint32_t i = 0; i < depth; ++i) {
+    auto *loop = fixture.AddBlock();
+    fixture.block->AddBranch(loop);
+    loop->AddBranch(loop);
+    auto &phi = loop->AppendNewInst(ValueOpcode::Phi, {},
+                                    static_cast<uint64_t>(Type::U32));
+    phi.AddPhiOperand(fixture.block, word);
+    phi.AddPhiOperand(loop, Value(&phi));
+    fixture.block = loop;
+    word = Value(&phi);
+  }
+  const auto handle =
+      fixture.Buffer({word, Value(0u), Value(64u), Value(0u)}, 4);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Buffer;
+  fixture.Emit(ValueOpcode::LoadBufferU32,
+               {handle, Value(0u), Value(0u), Value(0u), Value(true)},
+               fixture.AddMemory(memory, 4));
+
+  pthread_attr_t attributes;
+  Check(pthread_attr_init(&attributes) == 0 &&
+            pthread_attr_setstacksize(&attributes, 64 * 1024) == 0,
+        "configure a small translation stack");
+  pthread_t thread;
+  Check(pthread_create(
+            &thread, &attributes,
+            [](void *opaque) -> void * {
+              static_cast<Fixture *>(opaque)->PlanAndTrack();
+              return nullptr;
+            },
+            &fixture) == 0 &&
+            pthread_join(thread, nullptr) == 0,
+        "track resources on a 64 KiB stack");
+  pthread_attr_destroy(&attributes);
+
+  auto plan = ExtractResourcePlan(fixture.program);
+  const std::array<uint32_t, 1> user_data{0x12345678u};
+  DescriptorValue descriptor;
+  Check(fixture.program.info.buffers.size() == 1u &&
+            EvaluateSrtDescriptor(plan, {.user_data = user_data},
+                                  fixture.program.info.buffers[0].source,
+                                  descriptor) &&
+            descriptor.dwords[0] == user_data[0],
+        "descriptor behind a long phi chain lost its user-data source");
+}
+#endif
 
 void TestBufferStoreUsesItsOwnActiveValue() {
   Fixture fixture;
@@ -8163,9 +8784,10 @@ void TestBoundedRelativeRegisterWrites() {
     fixture.program.blocks[1]->condition =
         fixture.Emit(ValueOpcode::ConditionRef, {in_range},
                      CFG::BranchCondition::VccNonZero, header);
+    const auto tripled = fixture.Emit(ValueOpcode::IMul32, {Value(&counter), Value(3u)}, 0, body);
     const auto m0 = fixture.Emit(ValueOpcode::BitwiseAnd32,
         {fixture.Emit(ValueOpcode::ShiftLeftLogical32,
-                       {Value(&counter), Value(1u)}, 0, body), Value(255u)}, 0, body);
+                       {tripled, Value(1u)}, 0, body), Value(255u)}, 0, body);
     const auto relative_write = [&](Value old_value, uint32_t offset) {
       const auto selected = fixture.Emit(ValueOpcode::IEqual32,
                                            {m0, Value(offset)}, 0, body);
@@ -8175,10 +8797,10 @@ void TestBoundedRelativeRegisterWrites() {
     };
     bound.AddPhiOperand(entry, initial_bound);
     bound.AddPhiOperand(body, relative_write(Value(&bound),
-        variant == Variant::BoundClobber ? 14u : 22u));
+        variant == Variant::BoundClobber ? 42u : 44u));
     records.AddPhiOperand(entry, initial_records);
     records.AddPhiOperand(body, relative_write(Value(&records),
-        variant == Variant::DescriptorClobber ? 14u : 21u));
+        variant == Variant::DescriptorClobber ? 42u : 43u));
     counter.AddPhiOperand(entry, Value(0u));
     counter.AddPhiOperand(body, fixture.Emit(ValueOpcode::IAdd32,
                                              {Value(&counter), Value(1u)}, 0, body));
@@ -8200,11 +8822,65 @@ void TestBoundedRelativeRegisterWrites() {
     const std::array<uint32_t, 3> user_data{0x1000u, 0u, 72u};
     SrtRuntime runtime{.user_data = user_data};
     DescriptorValue descriptor;
-    Check(SrtWalker(plan, runtime).EvaluateDescriptor(
-              fixture.program.info.buffers[0].source, descriptor) &&
+    Check(EvaluateSrtDescriptor(plan, runtime, fixture.program.info.buffers[0].source, descriptor) &&
               descriptor.dwords[2] == 72u,
           "impossible relative writes left a false descriptor dependency");
   }
+}
+
+// M0 is a loop counter below 5, so the relative read's selects for M0 >= 5 and M0 >= 6 are
+// ruled out and only candidates 100 and 104 remain.
+void TestBoundedRelativeRegisterReads() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture fixture;
+  auto *entry = fixture.block;
+  auto *header = fixture.AddBlock();
+  auto *body = fixture.AddBlock();
+  auto *exit = fixture.AddBlock();
+  entry->AddBranch(header);
+  header->AddBranch(body);
+  header->AddBranch(exit);
+  body->AddBranch(header);
+  entry->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = header};
+  header->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                        .true_block = body, .false_block = exit};
+  body->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = header};
+  exit->terminator.kind = CFG::TerminatorKind::Return;
+
+  const auto base = fixture.UserData(0u);
+  const auto records = fixture.UserData(2u);
+  auto &counter = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  auto &bound = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  auto &read = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  const auto in_range = fixture.Emit(ValueOpcode::ULessThan32,
+                                     {Value(&counter), Value(&bound)}, 0, header);
+  header->condition = fixture.Emit(ValueOpcode::ConditionRef, {in_range},
+                                   CFG::BranchCondition::VccNonZero, header);
+  const auto upper = [&](uint32_t first, Value high, Value low) {
+    const auto reached = fixture.Emit(ValueOpcode::ULessThan32,
+                                      {Value(first - 1u), Value(&counter)}, 0, body);
+    return fixture.Emit(ValueOpcode::SelectU32, {reached, high, low}, 0, body);
+  };
+  bound.AddPhiOperand(entry, Value(5u));
+  bound.AddPhiOperand(body, Value(&bound));
+  read.AddPhiOperand(entry, Value(0u));
+  read.AddPhiOperand(body, upper(6u, Value(999u),
+                                 upper(5u, Value(105u), upper(4u, Value(104u), Value(100u)))));
+  counter.AddPhiOperand(entry, Value(0u));
+  counter.AddPhiOperand(body, fixture.Emit(ValueOpcode::IAdd32,
+                                           {Value(&counter), Value(1u)}, 0, body));
+  const auto handle = fixture.Emit(ValueOpcode::GetBufferResource,
+      {base, Value(4u << 16u), records, Value(0x16204u)}, MemoryFlags{0, 0x3e8}, exit);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Buffer;
+  fixture.Emit(ValueOpcode::StoreBufferU32,
+      {handle, Value(0u), Value(0u), Value(0u), Value(&read), Value(true)},
+      fixture.AddMemory(memory, 0x3e8), exit);
+  fixture.PlanAndTrack();
+  const auto *select = read.Arg(1).Resolve().TryInstruction();
+  Check(select != nullptr && select->GetOpcode() == ValueOpcode::SelectU32 &&
+            select->Arg(1).Resolve() == Value(104u) && select->Arg(2).Resolve() == Value(100u),
+        "a loop bound on M0 left an impossible relative read");
 }
 
 void TestDmaAddressMaterialization() {
@@ -8218,6 +8894,23 @@ void TestDmaAddressMaterialization() {
                {based, Value(0u), Value(0u), Value(true)},
                fixture.AddMemory(global, 4));
 
+  // A global base loaded through a scalar pointer.
+  const auto table =
+      fixture.Address(fixture.UserData(2), fixture.UserData(3), 12);
+  std::array<Value, 2> words;
+  for (uint32_t word = 0; word < words.size(); ++word) {
+    MemoryInfo scalar;
+    scalar.kind = ResourceKind::ScalarAddress;
+    scalar.offset = word * 4u;
+    words[word] = fixture.Emit(ValueOpcode::LoadAddressU32,
+                               {table, Value(0u), Value(0u), Value(true)},
+                               fixture.AddMemory(scalar, 12 + word * 4u));
+  }
+  fixture.Emit(ValueOpcode::LoadAddressU32,
+               {fixture.Address(words[0], words[1], 20), Value(0u), Value(0u),
+                Value(true)},
+               fixture.AddMemory(global, 20));
+
   const auto undef = fixture.Emit(ValueOpcode::UndefU32);
   const auto unbased = fixture.Address(undef, undef, 8);
   MemoryInfo flat;
@@ -8229,15 +8922,22 @@ void TestDmaAddressMaterialization() {
   fixture.PlanAndTrack();
   auto resource_plan = ExtractResourcePlan(fixture.program);
 
-  Check(fixture.program.info.uses_dma,
-        "typed address operations did not enable DMA");
-  std::array<uint32_t, 2> user_data{0x2008u, 0u};
+  std::array<uint32_t, 4> user_data{0x2008u, 0u, 0x1000u, 0u};
+  TestMemory memory;
+  memory.words[0] = 0x4000u;
+  memory.words[1] = 0x12u;
+  FakeGuestMemory fake(ReadTestMemory, &memory);
   SrtRuntime runtime{.user_data = user_data};
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   Check(MaterializeResources(resource_plan, runtime, snapshot,
                              specialization),
         "DMA shader resources did not materialize");
+  const auto &bases = fixture.program.info.address_bases;
+  const auto &srt = snapshot.flattened_srt;
+  Check(bases.size() == 1 && srt[bases[0][0]] == 0x4000u &&
+            srt[bases[0][1]] == 0x12u,
+        "flattened global access base was not recorded");
   ApplyResourceSpecialization(fixture.program, specialization);
 }
 
@@ -8262,6 +8962,8 @@ void TestDynamicFlatAddressesUseDma() {
   fixture.PlanAndTrack();
   auto resource_plan = ExtractResourcePlan(fixture.program);
 
+  ShaderComputeInputInfo compute{};
+  CollectShaderInfo(fixture.program, {.compute = &compute});
   Check(fixture.program.info.uses_dma,
         "exec-masked FLAT address did not enable DMA");
   std::array<uint32_t, 3> user_data{0x23456780u, 1u, 1u};
@@ -8289,6 +8991,7 @@ void TestDynamicFlatAddressesUseDma() {
                 {mismatch_address, mismatch_low, mismatch_high, other_active},
                 mismatch.AddMemory(flat, 0xa4));
   mismatch.PlanAndTrack();
+  CollectShaderInfo(mismatch.program, {.compute = &compute});
   Check(mismatch.program.info.uses_dma,
         "dynamic FLAT address did not enable DMA");
 }
@@ -8409,13 +9112,14 @@ ResourcePlan ConditionalBufferPlan(ConditionalBufferUse use) {
 
 void TestConditionalBufferMaterialization() {
   auto plan = ConditionalBufferPlan(ConditionalBufferUse::Optional);
-  // GTA III leaves packet words in s[12:15] when its scalar control word is zero.
+  // The payload descriptor s[4:7] holds stale packet words while the scalar control word is zero.
   std::array<uint32_t, 8> user_data{
       0x1000, 16u << 16u, 1, 0x4dfac,
       0xc0107600, 0x8c, 0x97730000, 0x100020};
   TestMemory memory;
   SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
                      .read_specialization_memory = ReadTestMemory};
+  FakeGuestMemory fake(ReadTestMemory, &memory);
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
@@ -8426,12 +9130,11 @@ void TestConditionalBufferMaterialization() {
   Check(snapshot.user_data == std::vector<uint32_t>(user_data.begin(), user_data.end()),
         "resource reachability changed native shader user data");
 
+  // The walker needs every user-data DWORD it may read, even for an untaken branch.
   runtime.user_data = std::span(user_data).first(4);
-  Check(MaterializeResources(plan, runtime, snapshot, specialization),
-        "untaken branch evaluated its unavailable descriptor");
-  memory.words[0] = 1;
   Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-        "taken branch accepted an unavailable descriptor");
+        "truncated user data was accepted");
+  memory.words[0] = 1;
 
   runtime.user_data = user_data;
   const auto CheckActive = [&] {
@@ -8442,9 +9145,13 @@ void TestConditionalBufferMaterialization() {
           "potentially executed buffer descriptor was discarded");
   };
   CheckActive();
-  memory.words[0] = 0;
+  // An unreadable control word reads as zero and skips the branch.
   memory.fail_after = memory.reads;
-  CheckActive();
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+            snapshot.buffers.size() == 2 && snapshot.buffers[1].dwords == std::array<uint32_t, 8>{},
+        "unreadable scalar control word did not read as zero");
+  // Walker loads do not depend on the specialization reader.
+  memory.fail_after = UINT32_MAX;
   runtime.read_specialization_memory = nullptr;
   CheckActive();
 }
@@ -8519,8 +9226,9 @@ void TestGuardedScalarDescriptorReads() {
         return ReadLinearTestMemory(&memory.data, address, words);
       };
       const std::array<uint32_t, 5> user_data{0x1000u, 0u, 64u, 0u, 0x1040u};
-      const SrtRuntime runtime{.user_data = user_data, .read_memory = Read,
-                               .userdata = &memory, .read_specialization_memory = Read};
+      const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                               .read_specialization_memory = Read};
+      FakeGuestMemory fake(Read, &memory);
       memory.data.words[0xa8 / 4] = 0x2000u;
       memory.data.words[0xb0 / 4] = 4u;
       ResourceSnapshot snapshot;
@@ -8530,8 +9238,9 @@ void TestGuardedScalarDescriptorReads() {
                   std::ranges::all_of(snapshot.flattened_srt, [](auto word) { return word == 0; }),
               "disabled feature speculatively dereferenced its null BVH table");
         memory.data.words[7] = 1;
-        Check(!MaterializeResources(plan, runtime, snapshot, specialization) && memory.null_reads == 1,
-              "active feature accepted an unreadable BVH table");
+        Check(MaterializeResources(plan, runtime, snapshot, specialization) && memory.null_reads == 1 &&
+                  std::ranges::all_of(snapshot.flattened_srt, [](auto word) { return word == 0; }),
+              "active feature did not read its unreadable null BVH table as zero");
       }
       memory.data.words[0x40 / 4] = 0x1080u;
       memory.data.watched_address = 0x10a8u;
@@ -8561,19 +9270,24 @@ void TestConservativeBufferReachability() {
   TestMemory memory;
   const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
                            .read_specialization_memory = ReadTestMemory};
+  FakeGuestMemory fake(ReadTestMemory, &memory);
   for (const auto use : {ConditionalBufferUse::Shared, ConditionalBufferUse::Loop,
                          ConditionalBufferUse::Writable}) {
     auto plan = ConditionalBufferPlan(use);
     ResourceSnapshot snapshot;
     ResourceSpecialization specialization;
-    std::array<uint32_t, 4> expected{};
-    if (use != ConditionalBufferUse::Writable)
-      std::copy_n(user_data.begin() + 4, expected.size(), expected.begin());
-    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
-              snapshot.buffers.size() == 2 &&
-              std::equal(expected.begin(), expected.end(),
-                         snapshot.buffers[1].dwords.begin()),
-          "shared or loop-dependent resource was pruned, or inactive scalar branch retained");
+    // With a zero control word, the loop body's only other predecessor is itself.
+    for (const uint32_t flag : {0u, 1u}) {
+      memory.words[0] = flag;
+      std::array<uint32_t, 4> expected{};
+      if (use == ConditionalBufferUse::Shared || flag != 0u)
+        std::copy_n(user_data.begin() + 4, expected.size(), expected.begin());
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                snapshot.buffers.size() == 2 &&
+                std::equal(expected.begin(), expected.end(),
+                           snapshot.buffers[1].dwords.begin()),
+            "shared or entered loop resource was pruned, or an untaken branch or loop retained");
+    }
   }
 }
 
@@ -8913,11 +9627,12 @@ int main() {
     Run("dense buffers", TestDenseBufferTracking);
     Run("compute buffer fill", TestComputeBufferFill);
     Run("scalar/vector alias", TestScalarAndVectorBufferAlias);
-    Run("runtime unsigned min", TestRuntimeUnsignedMinDescriptor);
+    Run("runtime clamp", TestRuntimeClampedDescriptor);
     Run("images and samplers", TestImagesSamplersAndAliases);
     Run("independent image/sampler pairs", TestIndependentImageSamplerPairs);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
     Run("FMASK load specialization", TestFmaskLoadSpecialization);
+    Run("folded image operation memory", TestFoldedImageOperationMemory);
     Run("gather LOD sampler validation", TestGatherLodSamplerValidation);
     Run("dynamic storage mips", TestDynamicStorageMipTracking);
     Run("invariant indirect images", [] { TestInvariantIndirectImageMaterialization(true); });
@@ -8934,6 +9649,7 @@ int main() {
     Run("uniformized material image keys", TestUniformizedMaterialImageKeys);
     Run("indexed material image keys", TestIndexedMaterialImageKeys);
     Run("pointer-table indexed material keys", TestPointerTableIndexedMaterialKeys);
+    Run("guarded material image key", TestGuardedMaterialImageKey);
     Run("image descriptor fields", TestImageDescriptorFields);
     Run("draw-uniform scalar image", TestUniformScalarBufferImage);
     Run("compact scalar image table", TestCompactScalarImageTable);
@@ -8953,8 +9669,10 @@ int main() {
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
+    Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);
+    Run("guarded carried buffer key", TestGuardedCarriedBufferKey);
     Run("packed scalar buffer selection", TestPackedScalarBufferSelection);
     Run("conditional sampler phi", TestConditionalSamplerPhi);
     Run("finite image phi cycle", TestFiniteImagePhiCycle);
@@ -8964,8 +9682,13 @@ int main() {
     Run("finite image bit scan sentinel", TestFiniteImageBitScanSentinel);
     Run("runtime-rooted loop", TestLoopCycleEnteredThroughRuntimeValue);
     Run("invariant loop phi", TestInvariantLoopPhi);
+    Run("loop-exit atomic binds carried buffer", TestLoopExitAtomicBindsCarriedBuffer);
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+    Run("descriptor behind a long phi chain", TestDescriptorBehindLongPhiChain);
+#endif
     Run("buffer store active value", TestBufferStoreUsesItsOwnActiveValue);
     Run("bounded relative register writes", TestBoundedRelativeRegisterWrites);
+    Run("bounded relative register reads", TestBoundedRelativeRegisterReads);
     Run("DMA address materialization", TestDmaAddressMaterialization);
     Run("dynamic FLAT address", TestDynamicFlatAddressesUseDma);
     Run("buffer swizzle specialization", TestBufferSwizzleSpecialization);
@@ -8990,27 +9713,21 @@ int main() {
 // target links only fmt; keep assertion failures observable without widening
 // its focused build manifest.
 namespace Common {
-int DbgExitHandler(const char *, int, std::string_view text) {
+void DbgExitHandler(const char *, int, std::string_view text) {
   throw std::runtime_error(std::string(text));
 }
 
-int DbgExitHandler(const char *, int, fmt::text_style, std::string_view text) {
-  throw std::runtime_error(std::string(text));
-}
-
-int DbgExitIfHandler(const char *expression, const char *file, int line) {
+void DbgExitIfHandler(const char *expression, const char *file, int line) {
   throw std::runtime_error(std::string("typed IR assertion: ") + expression +
                            " at " + file + ':' + std::to_string(line));
 }
 
-int DbgNotImplementedHandler(const char *expression, const char *file,
-                             int line) {
+void DbgNotImplementedHandler(const char *expression, const char *file,
+                              int line) {
   throw std::runtime_error(std::string("typed IR not implemented: ") +
                            expression + " at " + file + ':' +
                            std::to_string(line));
 }
-
-void DbgExit(int) { throw std::runtime_error("typed IR assertion failed"); }
 } // namespace Common
 
 // Keep this focused standalone target self-contained by amalgamating its small

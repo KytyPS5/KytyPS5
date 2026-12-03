@@ -6,7 +6,7 @@
 
 namespace Libs {
 
-LIB_VERSION("Usbd", 1, "Usbd", 1, 1);
+LIB_NAME("Usbd", "Usbd");
 
 namespace Usbd {
 
@@ -35,9 +35,6 @@ static int KYTY_SYSV_ABI UsbdHandleEventsTimeout() {
 
 static int64_t KYTY_SYSV_ABI UsbdGetDeviceList(void*** list) {
 	PRINT_NAME();
-
-	static void* empty_list[] = {nullptr};
-	*list                     = empty_list;
 
 	return 0;
 }

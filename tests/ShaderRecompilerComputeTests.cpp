@@ -6621,6 +6621,7 @@ public:
       auto raw_depth = descriptor(64, Format::k16UInt, DstSel(4, 0, 0, 1));
       raw_depth[3] |= static_cast<u32>(Prospero::TileMode::kDepth) << 20u;
       write(9, raw_depth);
+      write(12, descriptor(65, Format::k32UInt, DstSel(4, 0, 0, 1)));
       auto comparison = sampled;
       comparison.depth_compare = true;
       Require(name, "comparison view", acquire(sampled) && acquire(unfiltered) && acquire(comparison),
@@ -6632,7 +6633,15 @@ public:
               shadow.slots[0] == filtered.slots[0] && shadow.slots[56] == 0u &&
                   filtered.slots[64] != 0u && shadow.slots[64] != 0u && shadow.slots[64] != filtered.slots[64],
               "comparison sampling must share color views, exclude integers and keep D32 separate from R32");
+      Require(name, "k32UInt comparison slot",
+              shadow.slots[96] != 0u && shadow.slots[96] != filtered.slots[96] &&
+                  shadow.slots[96] >> IR::ImageHeapKindShift == shadow.slots[64] >> IR::ImageHeapKindShift,
+              "a k32UInt comparison entry did not take the float depth kind");
       draw();
+      Require(name, "k32UInt comparison backing",
+              textures.GetImage(ImageHeapTestAccess::ImageOf(heap, shadow.slots[96])).info.pixel_format ==
+                  vk::Format::eD32Sfloat,
+              "a k32UInt comparison entry did not bind a D32 copy of its bits");
 
       // Only leaving the read state queues a change of a resident image.
       auto &image = textures.GetImage(resident);

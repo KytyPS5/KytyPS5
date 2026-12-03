@@ -6622,6 +6622,7 @@ public:
       raw_depth[3] |= static_cast<u32>(Prospero::TileMode::kDepth) << 20u;
       write(9, raw_depth);
       write(12, descriptor(65, Format::k32UInt, DstSel(4, 0, 0, 1)));
+      write(13, descriptor(66, Format::k32UInt));
       auto comparison = sampled;
       comparison.depth_compare = true;
       Require(name, "comparison view", acquire(sampled) && acquire(unfiltered) && acquire(comparison),
@@ -6637,6 +6638,8 @@ public:
               shadow.slots[96] != 0u && shadow.slots[96] != filtered.slots[96] &&
                   shadow.slots[96] >> IR::ImageHeapKindShift == shadow.slots[64] >> IR::ImageHeapKindShift,
               "a k32UInt comparison entry did not take the float depth kind");
+      Require(name, "depth view swizzle", shadow.slots[104] == 0u && filtered.slots[104] != 0u,
+              "a comparison entry kept a swizzle its depth view cannot sample");
       draw();
       Require(name, "k32UInt comparison backing",
               textures.GetImage(ImageHeapTestAccess::ImageOf(heap, shadow.slots[96])).info.pixel_format ==

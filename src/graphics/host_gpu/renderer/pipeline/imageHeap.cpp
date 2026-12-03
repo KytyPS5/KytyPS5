@@ -315,15 +315,15 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 		}
 		dead.erase(found);
 	}
-	const auto kind = IR::ImageHeapKind(view.root, key.value);
-	if (kind == 0u) {
+	const auto kind       = IR::ImageHeapKind(view.root, key.value);
+	const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(key.value);
+	key.depth_view = SampledDepthCompareFormat(IR::CompareFormat(view.root, descriptor.Format()),
+	                                           view.root.depth_compare)
+	                     .has_value();
+	if (kind == 0u || (key.depth_view && !IsValidImageSwizzle(descriptor.DstSelXYZW(), 1))) {
 		Assign(view, offset, 0u);
 		return;
 	}
-	const auto format = DecodeNativeDescriptor<ShaderTextureResource>(key.value).Format();
-	key.depth_view =
-	    SampledDepthCompareFormat(IR::CompareFormat(view.root, format), view.root.depth_compare)
-	        .has_value();
 	Assign(view, offset, Intern(view, kind, key));
 }
 

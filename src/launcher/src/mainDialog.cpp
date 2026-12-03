@@ -317,6 +317,56 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	for (const auto& binding: info.host_input_mapping) {
 		args << "--keymap" << binding;
 	}
+	// VR runs on games that declare support, or everywhere with "use VR in
+	// unsupported games". The PSVR pages are experimental.
+	const bool vr_enabled = info.vr_supported || info.vr_force;
+	AddFlag(args, vr_enabled, "--vr");
+	if (vr_enabled) {
+		args << "--vr-view" << EnumToText(info.vr_screen_view);
+		if (info.vr_eye_scale != 100) {
+			args << "--vr-eye-scale" << QString::number(info.vr_eye_scale);
+		}
+		if (info.vr_focal_distance > 0.0) {
+			args << "--vr-focal" << QString::number(info.vr_focal_distance, 'f', 2);
+		}
+		AddFlag(args, info.vr_eye_tracking, "--vr-eye-tracking");
+		AddFlag(args, info.vr_enable_controller, "--vr-enable-controller");
+		AddFlag(args, info.vr_two_mice, "--vr-2-mice");
+		if (!info.vr_mouse_left.isEmpty()) {
+			args << "--vr-mouse-left" << info.vr_mouse_left;
+		}
+		if (!info.vr_mouse_right.isEmpty()) {
+			args << "--vr-mouse-right" << info.vr_mouse_right;
+		}
+		args << "--vr-input-mode" << EnumToText(info.vr_input_mode);
+		if (info.vr_ipd != 63.0) {
+			args << "--vr-ipd" << QString::number(info.vr_ipd, 'f', 3);
+		}
+		const double default_fov[4] = {1.4281480312, 0.9163311720, 1.2437491417, 1.2437491417};
+		const double fov[4]         = {info.vr_fov_tan_out, info.vr_fov_tan_in,
+		                               info.vr_fov_tan_top, info.vr_fov_tan_bottom};
+		static const char* fov_flags[4] = {"--vr-fov-out", "--vr-fov-in", "--vr-fov-top",
+		                                   "--vr-fov-bottom"};
+		for (int i = 0; i < 4; i++) {
+			if (fov[i] != default_fov[i]) {
+				args << fov_flags[i] << QString::number(fov[i], 'f', 4);
+			}
+		}
+		if (info.vr_play_area_width != 2.0) {
+			args << "--vr-play-area-width" << QString::number(info.vr_play_area_width, 'f', 3);
+		}
+		if (info.vr_play_area_depth != 2.0) {
+			args << "--vr-play-area-depth" << QString::number(info.vr_play_area_depth, 'f', 3);
+		}
+		if (info.vr_play_area_height != 2.0) {
+			args << "--vr-play-area-height" << QString::number(info.vr_play_area_height, 'f', 3);
+		}
+		// Passed in both modes: DualSense only honors the eye blink override
+		// and the mouse sensitivity from this list.
+		for (const auto& binding: info.vr_input_mapping) {
+			args << "--keymap" << binding;
+		}
+	}
 	AddFlag(args, info.renderdoc_enabled, "--rd");
 
 	QString game = info.basedir;

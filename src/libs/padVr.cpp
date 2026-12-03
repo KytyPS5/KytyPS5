@@ -1,6 +1,6 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
-#include "graphics/presentation/vrInput.h"
+#include "graphics/presentation/vrDevice.h"
 #include "kernel/pthread.h"
 #include "libs/controller.h"
 #include "libs/errno.h"
@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <mutex>
 
 // Virtual headset only: the PS VR2 Sense controller ports. A headset runtime drives them when one
 // is running; otherwise each hand reads its half of the first player's keyboard or gamepad.
@@ -56,11 +57,17 @@ static_assert(offsetof(PadVrControllerData, timestamp) == 72);
 static_assert(sizeof(PadVrControllerDeviceInformation) == 32);
 
 static std::atomic<bool> g_open[2];
+static std::atomic<bool> g_vibration_disabled[2];
+// Serializes vibration requests with the disable switch so a request already
+// in flight cannot restore haptics after the backend was told to stop.
+static std::mutex        g_vibration_mutex;
 
 int PadVrPortHand(int type) {
 	const bool vr =
 	    type == PAD_PORT_TYPE_VR_CONTROLLER_LEFT || type == PAD_PORT_TYPE_VR_CONTROLLER_LEFT + 1;
-	return vr && Config::VrEnabled() ? type - PAD_PORT_TYPE_VR_CONTROLLER_LEFT : -1;
+	return vr && Config::VrEnabled() && !Config::VrControllerEnabled()
+	           ? type - PAD_PORT_TYPE_VR_CONTROLLER_LEFT
+	           : -1;
 }
 
 int PadVrPort(int user_id, int hand, int index, bool open) {
@@ -84,7 +91,18 @@ int PadVrCheckHandle(int handle) {
 
 int PadVrClose(int handle) {
 	const int hand = PadVrHand(handle);
-	return hand >= 0 && g_open[hand].exchange(false) ? OK : PAD_ERROR_INVALID_HANDLE;
+	if (hand < 0) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	std::lock_guard lock(g_vibration_mutex);
+	if (!g_open[hand].exchange(false)) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	// Backends that re-apply the stored amplitude every frame keep vibrating
+	// after the port closes unless an explicit zero is sent. The disable flag
+	// is left alone so a reopen is not silently muted.
+	Vr::ActiveBackend().SetHaptics(hand, 0.0f, 1.0f);
+	return OK;
 }
 
 static uint8_t ToByte(float value) {
@@ -119,26 +137,34 @@ int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data
 	data->connected_count = pad.connected_count;
 	data->timestamp       = pad.timestamp;
 
-	if (const auto xr = Vr::OpenXrGetController(hand); xr.connected) {
-		// Touch controllers have no button left for the right Options, so the left Menu stands in.
-		const bool options = hand == 1 && Vr::OpenXrGetController(0).menu;
+	const auto xr = Vr::GetController(hand);
+	if (xr.connected) {
 		// Each mapping names both hands; HAND_BUTTONS keeps this hand's half.
+		// Only the right Sense controller has an Options button.
 		const uint32_t buttons = (xr.trigger > 0.5f ? PAD_BUTTON_L2 | PAD_BUTTON_R2 : 0u) |
-		                         (xr.squeeze > 0.5f ? PAD_BUTTON_L1 | PAD_BUTTON_R1 : 0u) |
+		                         (xr.grip > 0.5f ? PAD_BUTTON_L1 | PAD_BUTTON_R1 : 0u) |
 		                         (xr.stick_click ? PAD_BUTTON_L3 | PAD_BUTTON_R3 : 0u) |
 		                         (xr.primary ? PAD_BUTTON_SQUARE | PAD_BUTTON_CROSS : 0u) |
 		                         (xr.secondary ? PAD_BUTTON_TRIANGLE | PAD_BUTTON_CIRCLE : 0u) |
-		                         (options ? PAD_BUTTON_OPTIONS : 0u);
+		                         (xr.menu ? PAD_BUTTON_OPTIONS : 0u);
 		data->buttons          = buttons & HAND_BUTTONS[hand];
 		data->stick_x          = ToByte(xr.stick_x * 0.5f + 0.5f);
 		data->stick_y          = ToByte(0.5f - xr.stick_y * 0.5f);
 		trigger                = ToByte(xr.trigger);
-		if (xr.pose.valid) {
-			std::memcpy(data->orientation, xr.pose.orientation, sizeof(data->orientation));
+		for (int i = 0; i < 4; i++) {
+			data->analog_finger_touch[i] =
+			    static_cast<uint8_t>(std::clamp(xr.fingers[i + 1], 0.0f, 1.0f) * 255.0f + 0.5f);
 		}
+		for (int i = 0; i < 4; i++) {
+			data->finger_touch |= xr.fingers[i + 1] > 0.5f ? (1u << i) : 0u;
+		}
+		std::memcpy(data->acceleration, xr.acceleration, sizeof(data->acceleration));
+		std::memcpy(data->angular_velocity, xr.angular_velocity,
+		            sizeof(data->angular_velocity));
+		std::memcpy(data->orientation, xr.orientation, sizeof(data->orientation));
 		data->connected       = true;
 		data->connected_count = std::max<uint8_t>(data->connected_count, 1);
-		data->timestamp       = LibKernel::KernelGetProcessTime();
+		data->timestamp       = xr.timestamp != 0 ? xr.timestamp : LibKernel::KernelGetProcessTime();
 	}
 	return OK;
 }
@@ -184,6 +210,94 @@ int KYTY_SYSV_ABI PadVrControllerSetVibrationMode(int handle, int mode) {
 static bool PadVrHandlePair(int left_handle, int right_handle) {
 	return left_handle == PAD_HANDLE_VR_LEFT && right_handle == PAD_HANDLE_VR_LEFT + 1 &&
 	       g_open[0].load() && g_open[1].load();
+}
+
+int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity) {
+	PRINT_NAME();
+
+	const int hand = PadVrHand(handle);
+	if (hand < 0) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	// The open check runs under the vibration lock so a request already in
+	// flight cannot store an amplitude after PadVrClose cleared the port.
+	std::lock_guard lock(g_vibration_mutex);
+	if (!g_open[hand].load()) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	if (!g_vibration_disabled[hand].load()) {
+		Vr::ActiveBackend().SetHaptics(hand, intensity / 255.0f, 1.0f);
+	}
+	return OK;
+}
+
+void PadVrSetVibrationDisabled(int hand, bool disabled) {
+	if (hand < 0 || hand >= 2) {
+		return;
+	}
+	std::lock_guard lock(g_vibration_mutex);
+	g_vibration_disabled[hand].store(disabled);
+	if (disabled) {
+		// Backends keep applying the last amplitude every frame, so stopping
+		// requires an explicit zero request.
+		Vr::ActiveBackend().SetHaptics(hand, 0.0f, 1.0f);
+	}
+}
+
+int KYTY_SYSV_ABI PadVrControllerRead(int handle, PadVrControllerData* data, int32_t count) {
+	PRINT_NAME();
+
+	if (count <= 0) {
+		return PAD_ERROR_INVALID_ARG;
+	}
+	if (const auto error = PadVrControllerReadState(handle, data); error != OK) {
+		return error;
+	}
+	for (int32_t i = 1; i < count; i++) {
+		std::memcpy(data + i, data, sizeof(*data));
+	}
+	return OK;
+}
+
+// The combined state is the left and right controller data back to back.
+int KYTY_SYSV_ABI PadVrControllerReadCombinedState(int left_handle, int right_handle,
+                                                   void* state) {
+	PRINT_NAME();
+
+	if (state == nullptr) {
+		return PAD_ERROR_INVALID_ARG;
+	}
+	if (!PadVrHandlePair(left_handle, right_handle)) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	auto* out = static_cast<PadVrControllerData*>(state);
+	if (const auto error = PadVrControllerReadState(left_handle, out); error != OK) {
+		return error;
+	}
+	return PadVrControllerReadState(right_handle, out + 1);
+}
+
+int KYTY_SYSV_ABI PadVrControllerSetTriggerEffect(int handle, const void* effect) {
+	PRINT_NAME();
+
+	const int hand = PadVrHand(handle);
+	if (hand < 0 || !g_open[hand].load()) {
+		return PAD_ERROR_INVALID_HANDLE;
+	}
+	return effect != nullptr ? OK : PAD_ERROR_INVALID_ARG;
+}
+
+int KYTY_SYSV_ABI PadVrControllerGetPhysicalUsbConnectionStatus(void* status) {
+	PRINT_NAME();
+
+	if (!PadInitialized()) {
+		return PAD_ERROR_NOT_INITIALIZED;
+	}
+	if (status == nullptr) {
+		return PAD_ERROR_INVALID_ARG;
+	}
+	// Sense controllers only ever connect wirelessly or through the virtual backend.
+	return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
 int KYTY_SYSV_ABI PadVrControllerSetTriggerEffects(int left_handle, int right_handle,

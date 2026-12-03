@@ -41,16 +41,6 @@ struct VrControllerInput {
 	bool   menu        = false;
 };
 
-// Latest head pose; not valid, at the origin, while no headset session tracks the head.
-[[nodiscard]] VrPose OpenXrGetHeadPose();
-
-// The tracking origin in the stage space, whose floor is at y = 0; not valid without a stage.
-[[nodiscard]] VrPose OpenXrGetOriginInStage();
-
-// Latest state of the left (0) or right (1) controller. While it is not connected the caller keeps
-// using the keyboard or gamepad.
-[[nodiscard]] VrControllerInput OpenXrGetController(int hand);
-
 } // namespace Libs::Vr
 
 #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_VRINPUT_H_

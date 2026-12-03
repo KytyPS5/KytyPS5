@@ -442,10 +442,29 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 	}
 }
 
-void TextureCache::RefreshCopySource(ImageId id) {
+void TextureCache::RefreshCopySource(ImageId id, const char* caller) {
 	auto& image = m_slot_images[id];
 	RefreshImage(id);
 	if (image.IsDefinitelyCpuDirty()) {
+		const auto& info = image.info;
+		uint32_t    mips = 0;
+		for (const auto& mip: info.mip_layout) {
+			mips += mip.size != 0;
+		}
+		LOGF("TextureCache: image copy source remained CPU-dirty after refresh\n"
+		     "\t caller=%s id=%u serial=%" PRIu64 " guest=0x%016" PRIx64 "+0x%" PRIx64
+		     " extent=%ux%ux%u pixel_format=%d guest_format=%u tile_mode=%u samples=%u"
+		     " levels=%u layers=%u depth_id=%u buffer_modified=%d gpu_modified=%d"
+		     " cpu_dirty=%d maybe_cpu_dirty=%d compression=%u stencil_compressed=%d"
+		     " mips=%u pitch=%u\n",
+		     caller, id.index, image.serial, info.data.address, info.data.size,
+		     info.extent.width, info.extent.height, info.extent.depth,
+		     static_cast<int>(info.pixel_format), static_cast<uint32_t>(info.guest_format),
+		     static_cast<uint32_t>(info.tile_mode), info.samples, info.resources.levels,
+		     info.resources.layers, image.depth_id.index, image.IsBufferModified(),
+		     image.IsGpuModified(), image.IsCpuDirty(), image.IsMaybeCpuDirty(),
+		     static_cast<uint32_t>(info.metadata.compression),
+		     info.metadata.stencil_compressed ? 1 : 0, mips, info.pitch);
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
 	}
 }
@@ -544,7 +563,7 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 }
 
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
-	RefreshCopySource(source_id);
+	RefreshCopySource(source_id, "CopyImage");
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
 	TrackImage(destination_id);
@@ -586,7 +605,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
                                 uint32_t layer) {
-	RefreshCopySource(source_id);
+	RefreshCopySource(source_id, "CopyImageMip");
 	if (m_slot_images[destination_id].IsBufferModified()) {
 		RefreshImage(destination_id);
 	}
@@ -708,7 +727,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		}
 	} else if (cached.backing.samples == 1 && replacement.backing.samples > 1 &&
 	           replacement.info.IsDepth()) {
-		RefreshCopySource(cached_id);
+		RefreshCopySource(cached_id, "ResolveDepthOverlap");
 		if (cached.IsBufferModified() || cached.IsDefinitelyCpuDirty()) {
 			EXIT("TextureCache: multisample depth conversion source is not native-current\n");
 		}
@@ -913,7 +932,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
-	RefreshCopySource(source_id);
+	RefreshCopySource(source_id, "ExpandImage");
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
 	if (source.binding.is_bound || source.binding.is_target) {
@@ -1097,6 +1116,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			checked = m_buffer_cache.IsColorMetadataChecked(run(slice), mip.size, keys);
 		}
 		if (checked) {
+			if (Config::GraphicsDebugDumpEnabled()) {
+				static std::atomic<uint32_t> logged_skipped {0};
+				if (logged_skipped.fetch_add(1, std::memory_order_relaxed) < 64) {
+					LOGF("MaterializeColorClear: skipped checked %s metadata addr=0x%016" PRIx64
+					     " size=0x%" PRIx64 " first=%u count=%u keys=0x%x\n",
+					     desc.info.metadata.kind == ImageMetadataKind::Dcc ? "DCC" : "CMASK",
+					     viewed.address, viewed.size, first, count, keys);
+				}
+			}
 			return;
 		}
 		{
@@ -1143,6 +1171,16 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				}
 				command.endRendering();
 				CommitGpuWrite(image);
+				if (Config::GraphicsDebugDumpEnabled()) {
+					static std::atomic<uint32_t> logged_gpu {0};
+					if (logged_gpu.fetch_add(1, std::memory_order_relaxed) < 64) {
+						LOGF("MaterializeColorClear: gpu-checked %s metadata addr=0x%016" PRIx64
+						     " size=0x%" PRIx64 " first=%u count=%u keys=0x%x expand=%d\n",
+						     desc.info.metadata.kind == ImageMetadataKind::Dcc ? "DCC" : "CMASK",
+						     viewed.address, viewed.size, first, count, keys,
+						     expand ? 1 : 0);
+					}
+				}
 				return;
 			}
 		}
@@ -1612,6 +1650,29 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		ImageId              candidate_id = id;
 		ImageSubresourceRange candidate_subresources {
 		    0, owner.info.resources.levels, 0, owner.info.TransferLayers()};
+		const auto resolve_slice_range = [&](uint64_t base_addr, uint64_t total_size,
+		                                     uint32_t total_layers, uint32_t& out_base_layer,
+		                                     uint32_t& out_layer_count) {
+			if (base_addr == address && total_size == size) {
+				out_base_layer  = 0;
+				out_layer_count = total_layers;
+				return true;
+			}
+			if (owner.info.IsVolume() || total_layers <= 1 || total_size == 0 ||
+			    total_size % total_layers != 0) {
+				return false;
+			}
+			const uint64_t slice_size = total_size / total_layers;
+			if (address < base_addr || size == 0 || size > total_size - (address - base_addr) ||
+			    (address - base_addr) % slice_size != 0 || size % slice_size != 0) {
+				return false;
+			}
+			out_base_layer  = static_cast<uint32_t>((address - base_addr) / slice_size);
+			out_layer_count = static_cast<uint32_t>(size / slice_size);
+			return true;
+		};
+		uint32_t base_layer  = 0;
+		uint32_t layer_count = 0;
 		if (owner.depth_id && owner.info.data.address == address &&
 		    owner.info.data.size == size) {
 			candidate              = vk::ImageAspectFlagBits::eStencil;
@@ -1621,9 +1682,11 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 			if (depth.backing.image == nullptr || !depth.info.HasStencil()) {
 				continue;
 			}
-		} else if (!owner.depth_id && owner.info.data.address == address &&
-		           owner.info.data.size == size) {
-			candidate = DataAspect(owner.info.pixel_format);
+		} else if (!owner.depth_id &&
+		           resolve_slice_range(owner.info.data.address, owner.info.data.size,
+		                               owner.info.TransferLayers(), base_layer, layer_count)) {
+			candidate              = DataAspect(owner.info.pixel_format);
+			candidate_subresources = {0, owner.info.resources.levels, base_layer, layer_count};
 		}
 		if (!candidate) {
 			continue;
@@ -1658,6 +1721,15 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	ClearImage(command, selected, image.backing.format,
 	           {aspect, subresources.base_level, subresources.level_count,
 	            subresources.base_layer, subresources.layer_count}, clear);
+	if (Config::GraphicsDebugDumpEnabled()) {
+		static std::atomic<uint32_t> logged_clear {0};
+		if (logged_clear.fetch_add(1, std::memory_order_relaxed) < 64) {
+			LOGF("ClearImageFromBuffer: cleared id=%u addr=0x%016" PRIx64 " size=0x%" PRIx64
+			     " layers=%u..%u value=0x%08" PRIx32 "\n",
+			     selected.index, address, size, subresources.base_layer,
+			     subresources.base_layer + subresources.layer_count, packed_clear);
+		}
+	}
 	if (stencil_id) {
 		TrackImage(stencil_id);
 		CommitGpuWrite(m_slot_images[stencil_id]);
@@ -1961,12 +2033,26 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-		if (image.info.data.address != address) {
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+		if (image.info.data.address == address) {
+			image.ClearGpuModified();
+			image.MarkBufferModified();
 			return;
 		}
-		image.ClearGpuModified();
-		image.MarkBufferModified();
+		if (image.Overlaps(address, size) && !image.depth_id && !image.IsGpuModified()) {
+			image.MarkBufferModified();
+			return;
+		}
+		if (image.Overlaps(address, size) && Config::GraphicsDebugDumpEnabled()) {
+			static std::atomic<uint32_t> logged_partial {0};
+			if (logged_partial.fetch_add(1, std::memory_order_relaxed) < 32) {
+				LOGF("InvalidateMemoryFromGPU: partial overlap on image id=%u "
+				     "img=0x%016" PRIx64 "+0x%" PRIx64 " write=0x%016" PRIx64 "+0x%" PRIx64
+				     " gpu_modified=%d\n",
+				     id.index, image.info.data.address, image.info.data.size, address, size,
+				     image.IsGpuModified() ? 1 : 0);
+			}
+		}
 	});
 }
 

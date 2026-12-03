@@ -83,6 +83,7 @@ void Disconnect(int id);
 // Moves the keyboard to the next player (shared with player 1, then 1-4) while the game runs.
 void CycleKeyboardPlayer();
 void SetButton(int id, uint32_t button, bool down);
+void SetVibrationDisabled(int id, bool disabled);
 void SetAxis(int id, Axis axis, int value);
 void SetRightStick(int id, int x, int y);
 // A host input controller touch also presses the touch pad button unless click is false.
@@ -91,6 +92,12 @@ void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
 void ToggleGyroEmulation(int id);
 void ResetInputState();
 int  GetActiveControllerId();
+// Disables host vibration on the player routing the given host device id.
+bool SetVibrationDisabledForDevice(int id, bool disabled);
+// Disables vibration for the pad port behind a handle (standard, special or Sense).
+bool SetVibrationDisabledForHandle(int handle, bool disabled);
+// Restores the default light bar colour on every port of the given type.
+void ResetLightBarByPortType(int type);
 // True when the player has a keyboard or gamepad assigned.
 bool IsPlayerConnected(int player);
 
@@ -98,6 +105,14 @@ enum class Setting { SpeakerVolume, VibrationIntensity, TriggerEffectIntensity }
 
 void  CycleSetting(Setting setting);
 float GetSettingScale(Setting setting);
+
+// Virtual headset support: vibrate the host device of a player (0..MAX_PLAYERS-1).
+void SetPlayerVibration(int player, uint8_t large_motor, uint8_t small_motor);
+// Disables host vibration for a player until re-enabled.
+void SetPlayerVibrationDisabled(int player, bool disabled);
+// Copies the player's latest input state into PadData regardless of open ports;
+// returns false for an invalid player.
+bool GetPlayerStateSnapshot(int player, PadData* data);
 
 int  PadCheckHandle(int handle);
 bool PadInitialized();
@@ -119,6 +134,8 @@ int PadVrPortHand(int type);
 int PadVrPort(int user_id, int hand, int index, bool open);
 int PadVrCheckHandle(int handle);
 int PadVrClose(int handle);
+// Per-hand vibration gate for the Sense controller ports.
+void PadVrSetVibrationDisabled(int hand, bool disabled);
 
 struct PadVrControllerData;
 struct PadVrControllerDeviceInformation {
@@ -131,13 +148,19 @@ struct PadVrControllerDeviceInformation {
 };
 
 int KYTY_SYSV_ABI PadVrControllerReadState(int handle, PadVrControllerData* data);
+int KYTY_SYSV_ABI PadVrControllerRead(int handle, PadVrControllerData* data, int32_t count);
+int KYTY_SYSV_ABI PadVrControllerReadCombinedState(int left_handle, int right_handle,
+                                                   void* state);
 int KYTY_SYSV_ABI PadVrControllerGetDeviceInformation(int                               handle,
                                                       PadVrControllerDeviceInformation* info);
+int KYTY_SYSV_ABI PadVrControllerSetVibration(int handle, uint8_t intensity);
 int KYTY_SYSV_ABI PadVrControllerSetVibrationMode(int handle, int mode);
+int KYTY_SYSV_ABI PadVrControllerSetTriggerEffect(int handle, const void* effect);
 int KYTY_SYSV_ABI PadVrControllerSetTriggerEffects(int left_handle, int right_handle,
                                                    const PadTriggerEffectParam* param);
 int KYTY_SYSV_ABI PadVrControllerGetTriggerEffectStates(int left_handle, int right_handle,
                                                         PadTriggerEffectStateInformation* info);
+int KYTY_SYSV_ABI PadVrControllerGetPhysicalUsbConnectionStatus(void* status);
 
 int KYTY_SYSV_ABI PadInit();
 int KYTY_SYSV_ABI PadOpen(int user_id, int type, int index, const void* param);

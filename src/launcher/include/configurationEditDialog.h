@@ -2,14 +2,22 @@
 #define CONFIGURATION_EDIT_DIALOG_H
 
 #include <QDialog>
+#include <QHash>
 #include <QString>
 #include <QStringList>
 class QByteArray;
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QGridLayout;
 class QGroupBox;
+class QLabel;
+class QPushButton;
 class QLineEdit;
 class QListWidget;
 class QMoveEvent;
 class QResizeEvent;
+class QSpinBox;
 class QToolButton;
 class QSettings;
 class QWidget;
@@ -48,9 +56,32 @@ private:
 	bool                         m_global_settings        = false;
 	bool                         m_geometry_restored      = false;
 
+	// PSVR settings page (experimental). Input mapping lives in the Controls dialog.
+	QComboBox*      m_vr_view         = nullptr;
+	QSpinBox*       m_vr_eye_scale    = nullptr;
+	QComboBox*      m_vr_focal_mode   = nullptr;
+	QDoubleSpinBox* m_vr_focal        = nullptr;
+	QCheckBox*      m_vr_eye_tracking      = nullptr;
+	QCheckBox*      m_vr_force             = nullptr;
+	QCheckBox*      m_vr_enable_controller = nullptr;
+	QDoubleSpinBox* m_vr_ipd          = nullptr;
+	QDoubleSpinBox* m_vr_fov_out      = nullptr;
+	QDoubleSpinBox* m_vr_fov_in       = nullptr;
+	QDoubleSpinBox* m_vr_fov_top      = nullptr;
+	QDoubleSpinBox* m_vr_fov_bottom   = nullptr;
+	QDoubleSpinBox* m_vr_play_w       = nullptr;
+	QDoubleSpinBox* m_vr_play_d       = nullptr;
+	QDoubleSpinBox* m_vr_play_h       = nullptr;
+	// Bitmask of VR fields the user edited; untouched fields keep their
+	// configured values so control clamping/rounding cannot corrupt them.
+	uint32_t        m_vr_touched      = 0;
+
 protected:
 	void Init(const Configuration& info);
 	void InitGameDirectories();
+	void InitVrTabs();
+	void LoadVrInfo(const Configuration& info);
+	void UpdateVrInfo(Configuration& info);
 	void AddGameDirectoryItem(const QString& dir);
 	void MakeTabsScrollable();
 	void GrowToFitContents();

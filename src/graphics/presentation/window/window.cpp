@@ -1,4 +1,4 @@
-﻿#include "graphics/presentation/window.h"
+#include "graphics/presentation/window.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -17,6 +17,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
+#include "graphics/presentation/vrDevice.h"
 #include "graphics/presentation/window/hostInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
@@ -354,6 +355,9 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 	}
 
 	if (f.down || f.up) {
+		if (Config::VrEnabled()) {
+			Vr::InputPadButton(f.button, f.down);
+		}
 		HostInputPadButton(f.id, f.button, f.down);
 	}
 
@@ -514,6 +518,23 @@ void WindowContext::ProcessEvent(double time_s) {
 		}
 	}
 	if (ProcessSystemOverlayInput(*event)) {
+		// The overlay swallowed the event, but releases must still reach the
+		// virtual headset so a held VR input cannot stick.
+		if (Config::VrEnabled()) {
+			switch (event->type) {
+				case SDL_EVENT_KEY_UP:
+					Vr::InputKey(static_cast<int>(event->key.key), false);
+					break;
+				case SDL_EVENT_MOUSE_BUTTON_UP:
+					Vr::InputMouseButton(static_cast<int>(event->button.which),
+					                     event->button.button, false);
+					break;
+				case SDL_EVENT_MOUSE_REMOVED:
+					Vr::InputMouseRemoved(static_cast<int>(event->mdevice.which));
+					break;
+				default: break;
+			}
+		}
 		return;
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
@@ -523,6 +544,49 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type >= SDL_EVENT_DISPLAY_FIRST && event->type <= SDL_EVENT_DISPLAY_LAST) {
 		ProcessDisplayEvent(event->display);
 		return;
+	}
+
+	// The virtual headset consumes raw input even while a guest has the keyboard.
+	if (Config::VrEnabled()) {
+		switch (event->type) {
+			case SDL_EVENT_KEY_DOWN:
+			case SDL_EVENT_KEY_UP: {
+				// Alt+Return is the fullscreen toggle, not a VR input. Only the
+				// press is swallowed: a release must always reach the virtual
+				// headset or a Return pressed before Alt would stay held.
+				const bool alt_enter =
+				    event->type == SDL_EVENT_KEY_DOWN &&
+				    (event->key.key == SDLK_RETURN || event->key.key == SDLK_KP_ENTER) &&
+				    (event->key.mod & SDL_KMOD_ALT) != 0;
+				// Key repeats are not new presses: after Alt+Return is swallowed,
+				// a held Return must not reach VR as a fresh key-down.
+				const bool repeat = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat != 0;
+				if (!alt_enter && !repeat) {
+					Vr::InputKey(static_cast<int>(event->key.key),
+					             event->type == SDL_EVENT_KEY_DOWN);
+				}
+				break;
+			}
+			case SDL_EVENT_MOUSE_BUTTON_DOWN:
+			case SDL_EVENT_MOUSE_BUTTON_UP:
+				Vr::InputMouseButton(static_cast<int>(event->button.which), event->button.button,
+				                     event->button.down);
+				break;
+			case SDL_EVENT_MOUSE_WHEEL:
+				Vr::InputMouseWheel(static_cast<int>(event->wheel.which), event->wheel.x,
+				                    event->wheel.y);
+				break;
+			case SDL_EVENT_MOUSE_MOTION:
+				if (Config::VrTwoMiceEnabled() || HostInputIsMouseToJoystickEnabled()) {
+					Vr::InputMouseMotion(static_cast<int>(event->motion.which),
+					                     event->motion.xrel, event->motion.yrel);
+				}
+				break;
+			case SDL_EVENT_MOUSE_REMOVED:
+				Vr::InputMouseRemoved(static_cast<int>(event->mdevice.which));
+				break;
+			default: break;
+		}
 	}
 
 	switch (event->type) {

@@ -477,6 +477,12 @@ ConfigurationListWidget::CreateConfiguration(const ConfigurationItem& item) cons
 		info->elf = custom->elf;
 	}
 	info->host_input_mapping = m_global_info.host_input_mapping;
+	// PSVR2 input mapping is global too, like the host input mapping.
+	info->vr_input_mapping = m_global_info.vr_input_mapping;
+	info->vr_input_mode    = m_global_info.vr_input_mode;
+	info->vr_two_mice      = m_global_info.vr_two_mice;
+	info->vr_mouse_left    = m_global_info.vr_mouse_left;
+	info->vr_mouse_right   = m_global_info.vr_mouse_right;
 	info->addons_dir         = m_addons_dir;
 	info->addcont            = m_addcont.value(item.GetInfo().title_id.trimmed().toUpper());
 	return info;
@@ -1028,9 +1034,15 @@ void ConfigurationListWidget::ExportGameSettings(QWidget* parent) const {
 }
 
 void ConfigurationListWidget::edit_input_mapping() {
-	InputMappingDialog dialog(m_global_info.host_input_mapping, m_controller_preview, this);
+	InputMappingDialog dialog(m_global_info.host_input_mapping, m_controller_preview,
+	                          &m_global_info, this);
 	if (dialog.exec() == QDialog::Accepted) {
 		m_global_info.host_input_mapping = dialog.Mapping();
+		m_global_info.vr_input_mapping   = dialog.VrMapping();
+		m_global_info.vr_input_mode      = dialog.VrMode();
+		m_global_info.vr_two_mice        = dialog.VrTwoMiceEnabled();
+		m_global_info.vr_mouse_left      = dialog.VrMouseLeftId();
+		m_global_info.vr_mouse_right     = dialog.VrMouseRightId();
 		WriteSettings();
 	}
 }

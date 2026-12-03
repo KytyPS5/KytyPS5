@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -45,6 +46,27 @@
 constexpr char SETTINGS_CFG_DIALOG[]               = "ConfigurationEditDialog";
 constexpr char SETTINGS_CFG_LAST_GEOMETRY[]        = "geometry";
 constexpr int  GLOBAL_SETTINGS_GAME_DIRS_MIN_WIDTH = 400;
+
+// Dirty bits for the PSVR page: a field is written back on save only when the
+// user changed its control, so values the controls cannot represent exactly
+// (out-of-range focal distance, extra FOV decimals) survive unrelated edits.
+enum VrField : uint32_t {
+	VR_VIEW          = 1u << 0,
+	VR_EYE_SCALE     = 1u << 1,
+	VR_FOCAL         = 1u << 2,
+	VR_EYE_TRACKING  = 1u << 3,
+	VR_FORCE         = 1u << 4,
+	VR_IPD           = 1u << 5,
+	VR_FOV_OUT       = 1u << 6,
+	VR_FOV_IN        = 1u << 7,
+	VR_FOV_TOP       = 1u << 8,
+	VR_FOV_BOTTOM    = 1u << 9,
+	VR_PLAY_W        = 1u << 10,
+	VR_PLAY_D            = 1u << 11,
+	VR_PLAY_H            = 1u << 12,
+	VR_ENABLE_CONTROLLER = 1u << 13,
+	VR_ALL               = 0x3FFFu,
+};
 
 static void UpdateControllerColorButton(QPushButton* button, const QString& hex) {
 	const QColor color(hex);
@@ -128,6 +150,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
     : QDialog(parent, Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint),
       m_ui(new Ui::ConfigurationEditDialog), m_info(info) {
 	m_ui->setupUi(this);
+	InitVrTabs();
 	MakeTabsScrollable();
 	InitGameDirectories();
 	m_ui->controller_group->setVisible(false);
@@ -365,6 +388,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->lineEdit_printf_file->setEnabled(info.printf_direction ==
 	                                       Configuration::LogDirection::File);
 	m_ui->checkBox_profiler->setChecked(info.profiler_enabled);
+	LoadVrInfo(info);
 }
 
 void ConfigurationEditDialog::InitGameDirectories() {
@@ -641,6 +665,7 @@ void ConfigurationEditDialog::save() {
 	}
 
 	UpdateInfo(m_info, *m_ui, m_global_settings);
+	UpdateVrInfo(m_info);
 
 	emit accept();
 }
@@ -648,6 +673,8 @@ void ConfigurationEditDialog::save() {
 void ConfigurationEditDialog::clear() {
 	Configuration default_info;
 	Init(default_info);
+	// A reset marks every VR field as edited so the defaults are written back.
+	m_vr_touched = VR_ALL;
 
 	if (m_global_settings) {
 		emit PreviewControllerColor({});
@@ -704,4 +731,235 @@ void ConfigurationEditDialog::remove_selected_game_directories() {
 
 void ConfigurationEditDialog::update_game_directory_buttons() {
 	m_remove_game_dir_button->setEnabled(!m_game_dirs_list->selectedItems().isEmpty());
+}
+
+void ConfigurationEditDialog::InitVrTabs() {
+	auto* tabs = m_ui->settings_tabs;
+
+	// ---- PSVR settings page ----
+	auto* page        = new QWidget(this);
+	auto* page_layout = new QVBoxLayout(page);
+	page_layout->setSpacing(10);
+
+	auto* experimental = new QLabel(tr("PSVR support is experimental."), page);
+	experimental->setWordWrap(true);
+	page_layout->addWidget(experimental);
+
+	auto* view_row = new QHBoxLayout;
+	view_row->addWidget(new QLabel(tr("Screen view"), page));
+	m_vr_view = new QComboBox(page);
+	m_vr_view->addItem(tr("Left eye"),
+	                   static_cast<int>(Configuration::VrScreenView::LeftEye));
+	m_vr_view->addItem(tr("Right eye"),
+	                   static_cast<int>(Configuration::VrScreenView::RightEye));
+	m_vr_view->addItem(tr("Side-by-side"),
+	                   static_cast<int>(Configuration::VrScreenView::SideBySide));
+	m_vr_view->addItem(tr("Off"), static_cast<int>(Configuration::VrScreenView::Off));
+	m_vr_view->setToolTip(
+	    tr("Which eye image the window mirrors while the headset port is active. "
+	       "Off keeps showing the normal game output."));
+	view_row->addWidget(m_vr_view);
+	view_row->addStretch(1);
+	page_layout->addLayout(view_row);
+
+	auto* scale_row = new QHBoxLayout;
+	scale_row->addWidget(new QLabel(tr("Per-eye render scale"), page));
+	m_vr_eye_scale = new QSpinBox(page);
+	m_vr_eye_scale->setRange(25, 400);
+	m_vr_eye_scale->setSuffix(QStringLiteral(" %"));
+	m_vr_eye_scale->setToolTip(
+	    tr("Renders each eye at this percentage of the recommended resolution. "
+	       "Experimental; applies to OpenXR headsets."));
+	scale_row->addWidget(m_vr_eye_scale);
+	scale_row->addStretch(1);
+	page_layout->addLayout(scale_row);
+
+	auto* focal_row = new QHBoxLayout;
+	focal_row->addWidget(new QLabel(tr("Focal distance"), page));
+	m_vr_focal_mode = new QComboBox(page);
+	m_vr_focal_mode->addItem(tr("Auto"), 0.0);
+	m_vr_focal_mode->addItem(tr("Custom"), 1.0);
+	focal_row->addWidget(m_vr_focal_mode);
+	m_vr_focal = new QDoubleSpinBox(page);
+	m_vr_focal->setRange(0.1, 20.0);
+	m_vr_focal->setSingleStep(0.1);
+	m_vr_focal->setDecimals(2);
+	m_vr_focal->setSuffix(QStringLiteral(" m"));
+	m_vr_focal->setValue(2.0);
+	m_vr_focal->setEnabled(false);
+	m_vr_focal->setToolTip(
+	    tr("Virtual image distance reported to the game. Experimental."));
+	focal_row->addWidget(m_vr_focal);
+	focal_row->addStretch(1);
+	page_layout->addLayout(focal_row);
+	connect(m_vr_focal_mode, &QComboBox::currentIndexChanged, this,
+	        [this](int index) { m_vr_focal->setEnabled(index == 1); });
+
+	m_vr_eye_tracking = new QCheckBox(tr("Eye tracking"), page);
+	m_vr_eye_tracking->setToolTip(
+	    tr("Report gaze from eye tracking. When off, games fall back to the "
+	       "screen centre. Experimental."));
+	page_layout->addWidget(m_vr_eye_tracking);
+
+	m_vr_force = new QCheckBox(tr("Use VR in unsupported games"), page);
+	m_vr_force->setToolTip(
+	    tr("Allow the VR stack in games that do not declare VR support. "
+	       "Experimental."));
+	page_layout->addWidget(m_vr_force);
+
+	m_vr_enable_controller = new QCheckBox(tr("Abilitare emulazione controller mentre si usa il PSVR2"), page);
+	m_vr_enable_controller->setToolTip(
+	    tr("When disabled (default), games only see the PSVR2 Sense controllers. "
+	       "When enabled, games see a connected DualSense instead of the PSVR2 Sense controllers."));
+	page_layout->addWidget(m_vr_enable_controller);
+
+	// Fallback headset values, used when the runtime cannot report the real
+	// ones (for example the virtual headset or a runtime without eye metrics).
+	auto* stubs_group = new QGroupBox(tr("Headset fallback values"), page);
+	stubs_group->setToolTip(
+	    tr("Reported to games when the runtime cannot measure the real values. "
+	       "Experimental."));
+	auto* grid = new QGridLayout(stubs_group);
+	grid->setHorizontalSpacing(8);
+
+	const auto add_spin = [&](int row, const QString& label, QDoubleSpinBox*& slot,
+	                          double minimum, double maximum, const QString& suffix,
+	                          const QString& tip) {
+		grid->addWidget(new QLabel(label, stubs_group), row, 0);
+		slot = new QDoubleSpinBox(stubs_group);
+		slot->setRange(minimum, maximum);
+		slot->setSingleStep(0.1);
+		slot->setDecimals(3);
+		slot->setSuffix(suffix);
+		slot->setToolTip(tip);
+		grid->addWidget(slot, row, 1);
+	};
+	add_spin(0, tr("IPD (lens separation)"), m_vr_ipd, 40.0, 100.0, QStringLiteral(" mm"),
+	         tr("Interpupillary distance reported to the game when the headset "
+	            "cannot measure it."));
+	add_spin(1, tr("FOV tangent, out"), m_vr_fov_out, 0.05, 5.0, QString(),
+	         tr("Outermost (temporal) field-of-view tangent per eye."));
+	add_spin(2, tr("FOV tangent, in"), m_vr_fov_in, 0.05, 5.0, QString(),
+	         tr("Innermost (nasal) field-of-view tangent per eye."));
+	add_spin(3, tr("FOV tangent, top"), m_vr_fov_top, 0.05, 5.0, QString(),
+	         tr("Upper field-of-view tangent."));
+	add_spin(4, tr("FOV tangent, bottom"), m_vr_fov_bottom, 0.05, 5.0, QString(),
+	         tr("Lower field-of-view tangent."));
+	add_spin(5, tr("Play area width"), m_vr_play_w, 0.25, 20.0, QStringLiteral(" m"),
+	         tr("Fallback play area used when the runtime has no stage bounds."));
+	add_spin(6, tr("Play area depth"), m_vr_play_d, 0.25, 20.0, QStringLiteral(" m"),
+	         tr("Fallback play area depth."));
+	add_spin(7, tr("Play area height"), m_vr_play_h, 0.25, 20.0, QStringLiteral(" m"),
+	         tr("Fallback play area height, centred on the tracking origin."));
+	grid->setColumnStretch(1, 1);
+	page_layout->addWidget(stubs_group);
+
+	page_layout->addStretch(1);
+	tabs->addTab(page, tr("PSVR"));
+
+	// Mark each VR field dirty on user edits only; LoadVrInfo resets the mask
+	// after filling the controls.
+	const auto touch = [this](uint32_t bit) {
+		return [this, bit] { m_vr_touched |= bit; };
+	};
+	connect(m_vr_view, &QComboBox::currentIndexChanged, this, touch(VR_VIEW));
+	connect(m_vr_eye_scale, qOverload<int>(&QSpinBox::valueChanged), this,
+	        touch(VR_EYE_SCALE));
+	connect(m_vr_focal_mode, &QComboBox::currentIndexChanged, this, touch(VR_FOCAL));
+	connect(m_vr_focal, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOCAL));
+	connect(m_vr_eye_tracking, &QCheckBox::toggled, this, touch(VR_EYE_TRACKING));
+	connect(m_vr_force, &QCheckBox::toggled, this, touch(VR_FORCE));
+	connect(m_vr_enable_controller, &QCheckBox::toggled, this, touch(VR_ENABLE_CONTROLLER));
+	connect(m_vr_ipd, qOverload<double>(&QDoubleSpinBox::valueChanged), this, touch(VR_IPD));
+	connect(m_vr_fov_out, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_OUT));
+	connect(m_vr_fov_in, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_IN));
+	connect(m_vr_fov_top, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_TOP));
+	connect(m_vr_fov_bottom, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_FOV_BOTTOM));
+	connect(m_vr_play_w, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_PLAY_W));
+	connect(m_vr_play_d, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_PLAY_D));
+	connect(m_vr_play_h, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+	        touch(VR_PLAY_H));
+}
+
+
+
+void ConfigurationEditDialog::LoadVrInfo(const Configuration& info) {
+	const int view_index =
+	    qMax(0, m_vr_view->findData(static_cast<int>(info.vr_screen_view)));
+	m_vr_view->setCurrentIndex(view_index);
+	m_vr_eye_scale->setValue(info.vr_eye_scale);
+	const bool focal_auto = info.vr_focal_distance <= 0.0;
+	m_vr_focal_mode->setCurrentIndex(focal_auto ? 0 : 1);
+	m_vr_focal->setValue(focal_auto ? 2.0 : info.vr_focal_distance);
+	m_vr_focal->setEnabled(!focal_auto);
+	m_vr_eye_tracking->setChecked(info.vr_eye_tracking);
+	m_vr_force->setChecked(info.vr_force);
+	m_vr_enable_controller->setChecked(info.vr_enable_controller);
+	m_vr_ipd->setValue(info.vr_ipd);
+	m_vr_fov_out->setValue(info.vr_fov_tan_out);
+	m_vr_fov_in->setValue(info.vr_fov_tan_in);
+	m_vr_fov_top->setValue(info.vr_fov_tan_top);
+	m_vr_fov_bottom->setValue(info.vr_fov_tan_bottom);
+	m_vr_play_w->setValue(info.vr_play_area_width);
+	m_vr_play_d->setValue(info.vr_play_area_depth);
+	m_vr_play_h->setValue(info.vr_play_area_height);
+	// Programmatic fills above fire the change signals; only edits made after
+	// this point count.
+	m_vr_touched = 0;
+}
+
+
+void ConfigurationEditDialog::UpdateVrInfo(Configuration& info) {
+	if (m_vr_touched & VR_VIEW) {
+		info.vr_screen_view = static_cast<Configuration::VrScreenView>(
+		    m_vr_view->currentData().toInt());
+	}
+	if (m_vr_touched & VR_EYE_SCALE) {
+		info.vr_eye_scale = m_vr_eye_scale->value();
+	}
+	if (m_vr_touched & VR_FOCAL) {
+		// Explicit Auto selection still saves 0.0.
+		info.vr_focal_distance =
+		    m_vr_focal_mode->currentIndex() == 0 ? 0.0 : m_vr_focal->value();
+	}
+	if (m_vr_touched & VR_EYE_TRACKING) {
+		info.vr_eye_tracking = m_vr_eye_tracking->isChecked();
+	}
+	if (m_vr_touched & VR_FORCE) {
+		info.vr_force = m_vr_force->isChecked();
+	}
+	if (m_vr_touched & VR_ENABLE_CONTROLLER) {
+		info.vr_enable_controller = m_vr_enable_controller->isChecked();
+	}
+	if (m_vr_touched & VR_IPD) {
+		info.vr_ipd = m_vr_ipd->value();
+	}
+	if (m_vr_touched & VR_FOV_OUT) {
+		info.vr_fov_tan_out = m_vr_fov_out->value();
+	}
+	if (m_vr_touched & VR_FOV_IN) {
+		info.vr_fov_tan_in = m_vr_fov_in->value();
+	}
+	if (m_vr_touched & VR_FOV_TOP) {
+		info.vr_fov_tan_top = m_vr_fov_top->value();
+	}
+	if (m_vr_touched & VR_FOV_BOTTOM) {
+		info.vr_fov_tan_bottom = m_vr_fov_bottom->value();
+	}
+	if (m_vr_touched & VR_PLAY_W) {
+		info.vr_play_area_width = m_vr_play_w->value();
+	}
+	if (m_vr_touched & VR_PLAY_D) {
+		info.vr_play_area_depth = m_vr_play_d->value();
+	}
+	if (m_vr_touched & VR_PLAY_H) {
+		info.vr_play_area_height = m_vr_play_h->value();
+	}
 }

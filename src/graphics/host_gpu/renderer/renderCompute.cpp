@@ -76,6 +76,14 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 				const auto descriptor =
 				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 				if (cache.ClearMeta(descriptor.Base48())) {
+					if (Config::GraphicsDebugDumpEnabled()) {
+						static std::atomic<uint32_t> logged_meta {0};
+						if (logged_meta.fetch_add(1, std::memory_order_relaxed) < 32) {
+							LOGF("TryConsumeComputeMetaClear: cleared meta addr=0x%016" PRIx64
+							     " shader=0x%016" PRIx64 "\n",
+							     descriptor.Base48(), program.shader_hash);
+						}
+					}
 					return true;
 				}
 			}

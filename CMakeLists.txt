@@ -657,10 +657,20 @@ target_include_directories(playgo_tests PRIVATE ${inc_headers})
 add_executable(vr_tracker2_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/VrTracker2Tests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libVrTracker2.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/vrDevice.cpp"
 	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
 target_link_libraries(vr_tracker2_tests common kyty_test_gtest)
 target_include_directories(vr_tracker2_tests PRIVATE ${inc_headers})
+
+add_executable(hmd2_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/Hmd2Tests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libHmd2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(hmd2_tests common kyty_test_gtest)
+target_include_directories(hmd2_tests PRIVATE ${inc_headers}
+	"${KYTY_THIRD_PARTY_DIR}/Vulkan-Headers/include")
 
 add_executable(font_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/FontTests.cpp"
@@ -838,6 +848,7 @@ if(BUILD_TESTING)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
+	add_test(NAME hmd2 COMMAND $<TARGET_FILE:hmd2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
@@ -962,6 +973,7 @@ if(BUILD_TESTING)
 		rtc_tests
 		playgo_tests
 		vr_tracker2_tests
+		hmd2_tests
 		user_service_tests
 	)
 endif()

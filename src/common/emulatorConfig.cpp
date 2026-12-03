@@ -121,6 +121,74 @@ bool VrEnabled() {
 	return g_config->vr_enabled;
 }
 
+bool VrTwoMiceEnabled() {
+	return g_config->vr_two_mice;
+}
+
+const std::string& GetVrMouseLeft() {
+	return g_config->vr_mouse_left;
+}
+
+const std::string& GetVrMouseRight() {
+	return g_config->vr_mouse_right;
+}
+
+VrScreenView GetVrScreenView() {
+	return g_config->vr_screen_view;
+}
+
+uint32_t GetVrEyeScale() {
+	return std::clamp(g_config->vr_eye_scale, 25u, 400u);
+}
+
+float GetVrFocalDistance() {
+	return g_config->vr_focal_distance;
+}
+
+bool VrEyeTrackingEnabled() {
+	return g_config->vr_eye_tracking;
+}
+
+bool VrControllerEnabled() {
+	return g_config->vr_enable_controller;
+}
+
+VrInputMode GetVrInputMode() {
+	return g_config->vr_input_mode;
+}
+
+float GetVrIpdMm() {
+	return std::clamp(g_config->vr_ipd_mm, 40.0f, 100.0f);
+}
+
+float GetVrFovTanOut() {
+	return std::clamp(g_config->vr_fov_tan_out, 0.05f, 5.0f);
+}
+
+float GetVrFovTanIn() {
+	return std::clamp(g_config->vr_fov_tan_in, 0.05f, 5.0f);
+}
+
+float GetVrFovTanTop() {
+	return std::clamp(g_config->vr_fov_tan_top, 0.05f, 5.0f);
+}
+
+float GetVrFovTanBottom() {
+	return std::clamp(g_config->vr_fov_tan_bottom, 0.05f, 5.0f);
+}
+
+float GetVrPlayAreaWidth() {
+	return std::clamp(g_config->vr_play_area_width, 0.25f, 20.0f);
+}
+
+float GetVrPlayAreaDepth() {
+	return std::clamp(g_config->vr_play_area_depth, 0.25f, 20.0f);
+}
+
+float GetVrPlayAreaHeight() {
+	return std::clamp(g_config->vr_play_area_height, 0.25f, 20.0f);
+}
+
 bool Ps5ProEnabled() {
 	return g_config->pro_enabled;
 }

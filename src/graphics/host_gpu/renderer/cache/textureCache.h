@@ -252,7 +252,7 @@ private:
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
 	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
 	                               vk::CommandBuffer command);
-	void RefreshCopySource(ImageId id);
+	void RefreshCopySource(ImageId id, const char* caller);
 	[[nodiscard]] bool CopyD16(Image& destination, Image& source);
 	void               CopyImage(ImageId destination, ImageId source);
 	// The depth image's stencil plane record covering exactly range, or none.

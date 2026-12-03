@@ -130,6 +130,7 @@ public:
 	void ResetInputState();
 	void GetConnectionInfo(bool* flag, int* count);
 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
+	void SetVibrationDisabled(bool disabled);
 	int  GetActiveControllerId();
 	void SetLightBar(uint8_t r, uint8_t g, uint8_t b);
 	bool SetTriggerEffect(const PadTriggerEffectParam& param);
@@ -179,6 +180,7 @@ private:
 	// The game's last requests, re-sent when their intensity setting changes.
 	std::array<uint8_t, 2> m_vibration {};
 	uint64_t               m_vibration_until = 0;
+	bool                   m_vibration_disabled = false;
 	PadTriggerEffectParam  m_trigger_effect {};
 	PadTriggerEffectStateInformation m_trigger_state {};
 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
@@ -534,8 +536,11 @@ void GameController::SetDevices(int active_id) {
 	m_states_num    = 0;
 	m_first_state   = 0;
 	m_next_touch_id = 1;
-	m_vibration          = {};
-	m_vibration_until    = 0;
+	m_vibration                = {};
+	m_vibration_until          = 0;
+	// m_vibration_disabled intentionally survives device changes: the guest
+	// disabled vibration until it re-enables it, and a replacement pad must
+	// not start rumbling from an old request.
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
 }
@@ -872,11 +877,19 @@ void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 	ApplyVibration();
 }
 
+void GameController::SetVibrationDisabled(bool disabled) {
+	Common::LockGuard lock(m_mutex);
+	m_vibration_disabled = disabled;
+	ApplyVibration();
+}
+
 void GameController::ApplyVibration() {
 	const auto now = SDL_GetTicks();
 	const auto duration =
 	    m_vibration_until > now ? static_cast<uint32_t>(m_vibration_until - now) : 0;
-	const auto scale       = duration != 0 ? GetSettingScale(Setting::VibrationIntensity) : 0.0f;
+	const auto scale       = duration != 0 && !m_vibration_disabled
+	                             ? GetSettingScale(Setting::VibrationIntensity)
+	                             : 0.0f;
 	const auto large_motor = Scale(m_vibration[0], scale);
 	const auto small_motor = Scale(m_vibration[1], scale);
 	// The DualSense haptics backend drives a single pad, so only player 1 uses it.
@@ -1119,6 +1132,13 @@ void SetButton(int id, uint32_t button, bool down) {
 	}
 }
 
+void SetVibrationDisabled(int id, bool disabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetVibrationDisabled(disabled);
+	}
+}
+
 void SetAxis(int id, Axis axis, int value) {
 	Common::LockGuard lock(g_router_mutex);
 	if (auto* player = PlayerForDevice(id)) {
@@ -1166,11 +1186,71 @@ int GetActiveControllerId() {
 	return g_players[0] != nullptr ? g_players[0]->GetActiveControllerId() : -1;
 }
 
+bool SetVibrationDisabledForDevice(int id, bool disabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetVibrationDisabled(disabled);
+		return true;
+	}
+	return false;
+}
+
+bool SetVibrationDisabledForHandle(int handle, bool disabled) {
+	if (const int hand = PadVrHand(handle); hand >= 0) {
+		PadVrSetVibrationDisabled(hand, disabled);
+		return true;
+	}
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForHandle(handle)) {
+		player->SetVibrationDisabled(disabled);
+		return true;
+	}
+	return false;
+}
+
+void ResetLightBarByPortType(int type) {
+	Common::LockGuard lock(g_router_mutex);
+	const auto&      ports = type == PAD_PORT_TYPE_SPECIAL ? g_special_ports : g_players;
+	for (const auto& port: ports) {
+		if (port != nullptr) {
+			port->SetLightBar(255, 255, 255);
+		}
+	}
+}
+
 bool IsPlayerConnected(int player) {
 	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
 		return false;
 	}
 	return g_players[player]->GetActiveControllerId() != -1;
+}
+
+void SetPlayerVibration(int player, uint8_t large_motor, uint8_t small_motor) {
+	Common::LockGuard lock(g_router_mutex);
+	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr) {
+		return;
+	}
+	g_players[player]->SetVibration(large_motor, small_motor);
+}
+
+void SetPlayerVibrationDisabled(int player, bool disabled) {
+	Common::LockGuard lock(g_router_mutex);
+	if (player >= 0 && player < Config::MAX_PLAYERS && g_players[player] != nullptr) {
+		g_players[player]->SetVibrationDisabled(disabled);
+	}
+}
+
+bool GetPlayerStateSnapshot(int player, PadData* data) {
+	if (player < 0 || player >= Config::MAX_PLAYERS || g_players[player] == nullptr ||
+	    data == nullptr) {
+		return false;
+	}
+	ControllerState state {};
+	bool            connected       = false;
+	int             connected_count = 0;
+	g_players[player]->ReadState(&state, &connected, &connected_count);
+	pad_fill_data(data, state, connected, connected_count);
+	return true;
 }
 
 bool GameController::PadOpenArgsAreValid(int user_id, int type, int index) const {
@@ -1368,7 +1448,9 @@ int KYTY_SYSV_ABI PadGetControllerInformation(int handle, PadControllerInformati
 
 	int  connected_count = 0;
 	bool connected       = false;
-	PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	if (!Config::VrEnabled() || Config::VrControllerEnabled() || PadVrHand(handle) >= 0) {
+		PlayerForHandle(handle)->GetConnectionInfo(&connected, &connected_count);
+	}
 
 	std::memset(info, 0, sizeof(*info));
 
@@ -1413,7 +1495,9 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	bool            connected       = false;
 	ControllerState state;
 
-	PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	if (!Config::VrEnabled() || Config::VrControllerEnabled() || PadVrHand(handle) >= 0) {
+		PlayerForHandle(handle)->ReadState(&state, &connected, &connected_count);
+	}
 
 	pad_fill_data(data, state, connected, connected_count);
 
@@ -1437,6 +1521,11 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	bool            connected       = false;
 	ControllerState states[64]      = {};
 
+	if (Config::VrEnabled() && !Config::VrControllerEnabled() && PadVrHand(handle) < 0) {
+		pad_fill_data(&data[0], states[0], false, 0);
+		return 1;
+	}
+
 	auto* player  = PlayerForHandle(handle);
 	int   ret_num = player->ReadStates(states, num, &connected, &connected_count);
 
@@ -1456,6 +1545,27 @@ int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 
 int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 	PRINT_NAME();
+
+	// The Sense controller path acquires the vibration and headset locks; it
+	// must not run under g_router_mutex. A disable call holds the vibration
+	// lock and reaches the router through SetPlayerVibration, so holding the
+	// router here can deadlock the two threads.
+	if (PadVrHand(handle) >= 0) {
+		if (const auto error = PadCheckHandle(handle); error != OK) {
+			return error;
+		}
+		if (param == nullptr) {
+			return PAD_ERROR_INVALID_ARG;
+		}
+		LOGF("\t large_motor = %d\n"
+		     "\t small_motor = %d\n",
+		     static_cast<int>(param->large_motor), static_cast<int>(param->small_motor));
+		// Sense controller handles share the per-hand vibration gate with
+		// PadVrControllerSetVibration, so PadDisableVibration covers this path too.
+		return PadVrControllerSetVibration(
+		    handle, static_cast<uint8_t>(std::max(param->large_motor, param->small_motor)));
+	}
+
 	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
@@ -1476,11 +1586,13 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 
 int KYTY_SYSV_ABI PadResetLightBar(int handle) {
 	PRINT_NAME();
+	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
 		return error;
 	}
 
+	PlayerForHandle(handle)->SetLightBar(255, 255, 255);
 	return OK;
 }
 

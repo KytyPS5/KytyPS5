@@ -222,6 +222,10 @@ public:
 	InputMap() {
 		for (const auto& value: Config::GetKeymap()) {
 			const std::string_view entry = value;
+			if (entry.starts_with("Vr") || entry.starts_with(TOUCH_PARTICLE_SKIN) ||
+			    entry.starts_with("TouchCursorImage=")) {
+				continue;
+			}
 			if (entry == "Keyboard=Disabled") {
 				m_custom = true;
 				continue;
@@ -235,9 +239,6 @@ public:
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
 				m_mouse_sensitivity =
 				    std::clamp(std::isfinite(sensitivity) ? sensitivity : 1.0f, 0.1f, 5.0f);
-				continue;
-			}
-			if (entry.starts_with(TOUCH_PARTICLE_SKIN) || entry.starts_with("TouchCursorImage=")) {
 				continue;
 			}
 			if (entry.starts_with(PAD_PREFIX)) {
@@ -975,12 +976,16 @@ HostInputTouchPadVisualState GetHostInputTouchPadVisualState() {
 	return state;
 }
 
+bool HostInputIsMouseToJoystickEnabled() {
+	return g_mouse.enabled;
+}
+
 void HostInputToggleMouseToJoystick() {
 	if (g_mouse.enabled) {
 		SetRelativeMouseMode(false);
 		CenterMouseStick();
 		g_mouse = {};
-		LOGF("Mouse to right stick: disabled\n");
+		LOGF("%s: disabled\n", Config::VrEnabled() ? "VR mouse look" : "Mouse to right stick");
 		return;
 	}
 
@@ -988,12 +993,13 @@ void HostInputToggleMouseToJoystick() {
 		return;
 	}
 	g_mouse.enabled = true;
-	LOGF("Mouse to right stick: enabled (F7 to release)\n");
+	LOGF("%s: enabled (F7 to release)\n",
+	     Config::VrEnabled() ? "VR mouse look" : "Mouse to right stick");
 }
 
 bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	int timeout = -1;
-	if (!g_mouse.enabled || SDL_GetKeyboardFocus() != g_mouse_window) {
+	if (!g_mouse.enabled || SDL_GetKeyboardFocus() != g_mouse_window || Config::VrEnabled()) {
 		g_mouse.next_poll = 0;
 		CenterMouseStick();
 	} else {

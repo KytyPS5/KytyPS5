@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -55,6 +57,27 @@ static void PrintUsage() {
 	    "  --stretch                            Stretch the image to the window. Default: off.\n");
 	::printf("  --no-splash                          Disable the startup splash screen.\n");
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
+	::printf("  --vr-2-mice                         With --vr, assign the mouse ids below to the\n"
+	         "                                       left and right controllers directly.\n");
+	::printf("  --vr-mouse-left <index>#<name>      Stable mouse id for the left controller.\n"
+	         "                                      Assign mice in the launcher VR input settings.\n");
+	::printf("  --vr-mouse-right <index>#<name>     Stable mouse id for the right controller.\n");
+	::printf("  --vr-view <value>                   Screen mirror of the headset image:\n"
+	         "                                       LeftEye, RightEye, SideBySide, or Off.\n");
+	::printf("  --vr-eye-scale <percent>            Per-eye render scale. Default: 100.\n");
+	::printf("  --vr-focal <metres>                 Virtual image distance; 0 is the default.\n");
+	::printf("  --vr-eye-tracking                   Report gaze from eye tracking.\n"
+	         "  --no-vr-eye-tracking                Fall back to the screen centre for gaze.\n");
+	::printf("  --vr-input-mode <value>             VR input bindings: DualSense or Custom. Default: DualSense.\n");
+	::printf("  --vr-ipd <mm>                       Lens separation stub; runtimes that report\n"
+	         "                                     the real IPD override it. Default: 63.\n");
+	::printf("  --vr-fov-out <tan>                  Field-of-view tangents (out in top bottom);\n"
+	         "  --vr-fov-in <tan>                   stubs used when the runtime cannot measure them.\n"
+	         "  --vr-fov-top <tan>                  Defaults: 1.4281 0.9163 1.2437 1.2437.\n"
+	         "  --vr-fov-bottom <tan>\n");
+	::printf("  --vr-play-area-width <m>            Fallback play area when there is no stage;\n"
+	         "  --vr-play-area-depth <m>            defaults to a 2x2x2 m box centred on the origin.\n"
+	         "  --vr-play-area-height <m>\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
@@ -202,6 +225,11 @@ static constexpr Flag FLAGS[] = {
     {"--stretch", &ConfigOptions::stretch_enabled},
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
+    {"--vr-2-mice", &ConfigOptions::vr_two_mice},
+    {"--vr-eye-tracking", &ConfigOptions::vr_eye_tracking},
+    {"--no-vr-eye-tracking", &ConfigOptions::vr_eye_tracking, false},
+    {"--vr-enable-controller", &ConfigOptions::vr_enable_controller},
+    {"--no-vr-enable-controller", &ConfigOptions::vr_enable_controller, false},
     {"--trinity", &ConfigOptions::pro_enabled},
     {"--amd-cpu", &ConfigOptions::amd_cpu_enabled},
     {"--guest-tsc", &ConfigOptions::guest_tsc_enabled},
@@ -392,6 +420,55 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid present mode: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--vr-mouse-left" || arg == "--vr-mouse-right") {
+			if (value.empty()) {
+				::printf("invalid VR mouse id: %s\n", value.c_str());
+				return false;
+			}
+			(arg == "--vr-mouse-left" ? options.config.vr_mouse_left
+			                          : options.config.vr_mouse_right) = value;
+		} else if (arg == "--vr-view") {
+			if (!ParseEnum(value, options.config.vr_screen_view)) {
+				::printf("invalid VR screen view: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-eye-scale") {
+			if (!ParseUint32(value, options.config.vr_eye_scale)) {
+				::printf("invalid VR eye scale: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-focal") {
+			char* end = nullptr;
+			options.config.vr_focal_distance = std::strtof(value.c_str(), &end);
+			if (end == value.c_str() || *end != '\0' ||
+			    !std::isfinite(options.config.vr_focal_distance) ||
+			    options.config.vr_focal_distance < 0.0f) {
+				::printf("invalid VR focal distance: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-input-mode") {
+			if (!ParseEnum(value, options.config.vr_input_mode)) {
+				::printf("invalid VR input mode: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--vr-ipd" || arg == "--vr-fov-out" || arg == "--vr-fov-in" ||
+		           arg == "--vr-fov-top" || arg == "--vr-fov-bottom" ||
+		           arg == "--vr-play-area-width" || arg == "--vr-play-area-depth" ||
+		           arg == "--vr-play-area-height") {
+			char*  end = nullptr;
+			const float number = std::strtof(value.c_str(), &end);
+			if (end == value.c_str() || *end != '\0' || !std::isfinite(number) || number <= 0.0f) {
+				::printf("invalid VR value: %s\n", value.c_str());
+				return false;
+			}
+			if (arg == "--vr-ipd") options.config.vr_ipd_mm = number;
+			else if (arg == "--vr-fov-out") options.config.vr_fov_tan_out = number;
+			else if (arg == "--vr-fov-in") options.config.vr_fov_tan_in = number;
+			else if (arg == "--vr-fov-top") options.config.vr_fov_tan_top = number;
+			else if (arg == "--vr-fov-bottom") options.config.vr_fov_tan_bottom = number;
+			else if (arg == "--vr-play-area-width") options.config.vr_play_area_width = number;
+			else if (arg == "--vr-play-area-depth") options.config.vr_play_area_depth = number;
+			else options.config.vr_play_area_height = number;
 		} else if (arg == "--pssr-upscaler") {
 			if (!ParseEnum(value, options.config.pssr_upscaler)) {
 				::printf("invalid PSSR upscaler: %s\n", value.c_str());
@@ -513,7 +590,6 @@ int wmain(int argc, wchar_t* argv[]) {
     for (auto& argument: utf8_args) {
         utf8_argv.push_back(argument.data());
     }
-
     return Main(argc, utf8_argv.data());
 }
 

@@ -28,6 +28,12 @@ enum class PresentMode { Fifo, Mailbox, Immediate };
 
 enum class PssrUpscaler { Linear, DLSS, FSR };
 
+// Which eye image the flat window mirrors while the headset port is active.
+enum class VrScreenView { LeftEye, RightEye, SideBySide, Off };
+
+// VR input mode: inherit bindings from Gamepad/Keyboard or use custom PSVR2 bindings.
+enum class VrInputMode { DualSense, Custom };
+
 // Values are the speaker types games read.
 enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 
@@ -72,6 +78,26 @@ struct ConfigOptions {
 	bool                   stretch_enabled             = false;
 	bool                   splash_enabled              = true;
 	bool                   vr_enabled                  = false;
+	bool                   vr_two_mice                 = false;
+	// Stable "<index>#<name>" mouse ids for the two-mice mode (empty unassigned).
+	// SDL_MouseID values are only valid inside the process that enumerated them.
+	std::string             vr_mouse_left;
+	std::string             vr_mouse_right;
+	VrScreenView           vr_screen_view              = VrScreenView::SideBySide;
+	uint32_t               vr_eye_scale                = 100; // Percent of the recommended eye size.
+	float                  vr_focal_distance           = 0.0f; // Metres; 0 picks the headset default.
+	bool                   vr_eye_tracking             = false;
+	bool                   vr_enable_controller        = false;
+	VrInputMode            vr_input_mode               = VrInputMode::DualSense; // Inherit or custom PSVR2 bindings.
+	// Headset stubs used when the runtime cannot report the real values.
+	float                  vr_ipd_mm                   = 63.0f; // Lens separation, millimetres.
+	float                  vr_fov_tan_out              = 1.4281480312f;
+	float                  vr_fov_tan_in               = 0.9163311720f;
+	float                  vr_fov_tan_top              = 1.2437491417f;
+	float                  vr_fov_tan_bottom           = 1.2437491417f;
+	float                  vr_play_area_width          = 2.0f; // Fallback stage, metres.
+	float                  vr_play_area_depth          = 2.0f;
+	float                  vr_play_area_height         = 2.0f;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
 	std::filesystem::path  dlss_folder;
@@ -147,6 +173,23 @@ bool     HdrEnabled();
 bool     HideCursorEnabled();
 bool     StretchEnabled();
 bool     VrEnabled();
+bool     VrTwoMiceEnabled();
+const std::string& GetVrMouseLeft();
+const std::string& GetVrMouseRight();
+VrScreenView GetVrScreenView();
+uint32_t GetVrEyeScale();
+float    GetVrFocalDistance();
+bool     VrEyeTrackingEnabled();
+bool     VrControllerEnabled();
+VrInputMode GetVrInputMode();
+float    GetVrIpdMm();
+float    GetVrFovTanOut();
+float    GetVrFovTanIn();
+float    GetVrFovTanTop();
+float    GetVrFovTanBottom();
+float    GetVrPlayAreaWidth();
+float    GetVrPlayAreaDepth();
+float    GetVrPlayAreaHeight();
 bool     Ps5ProEnabled();
 PssrUpscaler GetPssrUpscaler();
 const std::filesystem::path& GetDlssFolder();

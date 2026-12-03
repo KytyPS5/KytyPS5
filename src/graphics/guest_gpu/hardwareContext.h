@@ -580,6 +580,18 @@ struct GeUserVgprEn {
 	bool vgpr3 = false;
 };
 
+// PA_STEREO_CNTL, PA_STATE_STEREO_X and PA_CL_VRS_CNTL. The stereo mode tells
+// the rasterizer how each primitive reaches the two eyes; the host keeps the
+// raw values so the state survives context push/pop without being applied yet.
+struct StereoState {
+	uint32_t pa_stereo_cntl    = 0;
+	uint32_t pa_state_stereo_x = 0;
+	uint32_t pa_cl_vrs_cntl    = 0;
+
+	[[nodiscard]] uint32_t StereoMode() const { return (pa_stereo_cntl >> 1) & 0xFu; }
+	[[nodiscard]] bool     Enabled() const { return StereoMode() != 0; }
+};
+
 class Context {
 public:
 	Context()  = default;
@@ -834,6 +846,11 @@ public:
 	}
 	void SetAlphaToMaskEnable(bool value) { m_sh_regs.alpha_to_mask_enable = value; }
 
+	void SetStereoCntl(uint32_t value) { m_stereo.pa_stereo_cntl = value; }
+	void SetStereoStateX(uint32_t value) { m_stereo.pa_state_stereo_x = value; }
+	void SetClVrsCntl(uint32_t value) { m_stereo.pa_cl_vrs_cntl = value; }
+	[[nodiscard]] const StereoState& GetStereoState() const { return m_stereo; }
+
 private:
 	float    m_line_width            = 1.0f;
 	uint32_t m_primitive_reset_index = 0xffffffffu;
@@ -869,6 +886,7 @@ private:
 	PolyOffset  m_poly_offset;
 	EqaaControl m_eqaa_control;
 
+	StereoState     m_stereo;
 	ShaderRegisters m_sh_regs;
 };
 

@@ -131,6 +131,7 @@ struct State {
 	int32_t                          app_type       = 0;
 	bool                             muted_all      = false;
 	bool                             qa_recording   = false;
+	bool                             qos_active     = false;
 	float                            vad_adjustment[2]     = {};
 	float                            vad_pvt_adjustment[4] = {};
 	std::deque<uint32_t>             free_ports;
@@ -244,13 +245,13 @@ int Start(const VoiceStartParam* param) {
 	if (param == nullptr || param->container == nullptr) {
 		return VOICE_ERROR_ARG_INVALID;
 	}
-	if (state.started) {
-		return OK;
-	}
 	const uint32_t expected_size =
 	    state.app_type == 0x10000000 || state.app_type == 0x20000000 ? 0x40000 : 0xc0000;
 	if (param->mem_size != expected_size) {
 		return VOICE_ERROR_MEMORY_SIZE;
+	}
+	if (state.started) {
+		return OK;
 	}
 	state.started      = true;
 	state.ever_started = true;
@@ -268,12 +269,21 @@ int Stop() {
 	return OK;
 }
 
+void SetQoSActive(bool active) {
+	auto& state = Get();
+	Common::LockGuard lock(state.mutex);
+	state.qos_active = active;
+}
+
 int End() {
 	auto& state = Get();
 	Common::LockGuard lock(state.mutex);
 
 	if (!state.initialized) {
 		return VOICE_ERROR_NOT_INIT;
+	}
+	if (state.qos_active) {
+		return VOICE_ERROR_SERVICE_ATTACHED;
 	}
 	state.ports.clear();
 	state.connections.clear();
@@ -345,11 +355,12 @@ int CreatePort(uint32_t* port_id, const VoicePortParam* param) {
 		}
 		buffer_size = 4096;
 	} else if (type == PORT_IN_PCM || type == PORT_OUT_PCM) {
-		buffer_size = static_cast<uint16_t>(
-		    param->pcmaudio.buffer_size - param->pcmaudio.buffer_size % frame_size);
-		if (buffer_size < 1024 || buffer_size > 64512) {
+		const uint32_t aligned_size =
+		    param->pcmaudio.buffer_size - param->pcmaudio.buffer_size % frame_size;
+		if (aligned_size < 1024 || aligned_size > 64512) {
 			return VOICE_ERROR_ARG_INVALID;
 		}
+		buffer_size = static_cast<uint16_t>(aligned_size);
 		if (type == PORT_IN_PCM && buffer_size / frame_size * frame_duration < param->threshold) {
 			return VOICE_ERROR_RESOURCE_FULL;
 		}
@@ -521,10 +532,17 @@ int GetPortInfo(uint32_t port_id, VoicePortInfo* info) {
 		std::memset(info, 0, sizeof(*info));
 		return VOICE_ERROR_NEVER_STARTED;
 	}
+	uint32_t edge_count = 0;
+	for (const auto& [in_id, out_id]: state.connections) {
+		if (in_id == port_id || out_id == port_id) {
+			++edge_count;
+		}
+	}
 	info->port_type  = port->type;
 	info->state      = PORT_STATE_READY;
 	info->byte_count = 0;
 	info->frame_size = port->bitrate != 0 ? port->frame_size : 2;
+	info->edge_count = static_cast<uint16_t>(edge_count);
 	return OK;
 }
 
@@ -1383,6 +1401,7 @@ int Initialize(void* mem_block, uint32_t mem_size, int32_t app_type) {
 	const ConnectionBitrate initial {BitrateCap(state), 3850};
 	state.bitrates.fill(initial);
 	state.initialized = true;
+	VoiceImpl::SetQoSActive(true);
 	return OK;
 }
 
@@ -1406,6 +1425,7 @@ int End() {
 	state.locals.clear();
 	state.remotes.clear();
 	state.initialized = false;
+	VoiceImpl::SetQoSActive(false);
 	VoiceImpl::Stop();
 	return VoiceImpl::End();
 }
@@ -1474,6 +1494,13 @@ int DeleteLocalEndpoint(int32_t local_id) {
 	VoiceImpl::DeletePort(found->second.in_port);
 	const int result = VoiceImpl::DeletePort(found->second.out_port);
 	state.locals.erase(found);
+	for (auto it = state.connections.begin(); it != state.connections.end();) {
+		if (it->second.local == local_id) {
+			it = state.connections.erase(it);
+		} else {
+			++it;
+		}
+	}
 	return result;
 }
 
@@ -1527,10 +1554,11 @@ int DeleteRemoteEndpoint(int32_t remote_id) {
 	}
 	VoiceImpl::DeletePort(found->second.in_port);
 	state.remotes.erase(found);
-	for (auto it = state.connections.begin(); it != state.connections.end(); ++it) {
+	for (auto it = state.connections.begin(); it != state.connections.end();) {
 		if (it->second.remote == remote_id) {
-			state.connections.erase(it);
-			break;
+			it = state.connections.erase(it);
+		} else {
+			++it;
 		}
 	}
 	return OK;
@@ -1760,10 +1788,15 @@ int ReadPacket(int32_t connection_id, void* buffer, uint32_t* size) {
 		return QOS_ERROR_NOT_INIT;
 	}
 	state.packet_traffic = true;
-	if (buffer == nullptr || size == nullptr || !state.connections.contains(connection_id)) {
+	if (buffer == nullptr || size == nullptr) {
 		return QOS_ERROR_ARG_INVALID;
 	}
-	*size = 0;
+	const auto found = state.connections.find(connection_id);
+	if (found == state.connections.end()) {
+		return QOS_ERROR_ARG_INVALID;
+	}
+	found->second.reset_time = std::chrono::steady_clock::now();
+	*size                   = 0;
 	return OK;
 }
 
@@ -1775,9 +1808,14 @@ int WritePacket(int32_t connection_id, const void* buffer, uint32_t* size) {
 		return QOS_ERROR_NOT_INIT;
 	}
 	state.packet_traffic = true;
-	if (buffer == nullptr || size == nullptr || !state.connections.contains(connection_id)) {
+	if (buffer == nullptr || size == nullptr) {
 		return QOS_ERROR_ARG_INVALID;
 	}
+	const auto found = state.connections.find(connection_id);
+	if (found == state.connections.end()) {
+		return QOS_ERROR_ARG_INVALID;
+	}
+	found->second.reset_time = std::chrono::steady_clock::now();
 	return OK;
 }
 

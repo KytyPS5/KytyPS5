@@ -12,6 +12,7 @@
 #include "gameViews.h"
 #include "inputMappingDialog.h"
 #include "mainDialog.h"
+#include "packageImport.h"
 #include "patchesDialog.h"
 #include "trophyViewerDialog.h"
 
@@ -232,6 +233,17 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 
 	connect(m_ui->refresh_action, &QAction::triggered, this,
 	        &ConfigurationListWidget::ScanGameDirectory);
+	auto* import_package = new QPushButton(tr("Import PS5 PKG..."), this);
+	m_ui->horizontalLayout->insertWidget(0, import_package);
+	connect(import_package, &QPushButton::clicked, this, [this] {
+		const auto installed = ImportPs5Package(this);
+		if (!installed.isEmpty()) {
+			m_game_dirs.append(QFileInfo(installed).absolutePath());
+			m_game_dirs = NormalizeGameDirectories(m_game_dirs);
+			WriteSettings();
+			ScanGameDirectory();
+		}
+	});
 	connect(m_ui->global_settings_button, &QToolButton::clicked, this,
 	        &ConfigurationListWidget::edit_global_settings);
 	connect(m_ui->input_mapping_button, &QToolButton::clicked, this,
@@ -792,6 +804,10 @@ void ConfigurationListWidget::ScanGameDirectory() {
 
 		while (!pending_dirs.isEmpty()) {
 			QDir game_dir = pending_dirs.takeFirst();
+			// Failed CLI imports and active GUI imports are never playable library entries.
+			if (game_dir.dirName().startsWith(QStringLiteral(".kyty-pkg-"))) {
+				continue;
+			}
 			scan_archives(game_dir, root);
 
 			if (game_dir.exists(eboot_name)) {

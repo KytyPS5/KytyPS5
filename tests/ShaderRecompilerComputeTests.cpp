@@ -359,6 +359,10 @@ struct TextureCacheTestAccess {
     cache.m_gc_tick += frames;
   }
 
+  static uint64_t TotalUsedMemory(const TextureCache &cache) {
+    return cache.m_total_used_memory;
+  }
+
   static std::unique_lock<TrackingSpinLock> Lock(TextureCache &cache) {
     return std::unique_lock(cache.m_lock);
   }
@@ -8105,6 +8109,46 @@ public:
       Require(name, "first-sample layer zero copy",
               layer_zero_view != nullptr && read_first_sample(0) == layer_zero,
               "sample 0 of layer 0 was not copied into the companion");
+
+      constexpr uint64_t first_sample_charged_offset = 0x24a0000;
+      constexpr uint64_t first_sample_charged_size = 0x10000;
+      auto charged_target = ms_target;
+      charged_target.info.data = {base + first_sample_charged_offset,
+                                  first_sample_charged_size};
+      charged_target.info.resources.layers = 1;
+      charged_target.info.UpdateSize();
+      const auto charged_id = texture_cache.FindImage(charged_target);
+      (void)texture_cache.FindRenderTarget(charged_id, charged_target);
+      vk::ClearValue charged_clear{};
+      charged_clear.color.float32[0] = 0.5f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), charged_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, charged_clear);
+      texture_cache.MarkGpuWritten(charged_id);
+      const auto charged_source = texture_cache.GetImage(charged_id).AccountedSize();
+      const auto charged_samples = texture_cache.GetImage(charged_id).info.samples;
+      const auto memory_before = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      auto charged_desc = charged_target;
+      charged_desc.type = BindingType::Texture;
+      charged_desc.view_info.base_layer = 0;
+      charged_desc.view_info.layer_count = 1;
+      charged_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      (void)texture_cache.FindFirstSampleTexture(charged_id, charged_desc);
+      const auto charged_companion = texture_cache.GetImage(charged_id).first_sample_id;
+      const auto memory_charged = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      const auto charged_companion_size =
+          charged_companion ? texture_cache.GetImage(charged_companion).AccountedSize() : 0;
+      Require(name, "first-sample memory charge",
+              charged_samples == 4 && charged_companion &&
+                  memory_charged - memory_before ==
+                      charged_companion_size / charged_samples,
+              "the companion's per-sample memory was not charged");
+      TextureCacheTestAccess::DeleteImage(texture_cache, charged_id);
+      scheduler.Finish();
+      const auto memory_released = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      Require(name, "first-sample memory release",
+              memory_released == memory_before - charged_source,
+              "deleting the source did not release the companion's memory");
 
       constexpr uint64_t mip_layout_offset = 0x27f0000;
       std::vector<u32> mip_guest(0x2000 / sizeof(u32));

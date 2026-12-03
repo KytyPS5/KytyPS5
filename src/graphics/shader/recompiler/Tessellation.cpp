@@ -324,11 +324,13 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 		}
 		if (unstructured) covered.clear();
 		std::map<uint32_t, uint32_t> carried;
+		const auto                   prologue_end = guard == code.end() ? 0u : guard->pc;
 		for (const auto& [pc, store]: local_stores) {
 			if (!covered.contains(pc)) continue;
 			const auto overwritten = [&](uint32_t reg) {
 				return std::ranges::any_of(program.instructions, [&](const Instruction& inst) {
-					return inst.pc > pc && !IsDsWriteOpcode(inst.opcode) &&
+					return (inst.pc > pc || inst.pc < prologue_end) &&
+					       !IsDsWriteOpcode(inst.opcode) &&
 					       (inst.opcode == Opcode::V_MOVRELD_B32 ||
 					        (inst.dst.kind == OperandKind::Vgpr && inst.dst.reg <= reg &&
 					         reg < inst.dst.reg + std::max(inst.data_dwords, WideDestination)));

@@ -51735,13 +51735,15 @@ struct MergedHull {
   size_t prologue_words = 0;
 };
 
-MergedHull MergedHullProgram(const std::vector<u32> &local, const std::vector<u32> &control) {
+MergedHull MergedHullProgram(const std::vector<u32> &local, const std::vector<u32> &control,
+                             const std::vector<u32> &prologue = {}) {
   constexpr u32 ExecAll = 0xbefe04c1u;
   constexpr u32 HandoffWords = 2;
   constexpr u32 LaneIndexWords = 4;
   MergedHull merged{{ExecAll}};
   auto &code = merged.code;
   code.insert(code.end(), control.begin(), control.begin() + LaneIndexWords);
+  code.insert(code.end(), prologue.begin(), prologue.end());
   AppendSMovLiteral(&code, 100, 0x4e6f7265u);
   code.insert(code.end(), {0x9380ff03u, 0x00080000u, EncodeVopc(0xd4, 0, 0)});
   merged.prologue_words = code.size();
@@ -51788,6 +51790,7 @@ enum class TessellationCarry {
   Predicated,
   Clobbered,
   Overwritten,
+  PrologueWritten,
   ScalarRead,
   ScalarWritten,
   BranchRead,
@@ -51806,7 +51809,8 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   const bool unequal = mode == TessellationCarry::UnequalPoints;
   const bool carry = mode == TessellationCarry::Plain || mode == TessellationCarry::Predicated ||
                      mode == TessellationCarry::Clobbered ||
-                     mode == TessellationCarry::Overwritten || unequal;
+                     mode == TessellationCarry::Overwritten ||
+                     mode == TessellationCarry::PrologueWritten || unequal;
   const bool carried = mode == TessellationCarry::Plain || unequal;
   const bool scalar = mode == TessellationCarry::ScalarRead ||
                       mode == TessellationCarry::ScalarWritten ||
@@ -51967,7 +51971,11 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
 
   std::optional<LocalRegisterRead> local_read;
   if (merged) {
-    const auto program = MergedHullProgram(local, control);
+    std::vector<u32> prologue;
+    if (mode == TessellationCarry::PrologueWritten) {
+      AppendVMovLiteral(&prologue, CarriedVgpr, ~CarriedValue);
+    }
+    const auto program = MergedHullProgram(local, control, prologue);
     if (refused) {
       local_read = LocalRegisterRead{
           read_operand,
@@ -52362,6 +52370,8 @@ void CheckTessellationPrograms() {
                            TessellationCarry::Clobbered);
   CheckTessellationProgram("TessellationMergedHullOverwrittenCarry", 124, 128, 1, 2, 2, true,
                            TessellationCarry::Overwritten);
+  CheckTessellationProgram("TessellationMergedHullPrologueWrittenCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueWritten);
   CheckTessellationProgram("TessellationMergedHullScalarRead", 124, 128, 1, 2, 2, true,
                            TessellationCarry::ScalarRead);
   CheckTessellationProgram("TessellationMergedHullScalarWritten", 124, 128, 1, 2, 2, true,

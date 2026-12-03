@@ -804,6 +804,10 @@ void ConfigurationListWidget::ScanGameDirectory() {
 
 		while (!pending_dirs.isEmpty()) {
 			QDir game_dir = pending_dirs.takeFirst();
+			// Failed CLI imports and active GUI imports are never playable library entries.
+			if (game_dir.dirName().startsWith(QStringLiteral(".kyty-pkg-"))) {
+				continue;
+			}
 			scan_archives(game_dir, root);
 
 			if (game_dir.exists(eboot_name)) {

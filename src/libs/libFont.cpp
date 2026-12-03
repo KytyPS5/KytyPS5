@@ -5,6 +5,7 @@
 #include "common/stringUtils.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "kernel/fileSystem.h"
 #include "loader/symbolDatabase.h"
 
 #include <SDL3/SDL.h>
@@ -81,9 +82,21 @@ constexpr int SCE_FONT_WRITING_FORM_HORIZONTAL      = 0x10;
 constexpr int FONT_BITMAP_MAX_DIM                   = 128;
 // TrueType glyphs are rasterized at the requested size; the limit only rejects absurd scales.
 constexpr int FONT_GLYPH_MAX_DIM                    = 4096;
-constexpr int FONT_ERROR_INVALID_PARAMETER          = static_cast<int>(0x80460002u);
-constexpr int FONT_ERROR_INVALID_FONT_HANDLE        = static_cast<int>(0x80460005u);
-constexpr int FONT_ERROR_NO_SUPPORT_CODE            = static_cast<int>(0x80460041u);
+constexpr int FONT_ERROR_FATAL                     = static_cast<int>(0x80460001u);
+constexpr int FONT_ERROR_INVALID_PARAMETER         = static_cast<int>(0x80460002u);
+constexpr int FONT_ERROR_INVALID_LIBRARY           = static_cast<int>(0x80460004u);
+constexpr int FONT_ERROR_INVALID_FONT_HANDLE       = static_cast<int>(0x80460005u);
+constexpr int FONT_ERROR_INVALID_GLYPH             = static_cast<int>(0x80460006u);
+constexpr int FONT_ERROR_INVALID_RENDERER          = static_cast<int>(0x80460007u);
+constexpr int FONT_ERROR_INVALID_TEXT_SOURCE       = static_cast<int>(0x80460008u);
+constexpr int FONT_ERROR_INVALID_STRING            = static_cast<int>(0x80460009u);
+constexpr int FONT_ERROR_INVALID_WRITING           = static_cast<int>(0x8046000Au);
+constexpr int FONT_ERROR_FS_OPEN_FAILED            = static_cast<int>(0x80460011u);
+constexpr int FONT_ERROR_FONT_OPEN_FAILED          = static_cast<int>(0x80460036u);
+constexpr int FONT_ERROR_ALREADY_BOUND_RENDERER    = static_cast<int>(0x80460060u);
+constexpr int FONT_ERROR_NOT_BOUND_RENDERER        = static_cast<int>(0x80460061u);
+constexpr int FONT_ERROR_NO_SUPPORT_CODE           = static_cast<int>(0x80460041u);
+constexpr int FONT_ERROR_NO_SUPPORT_GLYPH          = static_cast<int>(0x80460042u);
 
 struct FontMemory {
 	uint16_t                   type;
@@ -134,16 +147,37 @@ constexpr uint8_t FONT_OUTLINE_TAG_CUBIC = 2;
 // Set for CFF outlines, whose outer contours run counter-clockwise.
 constexpr uint32_t FONT_OUTLINE_REVERSE_FILL = 0x4;
 
+constexpr uint32_t FONT_LIBRARY_MAGIC  = 0x4c69624c; // "LibL"
+constexpr uint32_t FONT_RENDERER_MAGIC = 0x4c696252; // "LibR"
+
 struct LibraryState {
+	uint32_t          magic;
 	const FontMemory* memory;
 	uint64_t          edition;
 };
 
 struct RendererState {
-	const FontMemory*     memory;
-	FontRendererSelection selection;
-	uint64_t              edition;
+	uint32_t               magic;
+	const FontMemory*      memory;
+	FontRendererSelection  selection;
+	uint64_t               edition;
 };
+
+static bool is_known_library(const FontLibrary library) {
+	if (library == nullptr) {
+		return false;
+	}
+	const auto* state = static_cast<const LibraryState*>(library);
+	return state->magic == FONT_LIBRARY_MAGIC;
+}
+
+static bool is_known_renderer(const FontRenderer renderer) {
+	if (renderer == nullptr) {
+		return false;
+	}
+	const auto* state = static_cast<const RendererState*>(renderer);
+	return state->magic == FONT_RENDERER_MAGIC;
+}
 
 struct FontGlyphMetrics {
 	float width;
@@ -245,6 +279,7 @@ struct FontState {
 	const uint8_t*                                                 ttf_data;
 	uint32_t                                                       ttf_size;
 	bool                                                           has_ttf;
+	std::vector<uint8_t>                                           file_data;
 	std::vector<uint8_t>                                           fallback_image;
 	FontTransImage                                                 trans_image;
 };
@@ -437,8 +472,62 @@ struct FontWritingLineState {
 
 static std::mutex                g_glyph_mutex;
 static std::unordered_set<void*> g_glyphs;
+static std::mutex                g_font_mutex;
+static std::unordered_set<void*> g_fonts;
+static std::mutex                g_string_mutex;
+static std::unordered_set<void*> g_strings;
+static std::mutex                g_writing_line_mutex;
+static std::unordered_set<void*> g_writing_lines;
 static std::mutex                g_writing_mutex;
 static std::unordered_set<void*> g_writing_states;
+
+static void register_font(FontState* font) {
+	std::scoped_lock lock(g_font_mutex);
+	g_fonts.insert(font);
+}
+
+static bool unregister_font(void* font) {
+	std::scoped_lock lock(g_font_mutex);
+	return g_fonts.erase(font) != 0;
+}
+
+static FontState* get_font_state(void* font) {
+	if (font == nullptr) {
+		return nullptr;
+	}
+	std::scoped_lock lock(g_font_mutex);
+	return g_fonts.find(font) != g_fonts.end() ? static_cast<FontState*>(font) : nullptr;
+}
+
+static void register_string(FontStringState* string) {
+	std::scoped_lock lock(g_string_mutex);
+	g_strings.insert(string);
+}
+
+static bool unregister_string(void* string) {
+	std::scoped_lock lock(g_string_mutex);
+	return g_strings.erase(string) != 0;
+}
+
+static bool is_known_string(void* string) {
+	std::scoped_lock lock(g_string_mutex);
+	return g_strings.find(string) != g_strings.end();
+}
+
+static void register_writing_line(FontWritingLineState* line) {
+	std::scoped_lock lock(g_writing_line_mutex);
+	g_writing_lines.insert(line);
+}
+
+static bool unregister_writing_line(void* line) {
+	std::scoped_lock lock(g_writing_line_mutex);
+	return g_writing_lines.erase(line) != 0;
+}
+
+static bool is_known_writing_line(void* line) {
+	std::scoped_lock lock(g_writing_line_mutex);
+	return g_writing_lines.find(line) != g_writing_lines.end();
+}
 
 static void register_glyph(GlyphState* glyph) {
 	std::scoped_lock lock(g_glyph_mutex);
@@ -565,10 +654,10 @@ static int parse_text_with_callback(FontTextSource* source, FontHandle default_f
 		}
 
 		if (ret == SCE_FONT_TEXT_PARSER_RESULT_ERROR) {
-			return result.error.error_code != 0 ? result.error.error_code : -1;
+			return result.error.error_code != 0 ? result.error.error_code : FONT_ERROR_INVALID_PARAMETER;
 		}
 
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	return OK;
@@ -1124,7 +1213,7 @@ int KYTY_SYSV_ABI FontMemoryInit(FontMemory* font_memory, void* address, uint32_
 	PRINT_NAME();
 
 	if (font_memory == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	font_memory->type             = 1;
@@ -1160,10 +1249,11 @@ int KYTY_SYSV_ABI FontCreateLibraryWithEdition(const FontMemory*    memory,
 	PRINT_NAME();
 
 	if (library == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	auto* state    = new LibraryState {};
+	state->magic   = FONT_LIBRARY_MAGIC;
 	state->memory  = memory;
 	state->edition = edition;
 
@@ -1185,10 +1275,15 @@ int KYTY_SYSV_ABI FontCreateLibrary(const FontMemory* memory, FontLibrarySelecti
 int KYTY_SYSV_ABI FontDestroyLibrary(FontLibrary* library) {
 	PRINT_NAME();
 
-	if (library != nullptr) {
-		delete static_cast<LibraryState*>(*library);
-		*library = nullptr;
+	if (library == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
+	if (*library != nullptr && !is_known_library(*library)) {
+		return FONT_ERROR_INVALID_LIBRARY;
+	}
+
+	delete static_cast<LibraryState*>(*library);
+	*library = nullptr;
 
 	return OK;
 }
@@ -1199,10 +1294,11 @@ int KYTY_SYSV_ABI FontCreateRendererWithEdition(const FontMemory*     memory,
 	PRINT_NAME();
 
 	if (renderer == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	auto* state      = new RendererState {};
+	state->magic     = FONT_RENDERER_MAGIC;
 	state->memory    = memory;
 	state->selection = selection;
 	state->edition   = edition;
@@ -1220,10 +1316,15 @@ int KYTY_SYSV_ABI FontCreateRendererWithEdition(const FontMemory*     memory,
 int KYTY_SYSV_ABI FontDestroyRenderer(FontRenderer* renderer) {
 	PRINT_NAME();
 
-	if (renderer != nullptr) {
-		delete static_cast<RendererState*>(*renderer);
-		*renderer = nullptr;
+	if (renderer == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
+	if (*renderer != nullptr && !is_known_renderer(*renderer)) {
+		return FONT_ERROR_INVALID_RENDERER;
+	}
+
+	delete static_cast<RendererState*>(*renderer);
+	*renderer = nullptr;
 
 	return OK;
 }
@@ -1231,7 +1332,11 @@ int KYTY_SYSV_ABI FontDestroyRenderer(FontRenderer* renderer) {
 static int open_font(FontLibrary library, const void* data, uint32_t size, uint32_t font_set_type,
                      uint32_t open_mode, FontHandle* handle) {
 	if (handle == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (library != nullptr && !is_known_library(library)) {
+		*handle = nullptr;
+		return FONT_ERROR_INVALID_LIBRARY;
 	}
 
 	auto* state                      = new FontState {};
@@ -1259,6 +1364,7 @@ static int open_font(FontLibrary library, const void* data, uint32_t size, uint3
 	state->has_ttf                   = false;
 	init_font_face(state);
 	init_image(&state->fallback_image, &state->trans_image, static_cast<uint32_t>('?'), state);
+	register_font(state);
 
 	*handle = state;
 
@@ -1274,6 +1380,14 @@ int KYTY_SYSV_ABI FontOpenFontSet(FontLibrary library, uint32_t font_set_type, u
                                   const FontOpenDetail* detail, FontHandle* handle) {
 	PRINT_NAME();
 
+	if (handle == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (open_mode < 1 || open_mode > 3) {
+		*handle = nullptr;
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+
 	return open_font(library, detail, 0, font_set_type, open_mode, handle);
 }
 
@@ -1281,6 +1395,14 @@ int KYTY_SYSV_ABI FontOpenFontMemory(FontLibrary library, const void* font_addre
                                      uint32_t    font_size, const FontOpenDetail* /*detail*/,
                                      FontHandle* handle) {
 	PRINT_NAME();
+
+	if (handle == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (font_address == nullptr || font_size == 0) {
+		*handle = nullptr;
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
 
 	return open_font(library, font_address, font_size, 0, 0, handle);
 }
@@ -1290,12 +1412,13 @@ int KYTY_SYSV_ABI FontOpenFontInstance(FontHandle font_handle, void* setup_font,
 	PRINT_NAME();
 
 	if (out_font_handle == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
-
-	if (font_handle == nullptr) {
-		return open_font(nullptr, setup_font, 0, 0, 0, out_font_handle);
+	if (font_handle == nullptr || get_font_state(font_handle) == nullptr) {
+		*out_font_handle = nullptr;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
+	(void)setup_font;
 
 	const auto* source = static_cast<FontState*>(font_handle);
 	return open_font(source->library, source->data, source->size, source->font_set_type,
@@ -1305,8 +1428,11 @@ int KYTY_SYSV_ABI FontOpenFontInstance(FontHandle font_handle, void* setup_font,
 int KYTY_SYSV_ABI FontCloseFont(FontHandle font_handle) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
-	delete font;
+	if (font_handle == nullptr || !unregister_font(font_handle)) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+
+	delete static_cast<FontState*>(font_handle);
 
 	return OK;
 }
@@ -1314,13 +1440,17 @@ int KYTY_SYSV_ABI FontCloseFont(FontHandle font_handle) {
 int KYTY_SYSV_ABI FontDefineAttribute(FontHandle font_handle, int attribute, int* old_attribute) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		if (old_attribute != nullptr) {
+			*old_attribute = 0;
+		}
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
 	if (old_attribute != nullptr) {
-		*old_attribute = (font != nullptr ? font->attribute : 0);
+		*old_attribute = font->attribute;
 	}
-	if (font != nullptr) {
-		font->attribute = attribute;
-	}
+	font->attribute = attribute;
 
 	LOGF("\t handle = 0x%016" PRIx64 ", attribute = %d\n", reinterpret_cast<uint64_t>(font_handle),
 	     attribute);
@@ -1331,9 +1461,15 @@ int KYTY_SYSV_ABI FontDefineAttribute(FontHandle font_handle, int attribute, int
 int KYTY_SYSV_ABI FontBindRenderer(FontHandle font_handle, FontRenderer renderer) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (font->renderer != nullptr) {
+		return FONT_ERROR_ALREADY_BOUND_RENDERER;
+	}
+	if (renderer == nullptr || !is_known_renderer(renderer)) {
+		return FONT_ERROR_INVALID_RENDERER;
 	}
 
 	font->renderer = renderer;
@@ -1347,9 +1483,12 @@ int KYTY_SYSV_ABI FontBindRenderer(FontHandle font_handle, FontRenderer renderer
 int KYTY_SYSV_ABI FontUnbindRenderer(FontHandle font_handle) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (font->renderer == nullptr) {
+		return FONT_ERROR_NOT_BOUND_RENDERER;
 	}
 
 	font->renderer = nullptr;
@@ -1362,9 +1501,15 @@ int KYTY_SYSV_ABI FontUnbindRenderer(FontHandle font_handle) {
 int KYTY_SYSV_ABI FontRebindRenderer(FontHandle font_handle) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (font->renderer == nullptr) {
+		return FONT_ERROR_NOT_BOUND_RENDERER;
+	}
+	if (!is_known_renderer(font->renderer)) {
+		return FONT_ERROR_FATAL;
 	}
 
 	LOGF("\t handle = 0x%016" PRIx64 ", renderer = 0x%016" PRIx64 "\n",
@@ -1376,9 +1521,9 @@ int KYTY_SYSV_ABI FontRebindRenderer(FontHandle font_handle) {
 int KYTY_SYSV_ABI FontSetScalePixel(FontHandle font_handle, float w, float h) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	font->scale_w = w;
@@ -1393,9 +1538,9 @@ int KYTY_SYSV_ABI FontSetScalePixel(FontHandle font_handle, float w, float h) {
 int KYTY_SYSV_ABI FontSetEffectSlant(FontHandle font_handle, float slant_ratio) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	font->effect_slant = slant_ratio;
@@ -1410,9 +1555,9 @@ int KYTY_SYSV_ABI FontSetEffectWeight(FontHandle font_handle, float weight_x_sca
                                       float weight_y_scale, uint32_t mode) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	font->effect_weight_x    = weight_x_scale;
@@ -1429,9 +1574,9 @@ int KYTY_SYSV_ABI FontSetEffectWeight(FontHandle font_handle, float weight_x_sca
 int KYTY_SYSV_ABI FontSetupRenderScalePixel(FontHandle font_handle, float w, float h) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	font->render_scale_w = w;
@@ -1446,9 +1591,9 @@ int KYTY_SYSV_ABI FontSetupRenderScalePixel(FontHandle font_handle, float w, flo
 int KYTY_SYSV_ABI FontSetupRenderEffectSlant(FontHandle font_handle, float slant_ratio) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	font->render_effect_slant = slant_ratio;
@@ -1463,9 +1608,9 @@ int KYTY_SYSV_ABI FontSetupRenderEffectWeight(FontHandle font_handle, float weig
                                               float weight_y_scale, uint32_t mode) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	font->render_effect_weight_x    = weight_x_scale;
@@ -1482,11 +1627,14 @@ int KYTY_SYSV_ABI FontSetupRenderEffectWeight(FontHandle font_handle, float weig
 int KYTY_SYSV_ABI FontGetHorizontalLayout(FontHandle font_handle, FontHorizontalLayout* layout) {
 	PRINT_NAME();
 
-	if (font_handle == nullptr || layout == nullptr) {
-		return -1;
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (layout == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
-	auto* font = static_cast<FontState*>(font_handle);
 	if (ensure_stb_font(font)) {
 		const float scale = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
 		int         ascent   = 0;
@@ -1511,13 +1659,17 @@ int KYTY_SYSV_ABI FontGetHorizontalLayout(FontHandle font_handle, FontHorizontal
 int KYTY_SYSV_ABI FontGetVerticalLayout(FontHandle font_handle, FontVerticalLayout* layout) {
 	PRINT_NAME();
 
-	if (font_handle == nullptr || layout == nullptr) {
-		return -1;
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (layout == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
-	layout->base_line_x  = 0.0f;
-	layout->line_width   = 16.0f;
-	layout->effect_width = 16.0f;
+	layout->base_line_x  = font->scale_w * 0.5f;
+	layout->line_width   = font->scale_w;
+	layout->effect_width = 0.0f;
 
 	LOGF("\t handle = 0x%016" PRIx64 ", layout = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(font_handle), reinterpret_cast<uint64_t>(layout));
@@ -1528,6 +1680,10 @@ int KYTY_SYSV_ABI FontGetVerticalLayout(FontHandle font_handle, FontVerticalLayo
 int KYTY_SYSV_ABI FontSupportSystemFonts(FontLibrary library) {
 	PRINT_NAME();
 
+	if (!is_known_library(library)) {
+		return FONT_ERROR_INVALID_LIBRARY;
+	}
+
 	LOGF("\t library = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(library));
 
 	return OK;
@@ -1537,6 +1693,10 @@ int KYTY_SYSV_ABI FontSupportExternalFonts(FontLibrary library, uint32_t font_ma
                                            uint32_t formats) {
 	PRINT_NAME();
 
+	if (!is_known_library(library)) {
+		return FONT_ERROR_INVALID_LIBRARY;
+	}
+
 	LOGF("\t library = 0x%016" PRIx64 ", font_max = %" PRIu32 ", formats = 0x%08" PRIx32 "\n",
 	     reinterpret_cast<uint64_t>(library), font_max, formats);
 
@@ -1545,6 +1705,13 @@ int KYTY_SYSV_ABI FontSupportExternalFonts(FontLibrary library, uint32_t font_ma
 
 int KYTY_SYSV_ABI FontAttachDeviceCacheBuffer(FontLibrary library, void* buffer, uint32_t size) {
 	PRINT_NAME();
+
+	if (!is_known_library(library)) {
+		return FONT_ERROR_INVALID_LIBRARY;
+	}
+	if (buffer == nullptr || size == 0) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
 
 	LOGF("\t library = 0x%016" PRIx64 ", buffer = 0x%016" PRIx64 ", size = %" PRIu32 "\n",
 	     reinterpret_cast<uint64_t>(library), reinterpret_cast<uint64_t>(buffer), size);
@@ -1558,7 +1725,7 @@ int KYTY_SYSV_ABI FontTextSourceInit(FontTextSource* font_text_source, const voi
 	PRINT_NAME();
 
 	if (font_text_source == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_TEXT_SOURCE;
 	}
 
 	std::memset(font_text_source, 0, sizeof(FontTextSource));
@@ -1596,7 +1763,7 @@ int KYTY_SYSV_ABI FontTextSourceRewind(FontTextSource* font_text_source) {
 	PRINT_NAME();
 
 	if (font_text_source == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_TEXT_SOURCE;
 	}
 
 	font_text_source->current = font_text_source->start;
@@ -1610,7 +1777,7 @@ int KYTY_SYSV_ABI FontTextSourceSetWritingForm(FontTextSource* font_text_source,
 	PRINT_NAME();
 
 	if (font_text_source == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_TEXT_SOURCE;
 	}
 
 	set_text_source_writing_form(font_text_source, writing_form);
@@ -1626,7 +1793,7 @@ int KYTY_SYSV_ABI FontTextSourceSetDefaultFont(FontTextSource* font_text_source,
 	PRINT_NAME();
 
 	if (font_text_source == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_TEXT_SOURCE;
 	}
 
 	font_text_source->default_font = default_font;
@@ -1643,7 +1810,7 @@ int KYTY_SYSV_ABI FontCreateString(const FontMemory* memory, FontTextSource* fon
 	PRINT_NAME();
 
 	if (font_string == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	auto* state            = new FontStringState {};
@@ -1660,6 +1827,7 @@ int KYTY_SYSV_ABI FontCreateString(const FontMemory* memory, FontTextSource* fon
 		return ret;
 	}
 
+	register_string(state);
 	*font_string = state;
 
 	LOGF("\t memory = 0x%016" PRIx64 ", source = 0x%016" PRIx64 ", detail = 0x%016" PRIx64
@@ -1676,8 +1844,13 @@ int KYTY_SYSV_ABI FontDestroyString(FontString* font_string) {
 
 	LOGF("\t string_ptr = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(font_string));
 
-	if (font_string != nullptr) {
-		delete static_cast<FontStringState*>(*font_string);
+	if (font_string == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (*font_string != nullptr) {
+		if (unregister_string(*font_string)) {
+			delete static_cast<FontStringState*>(*font_string);
+		}
 		*font_string = nullptr;
 	}
 
@@ -1687,21 +1860,24 @@ int KYTY_SYSV_ABI FontDestroyString(FontString* font_string) {
 int KYTY_SYSV_ABI FontStringGetWritingForm(FontString font_string) {
 	PRINT_NAME();
 
-	const auto* state = static_cast<const FontStringState*>(font_string);
+	const auto* state =
+	    is_known_string(font_string) ? static_cast<const FontStringState*>(font_string) : nullptr;
 	return state != nullptr ? state->writing_form : SCE_FONT_WRITING_FORM_HORIZONTAL;
 }
 
 uint32_t KYTY_SYSV_ABI FontStringGetTerminateCode(FontString font_string) {
 	PRINT_NAME();
 
-	const auto* state = static_cast<const FontStringState*>(font_string);
+	const auto* state =
+	    is_known_string(font_string) ? static_cast<const FontStringState*>(font_string) : nullptr;
 	return state != nullptr ? state->terminate_code : 0;
 }
 
 void* KYTY_SYSV_ABI FontStringGetTerminateOrder(FontString font_string) {
 	PRINT_NAME();
 
-	const auto* state = static_cast<const FontStringState*>(font_string);
+	const auto* state =
+	    is_known_string(font_string) ? static_cast<const FontStringState*>(font_string) : nullptr;
 	return state != nullptr ? state->terminate_order : nullptr;
 }
 
@@ -1709,7 +1885,7 @@ FontTextCharacter KYTY_SYSV_ABI FontStringRefersTextCharacters(FontString font_s
                                                                uint32_t*  character_count) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontStringState*>(font_string);
+	auto* state = is_known_string(font_string) ? static_cast<FontStringState*>(font_string) : nullptr;
 	if (character_count != nullptr) {
 		*character_count = state != nullptr ? static_cast<uint32_t>(state->characters.size()) : 0;
 	}
@@ -1726,7 +1902,7 @@ FontStringRefersRenderCharacters(FontString font_string, FontTextCharacter start
                                  FontTextCharacter last_character, uint32_t* character_count) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontStringState*>(font_string);
+	auto* state = is_known_string(font_string) ? static_cast<FontStringState*>(font_string) : nullptr;
 	auto* first = get_character(start_character);
 	auto* last  = get_character(last_character);
 	if (first == nullptr && state != nullptr && !state->characters.empty()) {
@@ -1809,7 +1985,7 @@ int KYTY_SYSV_ABI FontCharacterGetBidiLevel(FontTextCharacter text_character, in
 	PRINT_NAME();
 
 	if (text_character == nullptr || bidi_level == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	*bidi_level = 0;
@@ -1840,7 +2016,7 @@ int KYTY_SYSV_ABI FontCharacterGetTextFontCode(FontTextCharacter text_character,
 
 	auto* character = get_character(text_character);
 	if (character == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	if (font_handle != nullptr) {
@@ -1858,7 +2034,7 @@ int KYTY_SYSV_ABI FontCharacterGetTextOrder(FontTextCharacter text_character, vo
 
 	auto* character = get_character(text_character);
 	if (character == nullptr || text_order == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	*text_order = character->order;
@@ -1870,7 +2046,7 @@ int KYTY_SYSV_ABI FontCharacterGetSyllableStringState(FontTextCharacter text_cha
 	PRINT_NAME();
 
 	if (text_character == nullptr || syllable_string_state == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	*syllable_string_state = 0;
@@ -1882,7 +2058,10 @@ int KYTY_SYSV_ABI FontWritingInit(FontWriting* font_writing, FontString font_str
 	PRINT_NAME();
 
 	if (font_writing == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_WRITING;
+	}
+	if (font_string != nullptr && !is_known_string(font_string)) {
+		return FONT_ERROR_INVALID_STRING;
 	}
 
 	if (auto* old_state = get_writing_state(font_writing); old_state != nullptr) {
@@ -1919,7 +2098,7 @@ int KYTY_SYSV_ABI FontWritingSetMaskInvisible(FontWriting* font_writing, int mas
 
 	auto* state = get_writing_state(font_writing);
 	if (state == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_WRITING;
 	}
 
 	state->invisible_mask = mask;
@@ -1991,8 +2170,11 @@ int KYTY_SYSV_ABI FontWritingGetRenderMetrics(FontWriting*        font_writing,
 	PRINT_NAME();
 
 	auto* state = get_writing_state(font_writing);
-	if (state == nullptr || writing_metrics == nullptr) {
-		return -1;
+	if (state == nullptr) {
+		return FONT_ERROR_INVALID_WRITING;
+	}
+	if (writing_metrics == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	*writing_metrics = state->metrics;
@@ -2005,13 +2187,14 @@ int KYTY_SYSV_ABI FontCreateWritingLine(const FontMemory* memory, int writing_fo
 	PRINT_NAME();
 
 	if (writing_line == nullptr) {
-		return -1;
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
 	auto* state         = new FontWritingLineState {};
 	state->memory       = memory;
 	state->writing_form = writing_form;
 	clear_writing_line(state);
+	register_writing_line(state);
 	*writing_line = state;
 
 	LOGF("\t memory = 0x%016" PRIx64 ", writing_form = 0x%08x"
@@ -2026,8 +2209,13 @@ int KYTY_SYSV_ABI FontCreateWritingLine(const FontMemory* memory, int writing_fo
 int KYTY_SYSV_ABI FontDestroyWritingLine(FontWritingLine* writing_line) {
 	PRINT_NAME();
 
-	if (writing_line != nullptr) {
-		delete static_cast<FontWritingLineState*>(*writing_line);
+	if (writing_line == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (*writing_line != nullptr) {
+		if (unregister_writing_line(*writing_line)) {
+			delete static_cast<FontWritingLineState*>(*writing_line);
+		}
 		*writing_line = nullptr;
 	}
 
@@ -2037,11 +2225,11 @@ int KYTY_SYSV_ABI FontDestroyWritingLine(FontWritingLine* writing_line) {
 int KYTY_SYSV_ABI FontWritingLineClear(FontWritingLine writing_line) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontWritingLineState*>(writing_line);
-	if (state == nullptr) {
-		return -1;
+	if (!is_known_writing_line(writing_line)) {
+		return FONT_ERROR_INVALID_WRITING;
 	}
 
+	auto* state = static_cast<FontWritingLineState*>(writing_line);
 	clear_writing_line(state);
 	return OK;
 }
@@ -2052,10 +2240,11 @@ int KYTY_SYSV_ABI FontWritingLineWritesOrder(FontWritingLine           writing_l
                                              void*                     writing_orderer) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontWritingLineState*>(writing_line);
-	if (state == nullptr) {
-		return -1;
+	if (!is_known_writing_line(writing_line)) {
+		return FONT_ERROR_INVALID_WRITING;
 	}
+
+	auto* state = static_cast<FontWritingLineState*>(writing_line);
 
 	FontWritingMetrics order_metrics {};
 	if (writing_metrics != nullptr) {
@@ -2107,10 +2296,11 @@ int KYTY_SYSV_ABI FontWritingLineGetOrderingSpace(FontWritingLine writing_line, 
                                                   float* advance_space) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontWritingLineState*>(writing_line);
-	if (state == nullptr) {
-		return -1;
+	if (!is_known_writing_line(writing_line)) {
+		return FONT_ERROR_INVALID_WRITING;
 	}
+
+	auto* state = static_cast<FontWritingLineState*>(writing_line);
 
 	const float advance = state->metrics.advance_x;
 	if (head_space != nullptr) {
@@ -2132,7 +2322,9 @@ int KYTY_SYSV_ABI FontWritingLineGetOrderingSpace(FontWritingLine writing_line, 
 FontWritingLineStep* KYTY_SYSV_ABI FontWritingLineRefersRenderStep(FontWritingLine writing_line) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontWritingLineState*>(writing_line);
+	auto* state =
+	    is_known_writing_line(writing_line) ? static_cast<FontWritingLineState*>(writing_line)
+	                                       : nullptr;
 	if (state == nullptr || state->cursor >= state->steps.size()) {
 		LOGF("\t line = 0x%016" PRIx64 ", step = 0x%016" PRIx64 "\n",
 		     reinterpret_cast<uint64_t>(writing_line), uint64_t {0});
@@ -2151,11 +2343,14 @@ int KYTY_SYSV_ABI FontWritingLineGetRenderMetrics(FontWritingLine     writing_li
                                                   FontWritingMetrics* writing_metrics) {
 	PRINT_NAME();
 
-	auto* state = static_cast<FontWritingLineState*>(writing_line);
-	if (state == nullptr || writing_metrics == nullptr) {
-		return -1;
+	if (!is_known_writing_line(writing_line)) {
+		return FONT_ERROR_INVALID_WRITING;
+	}
+	if (writing_metrics == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
+	auto* state = static_cast<FontWritingLineState*>(writing_line);
 	*writing_metrics = state->metrics;
 	return OK;
 }
@@ -2167,7 +2362,15 @@ int KYTY_SYSV_ABI FontGetRenderCharGlyphMetrics(FontHandle font_handle, uint32_t
 	LOGF("\t handle = 0x%016" PRIx64 ", code = 0x%08" PRIx32 ", metrics = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(font_handle), code, reinterpret_cast<uint64_t>(metrics));
 
-	fill_metrics_for_code(metrics, static_cast<FontState*>(font_handle), code);
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (metrics == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+
+	fill_metrics_for_code(metrics, font, code);
 
 	return OK;
 }
@@ -2179,7 +2382,7 @@ int KYTY_SYSV_ABI FontGetKerning(FontHandle font_handle, uint32_t pre_code, uint
 		return FONT_ERROR_INVALID_PARAMETER;
 	}
 	*kerning = {};
-	auto* font = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
 	if (font == nullptr) {
 		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
@@ -2196,7 +2399,7 @@ int KYTY_SYSV_ABI FontGetKerning(FontHandle font_handle, uint32_t pre_code, uint
 	const int right = glyph_index(code);
 	if (left <= 0 || left >= font->font_info.numGlyphs ||
 	    right <= 0 || right >= font->font_info.numGlyphs) {
-		return FONT_ERROR_NO_SUPPORT_CODE;
+		return FONT_ERROR_NO_SUPPORT_GLYPH;
 	}
 	kerning->offset_x = static_cast<float>(stbtt_GetGlyphKernAdvance(&font->font_info, left, right)) *
 	                    stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
@@ -2213,7 +2416,15 @@ int KYTY_SYSV_ABI FontGetCharGlyphMetrics(FontHandle font_handle, uint32_t code,
 	LOGF("\t handle = 0x%016" PRIx64 ", code = 0x%08" PRIx32 ", metrics = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(font_handle), code, reinterpret_cast<uint64_t>(metrics));
 
-	fill_metrics_for_code(metrics, static_cast<FontState*>(font_handle), code);
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (metrics == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+
+	fill_metrics_for_code(metrics, font, code);
 
 	return OK;
 }
@@ -2266,11 +2477,15 @@ int KYTY_SYSV_ABI FontGenerateCharGlyph(FontHandle font_handle, uint32_t code,
                                         const FontGenerateGlyphDetail* detail, void** font_glyph) {
 	PRINT_NAME();
 
-	if (font_handle == nullptr || font_glyph == nullptr) {
-		return -1;
+	if (font_glyph == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
 	}
 
-	auto* font  = static_cast<FontState*>(font_handle);
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+
 	auto* glyph = new GlyphState {};
 	glyph->font = font;
 	glyph->code = code;
@@ -2299,12 +2514,19 @@ int KYTY_SYSV_ABI FontDeleteGlyph(const FontMemory* memory, void** font_glyph) {
 	LOGF("\t memory = 0x%016" PRIx64 ", glyph_ptr = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(memory), reinterpret_cast<uint64_t>(font_glyph));
 
-	if (font_glyph != nullptr) {
+	if (font_glyph == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (*font_glyph != nullptr && !is_known_glyph(*font_glyph)) {
+		return FONT_ERROR_INVALID_GLYPH;
+	}
+
+	if (*font_glyph != nullptr) {
 		if (unregister_glyph(*font_glyph)) {
 			delete static_cast<GlyphState*>(*font_glyph);
 		}
-		*font_glyph = nullptr;
 	}
+	*font_glyph = nullptr;
 
 	return OK;
 }
@@ -2347,9 +2569,9 @@ int KYTY_SYSV_ABI FontRenderCharGlyphImageHorizontal(FontHandle font_handle, uin
                                                      FontRenderResult* result) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
-	if (font_handle == nullptr) {
-		return -1;
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
 	init_image(&font->fallback_image, &font->trans_image, code, font);
@@ -2365,6 +2587,199 @@ int KYTY_SYSV_ABI FontRenderCharGlyphImageHorizontal(FontHandle font_handle, uin
 	     ", x = %f, y = %f, result = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(font_handle), code, reinterpret_cast<uint64_t>(surf),
 	     static_cast<double>(x), static_cast<double>(y), reinterpret_cast<uint64_t>(result));
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI FontOpenFontFile(FontLibrary library, const char* path, uint32_t open_mode,
+                                   const FontOpenDetail* /*detail*/, FontHandle* handle) {
+	PRINT_NAME();
+
+	if (handle == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (library != nullptr && !is_known_library(library)) {
+		*handle = nullptr;
+		return FONT_ERROR_INVALID_LIBRARY;
+	}
+	if (path == nullptr || open_mode < 1 || open_mode > 3) {
+		*handle = nullptr;
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+
+	const auto host_path = LibKernel::FileSystem::GetRealFilename(path);
+	if (host_path.empty()) {
+		*handle = nullptr;
+		return FONT_ERROR_FS_OPEN_FAILED;
+	}
+	auto data = read_file_bytes(host_path);
+	if (data.empty()) {
+		*handle = nullptr;
+		return FONT_ERROR_FONT_OPEN_FAILED;
+	}
+
+	const int rc = open_font(library, nullptr, 0, 0, open_mode, handle);
+	if (rc != OK) {
+		return rc;
+	}
+
+	auto* font        = static_cast<FontState*>(*handle);
+	font->file_data   = std::move(data);
+	font->data        = font->file_data.data();
+	font->size        = static_cast<uint32_t>(font->file_data.size());
+	font->has_ttf     = false;
+	init_font_face(font);
+	init_image(&font->fallback_image, &font->trans_image, static_cast<uint32_t>('?'), font);
+
+	LOGF("\t library = 0x%016" PRIx64 ", path = %s, host = %s, size = %" PRIu32
+	     ", handle = 0x%016" PRIx64 "\n",
+	     reinterpret_cast<uint64_t>(library), path, host_path.string().c_str(), font->size,
+	     reinterpret_cast<uint64_t>(*handle));
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI FontGetLibrary(FontHandle font_handle, FontLibrary* library) {
+	PRINT_NAME();
+
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		if (library != nullptr) {
+			*library = nullptr;
+		}
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (library == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+
+	*library = font->library;
+
+	LOGF("\t handle = 0x%016" PRIx64 ", library = 0x%016" PRIx64 "\n",
+	     reinterpret_cast<uint64_t>(font_handle), reinterpret_cast<uint64_t>(*library));
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI FontGetCharGlyphCode(FontHandle font_handle, uint32_t code, uint32_t* glyph_code) {
+	PRINT_NAME();
+
+	if (glyph_code != nullptr) {
+		*glyph_code = 0;
+	}
+
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (code == 0) {
+		return FONT_ERROR_NO_SUPPORT_CODE;
+	}
+	if (glyph_code == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if ((code & 0x80000000u) != 0 && (code & 0x3fff0000u) != 0) {
+		return FONT_ERROR_NO_SUPPORT_CODE;
+	}
+	if (!ensure_stb_font(font)) {
+		return FONT_ERROR_NO_SUPPORT_GLYPH;
+	}
+
+	uint32_t index = 0;
+	if ((code & 0x80000000u) != 0) {
+		index = code & 0x3fffffffu;
+		if (index >= font->font_info.numGlyphs) {
+			return FONT_ERROR_NO_SUPPORT_GLYPH;
+		}
+	} else {
+		index = static_cast<uint32_t>(
+		    stbtt_FindGlyphIndex(&font->font_info, static_cast<int>(code)));
+		if (index == 0) {
+			return FONT_ERROR_NO_SUPPORT_GLYPH;
+		}
+	}
+
+	*glyph_code = index | 0x80000000u;
+
+	LOGF("\t handle = 0x%016" PRIx64 ", code = 0x%08" PRIx32 ", glyph = 0x%08" PRIx32 "\n",
+	     reinterpret_cast<uint64_t>(font_handle), code, *glyph_code);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI FontGetFontGlyphsCount(FontHandle font_handle, uint32_t* glyphs_count) {
+	PRINT_NAME();
+
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		if (glyphs_count != nullptr) {
+			*glyphs_count = 0;
+		}
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (glyphs_count == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (!ensure_stb_font(font)) {
+		*glyphs_count = 0;
+		return FONT_ERROR_FATAL;
+	}
+
+	*glyphs_count = font->font_info.numGlyphs;
+
+	LOGF("\t handle = 0x%016" PRIx64 ", count = %" PRIu32 "\n",
+	     reinterpret_cast<uint64_t>(font_handle), *glyphs_count);
+
+	return OK;
+}
+
+static uint32_t stb_units_per_em(const FontState* font) {
+	if (font == nullptr || font->ttf_data == nullptr || font->font_info.head <= 0 ||
+	    font->ttf_size < static_cast<uint32_t>(font->font_info.head) + 20) {
+		return 0;
+	}
+	const auto* head = font->ttf_data + font->font_info.head;
+	return (static_cast<uint32_t>(head[18]) << 8) | head[19];
+}
+
+int KYTY_SYSV_ABI FontGetFontResolution(FontHandle font_handle, uint32_t* resolution,
+                                        float* scale_pixel) {
+	PRINT_NAME();
+
+	auto* font = get_font_state(font_handle);
+	if (font == nullptr) {
+		if (resolution != nullptr) {
+			*resolution = 0;
+		}
+		if (scale_pixel != nullptr) {
+			*scale_pixel = 0.0f;
+		}
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
+	if (resolution == nullptr && scale_pixel == nullptr) {
+		return FONT_ERROR_INVALID_PARAMETER;
+	}
+	if (!ensure_stb_font(font)) {
+		if (resolution != nullptr) {
+			*resolution = 0;
+		}
+		if (scale_pixel != nullptr) {
+			*scale_pixel = 0.0f;
+		}
+		return FONT_ERROR_FATAL;
+	}
+
+	if (resolution != nullptr) {
+		*resolution = stb_units_per_em(font);
+	}
+	if (scale_pixel != nullptr) {
+		*scale_pixel = font->scale_h;
+	}
+
+	LOGF("\t handle = 0x%016" PRIx64 ", resolution = %" PRIu32 ", scale = %f\n",
+	     reinterpret_cast<uint64_t>(font_handle),
+	     resolution != nullptr ? *resolution : 0u,
+	     static_cast<double>(scale_pixel != nullptr ? *scale_pixel : 0.0f));
 
 	return OK;
 }
@@ -2444,6 +2859,11 @@ LIB_DEFINE(InitFont_1) {
 	LIB_FUNC("BbCZjJizU4A", Font::FontWritingSetMaskInvisible);
 	LIB_FUNC("mz2iTY0MK4A", Font::FontSupportExternalFonts);
 	LIB_FUNC("SsRbbCiWoGw", Font::FontSupportSystemFonts);
+	LIB_FUNC("RvXyHMUiLhE", Font::FontOpenFontFile);
+	LIB_FUNC("LzmHDnlcwfQ", Font::FontGetLibrary);
+	LIB_FUNC("OINC0X9HGBY", Font::FontGetCharGlyphCode);
+	LIB_FUNC("ZB8xRemRRG8", Font::FontGetFontGlyphsCount);
+	LIB_FUNC("tiIlroGki+g", Font::FontGetFontResolution);
 }
 
 } // namespace Libs

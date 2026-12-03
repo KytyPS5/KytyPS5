@@ -16196,10 +16196,6 @@ public:
     check_layout(false, DstSel(4, 4, 4, 4));
     check_layout(false, DstSel(4, 4, 4, 1));
     check_layout(true, DstSel(4, 0, 0, 1));
-    // Assassin's Creed Black Flag Resynced compares against a k32UInt T# (its
-    // words 1-3: 4x4 2D, 64 KiB tiling): the texel bits are compared as a float
-    // depth through a D32 copy. Every word of the tiled block holds the bits of
-    // 0.4f, so the result does not depend on the swizzle.
     {
       constexpr float stored = 0.4f;
       std::memset(mapped, 0, allocation_size);
@@ -16228,7 +16224,7 @@ public:
       std::copy_n(descriptor.fields, 8, test.user_data.begin());
       std::copy_n(sampler_descriptor.fields, 4, test.user_data.begin() + 8);
       std::vector<float> compared(references.begin(), references.end());
-      compared.push_back(stored); // equal: the LESS compare fails
+      compared.push_back(stored);
       test.user_data[50] = compared.size() * sizeof(uint32_t);
       test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
                       ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};

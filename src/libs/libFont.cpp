@@ -147,37 +147,16 @@ constexpr uint8_t FONT_OUTLINE_TAG_CUBIC = 2;
 // Set for CFF outlines, whose outer contours run counter-clockwise.
 constexpr uint32_t FONT_OUTLINE_REVERSE_FILL = 0x4;
 
-constexpr uint32_t FONT_LIBRARY_MAGIC  = 0x4c69624c; // "LibL"
-constexpr uint32_t FONT_RENDERER_MAGIC = 0x4c696252; // "LibR"
-
 struct LibraryState {
-	uint32_t          magic;
 	const FontMemory* memory;
 	uint64_t          edition;
 };
 
 struct RendererState {
-	uint32_t               magic;
-	const FontMemory*      memory;
-	FontRendererSelection  selection;
-	uint64_t               edition;
+	const FontMemory*     memory;
+	FontRendererSelection selection;
+	uint64_t              edition;
 };
-
-static bool is_known_library(const FontLibrary library) {
-	if (library == nullptr) {
-		return false;
-	}
-	const auto* state = static_cast<const LibraryState*>(library);
-	return state->magic == FONT_LIBRARY_MAGIC;
-}
-
-static bool is_known_renderer(const FontRenderer renderer) {
-	if (renderer == nullptr) {
-		return false;
-	}
-	const auto* state = static_cast<const RendererState*>(renderer);
-	return state->magic == FONT_RENDERER_MAGIC;
-}
 
 struct FontGlyphMetrics {
 	float width;
@@ -474,6 +453,14 @@ static std::mutex                g_glyph_mutex;
 static std::unordered_set<void*> g_glyphs;
 static std::mutex                g_font_mutex;
 static std::unordered_set<void*> g_fonts;
+static std::mutex                g_library_mutex;
+static std::unordered_set<void*> g_libraries;
+static std::mutex                g_renderer_mutex;
+static std::unordered_set<void*> g_renderers;
+// Closed fonts/libraries/renderers are retired instead of deleted: guest code
+// may still hold the raw pointer, and freeing it would turn a stale-handle
+// access into a use-after-free. The count is bounded by what a title opens.
+static std::vector<void*>        g_retired_handles;
 static std::mutex                g_string_mutex;
 static std::unordered_set<void*> g_strings;
 static std::mutex                g_writing_line_mutex;
@@ -497,6 +484,47 @@ static FontState* get_font_state(void* font) {
 	}
 	std::scoped_lock lock(g_font_mutex);
 	return g_fonts.find(font) != g_fonts.end() ? static_cast<FontState*>(font) : nullptr;
+}
+
+static void register_library(LibraryState* library) {
+	std::scoped_lock lock(g_library_mutex);
+	g_libraries.insert(library);
+}
+
+static bool unregister_library(void* library) {
+	std::scoped_lock lock(g_library_mutex);
+	return g_libraries.erase(library) != 0;
+}
+
+static bool is_known_library(const FontLibrary library) {
+	if (library == nullptr) {
+		return false;
+	}
+	std::scoped_lock lock(g_library_mutex);
+	return g_libraries.find(library) != g_libraries.end();
+}
+
+static void register_renderer(RendererState* renderer) {
+	std::scoped_lock lock(g_renderer_mutex);
+	g_renderers.insert(renderer);
+}
+
+static bool unregister_renderer(void* renderer) {
+	std::scoped_lock lock(g_renderer_mutex);
+	return g_renderers.erase(renderer) != 0;
+}
+
+static bool is_known_renderer(const FontRenderer renderer) {
+	if (renderer == nullptr) {
+		return false;
+	}
+	std::scoped_lock lock(g_renderer_mutex);
+	return g_renderers.find(renderer) != g_renderers.end();
+}
+
+static void retire_handle(void* handle) {
+	std::scoped_lock lock(g_font_mutex);
+	g_retired_handles.push_back(handle);
 }
 
 static void register_string(FontStringState* string) {
@@ -911,12 +939,29 @@ static uint32_t stb_supported_codepoint(FontState* font, uint32_t code) {
 	return code;
 }
 
+// Resolves a guest glyph code to an stb glyph index. Codes with bit 31 set
+// carry a raw glyph index (the form returned by FontGetCharGlyphCode); all
+// other values are Unicode codepoints and fall back to '?' when unsupported.
+static int stb_glyph_index(FontState* font, uint32_t code) {
+	if (font == nullptr || !ensure_stb_font(font)) {
+		return 0;
+	}
+	if ((code & 0x80000000u) != 0) {
+		const auto index = code & 0x3fffffffu;
+		if (index < static_cast<uint32_t>(font->font_info.numGlyphs)) {
+			return static_cast<int>(index);
+		}
+	}
+	return stbtt_FindGlyphIndex(&font->font_info,
+	                            static_cast<int>(stb_supported_codepoint(font, code)));
+}
+
 static bool get_stb_metrics(FontState* font, uint32_t code, FontGlyphMetrics* metrics) {
 	if (metrics == nullptr || !ensure_stb_font(font)) {
 		return false;
 	}
 
-	code                = stb_supported_codepoint(font, code);
+	const int   glyph   = stb_glyph_index(font, code);
 	const float scale_x = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
 	const float scale_y = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
 
@@ -925,8 +970,8 @@ static bool get_stb_metrics(FontState* font, uint32_t code, FontGlyphMetrics* me
 	int y0      = 0;
 	int x1      = 0;
 	int y1      = 0;
-	stbtt_GetCodepointHMetrics(&font->font_info, static_cast<int>(code), &advance, nullptr);
-	stbtt_GetCodepointBox(&font->font_info, static_cast<int>(code), &x0, &y0, &x1, &y1);
+	stbtt_GetGlyphHMetrics(&font->font_info, glyph, &advance, nullptr);
+	stbtt_GetGlyphBox(&font->font_info, glyph, &x0, &y0, &x1, &y1);
 
 	metrics->width                = static_cast<float>(x1 - x0) * scale_x;
 	metrics->height               = static_cast<float>(y1 - y0) * scale_y;
@@ -946,7 +991,7 @@ static bool init_stb_image(std::vector<uint8_t>* image, FontTransImage* trans_im
 		return false;
 	}
 
-	code                = stb_supported_codepoint(font, code);
+	const int   glyph   = stb_glyph_index(font, code);
 	const float scale_x = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
 	const float scale_y = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
 
@@ -954,8 +999,7 @@ static bool init_stb_image(std::vector<uint8_t>* image, FontTransImage* trans_im
 	int y0 = 0;
 	int x1 = 0;
 	int y1 = 0;
-	stbtt_GetCodepointBitmapBox(&font->font_info, static_cast<int>(code), scale_x, scale_y, &x0, &y0,
-	                            &x1, &y1);
+	stbtt_GetGlyphBitmapBox(&font->font_info, glyph, scale_x, scale_y, &x0, &y0, &x1, &y1);
 
 	const auto width  = static_cast<uint32_t>(std::clamp(x1 - x0, 0, FONT_GLYPH_MAX_DIM));
 	const auto height = static_cast<uint32_t>(std::clamp(y1 - y0, 0, FONT_GLYPH_MAX_DIM));
@@ -970,9 +1014,8 @@ static bool init_stb_image(std::vector<uint8_t>* image, FontTransImage* trans_im
 		return true;
 	}
 
-	stbtt_MakeCodepointBitmap(&font->font_info, image->data(), static_cast<int>(width),
-	                          static_cast<int>(height), static_cast<int>(width), scale_x, scale_y,
-	                          static_cast<int>(code));
+	stbtt_MakeGlyphBitmap(&font->font_info, image->data(), static_cast<int>(width),
+	                      static_cast<int>(height), static_cast<int>(width), scale_x, scale_y, glyph);
 
 	return true;
 }
@@ -1071,13 +1114,12 @@ static void init_outline(GlyphState* glyph, FontState* font) {
 		return;
 	}
 
-	const auto  code    = stb_supported_codepoint(font, glyph->code);
-	const float scale_x = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
-	const float scale_y = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
+	const auto  glyph_index = stb_glyph_index(font, glyph->code);
+	const float scale_x    = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
+	const float scale_y    = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
 
 	stbtt_vertex* vertices = nullptr;
-	const int     num_vertices =
-	    stbtt_GetCodepointShape(&font->font_info, static_cast<int>(code), &vertices);
+	const int     num_vertices = stbtt_GetGlyphShape(&font->font_info, glyph_index, &vertices);
 
 	auto&      points    = glyph->outline_points;
 	auto&      tags      = glyph->outline_tags;
@@ -1253,9 +1295,9 @@ int KYTY_SYSV_ABI FontCreateLibraryWithEdition(const FontMemory*    memory,
 	}
 
 	auto* state    = new LibraryState {};
-	state->magic   = FONT_LIBRARY_MAGIC;
 	state->memory  = memory;
 	state->edition = edition;
+	register_library(state);
 
 	*library = state;
 
@@ -1278,11 +1320,21 @@ int KYTY_SYSV_ABI FontDestroyLibrary(FontLibrary* library) {
 	if (library == nullptr) {
 		return FONT_ERROR_INVALID_PARAMETER;
 	}
-	if (*library != nullptr && !is_known_library(*library)) {
+	if (*library != nullptr && !unregister_library(*library)) {
 		return FONT_ERROR_INVALID_LIBRARY;
 	}
 
-	delete static_cast<LibraryState*>(*library);
+	{
+		std::scoped_lock font_lock(g_font_mutex);
+		for (void* entry : g_fonts) {
+			auto* bound_font = static_cast<FontState*>(entry);
+			if (bound_font->library == *library) {
+				bound_font->library = nullptr;
+			}
+		}
+	}
+
+	retire_handle(*library);
 	*library = nullptr;
 
 	return OK;
@@ -1298,10 +1350,10 @@ int KYTY_SYSV_ABI FontCreateRendererWithEdition(const FontMemory*     memory,
 	}
 
 	auto* state      = new RendererState {};
-	state->magic     = FONT_RENDERER_MAGIC;
 	state->memory    = memory;
 	state->selection = selection;
 	state->edition   = edition;
+	register_renderer(state);
 
 	*renderer = state;
 
@@ -1319,11 +1371,24 @@ int KYTY_SYSV_ABI FontDestroyRenderer(FontRenderer* renderer) {
 	if (renderer == nullptr) {
 		return FONT_ERROR_INVALID_PARAMETER;
 	}
-	if (*renderer != nullptr && !is_known_renderer(*renderer)) {
+	if (*renderer != nullptr && !unregister_renderer(*renderer)) {
 		return FONT_ERROR_INVALID_RENDERER;
 	}
 
-	delete static_cast<RendererState*>(*renderer);
+	// Detach the renderer from every font still bound to it so that a later
+	// FontRebindRenderer reports NOT_BOUND_RENDERER instead of reading a
+	// retired handle.
+	{
+		std::scoped_lock font_lock(g_font_mutex);
+		for (void* entry : g_fonts) {
+			auto* bound_font = static_cast<FontState*>(entry);
+			if (bound_font->renderer == *renderer) {
+				bound_font->renderer = nullptr;
+			}
+		}
+	}
+
+	retire_handle(*renderer);
 	*renderer = nullptr;
 
 	return OK;
@@ -1421,8 +1486,25 @@ int KYTY_SYSV_ABI FontOpenFontInstance(FontHandle font_handle, void* setup_font,
 	(void)setup_font;
 
 	const auto* source = static_cast<FontState*>(font_handle);
-	return open_font(source->library, source->data, source->size, source->font_set_type,
-	                 source->open_mode, out_font_handle);
+	const int   rc     = open_font(source->library, source->data, source->size, source->font_set_type,
+	                               source->open_mode, out_font_handle);
+	if (rc != OK || source->file_data.empty()) {
+		return rc;
+	}
+
+	// The instance must own a copy of file-backed font bytes: source->data
+	// points into source->file_data, which FontCloseFont would otherwise free
+	// while this instance is still alive.
+	auto* instance       = static_cast<FontState*>(*out_font_handle);
+	instance->file_data  = source->file_data;
+	instance->data       = instance->file_data.data();
+	instance->size       = static_cast<uint32_t>(instance->file_data.size());
+	instance->has_ttf    = false;
+	init_font_face(instance);
+	init_image(&instance->fallback_image, &instance->trans_image,
+	           static_cast<uint32_t>('?'), instance);
+
+	return OK;
 }
 
 int KYTY_SYSV_ABI FontCloseFont(FontHandle font_handle) {
@@ -1432,7 +1514,7 @@ int KYTY_SYSV_ABI FontCloseFont(FontHandle font_handle) {
 		return FONT_ERROR_INVALID_FONT_HANDLE;
 	}
 
-	delete static_cast<FontState*>(font_handle);
+	retire_handle(font_handle);
 
 	return OK;
 }
@@ -2391,7 +2473,7 @@ int KYTY_SYSV_ABI FontGetKerning(FontHandle font_handle, uint32_t pre_code, uint
 	}
 	const auto glyph_index = [&](uint32_t value) {
 		if ((value & 0x80000000u) != 0) {
-			return static_cast<int>(value & 0xffffu);
+			return static_cast<int>(value & 0x3fffffffu);
 		}
 		return stbtt_FindGlyphIndex(&font->font_info, static_cast<int>(value));
 	};

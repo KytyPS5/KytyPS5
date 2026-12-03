@@ -2002,7 +2002,7 @@ LIB_DEFINE(InitVoice_1_VoiceQoS) {
 	LIB_FUNC("kE0kdvcHTiY", VoiceQoSDeleteLocalEndpoint);
 	LIB_FUNC("iqQQW2cBmWU", VoiceQoSCreateRemoteEndpoint);
 	LIB_FUNC("H4zqFaDhHW4", VoiceQoSDeleteRemoteEndpoint);
-	LIB_FUNC("kLkJVewQK68", VoiceQoSConnect);
+	LIB_FUNC("kLU6hhXsa2A", VoiceQoSConnect);
 	LIB_FUNC("j9Xt85krooc", VoiceQoSDisconnect);
 	LIB_FUNC("KCGOxg8iX7s", VoiceQoSSetConnectionAttribute);
 	LIB_FUNC("XmvdN3atbXY", VoiceQoSGetConnectionAttribute);

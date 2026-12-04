@@ -2338,7 +2338,16 @@ public:
     return m_rasterization_supported;
   }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
+  [[nodiscard]] vk::ImageLayout DepthFeedbackLayout() const {
+    return m_feedback_loop_supported
+               ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+               : vk::ImageLayout::eGeneral;
+  }
+  void SkipComputeCase() { ++m_skipped_compute_cases; }
+  [[nodiscard]] bool RobustPipelinesSupported() const { return m_robust_pipelines; }
+  [[nodiscard]] bool DerivativeQuadsSupported() const { return m_derivative_quads; }
   [[nodiscard]] u32 SkippedCaseCount() const { return m_skipped_cases; }
+  [[nodiscard]] u32 SkippedComputeCaseCount() const { return m_skipped_compute_cases; }
   [[nodiscard]] GraphicContext &RuntimeContext() {
     EnsureRuntimeContext();
     return m_runtime_context;
@@ -18674,7 +18683,7 @@ public:
       Require(name, "disjoint depth sampling during depth writes",
               !disjoint_feedback &&
                   disjoint_rendering.depth_stencil_attachment.image_layout ==
-                      vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                      DepthFeedbackLayout() &&
                   disjoint_binding.images[0].layout ==
                       disjoint_rendering.depth_stencil_attachment.image_layout &&
                   disjoint_image.backing.state.layout ==
@@ -18717,7 +18726,7 @@ public:
               overlapping_view != nullptr &&
                   depth_views_feedback == vk::ImageAspectFlagBits::eDepth &&
                   depth_views_rendering.depth_stencil_attachment.image_layout ==
-                      vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT &&
+                      DepthFeedbackLayout() &&
                   MakeImageInfo(depth_views_binding.images[0]).imageLayout ==
                       depth_views_rendering.depth_stencil_attachment.image_layout &&
                   MakeImageInfo(depth_views_binding.images[1]).imageLayout ==
@@ -19195,7 +19204,7 @@ public:
         const auto &vertex_depth = bounds_bindings.vertex[0].images[0];
         const auto &pixel_depth = bounds_bindings.pixel.images[0];
         const auto expected_layout = pass == 0
-            ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+            ? DepthFeedbackLayout()
             : vk::ImageLayout::eDepthReadOnlyOptimal;
         Require(name, "deferred clear with sampled depth bounds",
                 bounds_depth.image_id == depth_only.image_id &&
@@ -19630,7 +19639,7 @@ public:
             shared_bindings.pixel));
         const auto expected_layout =
             stencil_write
-                ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
+                ? DepthFeedbackLayout()
                 : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
         const auto expected_access =
             vk::AccessFlagBits2::eShaderRead |
@@ -21452,6 +21461,10 @@ public:
   void CheckRasterization(
       bool depth_feedback,
       Prospero::BufferFormat color_format = Prospero::BufferFormat::k32_32_32_32Float) {
+    if (depth_feedback && !m_feedback_loop_supported) {
+      SkipRasterizationCases(1);
+      return;
+    }
     const char *name = depth_feedback ? "DepthAttachmentFeedback" : "PolygonModeRasterization";
     uint32_t packed_color = 0;
     std::array<float, 4> packed_expected{};
@@ -21719,7 +21732,9 @@ public:
         set_stencil(vk::StencilFaceFlagBits::eFront, depth.stencil_front);
         set_stencil(vk::StencilFaceFlagBits::eBack, depth.stencil_back);
       }
-      cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      if (m_feedback_loop_supported) {
+        cmd.setAttachmentFeedbackLoopEnableEXT(feedback_aspects);
+      }
       const vk::DeviceSize offset = 0;
       cmd.bindVertexBuffers(0, 1, &buffer.buffer, &offset);
       cmd.draw(vertex_count, 1, 0, 0);
@@ -24922,7 +24937,11 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_feedback_loop_supported = true;
+  bool m_robust_pipelines = true;
+  bool m_derivative_quads = true;
   u32   m_skipped_cases          = 0;
+  u32   m_skipped_compute_cases  = 0;
 
   RenderContext &Renderer() {
     EXIT_IF(m_renderer == nullptr);
@@ -24953,7 +24972,7 @@ private:
     m_runtime_context.r8g8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8G8Srgb);
     m_runtime_context.conditional_rendering_enabled = true;
     m_runtime_context.sampler_filter_minmax_enabled = true;
-    m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
+    m_runtime_context.attachment_feedback_loop_enabled = m_feedback_loop_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
@@ -25125,19 +25144,49 @@ private:
     m_physical_device.getProperties2(&properties2);
     Require("VulkanHarness", "dispatch", available_robustness2.nullDescriptor == true,
             "null descriptors are not supported");
-    Require("VulkanHarness", "dispatch",
-            available_robustness2.robustBufferAccess2 == true &&
-                available_pipeline_robustness.pipelineRobustness == true &&
-                robustness2_properties.robustStorageBufferAccessSizeAlignment == 1u,
-            "byte-granular per-pipeline robustBufferAccess2 is not supported");
+    uint32_t extension_count = 0;
+    RequireVk("VulkanHarness", "dispatch",
+              m_physical_device.enumerateDeviceExtensionProperties(nullptr, &extension_count,
+                                                                   nullptr),
+              "vkEnumerateDeviceExtensionProperties");
+    std::vector<vk::ExtensionProperties> extensions(extension_count);
+    RequireVk("VulkanHarness", "dispatch",
+              m_physical_device.enumerateDeviceExtensionProperties(nullptr, &extension_count,
+                                                                   extensions.data()),
+              "vkEnumerateDeviceExtensionProperties");
+    m_robust_pipelines =
+        std::ranges::any_of(extensions,
+                            [](const vk::ExtensionProperties &extension) {
+                              return std::strcmp(extension.extensionName.data(),
+                                                 VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME) == 0;
+                            }) &&
+        available_robustness2.robustBufferAccess2 == true &&
+        available_pipeline_robustness.pipelineRobustness == true &&
+        robustness2_properties.robustStorageBufferAccessSizeAlignment == 1u;
+    if (!m_robust_pipelines) {
+      std::printf(
+          "[host]    RobustBufferPipelines     unavailable, robust buffer cases "
+          "will be skipped\n");
+    }
     Require("VulkanHarness", "dispatch",
             available_features.shaderStorageImageWriteWithoutFormat == true,
             "shaderStorageImageWriteWithoutFormat is not supported");
     Require("VulkanHarness", "dispatch",
             available_features.shaderImageGatherExtended == true &&
-                available_features.shaderResourceMinLod == true &&
-                available_derivatives.computeDerivativeGroupQuads == true,
-            "image gather, MinLod or compute derivative quads are not supported");
+                available_features.shaderResourceMinLod == true,
+            "image gather or MinLod are not supported");
+    m_derivative_quads =
+        std::ranges::any_of(extensions,
+                            [](const vk::ExtensionProperties &extension) {
+                              return std::strcmp(extension.extensionName.data(),
+                                                 VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) == 0;
+                            }) &&
+        available_derivatives.computeDerivativeGroupQuads == true;
+    if (!m_derivative_quads) {
+      std::printf(
+          "[host]    ComputeDerivativeQuads    unavailable, compute derivative cases "
+          "will be skipped\n");
+    }
     Require("VulkanHarness", "dispatch",
             available_features11.storageBuffer16BitAccess == true &&
                 available_features12.storageBuffer8BitAccess == true,
@@ -25192,8 +25241,9 @@ private:
                                 available_depth_clip.depthClipEnable &&
                                 available_clip_control.depthClipControl &&
                                 available_feedback_layout.attachmentFeedbackLoopLayout &&
-                                available_feedback_dynamic.attachmentFeedbackLoopDynamicState &&
                                 available_provoking_vertex.provokingVertexLast;
+    m_feedback_loop_supported = m_rasterization_supported &&
+                                available_feedback_dynamic.attachmentFeedbackLoopDynamicState;
     if (!m_rasterization_supported) {
       std::printf(
           "[host]    ProductionRasterization   unavailable, rasterization cases "
@@ -25235,6 +25285,8 @@ private:
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
     derivatives.pNext = &device_features13;
     derivatives.computeDerivativeGroupQuads = true;
+    void *derivative_chain = m_derivative_quads ? static_cast<void *>(&derivatives)
+                                                : static_cast<void *>(&device_features13);
     // Requesting a feature the device does not support fails device creation, so the
     // rasterization feature chain is only chained in when every part is available.
     vk::PhysicalDeviceDepthClipEnableFeaturesEXT depth_clip{};
@@ -25243,7 +25295,7 @@ private:
     vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT feedback_dynamic{};
     vk::PhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex{};
     if (m_rasterization_supported) {
-      depth_clip.pNext = &derivatives;
+      depth_clip.pNext = derivative_chain;
       depth_clip.depthClipEnable = true;
       clip_control.pNext = &depth_clip;
       clip_control.depthClipControl = true;
@@ -25251,14 +25303,15 @@ private:
       feedback_layout.attachmentFeedbackLoopLayout = true;
       feedback_dynamic.pNext = &feedback_layout;
       feedback_dynamic.attachmentFeedbackLoopDynamicState = true;
-      provoking_vertex.pNext = &feedback_dynamic;
+      provoking_vertex.pNext = m_feedback_loop_supported ? static_cast<void *>(&feedback_dynamic)
+                                                         : static_cast<void *>(&feedback_layout);
       provoking_vertex.provokingVertexLast = available_provoking_vertex.provokingVertexLast;
     }
     vk::PhysicalDeviceImageViewMinLodFeaturesEXT min_lod{};
     min_lod.minLod = true;
     min_lod.pNext = m_rasterization_supported
                         ? static_cast<void *>(&provoking_vertex)
-                        : static_cast<void *>(&derivatives);
+                        : derivative_chain;
     vk::PhysicalDeviceMaintenance8FeaturesKHR maintenance8{};
     maintenance8.maintenance8 = true;
     vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock{};
@@ -25270,7 +25323,8 @@ private:
     pipeline_robustness.pNext = &maintenance8;
     vk::PhysicalDeviceRobustness2FeaturesEXT robustness2{};
     robustness2.nullDescriptor = true;
-    robustness2.pNext = &pipeline_robustness;
+    robustness2.pNext = m_robust_pipelines ? static_cast<void *>(&pipeline_robustness)
+                                           : static_cast<void *>(&maintenance8);
     vk::PhysicalDeviceConditionalRenderingFeaturesEXT conditional_rendering{};
     conditional_rendering.conditionalRendering = true;
     conditional_rendering.pNext = &robustness2;
@@ -25301,12 +25355,10 @@ private:
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
-        VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
         VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
-        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
         VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
         VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
         VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME,
@@ -25315,12 +25367,20 @@ private:
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME};
+    if (m_robust_pipelines) {
+      device_extensions.push_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+    }
+    if (m_derivative_quads) {
+      device_extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    }
     if (m_rasterization_supported) {
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
-      device_extensions.push_back(
-          VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+      if (m_feedback_loop_supported) {
+        device_extensions.push_back(
+            VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+      }
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
@@ -25723,6 +25783,18 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
   }
   if (test.compile_only) {
     std::printf("[compute] %-32s ok\n", test.name);
+    return;
+  }
+  if (test.profile->robust_buffer_access && vulkan != nullptr &&
+      !vulkan->RobustPipelinesSupported()) {
+    std::printf("[compute] %-32s skipped, no byte-granular robustBufferAccess2\n", test.name);
+    vulkan->SkipComputeCase();
+    return;
+  }
+  if (compiled.program.info.compute_derivatives && vulkan != nullptr &&
+      !vulkan->DerivativeQuadsSupported()) {
+    std::printf("[compute] %-32s skipped, no compute derivative quads\n", test.name);
+    vulkan->SkipComputeCase();
     return;
   }
   using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
@@ -59504,16 +59576,18 @@ int main(int argc, char **argv) {
     CheckDepthFeedbackAspects();
     CheckDynamicRenderingState();
     VulkanHarness vulkan;
-    vulkan.CheckRasterization(false);
-    vulkan.CheckRenderExecutorColorDiscovery();
-    vulkan.CheckRenderExecutorColor1DArrayDiscovery();
-    vulkan.CheckRenderExecutorColorVolumeDiscovery();
-    vulkan.CheckRenderExecutorColorMetadataClear();
-    vulkan.CheckSampledDccClear();
-    vulkan.CheckRenderExecutorColorDepthTileDiscovery();
-    vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    if (vulkan.RasterizationSupported()) {
+      vulkan.CheckRasterization(false);
+      vulkan.CheckRenderExecutorColorDiscovery();
+      vulkan.CheckRenderExecutorColor1DArrayDiscovery();
+      vulkan.CheckRenderExecutorColorVolumeDiscovery();
+      vulkan.CheckRenderExecutorColorMetadataClear();
+      vulkan.CheckSampledDccClear();
+      vulkan.CheckRenderExecutorColorDepthTileDiscovery();
+      vulkan.CheckRenderExecutorStencilBindingDiscovery();
+      vulkan.CheckBgra16Readback();
+    }
     vulkan.CheckUnifiedTextureCacheFlow();
-    vulkan.CheckBgra16Readback();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-offset-only") == 0) {
@@ -59528,9 +59602,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
     VulkanHarness vulkan;
-    vulkan.CheckRasterization(false);
-    vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
-    vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    if (vulkan.RasterizationSupported()) {
+      vulkan.CheckRasterization(false);
+      vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
+      vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
@@ -59922,6 +59998,10 @@ int main(int argc, char **argv) {
   if (vulkan.SkippedCaseCount() > 0) {
     std::printf("ShaderRecompilerComputeTests: %u graphics cases skipped\n",
                 vulkan.SkippedCaseCount());
+  }
+  if (vulkan.SkippedComputeCaseCount() > 0) {
+    std::printf("ShaderRecompilerComputeTests: %u compute cases skipped\n",
+                vulkan.SkippedComputeCaseCount());
   }
   std::printf("ShaderRecompilerComputeTests: all cases passed\n");
   return 0;

@@ -2288,7 +2288,9 @@ u32 EncodeD16AsD32(uint16_t value) {
 
 class VulkanHarness {
 public:
-  VulkanHarness() { Init(); }
+  explicit VulkanHarness(bool require_fragment_barycentrics = true) {
+    Init(require_fragment_barycentrics);
+  }
   ~VulkanHarness() { Destroy(); }
   // Host float min/max is used on AMD GPUs, as in Kyty.
   [[nodiscard]] bool SupportsNativeFloatMinMax() const {
@@ -24989,7 +24991,7 @@ private:
     m_renderer = std::make_unique<RenderContext>(m_runtime_context);
   }
 
-  void Init() {
+  void Init(bool require_fragment_barycentrics) {
     static vk::detail::DynamicLoader loader;
     const auto get_instance_proc_addr =
         loader.getProcAddress<PFN_vkGetInstanceProcAddr>(
@@ -25023,61 +25025,26 @@ private:
                                                   physical_devices.data()),
               "vkEnumeratePhysicalDevices");
 
-    for (auto physical : physical_devices) {
-      u32 queue_count = 0;
-      physical.getQueueFamilyProperties(&queue_count, nullptr);
-      std::vector<vk::QueueFamilyProperties> queues(queue_count);
-      physical.getQueueFamilyProperties(&queue_count, queues.data());
-      for (u32 i = 0; i < queue_count; i++) {
-        if ((queues[i].queueFlags &
-             (vk::QueueFlagBits::eCompute | vk::QueueFlagBits::eGraphics)) ==
-            (vk::QueueFlagBits::eCompute | vk::QueueFlagBits::eGraphics)) {
-          vk::PhysicalDeviceVulkan11Features features11{};
-          vk::PhysicalDeviceVulkan12Features features12{};
-          features12.sType = vk::StructureType::ePhysicalDeviceVulkan12Features;
-          vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout{};
-          features12.pNext = &features11;
-          features11.pNext = &workgroup_layout;
-          vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT image_atomic64{};
-          workgroup_layout.pNext = &image_atomic64;
-          vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric{};
-          barycentric.sType = vk::StructureType::ePhysicalDeviceFragmentShaderBarycentricFeaturesKHR;
-          barycentric.pNext = &features12;
-          vk::PhysicalDeviceFeatures2 features{};
-          features.sType = vk::StructureType::ePhysicalDeviceFeatures2;
-          features.pNext = &barycentric;
-          physical.getFeatures2(&features);
-          if (barycentric.fragmentShaderBarycentric != true ||
-              features.features.shaderInt64 != true ||
-              features11.storageBuffer16BitAccess != true ||
-              features12.storageBuffer8BitAccess != true ||
-              features12.samplerMirrorClampToEdge != true ||
-              features12.shaderOutputViewportIndex != true ||
-              features12.shaderBufferInt64Atomics != true ||
-              features12.shaderSampledImageArrayNonUniformIndexing != true ||
-              features12.shaderStorageImageArrayNonUniformIndexing != true ||
-              features12.shaderStorageBufferArrayNonUniformIndexing != true ||
-              features12.shaderSharedInt64Atomics != true ||
-              image_atomic64.shaderImageInt64Atomics != true ||
-              workgroup_layout.workgroupMemoryExplicitLayout != true ||
-              features12.bufferDeviceAddress != true) {
-            continue;
-          }
-          m_physical_device = physical;
-          m_queue_family = i;
-          break;
-        }
-      }
-      if (m_physical_device != nullptr) {
-        break;
-      }
+    std::vector<const char *> device_extensions{
+        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+        VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
+        VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
+        VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
+        VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+        VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
+        VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
+        VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME,
+        VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
+        VK_EXT_MESH_SHADER_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME};
+    if (require_fragment_barycentrics) {
+      device_extensions.push_back(
+          VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
     }
-    Require("VulkanHarness", "dispatch", m_physical_device != nullptr,
-            "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics");
-    m_physical_device.getMemoryProperties(&m_memory_properties);
 
-    vk::PhysicalDeviceFeatures available_features{};
-    m_physical_device.getFeatures(&available_features);
     vk::PhysicalDeviceVulkan11Features available_features11{};
     vk::PhysicalDeviceVulkan12Features available_features12{};
     available_features12.pNext = &available_features11;
@@ -25115,74 +25082,98 @@ private:
     available_acceleration_structure.pNext = &available_mesh;
     vk::PhysicalDeviceRayQueryFeaturesKHR available_ray_query{};
     available_ray_query.pNext = &available_acceleration_structure;
+    vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR available_barycentric{};
+    vk::PhysicalDeviceConditionalRenderingFeaturesEXT available_conditional{};
+    vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR available_workgroup{};
+    vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT available_image_atomic64{};
+    available_features11.pNext = &available_barycentric;
+    available_barycentric.pNext = &available_conditional;
+    available_conditional.pNext = &available_workgroup;
+    available_workgroup.pNext = &available_image_atomic64;
     vk::PhysicalDeviceFeatures2 available_features2{};
     available_features2.sType = vk::StructureType::ePhysicalDeviceFeatures2;
     available_features2.pNext = &available_ray_query;
-    m_physical_device.getFeatures2(&available_features2);
-    vk::PhysicalDeviceRobustness2PropertiesEXT robustness2_properties{};
-    vk::PhysicalDeviceProperties2 properties2{};
-    properties2.pNext = &robustness2_properties;
-    m_physical_device.getProperties2(&properties2);
-    Require("VulkanHarness", "dispatch", available_robustness2.nullDescriptor == true,
-            "null descriptors are not supported");
-    Require("VulkanHarness", "dispatch",
-            available_robustness2.robustBufferAccess2 == true &&
-                available_pipeline_robustness.pipelineRobustness == true &&
-                robustness2_properties.robustStorageBufferAccessSizeAlignment == 1u,
-            "byte-granular per-pipeline robustBufferAccess2 is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features.shaderStorageImageWriteWithoutFormat == true,
-            "shaderStorageImageWriteWithoutFormat is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features.shaderImageGatherExtended == true &&
-                available_features.shaderResourceMinLod == true &&
-                available_derivatives.computeDerivativeGroupQuads == true,
-            "image gather, MinLod or compute derivative quads are not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features11.storageBuffer16BitAccess == true &&
-                available_features12.storageBuffer8BitAccess == true,
-            "8-bit and 16-bit storage buffer access are not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features12.timelineSemaphore == true,
-            "timeline semaphores are not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features13.dynamicRendering == true,
-            "dynamic rendering is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features13.synchronization2 == true,
-            "synchronization2 is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features.sampleRateShading == true,
-            "sample-rate shading is not supported");
-    Require("VulkanHarness", "dispatch", available_features.shaderInt64 == true,
-            "shaderInt64 is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features12.bufferDeviceAddress == true,
-            "bufferDeviceAddress is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features12.shaderSampledImageArrayNonUniformIndexing == true,
-            "nonuniform sampled image indexing is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features12.shaderStorageBufferArrayNonUniformIndexing == true,
-            "nonuniform storage buffer indexing is not supported");
-    Require("VulkanHarness", "dispatch",
-            available_features12.shaderStorageImageArrayNonUniformIndexing == true,
-            "nonuniform storage image indexing is not supported");
-    Require("VulkanHarness", "dispatch", available_min_lod.minLod == true,
-            "image view minimum LOD is not supported");
-    Require("VulkanHarness", "dispatch", available_maintenance8.maintenance8 == true,
-            "maintenance8 dynamic image offsets are not supported");
-    Require("VulkanHarness", "dispatch", available_clock.shaderDeviceClock == true,
-            "shader device clock is not supported");
-    Require("VulkanHarness", "graphics", available_features12.shaderOutputLayer == true,
-            "vertex layer output is not supported");
-    Require("VulkanHarness", "graphics",
-            available_mesh.meshShader == true && available_mesh.taskShader == true,
-            "mesh and task shaders are not supported");
-    Require("VulkanHarness", "ray query",
-            available_acceleration_structure.accelerationStructure == true &&
-                available_ray_query.rayQuery == true,
-            "acceleration structures and ray queries are not supported");
+    const auto &available_features = available_features2.features;
+    const auto queue_flags = vk::QueueFlagBits::eCompute | vk::QueueFlagBits::eGraphics;
+    for (auto physical : physical_devices) {
+      u32 queue_count = 0;
+      physical.getQueueFamilyProperties(&queue_count, nullptr);
+      std::vector<vk::QueueFamilyProperties> queues(queue_count);
+      physical.getQueueFamilyProperties(&queue_count, queues.data());
+      const auto queue = std::ranges::find_if(queues, [queue_flags](const auto &family) {
+        return family.queueCount != 0 && (family.queueFlags & queue_flags) == queue_flags;
+      });
+      if (queue == queues.end()) {
+        continue;
+      }
+
+      const auto extensions = physical.enumerateDeviceExtensionProperties();
+      if (extensions.result != vk::Result::eSuccess ||
+          !std::ranges::all_of(device_extensions, [&](const char *name) {
+            return std::ranges::any_of(extensions.value, [name](const auto &extension) {
+              return std::strcmp(extension.extensionName, name) == 0;
+            });
+          })) {
+        continue;
+      }
+
+      physical.getFeatures2(&available_features2);
+      vk::PhysicalDeviceRobustness2PropertiesEXT robustness2_properties{};
+      vk::PhysicalDeviceProperties2 properties2{};
+      properties2.pNext = &robustness2_properties;
+      physical.getProperties2(&properties2);
+      if ((require_fragment_barycentrics && !available_barycentric.fragmentShaderBarycentric) ||
+          !available_features.shaderInt64 ||
+          !available_features.shaderStorageImageWriteWithoutFormat ||
+          !available_features.shaderImageGatherExtended ||
+          !available_features.shaderResourceMinLod ||
+          !available_features.sampleRateShading ||
+          !available_features11.storageBuffer16BitAccess ||
+          !available_features11.shaderDrawParameters ||
+          !available_features12.storageBuffer8BitAccess ||
+          !available_features12.samplerMirrorClampToEdge ||
+          !available_features12.samplerFilterMinmax ||
+          !available_features12.shaderOutputViewportIndex ||
+          !available_features12.shaderOutputLayer ||
+          !available_features12.shaderBufferInt64Atomics ||
+          !available_features12.shaderSharedInt64Atomics ||
+          !available_features12.shaderSampledImageArrayNonUniformIndexing ||
+          !available_features12.shaderStorageImageArrayNonUniformIndexing ||
+          !available_features12.shaderStorageBufferArrayNonUniformIndexing ||
+          !available_features12.descriptorBindingSampledImageUpdateAfterBind ||
+          !available_features12.descriptorBindingUpdateUnusedWhilePending ||
+          !available_features12.descriptorBindingPartiallyBound ||
+          !available_features12.timelineSemaphore ||
+          !available_features12.bufferDeviceAddress ||
+          !available_features13.dynamicRendering ||
+          !available_features13.synchronization2 ||
+          !available_workgroup.workgroupMemoryExplicitLayout ||
+          !available_image_atomic64.shaderImageInt64Atomics ||
+          !available_derivatives.computeDerivativeGroupQuads ||
+          !available_robustness2.nullDescriptor ||
+          !available_robustness2.robustBufferAccess2 ||
+          robustness2_properties.robustStorageBufferAccessSizeAlignment != 1u ||
+          !available_pipeline_robustness.pipelineRobustness ||
+          !available_min_lod.minLod ||
+          !available_maintenance8.maintenance8 ||
+          !available_clock.shaderDeviceClock ||
+          !available_conditional.conditionalRendering ||
+          !available_mesh.meshShader ||
+          !available_mesh.taskShader ||
+          !available_acceleration_structure.accelerationStructure ||
+          !available_ray_query.rayQuery) {
+        continue;
+      }
+      m_physical_device = physical;
+      m_queue_family = static_cast<u32>(queue - queues.begin());
+      break;
+    }
+    Require("VulkanHarness", "dispatch", m_physical_device != nullptr,
+            require_fragment_barycentrics
+                ? "no Vulkan graphics+compute device with the required features, including fragment barycentrics"
+                : "no Vulkan graphics+compute device with the required features and extensions");
+    m_physical_device.getMemoryProperties(&m_memory_properties);
+
     m_rasterization_supported = available_features.fillModeNonSolid &&
                                 available_features.tessellationShader &&
                                 available_features.drawIndirectFirstInstance &&
@@ -25229,7 +25220,9 @@ private:
     vk::PhysicalDeviceVulkan13Features device_features13{};
     device_features13.sType =
         vk::StructureType::ePhysicalDeviceVulkan13Features;
-    device_features13.pNext = &barycentric;
+    device_features13.pNext = require_fragment_barycentrics
+                                 ? static_cast<void *>(&barycentric)
+                                 : static_cast<void *>(&device_features12);
     device_features13.dynamicRendering = true;
     device_features13.synchronization2 = true;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
@@ -25299,22 +25292,6 @@ private:
     device_features.depthBounds = m_rasterization_supported;
     device_features.fragmentStoresAndAtomics = m_rasterization_supported;
     device_info.pEnabledFeatures = &device_features;
-    std::vector<const char *> device_extensions{
-        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
-        VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
-        VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
-        VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME,
-        VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME,
-        VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
-        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
-        VK_KHR_MAINTENANCE_8_EXTENSION_NAME,
-        VK_KHR_SHADER_CLOCK_EXTENSION_NAME,
-        VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME,
-        VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
-        VK_EXT_MESH_SHADER_EXTENSION_NAME,
-        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-        VK_KHR_RAY_QUERY_EXTENSION_NAME};
     if (m_rasterization_supported) {
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
@@ -59098,7 +59075,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
-    VulkanHarness vulkan;
+    VulkanHarness vulkan(/*require_fragment_barycentrics=*/false);
     vulkan.CheckSchedulerTimeline();
     return 0;
   }
@@ -59212,7 +59189,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--stream-buffer-only") == 0) {
-    VulkanHarness vulkan;
+    VulkanHarness vulkan(/*require_fragment_barycentrics=*/false);
     vulkan.CheckStreamBufferRing();
     return 0;
   }
@@ -59604,7 +59581,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
-    VulkanHarness vulkan;
+    VulkanHarness vulkan(/*require_fragment_barycentrics=*/false);
     vulkan.CheckBufferCacheDirtyGarbageCollection();
     return 0;
   }

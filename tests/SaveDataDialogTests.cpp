@@ -149,8 +149,8 @@ static_assert(offsetof(MsgParam, mode) == 0x38);
 static_assert(offsetof(MsgParam, user_msg_param) == 0x40);
 static_assert(offsetof(MsgUserMessage, msg) == 8);
 
-bool CheckText(const MsgParam& param, const char* expected, const char* stage) {
-	const auto text = Libs::Dialog::MsgDialog::UserMessageText(&param);
+bool CheckText(const MsgParam* param, const char* expected, const char* stage) {
+	const auto text = Libs::Dialog::MsgDialog::UserMessageText(param);
 	if (text != expected) {
 		std::fprintf(stderr, "SaveDataDialogTests: %s: expected \"%s\", got \"%s\"\n", stage,
 		             expected, text.c_str());
@@ -168,14 +168,15 @@ bool TestMsgDialogUserText() {
 	param.size           = sizeof(MsgParam);
 	param.mode           = mode_user_msg;
 	param.user_msg_param = &user;
-	bool passed          = CheckText(param, user.msg, "user message");
+	bool passed          = CheckText(&param, user.msg, "user message");
+	passed               = CheckText(nullptr, "", "null dialog param") && passed;
 	param.mode           = mode_progress_bar;
-	passed               = CheckText(param, "", "progress bar mode") && passed;
+	passed               = CheckText(&param, "", "progress bar mode") && passed;
 	param.mode           = mode_user_msg;
 	user.msg             = nullptr;
-	passed               = CheckText(param, "", "null message") && passed;
+	passed               = CheckText(&param, "", "null message") && passed;
 	param.user_msg_param = nullptr;
-	passed               = CheckText(param, "", "null user message param") && passed;
+	passed               = CheckText(&param, "", "null user message param") && passed;
 	return passed;
 }
 } // namespace

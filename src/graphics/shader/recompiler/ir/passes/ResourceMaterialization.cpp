@@ -1004,7 +1004,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.cube      = DescriptorIsCube(descriptor);
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
-		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64)) {
+		if (base.atomic && !IsSupportedAtomicImageFormat(format, base.atomic64) &&
+		    !DropsAtomicUpdates(base, format)) {
 			return SpecializationFail(
 			    fmt::format("atomic image descriptor {} uses unsupported format {}", i,
 			                static_cast<uint32_t>(format)));
@@ -1262,7 +1263,7 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, co
 			case CFG::TerminatorKind::Branch: successors = std::span(targets).first(1); break;
 			case CFG::TerminatorKind::ConditionalBranch:
 				successors      = targets;
-				block.condition = info.condition;
+				block.condition = info.Condition();
 				break;
 			case CFG::TerminatorKind::IndirectBranch: successors = info.ImmSuccessors(); break;
 			case CFG::TerminatorKind::Return: break;
@@ -1468,6 +1469,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.resource_tracking_complete = program.resource_tracking_complete;
 
 	std::unordered_map<const Inst*, Inst*> cloned;
+	std::unordered_map<const Inst*, Value> forwarded; // The clone of an operation that has none.
 	std::function<Value(Value)>            Clone = [&](Value value) -> Value {
 		value              = value.Resolve();
 		const auto* source = value.TryInstruction();
@@ -1480,19 +1482,22 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			        slot.U32() >= program.srt_reads.size());
 			return Clone(program.srt_reads[slot.U32()].value);
 		}
+		if (const auto found = cloned.find(source); found != cloned.end()) {
+			return Value(found->second);
+		}
+		if (const auto found = forwarded.find(source); found != forwarded.end()) {
+			return found->second;
+		}
 		if (source->GetOpcode() == ValueOpcode::ReadFirstLane &&
 		    ValidateRuntimeValue(program, source->Arg(0))) {
 			// Uniform values need no new EXEC context; preserve their shared evaluation memo.
-			return Clone(source->Arg(0));
+			return forwarded[source] = Clone(source->Arg(0));
 		}
 		if (source->GetOpcode() == ValueOpcode::Phi) {
 			const auto invariant = ResolveInvariantPhi(program, value);
 			if (!invariant.IsEmpty() && invariant != value) {
-				return Clone(invariant);
+				return forwarded[source] = Clone(invariant);
 			}
-		}
-		if (const auto found = cloned.find(source); found != cloned.end()) {
-			return Value(found->second);
 		}
 		if (source->GetOpcode() == ValueOpcode::LoadBufferU32) plan.capture_specialization_reads = true;
 		auto& target =
@@ -1563,6 +1568,10 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		bool complete = false;
 	};
 	std::unordered_map<const Inst*, ControlValue> predicates;
+	std::unordered_map<const Block*, uint32_t> block_indices;
+	for (uint32_t index = 0; index < program.blocks.size(); ++index) {
+		block_indices.emplace(program.blocks[index], index);
+	}
 	std::function<Value(Value)> ClonePredicate = [&](Value value) -> Value {
 		value = value.Resolve();
 		if (value.IsEmpty()) return {};
@@ -1587,7 +1596,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		};
 		if (ValidateRuntimeValue(program, value, RuntimeValueType::Integer)) {
 			uniform_control = true;
-			capture_control_reads |=
+			capture_control_reads = capture_control_reads ||
 			    !ValidateRuntimeValue(program, value, RuntimeValueType::ImmutableInteger);
 			return finish(Clone(value));
 		}
@@ -1599,9 +1608,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			    (value.GetType() != Type::U1 && value.GetType() != Type::U32)) return finish(opaque());
 			std::vector<uint32_t> predecessors;
 			for (size_t index = 0; index < inst->NumArgs(); ++index) {
-				const auto predecessor = std::ranges::find(program.blocks, inst->PhiBlock(index));
-				if (predecessor == program.blocks.end()) return finish(opaque());
-				predecessors.push_back(static_cast<uint32_t>(predecessor - program.blocks.begin()));
+				const auto predecessor = block_indices.find(inst->PhiBlock(index));
+				if (predecessor == block_indices.end()) return finish(opaque());
+				predecessors.push_back(predecessor->second);
 			}
 			auto& node = plan.value_storage.emplace_back(op, inst->Flags<uint64_t>());
 			plan.control_phi_predecessors.emplace(&node, std::move(predecessors));

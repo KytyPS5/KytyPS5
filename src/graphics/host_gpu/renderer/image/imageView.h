@@ -10,8 +10,7 @@ namespace Libs::Graphics {
 
 namespace ImageViewOps {
 
-[[nodiscard]] vk::ImageAspectFlags DepthAspectMask(vk::Format format);
-[[nodiscard]] bool                 FormatsCompatible(vk::Format base, vk::Format view) noexcept;
+[[nodiscard]] bool FormatsCompatible(vk::Format base, vk::Format view) noexcept;
 
 [[nodiscard]] inline bool IsFormatDepthCompatible(vk::Format format) noexcept {
 	switch (format) {
@@ -27,8 +26,9 @@ namespace ImageViewOps {
 
 [[nodiscard]] inline bool IsSupportedSampledDepthFormat(vk::Format image_format,
                                                         vk::Format view_format) noexcept {
-	return DepthAspectTransferFormat(image_format) != vk::Format::eUndefined &&
-	       ImageViewOps::IsFormatDepthCompatible(view_format);
+	return (image_format == vk::Format::eS8Uint && view_format == vk::Format::eR8Uint) ||
+	       (DepthAspectTransferFormat(image_format) != vk::Format::eUndefined &&
+	        ImageViewOps::IsFormatDepthCompatible(view_format));
 }
 
 [[noreturn]] inline void UnsupportedColorView(const char* usage, vk::Format image_format,
@@ -37,11 +37,15 @@ namespace ImageViewOps {
 	     static_cast<int>(image_format), static_cast<int>(view_format), swizzle);
 }
 
-[[nodiscard]] inline vk::Format SrgbStorageViewFormat(vk::Format image_format) noexcept {
+[[nodiscard]] inline vk::Format SrgbUnormViewFormat(vk::Format image_format) noexcept {
 	switch (image_format) {
 		case vk::Format::eR8G8B8A8Srgb:
 		case vk::Format::eB8G8R8A8Srgb: return vk::Format::eR8G8B8A8Unorm;
-		default: return vk::Format::eUndefined;
+		case vk::Format::eBc1RgbaSrgbBlock: return vk::Format::eBc1RgbaUnormBlock;
+		case vk::Format::eBc2SrgbBlock: return vk::Format::eBc2UnormBlock;
+		case vk::Format::eBc3SrgbBlock: return vk::Format::eBc3UnormBlock;
+		case vk::Format::eBc7SrgbBlock: return vk::Format::eBc7UnormBlock;
+		default: return image_format;
 	}
 }
 

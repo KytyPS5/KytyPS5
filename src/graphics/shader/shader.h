@@ -26,13 +26,15 @@ enum class ShaderType {
 	Unknown,
 	Vertex,
 	Pixel,
-	Fetch,
 	Compute,
 	Mesh,
 	Local,
 	TessellationControl,
 	TessellationEvaluation
 };
+
+// MODE bit 6 enables FP16 and FP64 input denormals independently of output flushing.
+constexpr bool ShaderFlushF16Inputs(uint8_t float_mode) { return (float_mode & 0x40u) == 0; }
 
 struct ShaderModule;
 
@@ -81,13 +83,16 @@ struct ShaderWorkgroupInputInfo {
 };
 
 struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
-	uint32_t input_primitive      = 0;
-	uint32_t primitives_per_group = 0;
-	uint32_t vertices_per_group   = 0;
-	uint32_t max_vertices         = 0;
-	uint32_t max_primitives       = 0;
-	uint32_t provoking_vertex     = 0;
-	bool     fast_launch          = false;
+	uint32_t input_primitive       = 0;
+	uint32_t output_primitive_size = 3;
+	uint32_t primitives_per_group  = 0;
+	uint32_t vertices_per_group    = 0;
+	uint32_t max_vertices          = 0;
+	uint32_t max_primitives        = 0;
+	uint32_t provoking_vertex      = 0;
+	bool     fast_launch           = false;
+	bool     input_primitive_id    = false;
+	bool     output_primitive_id   = false;
 
 	[[nodiscard]] constexpr uint32_t InputPrimitiveSize() const {
 		switch (static_cast<Prospero::PrimitiveType>(input_primitive)) {
@@ -148,6 +153,7 @@ struct ShaderVertexInputInfo {
 	int                     fetch_buffer_reg    = 0;
 	int                     buffers_num         = 0;
 	uint32_t                wave_size           = 64;
+	uint8_t                 float_mode          = 0xc0;
 	uint32_t                scratch_size_dwords = 0;
 	// LDS_SIZE of the GS stage a non-NGG vertex shader runs on; usually zero.
 	uint32_t                lds_size_dwords     = 0;
@@ -186,6 +192,7 @@ struct ShaderPixelInputInfo {
 	uint32_t                                       interpolator_settings[32]    = {0};
 	uint32_t                                       input_num                    = 0;
 	uint32_t                                       wave_size                    = 64;
+	uint8_t                                        float_mode                   = 0xc0;
 	uint32_t                                       ps_system_input_base         = 0;
 	uint32_t                                       custom_interpolation_mask    = 0;
 	uint32_t                                       ps_perspective_center_vgpr   = UINT32_MAX;
@@ -221,7 +228,6 @@ struct ShaderPixelInputInfo {
 	// Export logical alpha or per-channel source factors through MRT1 after channel swizzling.
 	ShaderAlphaBlendSource                         alpha_blend_source = ShaderAlphaBlendSource::None;
 	bool                                           ps_early_z                   = false;
-	bool                                           ps_execute_on_noop           = false;
 	ShaderStageRuntime                             stage;
 
 	bool HasPositionInput() const { return ps_pos_x || ps_pos_y || ps_pos_z || ps_pos_w; }

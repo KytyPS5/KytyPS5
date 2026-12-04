@@ -10,6 +10,7 @@
 #include <atomic>
 #include <compare>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <utility>
@@ -30,7 +31,6 @@ struct CachedImageView {
 };
 
 struct ImageUsage {
-	bool storage       = false;
 	bool render_target = false;
 	bool video_out     = false;
 };
@@ -85,19 +85,12 @@ public:
 			HeapChanged();
 		}
 	}
-	[[nodiscard]] bool ResolveMaybeCpuHash(uint64_t hash) {
-		if (!m_maybe_cpu_dirty || m_cpu_dirty) {
-			EXIT("image cannot resolve maybe-dirty hash\n");
-		}
+	void ResolveMaybeCpuHash(uint64_t hash) {
 		m_maybe_cpu_dirty = false;
-		m_cpu_dirty |= hash != m_maybe_cpu_hash;
-		return m_cpu_dirty;
+		m_cpu_dirty       = hash != m_maybe_cpu_hash;
 	}
 
 	void RefreshComplete() {
-		if (!IsCpuDirty()) {
-			EXIT("clean image cannot complete a refresh\n");
-		}
 		m_cpu_dirty       = false;
 		m_maybe_cpu_dirty = false;
 	}
@@ -113,10 +106,8 @@ public:
 	}
 	void               ClearBufferModified() noexcept { m_buffer_modified = false; }
 
-	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size,
-	                            bool pages = false) const noexcept {
-		return pages ? ImagePageRangesOverlap(info.data.address, info.data.size, address, size)
-		             : ImageRangeOverlaps(info.data.address, info.data.size, address, size);
+	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const noexcept {
+		return info.data.address < address + size && address < info.data.End();
 	}
 	[[nodiscard]] bool SafeToDownload() const noexcept {
 		return IsGpuModified() && !IsBufferModified() && !IsCpuDirty();
@@ -130,16 +121,23 @@ public:
 		return info.IsDepth() ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
 		                      : vk::ImageLayout::eShaderReadOnlyOptimal;
 	}
-	// Resident image heaps sample an image without rediscovering it until one changes its
-	// contents, tracking, identity or layout.
-	void HeapChanged() const noexcept {
+	struct HeapChange {
+		GuestRange data;
+		uint64_t   serial = 0;
+	};
+
+	// Resident image heaps sample an image without rediscovering it until it changes its
+	// contents, tracking, identity or layout, which queues a heap change.
+	void HeapChanged() const {
 		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
-			heap_epoch.fetch_add(1u, std::memory_order_relaxed);
+			std::scoped_lock lock {heap_mutex};
+			heap_changes.push_back({info.data, serial});
 		}
 	}
 
-	static inline std::atomic<uint64_t> heap_epoch {0};
-	static inline std::atomic<uint64_t> serials {0};
+	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
+	static inline std::vector<HeapChange> heap_changes;
+	static inline std::atomic<uint64_t>   serials {0};
 
 	// Unique per image, unlike ImageId: freed slots are reused.
 	const uint64_t   serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -149,9 +147,11 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
-	mutable bool     picked         = false; // Set only while FindImagesInRegion collects it.
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
+	// XXH3 of the image's bytes on its untracked head and tail pages; 0 while tracked.
+	uint64_t         head_hash      = 0;
+	uint64_t         tail_hash      = 0;
 	ImageId          depth_id {};
 	// Stencil associations that refer to this depth image.
 	std::vector<ImageId> stencil_ids;
@@ -165,7 +165,6 @@ public:
 private:
 	friend struct ImageTestAccess;
 
-	[[nodiscard]] static vk::ImageAspectFlags FullAspectMask(vk::Format format) noexcept;
 	[[nodiscard]] static uint32_t             CopyRows(uint64_t row_size, uint32_t rows,
 	                                                   uint64_t capacity) noexcept;
 	[[nodiscard]] static std::pair<uint32_t, uint32_t>

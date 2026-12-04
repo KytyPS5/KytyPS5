@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <functional>
 #include <optional>
 #include <type_traits>
@@ -87,7 +88,7 @@ void EmitReturn(ValueEmitContext& ctx) {
 		auto& state = ctx.state;
 		const auto primitive = EmitGetBuiltin(
 		    ctx, IR::Value {static_cast<uint32_t>(IR::StageInputKind::PrimitiveId)}, IR::Value {0u});
-		const auto object = EmitPushDataLoad(state, ConstantU32(state, 0));
+		const auto object = EmitPushDataLoad(state, ConstantU32(state, IR::PushData::ObjectIdDword));
 		state.builder.AddFunction(spv::OpStore, state.object_primitive_id_variable,
 		                          EmitAddU32(state, object, primitive));
 	}
@@ -125,11 +126,11 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 		case CFG::TerminatorKind::ConditionalBranch: {
 			const auto* true_block  = term.true_block;
 			const auto* false_block = term.false_block;
-			if (true_block == nullptr || false_block == nullptr || block->condition.IsEmpty()) {
+			if (true_block == nullptr || false_block == nullptr) {
 				EmitReturn(ctx);
 				return;
 			}
-			const auto condition = ctx.Def(block->condition);
+			const auto condition = ctx.Def(block->Condition());
 			emit_merge();
 			ctx.state.builder.AddFunction(spv::OpBranchConditional, condition,
 			                              true_block->Definition(), false_block->Definition());
@@ -161,7 +162,7 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 			EmitDispatcherTarget(ctx, dispatcher, block, term.false_block);
 			const auto selected = ctx.state.builder.AllocateId();
 			ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), selected,
-			                              ctx.Def(block->condition),
+			                              ctx.Def(block->Condition()),
 			                              ConstantU32(ctx.state, term.true_block->id),
 			                              ConstantU32(ctx.state, term.false_block->id));
 			return selected;
@@ -171,18 +172,15 @@ uint32_t EmitDispatcherNextPc(ValueEmitContext& ctx, const DispatcherFunctionSta
 				EmitDispatcherTarget(ctx, dispatcher, block, target);
 			}
 			uint32_t selected = ConstantU32(ctx.state, UINT32_MAX);
-			if (!block->indirect_target.IsEmpty()) {
-				const auto selector = ctx.Def(block->indirect_target);
-				for (const auto& branch: term.cases) {
-					const auto match = ctx.state.builder.AllocateId();
-					const auto next  = ctx.state.builder.AllocateId();
-					ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), match,
-					                              selector, ConstantU32(ctx.state, branch.value));
-					ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), next, match,
-					                              ConstantU32(ctx.state, branch.target->id),
-					                              selected);
-					selected = next;
-				}
+			const auto selector = ctx.Def(block->IndirectTarget());
+			for (const auto& branch: term.cases) {
+				const auto match = ctx.state.builder.AllocateId();
+				const auto next  = ctx.state.builder.AllocateId();
+				ctx.state.builder.AddFunction(spv::OpIEqual, TypeBool(ctx.state), match, selector,
+				                              ConstantU32(ctx.state, branch.value));
+				ctx.state.builder.AddFunction(spv::OpSelect, TypeU32(ctx.state), next, match,
+				                              ConstantU32(ctx.state, branch.target->id), selected);
+				selected = next;
 			}
 			return selected;
 		}
@@ -234,9 +232,8 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
-	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupUMinU32 ||
-	     op == Op::SubgroupUMaxU32 || op == Op::SubgroupOrU32 || op == Op::ReadConstBuffer ||
-	     op == Op::ReadRealtimeClock ||
+	    (op == Op::Ballot || op == Op::ReadFirstLane || op == Op::SubgroupReduceU32 ||
+	     op == Op::ReadConstBuffer || op == Op::ReadRealtimeClock ||
 	     (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress))) {
 		// Whole-wave results, clocks and SMEM loads (SGPR operands, no EXEC) match in both halves.
 		ctx.Define(inst, ctx.other_half->Result(inst));
@@ -662,10 +659,6 @@ void EmitProgram(EmitterState& state) {
 					mark_cross_block(inst.Arg(index), consumer);
 				}
 			}
-		}
-		for (size_t index = 0; index < program.blocks.size(); index++) {
-			mark_cross_block(program.blocks[index]->condition, program.blocks[index]);
-			mark_cross_block(program.blocks[index]->indirect_target, program.blocks[index]);
 		}
 		dispatch.header_label       = state.builder.AllocateId();
 		dispatch.select_label       = state.builder.AllocateId();

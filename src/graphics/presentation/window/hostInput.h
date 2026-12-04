@@ -10,7 +10,6 @@ namespace Libs::Graphics {
 
 struct HostInputTouchPadVisualState {
 	bool     enabled        = false;
-	bool     cursor_visible = true;
 	bool     drawing        = false;
 	bool     position_valid = false;
 	float    x              = 0.5f;
@@ -28,6 +27,7 @@ void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
 void               HostInputDisconnectGamepad(int id);
+void               HostInputRemapGamepad(int id);
 void               HostInputSetTouchPadMode(bool enabled);
 void               HostInputToggleTouchPadMode();
 void               HostInputToggleGamepadTouchPad(int id);

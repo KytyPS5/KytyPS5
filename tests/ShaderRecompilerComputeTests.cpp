@@ -32870,7 +32870,9 @@ TestCase VectorMed3F32NanUsesMin3Path(u32 wave) {
       {0xff800000u, 0x80000001u, 0x00000000u, 0x80000001u},
       {0xffc05678u, 0x3f800000u, 0x40000000u, 0x3f800000u},
       {0xff800001u, 0x40000000u, 0x3f800000u, 0x3f800000u},
-      {0x7fc01234u, 0x00000000u, 0x80000000u, 0x80000000u}};
+      {0x7fc01234u, 0x00000000u, 0x80000000u, 0x80000000u},
+      {0x7fc00000u, 0x7f800001u, 0x7fa00001u, 0x7fc00000u},
+      {0x7f800001u, 0x3f800000u, 0x40000000u, 0x3f800000u}};
   TestCase test;
   test.name = "VectorMed3F32NanUsesMin3Path";
   test.has_compute_info = true;

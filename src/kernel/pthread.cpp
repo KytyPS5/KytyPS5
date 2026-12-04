@@ -3113,10 +3113,11 @@ int PthreadGetPriorityForKernel(Pthread thread) {
 	if (thread->attr == nullptr) {
 		return 700;
 	}
-	if (thread->attr->guest_priority >= 733) {
+	const int guest_priority = thread->attr->guest_priority;
+	if (guest_priority >= 733) {
 		return 767;
 	}
-	if (thread->attr->guest_priority <= 478) {
+	if (guest_priority <= 478) {
 		return 256;
 	}
 #else

@@ -41,9 +41,6 @@ public:
 	[[nodiscard]] uint32_t Definition() const { return definition; }
 	void SetDefinition(uint32_t value) const { definition = value; }
 
-	void               SsaSeal();
-	[[nodiscard]] bool IsSsaSealed() const;
-
 	iterator       begin();
 	const_iterator begin() const;
 	iterator       end();
@@ -68,20 +65,26 @@ public:
 	uint32_t   start_pc = 0;
 	uint32_t   end_pc   = 0;
 	Terminator terminator;
-	Value      condition;
-	Value      indirect_target;
+	// A conditional branch takes its condition, and an indirect branch its selector, from the
+	// argument of the block's Reference or ReferenceU32 instruction, which value replacement
+	// updates.
+	[[nodiscard]] Value Condition() const;
+	[[nodiscard]] Value IndirectTarget() const;
+	void                SetCondition(Value value);
+	void                SetIndirectTarget(Value value);
 
-	std::array<Value, NumScalarRegs> ssa_sreg_values {};
-	std::array<Value, NumScalarRegs> ssa_thread_bit_sreg_values {};
-	std::array<Value, NumScalarRegs> ssa_sreg_mask_tags {};
-	std::array<Value, NumVectorRegs> ssa_vreg_values {};
-	std::array<Value, 8>             ssa_flag_values {}; // SCC, EXEC(_LO/_HI), VCC(_LO/_HI), M0
+	// The SSA pass's definitions of SGPRs, their thread-bit and mask-tag views, VGPRs, SCC, EXEC,
+	// EXEC_LO/HI, VCC, VCC_LO/HI and M0 in this block.
+	std::array<Value, 3 * NumScalarRegs + NumVectorRegs + 8> ssa_values {};
 
 private:
+	[[nodiscard]] Value BranchArg(ValueOpcode opcode) const;
+	void                SetBranch(ValueOpcode opcode, Value value);
+
 	InstructionList     instructions;
 	std::vector<Block*> predecessors;
 	std::vector<Block*> successors;
-	bool                ssa_sealed = false;
+	Inst*               branch     = nullptr;
 	mutable uint32_t    definition = 0;
 };
 

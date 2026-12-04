@@ -2120,7 +2120,7 @@ void TestSopkCompareImmediateExtension() {
         });
     Check(branch != translated.program.blocks.end(),
           "captured LUT parameter export branch was lost");
-    const auto condition = (*branch)->condition.Resolve();
+    const auto condition = (*branch)->Condition().Resolve();
     Check(condition.IsImmediate() && condition.U1() == (counts != 6u),
           "captured LUT unsigned compare suppressed a live parameter export");
   }
@@ -3407,6 +3407,49 @@ void TestNewShaderRecompilerIrLookupMissFailsExplicitly() {
     Check(preserved_mask_tag,
           "canonical zero/condition operand lost scalar mask validity");
   }
+}
+
+// Every candidate register of an indexed write is gated by the same EXEC value.
+void TestNewShaderRecompilerMoveRelDestinationReadsExecOnce() {
+  namespace Decoder = ShaderRecompiler::Decoder;
+  namespace CFG = ShaderRecompiler::CFG;
+  namespace Frontend = ShaderRecompiler::Frontend;
+  namespace IR = ShaderRecompiler::IR;
+
+  Decoder::Program decoded;
+  decoded.instructions.emplace_back();
+  auto &store = decoded.instructions.front();
+  store.family = Decoder::Family::VOP1;
+  store.opcode = Decoder::Opcode::V_MOVRELD_B32;
+  store.dst.kind = Decoder::OperandKind::Vgpr;
+  store.dst.reg = 0u;
+  store.src0.kind = Decoder::OperandKind::Vgpr;
+  store.src0.reg = 7u;
+  store.src_count = 1u;
+
+  CFG::Graph cfg;
+  CFG::BasicBlock block;
+  block.inst_end = 1u;
+  cfg.blocks.push_back(block);
+  cfg.entry_block = 0u;
+
+  ShaderComputeInputInfo compute{};
+  Frontend::TranslateOptions options{};
+  options.stage = ShaderType::Compute;
+  options.wave_size = 64u;
+  options.input_info.compute = &compute;
+
+  const auto ir = Frontend::TranslateProgram(decoded, cfg, options);
+  size_t candidates = 0;
+  size_t exec_reads = 0;
+  for (const auto *typed_block : ir.blocks) {
+    for (const auto &typed_inst : *typed_block) {
+      candidates += typed_inst.GetOpcode() == IR::ValueOpcode::IEqual32;
+      exec_reads += typed_inst.GetOpcode() == IR::ValueOpcode::GetExec;
+    }
+  }
+  Check(candidates == 8u, "V_MOVRELD_B32 did not compare M0 with every candidate");
+  Check(exec_reads == 1u, "V_MOVRELD_B32 read EXEC once per candidate register");
 }
 
 void TestNewShaderRecompilerScalarMemoryBindingDomains() {
@@ -9116,7 +9159,7 @@ void TestEmitterValidatesFinalProgram() {
 }
 #endif
 
-void TestSsaRewriteSealsFilledBlocks() {
+void TestSsaRewriteRemovesRegisterReads() {
   using namespace ShaderRecompiler::IR;
   constexpr ScalarReg s0{0};
 
@@ -9155,10 +9198,26 @@ void TestSsaRewriteSealsFilledBlocks() {
     const auto *right_use = use(right);
     const auto *join_use = use(join);
     RewriteToSsa(program.blocks);
-    Check(right_use->Arg(0) == Value(7u) && right->Instructions().size() == 2u,
-          "SSA read in a single-predecessor block went through a trivial Phi");
+    Check(right_use->Arg(0) == Value(7u) && right->Instructions().size() == 1u,
+          "SSA read in a single-predecessor block kept its read or a trivial Phi");
     Check(is_phi(join_use->Arg(0), left, Value(9u), right, Value(7u)),
           "SSA join Phi lost a predecessor value");
+  }
+
+  {
+    // PC order lists body before cond(s0 = 5), its only predecessor: entry -> cond <-> body.
+    Program program;
+    const auto [entry, body, cond, tail] = add_blocks(program);
+    entry->AddBranch(cond);
+    cond->AddBranch(body);
+    cond->AddBranch(tail);
+    body->AddBranch(cond);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(cond).SetScalarReg(s0, U32(Value(5u)));
+    const auto *body_use = use(body);
+    RewriteToSsa(program.blocks);
+    Check(body_use->Arg(0) == Value(5u),
+          "SSA read missed the definition of a predecessor listed after it");
   }
 
   // entry(s0 = 1) -> header <-> latch(s0 += 1), header -> tail.
@@ -9177,8 +9236,8 @@ void TestSsaRewriteSealsFilledBlocks() {
   const auto phi = header_use->Arg(0);
   Check(is_phi(phi, entry, Value(1u), latch, sum),
         "SSA loop header Phi lost its entry or back-edge value");
-  Check(sum.Instruction()->Arg(0) == phi && latch->Instructions().size() == 3u,
-        "SSA read after a loop header went through a trivial Phi");
+  Check(sum.Instruction()->Arg(0) == phi && latch->Instructions().size() == 2u,
+        "SSA read after a loop header kept its read or a trivial Phi");
 }
 
 void TestValuePhiValidation() {
@@ -9217,7 +9276,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     program.blocks[1]->terminator.kind =
         ShaderRecompiler::CFG::TerminatorKind::Branch;
     program.blocks[1]->terminator.true_block = program.blocks[3];
@@ -9318,7 +9377,7 @@ void TestValuePhiValidation() {
     indirect.terminator.kind =
         ShaderRecompiler::CFG::TerminatorKind::IndirectBranch;
     indirect.terminator.cases = {{0, program.blocks[2]}};
-    indirect.indirect_target = Value(0u);
+    indirect.SetIndirectTarget(Value(0u));
     program.blocks[0]->AddBranch(program.blocks[1]);
     program.blocks[1]->AddBranch(program.blocks[1]);
     expect_invalid(program,
@@ -9348,7 +9407,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::IndirectBranch;
     indirect.terminator.cases = {{0, program.blocks[1]},
                                  {0, program.blocks[1]}};
-    indirect.indirect_target = Value(0u);
+    indirect.SetIndirectTarget(Value(0u));
     program.blocks[0]->AddBranch(program.blocks[1]);
     program.blocks[1]->AddBranch(program.blocks[1]);
     expect_invalid(
@@ -9389,7 +9448,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     for (uint32_t id : {1u, 2u}) {
       program.blocks[id]->terminator.kind =
           ShaderRecompiler::CFG::TerminatorKind::Branch;
@@ -9417,7 +9476,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     for (uint32_t id : {1u, 2u}) {
       program.blocks[id]->terminator.kind =
           ShaderRecompiler::CFG::TerminatorKind::Branch;
@@ -9448,7 +9507,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     program.blocks[1]->terminator.kind =
         ShaderRecompiler::CFG::TerminatorKind::Branch;
     program.blocks[1]->terminator.true_block = program.blocks[3];
@@ -9467,7 +9526,7 @@ void TestValuePhiValidation() {
     program.blocks[3]->AddBranch(program.blocks[4]);
     auto &condition = program.blocks[1]->AppendNewInst(ValueOpcode::IEqual32,
                                                        {Value(1u), Value(2u)});
-    program.blocks[2]->condition = Value(&condition);
+    program.blocks[2]->SetCondition(Value(&condition));
     expect_invalid(program,
                    "non-dominating branch condition did not terminate IR "
                    "validation");
@@ -9566,7 +9625,7 @@ void TestLaneMaskProjection() {
     mask.AddPhiOperand(loop, remaining);
     predicate.AddPhiOperand(entry, initial_predicate);
     predicate.AddPhiOperand(loop, remaining_predicate);
-    program.blocks[1]->condition = remaining_predicate;
+    program.blocks[1]->SetCondition(remaining_predicate);
 
     ConstantPropagationPass(program.blocks, wave_size);
     Check(full.Resolve() == Value(true) && empty.Resolve() == Value(false) &&
@@ -9648,7 +9707,6 @@ void TestLateConstantPropagation() {
       IREmitter e(entry);
       const auto raw = e.GetUserData(static_cast<ScalarReg>(0));
       const auto active = e.INotEqual(raw, U32(Value(0u)));
-      header->condition = active;
       auto &predicate = header->AppendNewInst(ValueOpcode::Phi);
       predicate.SetFlags(Type::U1);
       auto &mask = header->AppendNewInst(ValueOpcode::Phi);
@@ -9672,7 +9730,8 @@ void TestLateConstantPropagation() {
       predicate.AddPhiOperand(latch, full);
       mask.AddPhiOperand(entry, Value(UINT32_MAX));
       mask.AddPhiOperand(latch, full_word);
-      exit->condition = projected;
+      header->SetCondition(active);
+      exit->SetCondition(projected);
       if (reverse) std::ranges::reverse(program.blocks);
 
       ConstantPropagationPass(program.blocks, wave_size);
@@ -9683,7 +9742,7 @@ void TestLateConstantPropagation() {
                 absorbed.Resolve() == active.Resolve(),
             "late constants did not reach Phi, nested mask patterns or new logical nodes");
       RemoveIdentities(program);
-      Check(exit->condition == Value(true), "late constant lost its control-flow use");
+      Check(exit->Condition() == Value(true), "late constant lost its control-flow use");
       ValidateProgram(program);
     }
   }
@@ -12223,8 +12282,7 @@ void TestEmptyBranchScalarReadDce() {
       const auto read = ir.Emit(ValueOpcode::LoadAddressU32,
                                 {address, Value(24u), Value(0u), Value(true)});
       const auto predicate = ir.INotEqual(U32(read), U32(Value(0u)));
-      entry.condition = ir.Emit(ValueOpcode::ConditionRef, {predicate});
-      ir.Emit(ValueOpcode::Reference, {entry.condition});
+      entry.SetCondition(ir.Emit(ValueOpcode::ConditionRef, {predicate}));
       ir.Emit(ValueOpcode::Barrier);
       detour.AppendNewInst(ValueOpcode::ControlNop, {});
       if (mode == 1) detour.AppendNewInst(ValueOpcode::Barrier, {});
@@ -12237,7 +12295,7 @@ void TestEmptyBranchScalarReadDce() {
       }
       if (mode == 3) merge.AppendNewInst(ValueOpcode::ReferenceU32, {read});
       EliminateDeadCode(blocks);
-      Check(entry.condition.IsImmediate() == (mode == 0 || mode == 3),
+      Check(entry.Condition().IsImmediate() == (mode == 0 || mode == 3),
             "empty branch cleanup changed side effects or a live Phi");
       const auto contains = [&](ValueOpcode op) {
         return std::ranges::any_of(entry, [=](const Inst& inst) {
@@ -13667,6 +13725,7 @@ int main() {
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();
   TestNewShaderRecompilerIrLookupMissFailsExplicitly();
+  TestNewShaderRecompilerMoveRelDestinationReadsExecOnce();
   TestNewShaderRecompilerInteger64CompareEncodings();
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
@@ -13761,7 +13820,7 @@ int main() {
   TestFinalSsaRejectsRegisterStatePseudos();
   TestEmitterValidatesFinalProgram();
 #endif
-  TestSsaRewriteSealsFilledBlocks();
+  TestSsaRewriteRemovesRegisterReads();
   TestValuePhiValidation();
   TestLaneMaskProjection();
   TestLateConstantPropagation();

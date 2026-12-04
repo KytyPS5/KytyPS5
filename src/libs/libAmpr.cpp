@@ -1517,6 +1517,16 @@ static int KYTY_SYSV_ABI MeasureCommandSizeWaitOnCounter(uint8_t, uint8_t access
 	return value <= UINT32_MAX ? 8 : 12;
 }
 
+static int KYTY_SYSV_ABI MeasureCommandSizeWaitOnAddress(volatile uint64_t* address, uint64_t value,
+                                                         uint8_t compare, uint8_t flush) {
+	if (address == nullptr || (reinterpret_cast<uint64_t>(address) & 7) != 0 || compare > 6 ||
+	    flush > 1) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	if (value == 0) return 8;
+	return value <= UINT32_MAX ? 12 : 16;
+}
+
 static int KYTY_SYSV_ABI MeasureCommandSizeWriteCounter(uint8_t index, uint8_t access,
                                                         uint64_t value, uint8_t operation, uint32_t) {
 	if (index >= 128 || access > 7 || operation > 4) return LibKernel::KERNEL_ERROR_EINVAL;
@@ -1795,16 +1805,17 @@ static int KYTY_SYSV_ABI CommandBufferPopMarker(void* command_buffer) {
 
 static int KYTY_SYSV_ABI CommandBufferWaitOnAddress(void*              command_buffer,
                                                     volatile uint64_t* address, uint64_t value,
-                                                    uint8_t compare, uint8_t) {
+                                                    uint8_t compare, uint8_t flush) {
 	PRINT_NAME();
-	if (command_buffer == nullptr || address == nullptr ||
-	    (reinterpret_cast<uint64_t>(address) & 7) != 0 || compare > 6) {
+
+	const int size = MeasureCommandSizeWaitOnAddress(address, value, compare, flush);
+	if (command_buffer == nullptr || size < 0) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
 	}
 	return AppendCommandRecord(reinterpret_cast<uint64_t>(command_buffer),
 	                           CommandBufferState::WaitCommand {
 	                               reinterpret_cast<uint64_t>(address), value, compare, false},
-	                           0x20);
+	                           size);
 }
 
 static int AppendCounterRecord(void* command_buffer, CommandBufferState::CommandData command,
@@ -2409,7 +2420,8 @@ LIB_DEFINE(InitAmpr_1) {
 	LIB_FUNC("32AcaTaBPSY", Ampr::MeasureCommandSizeWriteAddressFromCounterOnCompletion);
 	LIB_FUNC("vxC58+DRk-U", Ampr::MeasureCommandSizeWriteAddressFromCounterPairOnCompletion);
 	LIB_FUNC("4muPEJ-x5N8", Ampr::MeasureCommandSizeWriteCounterOnCompletion);
-	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureCommandSizeFixed32);
+	LIB_FUNC("0BMj1hgG+kE", Ampr::MeasureCommandSizeWaitOnAddress);
+	LIB_FUNC("jIlc4p5dSD0", Ampr::MeasureCommandSizeWaitOnAddress);
 	LIB_FUNC("ClnsFLLLcss", Ampr::MeasureCommandSizeWaitOnCounter);
 	LIB_FUNC("4fgtGfXDrFc", Ampr::MeasureCommandSizeWriteAddress);
 	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureCommandSizeFixed32);

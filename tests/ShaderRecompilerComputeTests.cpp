@@ -51945,6 +51945,7 @@ void CheckPs5GameExampleImageClearRuntimeShape() {
 struct TessellationStage {
   // Immediate byte addresses of the lowered accesses, per attribute kind.
   std::map<ShaderRecompiler::IR::TessellationAttribute, std::set<u32>> addresses;
+  std::set<u32> control_input_offsets;
   std::string assembly;
 };
 
@@ -51967,6 +51968,16 @@ TessellationStage CompileTessellationStage(const char *name, const std::vector<u
           inst.Arg(1).IsImmediate()) {
         result.addresses[static_cast<IR::TessellationAttribute>(inst.Arg(0).U32())].insert(
             inst.Arg(1).U32());
+      }
+      if (inst.GetOpcode() == IR::ValueOpcode::GetTessellationAttribute &&
+          inst.Arg(0).U32() == static_cast<u32>(IR::TessellationAttribute::ControlInput) &&
+          !inst.Arg(1).IsImmediate()) {
+        const auto *address = inst.Arg(1).Resolve().TryInstruction();
+        if (address != nullptr && address->GetOpcode() == IR::ValueOpcode::IAdd32 &&
+            (address->Arg(0).IsImmediate() || address->Arg(1).IsImmediate())) {
+          result.control_input_offsets.insert(
+              address->Arg(address->Arg(1).IsImmediate() ? 1 : 0).U32());
+        }
       }
     }
   }
@@ -52003,9 +52014,73 @@ bool HasPatchInterface(const std::string &assembly, const std::string &storage, 
              std::string::npos;
 }
 
+struct MergedHull {
+  std::vector<u32> code;
+  size_t prologue_words = 0;
+};
+
+MergedHull MergedHullProgram(const std::vector<u32> &local, const std::vector<u32> &control) {
+  constexpr u32 ExecAll = 0xbefe04c1u;
+  constexpr u32 HandoffWords = 2;
+  constexpr u32 LaneIndexWords = 4;
+  MergedHull merged{{ExecAll}};
+  auto &code = merged.code;
+  code.insert(code.end(), control.begin(), control.begin() + LaneIndexWords);
+  AppendSMovLiteral(&code, 100, 0x4e6f7265u);
+  code.insert(code.end(), {0x9380ff03u, 0x00080000u, EncodeVopc(0xd4, 0, 0)});
+  merged.prologue_words = code.size();
+  code.push_back(0);
+  code.insert(code.end(), local.begin(), local.end() - HandoffWords);
+  code[merged.prologue_words] =
+      EncodeSopp(0x08, static_cast<u32>(code.size() - merged.prologue_words - 1));
+  code.push_back(ExecAll);
+  code.insert(code.end(), control.begin() + LaneIndexWords, control.end());
+  return merged;
+}
+
+std::array<std::vector<u32>, 2> PrepareMergedHullHalves(const std::vector<u32> &merged,
+                                                        const std::vector<u32> &evaluation,
+                                                        const std::vector<u32> &stale_back,
+                                                        u32 control_points, u32 tf_param) {
+  static ShaderUserData user_data{};
+  for (const auto &[code, type] : {std::pair{&merged, Prospero::ShaderBinaryType::kHs},
+                                   std::pair{&evaluation, Prospero::ShaderBinaryType::kGs},
+                                   std::pair{&stale_back, Prospero::ShaderBinaryType::kHsBack}}) {
+    if (!code->empty()) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = type, .user_data = &user_data,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+  }
+  HW::VertexShaderInfo regs{};
+  regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(merged.data());
+  regs.hs_regs.data_addr = reinterpret_cast<uint64_t>(stale_back.data());
+  regs.es_regs.data_addr = reinterpret_cast<uint64_t>(evaluation.data());
+  HW::Context context;
+  context.SetLsHsConfig((control_points << 14u) | (control_points << 8u) | 1u);
+  context.SetTfParam(tf_param);
+  context.SetShaderStages(0x0200210du);
+  std::array<ShaderVertexInputInfo, 3> info;
+  const auto params = PrepareTessellationPrograms(regs, context, info);
+  return {std::vector<u32>(params[0].code.begin(), params[0].code.end()),
+          std::vector<u32>(params[1].code.begin(), params[1].code.end())};
+}
+
+enum class TessellationCarry { None, Plain, Predicated, Clobbered, Overwritten };
+
 void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u32 domain = 1,
-                              u32 output_topology = 2, u32 partitioning = 2) {
+                              u32 output_topology = 2, u32 partitioning = 2, bool merged = false,
+                              TessellationCarry mode = TessellationCarry::None) {
   using namespace ShaderRecompiler;
+  constexpr u32 SavedMask = 4;
+  constexpr u32 ClobberVgpr = 1;
+  constexpr u32 VccCode = 106;
+  constexpr u32 ExecCode = 126;
+  const bool carry = mode != TessellationCarry::None;
+  const bool carried = mode == TessellationCarry::Plain;
+  constexpr u32 CarriedVgpr = 12;
+  constexpr u32 CarriedOffset = 8;
+  constexpr u32 CarriedValue = 0x3f800000u;
   const bool quad = domain == 2;
   const u32 control_points = quad ? 4 : 3;
   const bool multiplied_stride = hs_stride == 112;
@@ -52020,6 +52095,28 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   local.push_back(ls_stride);
   local.push_back(EncodeDs0(0x0e, (3u << 8u) | 1u));
   local.push_back(EncodeDs1Ex(0, 5, 2, local_address));
+  if (carry) {
+    const auto store_carried = [&] {
+      local.push_back(EncodeDs0(0x0d, CarriedOffset));
+      local.push_back(EncodeDs1Ex(0, 0, CarriedVgpr, local_address));
+    };
+    AppendVMovLiteral(&local, CarriedVgpr, CarriedValue);
+    local.push_back(EncodeSop1(0x24, SavedMask, VccCode));
+    if (mode == TessellationCarry::Predicated) {
+      store_carried();
+    }
+    local.push_back(EncodeSop1(0x04, ExecCode, SavedMask));
+    if (mode != TessellationCarry::Predicated) {
+      store_carried();
+    }
+    if (mode == TessellationCarry::Clobbered) {
+      local.push_back(EncodeDs0(0x0d, CarriedOffset));
+      local.push_back(EncodeDs1Ex(0, 0, ClobberVgpr, local_address));
+    }
+    if (mode == TessellationCarry::Overwritten) {
+      AppendVMovLiteral(&local, CarriedVgpr, ~CarriedValue);
+    }
+  }
   local.push_back(EncodeSop1(0x20, 0, 6));
   local.push_back(0xffffffffu); // Shader footer is not executable after LS handoff.
 
@@ -52069,6 +52166,10 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   // Keep the control-point-dependent value and the last written dword live.
   control.push_back(EncodeMubuf0(0x1c, hs_stride - 8));
   control.push_back(EncodeMubuf1(0, 2, output_address, 2));
+  if (carry) {
+    control.push_back(EncodeMubuf0(0x1c, hs_stride - 4));
+    control.push_back(EncodeMubuf1(CarriedVgpr, 2, output_address, 2));
+  }
   // The game reuses previously written data VGPRs for CP0-only ring addresses.
   AppendVMovLiteral(&control, 4, 0x42280000u);
   AppendVMovLiteral(&control, 5, 0x422c0000u);
@@ -52104,6 +52205,26 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   evaluation.push_back(EncodeExp1(5, 6, 10, 12));
   AppendEnd(&evaluation);
 
+  if (merged) {
+    const auto program = MergedHullProgram(local, control);
+    const auto halves = PrepareMergedHullHalves(
+        program.code, evaluation, quad ? control : std::vector<u32>{}, control_points,
+        domain | (partitioning << 2u) | (output_topology << 5u));
+    Require(name, "merged prologue in both halves",
+            std::ranges::all_of(halves,
+                                [&](const std::vector<u32> &half) {
+                                  return half.size() > program.prologue_words &&
+                                         std::equal(program.code.begin(),
+                                                    program.code.begin() +
+                                                        static_cast<std::ptrdiff_t>(
+                                                            program.prologue_words),
+                                                    half.begin());
+                                }),
+            "a half of the merged LS+HS program lost the prologue that both parts run after");
+    local = halves[0];
+    control = halves[1];
+  }
+
   ShaderTessellationInputInfo tess{.input_control_points = control_points,
                                   .output_control_points = control_points,
                                   .domain = domain,
@@ -52121,8 +52242,18 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   auto ls = CompileTessellationStage(name, local, ShaderType::Local, tess);
   auto hs = CompileTessellationStage(name, control, ShaderType::TessellationControl, tess);
   auto ds = CompileTessellationStage(name, evaluation, ShaderType::TessellationEvaluation, tess);
-  Require(name, "separate DS offsets", ls.addresses[Attribute::LocalOutput] == std::set<u32>{4, 12},
+  Require(name, "separate DS offsets",
+          ls.addresses[Attribute::LocalOutput] ==
+              (carry ? std::set<u32>{4, CarriedOffset, 12} : std::set<u32>{4, 12}),
           "DS_WRITE2 must preserve both independently encoded offsets");
+  Require(name, "merged LS register carry",
+          tess.carried ==
+              (carried ? std::vector<ShaderTessellationCarry>{{CarriedVgpr, CarriedOffset}}
+                       : std::vector<ShaderTessellationCarry>{}),
+          "only an LS register stored to its own control point is carried into the HS");
+  Require(name, "carried control input",
+          hs.control_input_offsets.contains(CarriedOffset) == carried,
+          "the HS must read a carried LS register from its own control point");
   Require(name, "offchip component addressing",
           ds.addresses[Attribute::EvaluationInput] == std::set<u32>{28, 2 * hs_stride + 28},
           "TES control point and component offsets must survive lowering");
@@ -52441,6 +52572,16 @@ void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationCounterclockwiseQuads", 36, 128, 2, 3);
   CheckTessellationProgram("TessellationFractionalEvenQuads", 36, 128, 2, 2, 3);
   CheckTessellationProgram("TessellationMaskedControlPoint", 32, 256, 2);
+  CheckTessellationProgram("TessellationMergedHull", 124, 128, 1, 2, 2, true);
+  CheckTessellationProgram("TessellationMergedHullQuads", 36, 128, 2, 2, 2, true);
+  CheckTessellationProgram("TessellationMergedHullCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Plain);
+  CheckTessellationProgram("TessellationMergedHullPredicatedCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Predicated);
+  CheckTessellationProgram("TessellationMergedHullClobberedCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Clobbered);
+  CheckTessellationProgram("TessellationMergedHullOverwrittenCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Overwritten);
   CheckTessellationPatchConstants();
   CheckTessellationSingleControlPoint();
 }

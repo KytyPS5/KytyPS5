@@ -6559,8 +6559,8 @@ public:
       MarkGpuWrite(base + prot_owner_offset, prot_owner_size);
       cache.FillBuffer(base + prot_owner_offset, prot_owner_size, prot_fill_value, false);
       prot_read_file.Seek(0);
-      prot_read_file.Read(memory + prot_read_offset, sizeof(prot_payload),
-                          &prot_bytes);
+      prot_read_file.Read(memory + prot_read_offset,
+                          sizeof(prot_payload) + sizeof(uint32_t), &prot_bytes);
       Require(name, "protected-read bytes",
               prot_bytes == sizeof(prot_payload) &&
                   std::memcmp(memory + prot_read_offset, prot_payload.data(),

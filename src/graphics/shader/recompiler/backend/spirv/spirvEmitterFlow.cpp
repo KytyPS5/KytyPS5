@@ -948,12 +948,13 @@ uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state  = ctx.state;
 	const auto period = state.profile.device_clock_period_ps;
 	if (period == 0u) {
-		ctx.Fail(inst, "requires shaderDeviceClock");
+		ctx.Fail(inst, "requires shaderDeviceClock or shaderSubgroupClock");
 	}
 	state.builder.RequireExtension("SPV_KHR_shader_clock");
 	state.builder.RequireCapability(spv::CapabilityShaderClockKHR);
-	const auto clock =
-	    Unary(state, spv::OpReadClockKHR, TypeU64(state), ConstantU32(state, spv::ScopeDevice));
+	const auto scope = state.profile.subgroup_clock ? spv::ScopeSubgroup : spv::ScopeDevice;
+	const auto clock = Unary(state, spv::OpReadClockKHR, TypeU64(state),
+	                         ConstantU32(state, static_cast<uint32_t>(scope)));
 	// S_MEMREALTIME counts at 100 MHz. Divide the host clock by its rate over 100 MHz, rounded:
 	// 1 GHz by 10; under 150 MHz stays. The high word of clock * ceil(2^64 / divisor) is the
 	// quotient or one above it, without a 64-bit division.

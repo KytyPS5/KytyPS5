@@ -200,6 +200,13 @@ RawSignedStorageFormat(const ImageResource& image, Prospero::BufferFormat format
 	return image.conversion_format == Prospero::BufferFormat::k16UInt;
 }
 
+[[nodiscard]] constexpr Prospero::BufferFormat CompareFormat(const ImageResource&   image,
+                                                             Prospero::BufferFormat format) {
+	return image.depth_compare && format == Prospero::BufferFormat::k32UInt
+	           ? Prospero::BufferFormat::k32Float
+	           : format;
+}
+
 struct SamplerResource {
 	static constexpr uint32_t NoIndirectSampler = UINT32_MAX;
 

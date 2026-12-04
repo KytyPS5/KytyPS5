@@ -12389,8 +12389,14 @@ public:
       Require(name, "partly mapped texture",
               binding.image_id && context.GetTextureCache().FindTexture(binding.image_id, binding.desc),
               "a texture with a mapped byte was bound as null");
-      RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(partly_mapped_base, size / 2);
+      std::array<PreparedBindings *, 1> stages{&bindings};
+      DrawTargets targets{};
+      RenderExecutorTestAccess::PrepareGraphicsBindings(executor, stages, targets);
+      Require(name, "unmapped after binding",
+              !bindings.images[0].image_id && !bindings.images[0].image_view,
+              "a texture unmapped after binding was rebound to an image");
+      RenderExecutorTestAccess::ResetBindings(executor);
       scheduler.Finish();
     }
     Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(partly_mapped_base, size) == 0,

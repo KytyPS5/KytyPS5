@@ -45,6 +45,7 @@ constexpr int EV_CURRENT = 1;
 
 constexpr char ELFOSABI_FREEBSD = 9; // FreeBSD operating system
 
+constexpr Elf64_Half ET_DYN     = 3;      // Shared object or position-independent executable
 constexpr Elf64_Half ET_DYNEXEC = 0xfe10; // Executable file
 constexpr Elf64_Half ET_DYNAMIC = 0xfe18; // Shared
 
@@ -134,6 +135,9 @@ constexpr uint8_t STB_WEAK   = 2;
 constexpr uint8_t STT_NOTYPE = 0;
 constexpr uint8_t STT_OBJECT = 1;
 constexpr uint8_t STT_FUNC   = 2;
+
+constexpr Elf64_Word SHT_SYMTAB = 2;
+constexpr Elf64_Half SHN_UNDEF  = 0;
 
 #pragma pack(1)
 
@@ -258,6 +262,10 @@ public:
 	void DbgDump(const std::string& folder);
 
 	const char* GetSectionName(int index) const;
+
+	// st_value of every defined STT_FUNC symbol in the section symbol table, in file order.
+	// Used as a fallback for guest instruction patching when no .eh_frame is present.
+	std::vector<uint64_t> GetFunctionSymbolAddresses();
 
 	[[nodiscard]] bool IsSelf() const;
 	[[nodiscard]] bool IsValid() const;

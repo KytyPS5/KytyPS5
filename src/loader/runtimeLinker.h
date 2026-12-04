@@ -86,6 +86,7 @@ struct DynamicInfo {
 
 	const char* so_name = nullptr;
 
+	std::vector<std::string> needed_libs;
 	std::vector<ModuleId>  export_modules;
 	std::vector<ModuleId>  import_modules;
 	std::vector<LibraryId> export_libs;

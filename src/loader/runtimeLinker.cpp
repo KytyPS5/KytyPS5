@@ -34,6 +34,8 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -783,6 +785,26 @@ static void GetDynLibs(Elf64* elf, T* out, const char* names, Elf64_Sxword tag) 
 	}
 }
 
+static std::pair<std::string, std::string> PlainLibraryModule(const std::string& needed) {
+	auto name = needed;
+
+	if (const auto slash = name.find_last_of("/\\"); slash != std::string::npos) {
+		name = name.substr(slash + 1);
+	}
+	for (const char* extension: {".sprx", ".prx", ".so"}) {
+		const auto size = std::string_view(extension).size();
+		if (name.size() > size && name.ends_with(extension)) {
+			name.resize(name.size() - size);
+			break;
+		}
+	}
+	if (name.starts_with("libSce")) {
+		name = Common::RemoveFirst(name, 6);
+	}
+
+	return {name, name};
+}
+
 static RelocationInfo GetRelocationInfo(Elf64_Rela* r, Program* program) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -1367,14 +1389,6 @@ void RuntimeLinker::Resolve(const std::string& name, SymbolType type, Program* p
 	}
 
 	*out_info = {.name = name};
-	if (ids.size() != 3) {
-		return;
-	}
-
-	// The PS5 binds an import by NID, library name and module name.
-	const LibraryId* l = FindLibrary(*program, ids.at(1));
-	const ModuleId*  m = FindModule(*program, ids.at(2));
-	EXIT_IF(l == nullptr || m == nullptr);
 
 	auto find = [&](const SymbolResolve& key) {
 		if (const auto* rec = m_symbols->Find(key); rec != nullptr) {
@@ -1392,6 +1406,44 @@ void RuntimeLinker::Resolve(const std::string& name, SymbolType type, Program* p
 		}
 		return false;
 	};
+
+	if (ids.size() != 3) {
+		if (program->dynamic_info != nullptr) {
+			for (const auto& needed: program->dynamic_info->needed_libs) {
+				const auto [library, module] = PlainLibraryModule(needed);
+				if (find({name, library, module, type})) {
+					return;
+				}
+			}
+		}
+
+		auto find_by_nid = [&] {
+			if (const auto* rec = m_symbols->FindByNid(name, type); rec != nullptr) {
+				*out_info = *rec;
+				return true;
+			}
+			for (auto* p: m_programs) {
+				if (const auto* rec = p->export_symbols->FindByNid(name, type);
+				    rec != nullptr) {
+					*out_info = *rec;
+					if (bind_self != nullptr) {
+						*bind_self = (p == program);
+					}
+					return true;
+				}
+			}
+			return false;
+		};
+		if (find_by_nid()) {
+			return;
+		}
+		return;
+	}
+
+	// The PS5 binds an import by NID, library name and module name.
+	const LibraryId* l = FindLibrary(*program, ids.at(1));
+	const ModuleId*  m = FindModule(*program, ids.at(2));
+	EXIT_IF(l == nullptr || m == nullptr);
 
 	const SymbolResolve sr {ids.at(0), l->name, m->name, type};
 	// libc exports the LibcInternal functions under the same NIDs; it serves a LibcInternal import
@@ -1655,6 +1707,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	}
 
 	std::vector<std::pair<uint64_t, uint64_t>> executable_segments;
+	std::vector<std::tuple<uint64_t, uint64_t, Common::VirtualMemory::Mode>> deferred_exec_segments;
 	uint64_t                                   eh_frame_header_addr = 0;
 	uint64_t                                   eh_frame_header_size = 0;
 
@@ -1683,11 +1736,14 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			}
 
 			if (!skip_protect) {
-				Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr,
-				                                                    segment_memory_size, mode);
-
 				if (Common::VirtualMemory::IsExecute(mode)) {
-					Common::VirtualMemory::FlushInstructionCache(segment_addr, segment_memory_size);
+					// Host protections are page granular: a non-executable segment can share
+					// a page with an executable one. Defer executable segments so they are
+					// applied last and keep shared pages executable.
+					deferred_exec_segments.emplace_back(segment_addr, segment_memory_size, mode);
+				} else {
+					Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr,
+					                                                    segment_memory_size, mode);
 				}
 			}
 		}
@@ -1719,12 +1775,25 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		}
 	}
 
+	for (const auto& [segment_addr, segment_size, mode]: deferred_exec_segments) {
+		Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr, segment_size, mode);
+		Common::VirtualMemory::FlushInstructionCache(segment_addr, segment_size);
+	}
+
 	if (patch_guest_instructions) {
 		std::vector<uintptr_t> function_starts;
-		const bool             have_function_starts =
+		bool                    have_function_starts =
 		    DecodeEhFrameFunctionStarts(eh_frame_header_addr, eh_frame_header_size,
 		                                &function_starts) &&
 		    !function_starts.empty();
+		if (!have_function_starts && program->elf != nullptr) {
+			// No .eh_frame (freestanding/standard ELF): use defined function symbols
+			// from the section symbol table as function boundaries instead.
+			for (const uint64_t address: program->elf->GetFunctionSymbolAddresses()) {
+				function_starts.push_back(program->base_vaddr + address);
+			}
+			have_function_starts = !function_starts.empty();
+		}
 		const auto module_name = Common::PathToString(program->file_name.filename());
 		if (!have_function_starts) {
 			Log::WriteToConsoleAndLog(fmt::format(
@@ -1841,6 +1910,15 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	GetDynValue(elf, &program->dynamic_info->str_table_size, DT_OS_STRSZ);
 	GetDynValue(elf, &program->dynamic_info->str_table_size, DT_STRSZ);
 
+	for (const auto* dyn: elf->GetDynList(DT_NEEDED)) {
+		const auto offset = dyn->d_un.d_val;
+		if (program->dynamic_info->str_table != nullptr &&
+		    offset < program->dynamic_info->str_table_size) {
+			program->dynamic_info->needed_libs.emplace_back(
+			    program->dynamic_info->str_table + offset);
+		}
+	}
+
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_SYMTAB) && elf->HasDynValue(DT_SYMTAB));
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_SYMENT) && elf->HasDynValue(DT_SYMENT));
 	GetDynDataOs(elf, &program->dynamic_info->symbol_table, DT_OS_SYMTAB);
@@ -1863,14 +1941,19 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	GetDynValue(elf, &jmprel_type, DT_OS_PLTREL);
 	GetDynValue(elf, &jmprel_type, DT_PLTREL);
 
-	EXIT_NOT_IMPLEMENTED(jmprel_type != DT_RELA);
-	if (jmprel_type == DT_RELA) {
-		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_JMPREL) && elf->HasDynValue(DT_JMPREL));
-		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTRELSZ) && elf->HasDynValue(DT_PLTRELSZ));
-		GetDynDataOs(elf, &program->dynamic_info->jmprela_table, DT_OS_JMPREL);
-		GetDynData(elf, program->base_vaddr, &program->dynamic_info->jmprela_table, DT_JMPREL);
-		GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_OS_PLTRELSZ);
-		GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_PLTRELSZ);
+	if (jmprel_type != 0) {
+		EXIT_NOT_IMPLEMENTED(jmprel_type != DT_RELA);
+		if (jmprel_type == DT_RELA) {
+			EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_JMPREL) &&
+			                     elf->HasDynValue(DT_JMPREL));
+			EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTRELSZ) &&
+			                     elf->HasDynValue(DT_PLTRELSZ));
+			GetDynDataOs(elf, &program->dynamic_info->jmprela_table, DT_OS_JMPREL);
+			GetDynData(elf, program->base_vaddr, &program->dynamic_info->jmprela_table,
+			           DT_JMPREL);
+			GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_OS_PLTRELSZ);
+			GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_PLTRELSZ);
+		}
 	}
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_RELA) && elf->HasDynValue(DT_RELA));
@@ -1941,7 +2024,8 @@ void RuntimeLinker::Relocate(Program* program) {
 
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->symbol_table_entry_size != sizeof(Elf64_Sym));
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table_entry_size != sizeof(Elf64_Rela));
-	EXIT_NOT_IMPLEMENTED(program->dynamic_info->jmprela_table == nullptr);
+	EXIT_NOT_IMPLEMENTED(program->dynamic_info->jmprela_table == nullptr &&
+	                     program->dynamic_info->jmprela_table_size != 0);
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table == nullptr);
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->symbol_table == nullptr);
 

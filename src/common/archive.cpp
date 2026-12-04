@@ -22,22 +22,6 @@
 
 namespace Common {
 
-// Backends expose immutable metadata and offset-based reads. Cursor management, path routing,
-// reader lifetime and the host-stack worker are shared by every archive format.
-class ArchiveReader {
-public:
-	struct Entry {
-		uint64_t id;
-		uint64_t size;
-		bool     is_file;
-	};
-
-	virtual ~ArchiveReader()                                                       = default;
-	virtual std::optional<Entry>        Find(std::string_view member)              = 0;
-	virtual std::vector<File::DirEntry> List(std::string_view member)              = 0;
-	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
-};
-
 namespace {
 
 class ZArchiveReaderBackend final: public ArchiveReader {
@@ -82,17 +66,17 @@ private:
 	std::unique_ptr<ZArchiveReader> m_reader;
 };
 
-std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
+std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path, std::string*) {
 	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
 	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
 }
 
 struct ArchiveFormat {
 	std::string_view extension;
-	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&);
+	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&, std::string* error);
 };
 
-constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}};
+constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}, {".pkg", OpenPkgArchive}};
 using NativeView                  = std::basic_string_view<std::filesystem::path::value_type>;
 
 const ArchiveFormat* FindFormat(NativeView path) {
@@ -342,7 +326,7 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 		}
 	}
 	// Do not hold the cache mutex while opening an unrelated archive from disk.
-	auto reader = format->open(archive);
+	auto reader = format->open(archive, nullptr);
 	if (reader == nullptr) {
 		return {};
 	}
@@ -376,6 +360,17 @@ std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& pa
 		}
 	}
 	return {};
+}
+
+std::string GetArchiveError(const std::filesystem::path& path) {
+	const auto  archive = IsArchivePath(path) ? GetArchiveHostPath(path) : path;
+	const auto* format  = FindFormat(archive.native());
+	if (format == nullptr) {
+		return {};
+	}
+	std::string error;
+	format->open(archive, &error);
+	return error;
 }
 
 std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {

@@ -329,6 +329,35 @@ const char* Elf64::GetSectionName(int index) const {
 	return m_str_table.get() + name_offset;
 }
 
+std::vector<uint64_t> Elf64::GetFunctionSymbolAddresses() {
+	std::vector<uint64_t> addresses;
+
+	if (m_f == nullptr || m_f->IsInvalid() || m_ehdr == nullptr || m_shdr == nullptr) {
+		return addresses;
+	}
+
+	for (Elf64_Half i = 0; i < m_ehdr->e_shnum; i++) {
+		const auto& shdr = m_shdr[i];
+		if (shdr.sh_type != SHT_SYMTAB || shdr.sh_entsize < sizeof(Elf64_Sym) ||
+		    shdr.sh_size < shdr.sh_entsize || shdr.sh_size > UINT32_MAX) {
+			continue;
+		}
+
+		const auto symbol_count = static_cast<uint32_t>(shdr.sh_size / shdr.sh_entsize);
+		auto       symbols      = std::make_unique<Elf64_Sym[]>(symbol_count);
+		m_f->Seek(shdr.sh_offset);
+		m_f->Read(symbols.get(), static_cast<uint32_t>(symbol_count * sizeof(Elf64_Sym)));
+		for (uint32_t j = 0; j < symbol_count; j++) {
+			const auto& sym = symbols[j];
+			if (sym.GetType() == STT_FUNC && sym.st_shndx != SHN_UNDEF && sym.st_value != 0) {
+				addresses.push_back(sym.st_value);
+			}
+		}
+	}
+
+	return addresses;
+}
+
 void Elf64::Clear() {
 	if (m_f != nullptr) {
 		m_f->Close();
@@ -501,8 +530,9 @@ bool Elf64::IsValid() const {
 		return false;
 	}
 
-	if (m_ehdr->e_type != ET_DYNEXEC && m_ehdr->e_type != ET_DYNAMIC) {
-		LOGF("ehdr->e_type (%04x) != ET_DYNEXEC && m_ehdr->e_type != ET_DYNAMIC\n", m_ehdr->e_type);
+	if (m_ehdr->e_type != ET_DYN && m_ehdr->e_type != ET_DYNEXEC &&
+	    m_ehdr->e_type != ET_DYNAMIC) {
+		LOGF("ehdr->e_type (%04x) is not ET_DYN, ET_DYNEXEC or ET_DYNAMIC\n", m_ehdr->e_type);
 		return false;
 	}
 

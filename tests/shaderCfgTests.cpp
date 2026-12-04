@@ -3843,7 +3843,8 @@ void TestCustomVintrpMovTranslation() {
   options.input_info.pixel = &mixed_ps_info;
   auto mixed_result = RecompileForTest(mixed_shader, options);
   Check(SpirvHasDecorationValue(mixed_result.spirv, 11u, 5286u) &&
-            SpirvInstructionOpcodeCount(mixed_result.spirv, 133u) == 3u,
+            SpirvExtInstCount(mixed_result.spirv, 50u) == 2u &&
+            SpirvInstructionOpcodeCount(mixed_result.spirv, 131u) == 2u,
         "mixed ordinary/P0 input was not interpolated from per-vertex values");
   CheckSpirvBinaryValidates(mixed_result.spirv);
 
@@ -3885,8 +3886,9 @@ void TestVop3F16InterpolationTranslation() {
         "f16 interpolation input was not per-vertex");
   Check(SpirvExtInstCount(result.spirv, 62u) == 6u,
         "f16 interpolation did not unpack each of the three vertices per read");
-  Check(SpirvInstructionOpcodeCount(result.spirv, 133u) == 6u,
-        "f16 interpolation did not blend three barycentric weights per read");
+  Check(SpirvExtInstCount(result.spirv, 50u) == 4u &&
+            SpirvInstructionOpcodeCount(result.spirv, 131u) == 4u,
+        "f16 interpolation did not add two weighted vertex deltas to P0 per read");
   CheckSpirvBinaryValidates(result.spirv);
 
   ps_info.interpolator_settings[0] = 0x00000400u;

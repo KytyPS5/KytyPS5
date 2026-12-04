@@ -2443,7 +2443,8 @@ public:
     vmaGetHeapBudgets(m_runtime_context.allocator, runtime);
     std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits{};
     for (uint32_t heap = 0; heap < m_memory_properties.memoryHeapCount; ++heap) {
-      limits[heap] = runtime[heap].statistics.blockBytes + slack;
+      limits[heap] = std::min(runtime[heap].statistics.blockBytes + slack,
+                              m_memory_properties.memoryHeaps[heap].size);
     }
     GraphicContext graphics;
     InitRuntimeContext(graphics, limits.data());

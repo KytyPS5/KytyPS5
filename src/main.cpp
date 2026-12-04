@@ -273,6 +273,13 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				options.app0_dir = path;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::IsSupportedArchive(path) && Common::File::IsFileExisting(path)) {
+				std::string open_error;
+				const auto reader = Common::OpenArchive(path, &open_error);
+				if (reader == nullptr) {
+					::printf("Cannot open archive %s: %s\n", value.c_str(),
+					         open_error.empty() ? "unknown error" : open_error.c_str());
+					return false;
+				}
 				const auto root = Common::MakeArchivePath(path);
 				if (!Common::File::IsFileExisting(root / "eboot.bin")) {
 					::printf("Archive does not contain eboot.bin: %s\n", value.c_str());

@@ -3,8 +3,11 @@
 #include "common/file.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -60,6 +63,12 @@ uint64_t Read64(const uint8_t* p) {
 	uint64_t v;
 	std::memcpy(&v, p, sizeof(v));
 	return v;
+}
+
+std::string Hex(uint64_t value) {
+	char buffer[16];
+	std::snprintf(buffer, sizeof(buffer), "%llx", static_cast<unsigned long long>(value));
+	return buffer;
 }
 
 struct PfsHeader {
@@ -124,7 +133,13 @@ public:
 		std::vector<File::DirEntry> result;
 		result.reserve(items->size());
 		for (const auto& item: *items) {
-			result.push_back({item.name, !item.is_dir});
+			// Match Find/Resolve: the inode mode is authoritative over the
+			// directory-record kind.
+			bool is_file = !item.is_dir;
+			if (const auto* node = GetInnerNode(item.inode); node != nullptr) {
+				is_file = node->mode != InodeDirMode;
+			}
+			result.push_back({item.name, is_file});
 		}
 		return result;
 	}
@@ -219,8 +234,9 @@ private:
 		m_pfs_offset = Read64(header + FihPfsOffset);
 		m_pfs_size   = Read64(header + FihPfsSize);
 		const auto file_size = m_pkg.Size();
-		if (m_pfs_offset >= file_size || m_pfs_offset + m_pfs_size > file_size ||
-		    m_pfs_size == 0) {
+		// Compare against the remaining file size: m_pfs_offset + m_pfs_size could wrap.
+		if (m_pfs_offset >= file_size || m_pfs_size == 0 ||
+		    m_pfs_size > file_size - m_pfs_offset || m_pfs_size < PfsBlockSize) {
 			SetError(error, "invalid PKG header (bad PFS offset/size)");
 			return false;
 		}
@@ -236,13 +252,13 @@ private:
 		}
 		const auto mode = Read16(pfs_header + 0x1C);
 		if (mode != PfsOuterMode) {
-			SetError(error, "outer PFS payload is not plain (mode 0x" +
-			                std::to_string(mode) + "); encrypted packages are not supported");
+			SetError(error, "outer PFS payload is not plain (mode 0x" + Hex(mode) +
+			                "); encrypted packages are not supported");
 			return false;
 		}
 		const auto block_size = Read32(pfs_header + 0x20);
 		if (block_size != PfsBlockSize) {
-			SetError(error, "unsupported PFS block size 0x" + std::to_string(block_size));
+			SetError(error, "unsupported PFS block size 0x" + Hex(block_size));
 			return false;
 		}
 		m_outer_header.inode_count  = Read64(pfs_header + 0x30);
@@ -255,10 +271,12 @@ private:
 		}
 		// The inode table must fit inside the outer PFS image, and hold every inode.
 		const auto pfs_blocks = m_pfs_size / PfsBlockSize;
+		m_pfs_blocks          = pfs_blocks;
 		const auto inodes_per_block = PfsBlockSize / InodeSize;
 		if (m_outer_header.table_block > pfs_blocks ||
 		    m_outer_header.table_blocks > pfs_blocks - m_outer_header.table_block ||
-		    m_outer_header.inode_count > m_outer_header.table_blocks * inodes_per_block) {
+		    m_outer_header.inode_count > m_outer_header.table_blocks * inodes_per_block ||
+		    m_outer_header.total_blocks > pfs_blocks) {
 			SetError(error, "invalid outer PFS inode table");
 			return false;
 		}
@@ -269,10 +287,18 @@ private:
 			SetError(error, "outer PFS root is not a directory");
 			return false;
 		}
-		const auto root_data    = ReadOuterData(*root_inode);
+		std::vector<uint8_t> root_data;
+		if (!ReadOuterData(*root_inode, root_data)) {
+			SetError(error, "failed to read outer root directory");
+			return false;
+		}
 		const auto root_entries = ParseDirData(root_data);
-		uint64_t   image_inode  = 0;
-		for (const auto& item: root_entries) {
+		if (!root_entries) {
+			SetError(error, "malformed outer root directory");
+			return false;
+		}
+		uint64_t image_inode = 0;
+		for (const auto& item: *root_entries) {
 			if (item.name == "pfs_image.dat" && !item.is_dir) {
 				image_inode = item.inode;
 				break;
@@ -384,6 +410,11 @@ private:
 		inode.blocks.reserve(static_cast<size_t>(std::min<uint64_t>(expected_blocks, 4096)));
 		for (uint32_t i = 0; i < DirectPointers && inode.blocks.size() < expected_blocks; ++i) {
 			if (const auto block = pointer_at(i); block != 0) {
+				// Block numbers index the outer PFS image; reject indices past its
+				// declared extent so reads cannot reach the CNT trailer or beyond.
+				if (block >= m_pfs_blocks) {
+					return std::nullopt;
+				}
 				inode.blocks.push_back(block);
 			}
 		}
@@ -391,6 +422,9 @@ private:
 			const auto indirect = pointer_at(DirectPointers + i);
 			if (indirect == 0) {
 				continue;
+			}
+			if (indirect >= m_pfs_blocks) {
+				return std::nullopt;
 			}
 			std::vector<uint32_t> entries(PfsBlockSize / sizeof(uint32_t));
 			const auto file_offset = m_pfs_offset + static_cast<uint64_t>(indirect) * PfsBlockSize;
@@ -401,25 +435,30 @@ private:
 				if (block == 0 || inode.blocks.size() >= expected_blocks) {
 					break;
 				}
+				if (block >= m_pfs_blocks) {
+					return std::nullopt;
+				}
 				inode.blocks.push_back(block);
 			}
 		}
 		return inode;
 	}
 
-	// Reads an outer inode's data (file content or directory data).
-	std::vector<uint8_t> ReadOuterData(const OuterInode& inode) {
+	// Reads an outer inode's data (file content or directory data). Fails unless the
+	// declared size is read in full.
+	bool ReadOuterData(const OuterInode& inode, std::vector<uint8_t>& out) {
 		// inode.size is attacker-controlled: cap the allocation. Real directory
 		// data is a fraction of a block; this only guards malformed packages.
 		if (inode.size > MaxDirectoryDataSize) {
-			return {};
+			return false;
 		}
-		std::vector<uint8_t> data(static_cast<size_t>(inode.size));
-		ReadOuterBlocksAt(inode.blocks, 0, inode.size, data.data());
-		return data;
+		out.assign(static_cast<size_t>(inode.size), 0);
+		return inode.size == 0 ||
+		       ReadOuterBlocksAt(inode.blocks, 0, inode.size, out.data()) == inode.size;
 	}
 
-	static std::vector<DirItem> ParseDirData(const std::vector<uint8_t>& data) {
+	// Returns nullopt on a malformed record; all-zero padding/termination is valid.
+	static std::optional<std::vector<DirItem>> ParseDirData(const std::vector<uint8_t>& data) {
 		std::vector<DirItem> items;
 		size_t               pos = 0;
 		while (pos + 16 <= data.size()) {
@@ -431,7 +470,13 @@ private:
 			// must not wrap when added to each other or to pos.
 			if (entry_size < 16 || name_len > entry_size - 16 ||
 			    static_cast<uint64_t>(entry_size) > data.size() - pos) {
-				break;
+				// Directory data is padded with zero bytes; only all-zero tails are
+				// valid termination, anything else is a malformed record.
+				const auto tail_zero = std::all_of(
+				    data.begin() + static_cast<std::ptrdiff_t>(pos), data.end(),
+				    [](uint8_t b) { return b == 0; });
+				return tail_zero ? std::optional<std::vector<DirItem>>(std::move(items))
+				                 : std::nullopt;
 			}
 			if (kind == DirentFile || kind == DirentDir) {
 				DirItem item;
@@ -443,7 +488,11 @@ private:
 			}
 			pos += entry_size;
 		}
-		return items;
+		const auto tail_zero = std::all_of(
+		    data.begin() + static_cast<std::ptrdiff_t>(pos), data.end(),
+		    [](uint8_t b) { return b == 0; });
+		return tail_zero ? std::optional<std::vector<DirItem>>(std::move(items))
+		                 : std::nullopt;
 	}
 
 	// inner PFS
@@ -463,7 +512,7 @@ private:
 			if (window.size() < length) {
 				window.resize(static_cast<size_t>(length));
 			}
-			if (!ReadInnerAt(start, length, window.data())) {
+			if (ReadInnerAt(start, length, window.data()) != length) {
 				SetError(error, "failed to read inner image while scanning for metadata");
 				return false;
 			}
@@ -483,7 +532,7 @@ private:
 						// Overflow-safe: the whole inode table must fit in the inner image.
 						const auto image_blocks = m_inner_size / PfsBlockSize;
 						const auto inodes_per_block = PfsBlockSize / InodeSize;
-						if (inode_count != 0 && inode_count <= MaxInodeCount &&
+						if (inode_count > kRootInode && inode_count <= MaxInodeCount &&
 						    table_blocks != 0 && table_block <= image_blocks &&
 						    table_blocks <= image_blocks - table_block &&
 						    inode_count <= table_blocks * inodes_per_block) {
@@ -563,12 +612,16 @@ private:
 			return nullptr;
 		}
 		auto items = ParseDirData(data);
-		return &m_dirs.emplace(inode, std::move(items)).first->second;
+		if (!items) {
+			return nullptr;
+		}
+		return &m_dirs.emplace(inode, std::move(*items)).first->second;
 	}
 
 	File                  m_pkg;
 	uint64_t              m_pfs_offset  = 0;
 	uint64_t              m_pfs_size    = 0;
+	uint64_t              m_pfs_blocks  = 0;
 	uint64_t              m_inner_size  = 0;
 	PfsHeader             m_outer_header;
 	PfsHeader             m_inner_header;

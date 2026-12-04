@@ -338,7 +338,7 @@ std::vector<uint64_t> Elf64::GetFunctionSymbolAddresses() {
 
 	for (Elf64_Half i = 0; i < m_ehdr->e_shnum; i++) {
 		const auto& shdr = m_shdr[i];
-		if (shdr.sh_type != SHT_SYMTAB || shdr.sh_entsize < sizeof(Elf64_Sym) ||
+		if (shdr.sh_type != SHT_SYMTAB || shdr.sh_entsize != sizeof(Elf64_Sym) ||
 		    shdr.sh_size < shdr.sh_entsize || shdr.sh_size > UINT32_MAX) {
 			continue;
 		}

@@ -66,9 +66,15 @@ private:
 	std::unique_ptr<ZArchiveReader> m_reader;
 };
 
-std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path, std::string*) {
+std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path, std::string* error) {
 	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
-	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
+	if (reader == nullptr) {
+		if (error != nullptr) {
+			*error = "cannot open ZArchive";
+		}
+		return nullptr;
+	}
+	return std::make_shared<ZArchiveReaderBackend>(std::move(reader));
 }
 
 struct ArchiveFormat {
@@ -306,15 +312,19 @@ std::filesystem::path GetArchiveHostPath(const std::filesystem::path& path) {
 	                                  : std::filesystem::path(path.native().substr(0, marker));
 }
 
-std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
+std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path,
+                                           std::string*             error) {
+	if (error != nullptr) {
+		error->clear();
+	}
 	const auto  archive = IsArchivePath(path) ? GetArchiveHostPath(path) : path;
 	const auto* format  = FindFormat(archive.native());
 	if (format == nullptr) {
 		return {};
 	}
-	std::error_code error;
-	auto            key = std::filesystem::absolute(archive, error);
-	if (error) {
+	std::error_code ec;
+	auto            key = std::filesystem::absolute(archive, ec);
+	if (ec) {
 		return {};
 	}
 	{
@@ -326,7 +336,7 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 		}
 	}
 	// Do not hold the cache mutex while opening an unrelated archive from disk.
-	auto reader = format->open(archive, nullptr);
+	auto reader = format->open(archive, error);
 	if (reader == nullptr) {
 		return {};
 	}
@@ -360,17 +370,6 @@ std::vector<File::DirEntry> GetArchiveDirEntries(const std::filesystem::path& pa
 		}
 	}
 	return {};
-}
-
-std::string GetArchiveError(const std::filesystem::path& path) {
-	const auto  archive = IsArchivePath(path) ? GetArchiveHostPath(path) : path;
-	const auto* format  = FindFormat(archive.native());
-	if (format == nullptr) {
-		return {};
-	}
-	std::string error;
-	format->open(archive, &error);
-	return error;
 }
 
 std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path) {

@@ -119,6 +119,7 @@ constexpr Elf64_Sxword DT_PLTRELSZ  = 0x00000002;
 constexpr Elf64_Sxword DT_RELASZ    = 0x00000008;
 constexpr Elf64_Sxword DT_RELAENT   = 0x00000009;
 constexpr Elf64_Sxword DT_RELACOUNT = 0x6ffffff9;
+constexpr Elf64_Sxword DT_GNU_HASH  = 0x6ffffef5;
 
 constexpr Elf64_Sxword DT_NULL = 0;
 

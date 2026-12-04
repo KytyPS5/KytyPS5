@@ -54,6 +54,7 @@ struct ThreadLocalStorage {
 struct DynamicInfo {
 	void*    hash_table      = nullptr;
 	uint64_t hash_table_size = 0;
+	void*    gnu_hash_table  = nullptr;
 
 	char*    str_table      = nullptr;
 	uint64_t str_table_size = 0;
@@ -112,6 +113,10 @@ struct Program {
 	std::unique_ptr<SymbolDatabase> export_symbols;
 	std::unique_ptr<SymbolDatabase> import_symbols;
 	ThreadLocalStorage              tls;
+	// Load context, not the ELF type, decides the role: only the main executable owns
+	// the process entry, proc param, TLS template and program name. ET_DYN modules
+	// must never take it.
+	bool                            is_main_executable           = false;
 	bool                            fail_if_global_not_resolved = true;
 	bool                            dbg_print_reloc             = false;
 	std::vector<uint8_t>            rela_bits;
@@ -128,7 +133,8 @@ public:
 
 	void DbgDump(const std::string& folder);
 
-	Program* LoadProgram(const std::filesystem::path& elf_name);
+	Program* LoadProgram(const std::filesystem::path& elf_name,
+	                     bool is_main_executable = false);
 	void     SaveMainProgram(const std::filesystem::path& elf_name);
 	void     SaveProgram(Program* program, const std::filesystem::path& elf_name);
 	void     UnloadProgram(Program* program);

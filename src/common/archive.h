@@ -64,12 +64,10 @@ private:
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
 
 // Retain this handle while a mount or metadata scan is active to reuse the index and block cache.
-// Accepts either a host archive filename or a virtual path inside the archive.
-[[nodiscard]] std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path);
-
-// Why the last archive open failed, when OpenArchive returned nullptr. Empty on success or when
-// the path is not a supported archive.
-[[nodiscard]] std::string GetArchiveError(const std::filesystem::path& path);
+// Accepts either a host archive filename or a virtual path inside the archive. When the open
+// fails and error is non-null, it receives the reason (empty on success or unsupported format).
+[[nodiscard]] std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path,
+                                                         std::string* error = nullptr);
 
 // Packs a host directory into a new ZArchive outside it. progress gets 0 < done <= total and
 // returns false to cancel. A failed or cancelled pack removes the partial archive.

@@ -489,6 +489,24 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
+  static bool RetireThroughGuestMemory(TextureCache &cache, ImageId replacement,
+                                       ImageId retired) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.RetireThroughGuestMemory(replacement, retired);
+  }
+
+  static bool CanDownload(TextureCache &cache, ImageId id) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.CanDownload(cache.m_slot_images[id]);
+  }
+
+  static ImageId MetaOwner(TextureCache &cache, uint64_t address) {
+    std::lock_guard lock(cache.m_lock);
+    const auto metadata = cache.m_surface_metas.find(address);
+    return metadata == cache.m_surface_metas.end() ? ImageId {}
+                                                   : metadata->second.owner;
+  }
+
   static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
     std::lock_guard lock(cache.m_lock);
     auto &metadata = cache.m_surface_metas[address];
@@ -7986,6 +8004,91 @@ public:
                     std::vector<u32>{0x55667788u},
                 "retiring the array lost GPU-written guest bytes");
       }
+      {
+        constexpr uint64_t unsafe_offset = 0x4bd0000;
+        constexpr uint64_t compressed_offset = 0x4be0000;
+        constexpr uint32_t retired_levels = 2;
+        constexpr uint32_t retired_gpu_level = 1;
+        constexpr uint32_t replacement_levels = 1;
+        constexpr uint32_t replacement_layers = 1;
+        const std::array<uint32_t, 4> guest_bytes{
+            0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        std::memcpy(memory + unsafe_offset, guest_bytes.data(),
+                    sizeof(guest_bytes));
+        std::memcpy(memory + compressed_offset, guest_bytes.data(),
+                    sizeof(guest_bytes));
+        auto retired = MakeLinearDesc(
+            base + unsafe_offset, sizeof(guest_bytes), vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        retired.info.resources = {retired_levels, 1};
+        retired.info.mip_layout[0] = {0, 8, 2, 1};
+        retired.info.mip_layout[1] = {8, 4, 1, 1};
+        retired.view_info.level_count = retired_levels;
+        const auto retired_id = texture_cache.FindImage(retired);
+        (void)texture_cache.FindTexture(retired_id, retired);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0xb2b2b2b2u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), retired_id,
+            {vk::ImageAspectFlagBits::eColor, retired_gpu_level, 1, 0, 1},
+            clear);
+        texture_cache.GetImage(retired_id).MarkCpuDirty();
+        Require(name, "unsafe retired source state",
+                texture_cache.GetImage(retired_id).IsGpuModified() &&
+                    texture_cache.GetImage(retired_id).IsCpuDirty() &&
+                    !texture_cache.GetImage(retired_id).SafeToDownload(),
+                "the unsafe source was not GPU-modified and CPU-dirty");
+        Require(name, "unsafe retired source publishable",
+                TextureCacheTestAccess::CanDownload(texture_cache, retired_id),
+                "the unsafe source could not be published");
+        auto replacement = retired;
+        replacement.info.resources = {replacement_levels, replacement_layers};
+        replacement.view_info.level_count = replacement_levels;
+        const auto unsafe_replacement =
+            TextureCacheTestAccess::InsertImage(texture_cache, replacement.info);
+        Require(name, "unsafe retired source kept",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, unsafe_replacement, retired_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache, retired_id),
+                "an unsafe GPU-modified source was published");
+        TextureCacheTestAccess::DeleteImage(texture_cache, unsafe_replacement);
+        TextureCacheTestAccess::DeleteImage(texture_cache, retired_id);
+        auto compressed = MakeLinearDesc(
+            base + compressed_offset, sizeof(guest_bytes), vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        compressed.info.resources = {retired_levels, 1};
+        compressed.info.mip_layout[0] = {0, 8, 2, 1};
+        compressed.info.mip_layout[1] = {8, 4, 1, 1};
+        compressed.view_info.level_count = retired_levels;
+        const auto compressed_id = texture_cache.FindImage(compressed);
+        (void)texture_cache.FindTexture(compressed_id, compressed);
+        clear.color.uint32.fill(0xc3c3c3c3u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), compressed_id,
+            {vk::ImageAspectFlagBits::eColor, retired_gpu_level, 1, 0, 1},
+            clear);
+        auto compressed_replacement = compressed;
+        compressed_replacement.info.resources = {replacement_levels,
+                                                 replacement_layers};
+        compressed_replacement.view_info.level_count = replacement_levels;
+        compressed_replacement.info.metadata.kind = ImageMetadataKind::Dcc;
+        compressed_replacement.info.metadata.range = {
+            base + compressed_offset + 0x800, 0x1000};
+        compressed_replacement.info.metadata.compression =
+            VideoOutCompression::Dcc256_256_0;
+        const auto compressed_replacement_id =
+            TextureCacheTestAccess::InsertImage(texture_cache,
+                                                compressed_replacement.info);
+        Require(name, "compressed replacement kept the source",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, compressed_replacement_id, compressed_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache, compressed_id),
+                "a compressed replacement retired the source without a copy");
+        TextureCacheTestAccess::DeleteImage(texture_cache, compressed_replacement_id);
+        TextureCacheTestAccess::DeleteImage(texture_cache, compressed_id);
+      }
       const auto linear_d32 = [](uint64_t address, uint64_t size,
                                  uint32_t levels, uint32_t layers) {
         auto desc = MakeLinearDesc(address, size, vk::Format::eD32Sfloat,
@@ -8104,6 +8207,58 @@ public:
                     ReadCachedTexel(name, context, grown, {}, {2, 1, 1}, 3) ==
                         depth_texels(depth_guest[6], depth_guest[7]),
                 "the grown depth array lost a GPU-only mip or skipped guest memory");
+      }
+      {
+        constexpr uint64_t offset = 0x4bf0000;
+        constexpr uint64_t other_offset = 0x4bf1000;
+        constexpr uint64_t htile_address = base + offset + 0xc00;
+        constexpr std::array<float, 2> mip_clears{0.1875f, 0.8125f};
+        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        auto cached = linear_d32(base + offset, 3 * sizeof(float), 2, 1);
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        cached.info.metadata.kind = ImageMetadataKind::Htile;
+        cached.info.metadata.range = {htile_address, 0x200};
+        cached.info.htile_initial_clear = true;
+        auto other = linear_d32(base + other_offset, 3 * sizeof(float), 2, 1);
+        other.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        other.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        other.info.metadata.kind = ImageMetadataKind::Htile;
+        other.info.metadata.range = {htile_address, 0x200};
+        other.info.htile_initial_clear = true;
+        auto sampled = MakeLinearDesc(
+            base + offset, sizeof(depth_guest), vk::Format::eR32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, depth_array_layers, sizeof(float), 1);
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(before, cached);
+        const auto other_id = texture_cache.FindImage(other);
+        (void)texture_cache.FindDepthTarget(other_id, other);
+        for (uint32_t mip = 0; mip < mip_clears.size(); ++mip) {
+          vk::ClearValue clear{};
+          clear.depthStencil.depth = mip_clears[mip];
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eDepth, mip, 1, 0, 1}, clear);
+        }
+        (void)texture_cache.TouchMeta(htile_address, 0, true);
+        Require(name, "HTile range shared by two depth targets",
+                other_id && other_id != before &&
+                    TextureCacheTestAccess::MetaOwner(texture_cache,
+                                                      htile_address) ==
+                        other_id &&
+                    texture_cache.IsMetaCleared(htile_address, 0),
+                "the second depth target did not own the HTile clear state");
+        const auto grown = texture_cache.FindImage(sampled);
+        Require(name, "sampled depth growth kept the other HTile owner",
+                grown != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    TextureCacheTestAccess::MetaOwner(texture_cache,
+                                                      htile_address) ==
+                        other_id,
+                "the grown depth array took the HTile clears of another owner");
+        TextureCacheTestAccess::DeleteImage(texture_cache, grown);
+        TextureCacheTestAccess::DeleteImage(texture_cache, other_id);
       }
       {
         constexpr uint64_t offset = 0x4bb0000;

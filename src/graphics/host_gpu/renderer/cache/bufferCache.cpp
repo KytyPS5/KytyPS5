@@ -326,24 +326,51 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	return CreateBuffer(vaddr, size);
 }
 
-BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
-	static constexpr int      StreamLeapThreshold = 16;
-	static constexpr uint64_t StreamLeapSize      = CACHING_PAGESIZE * 128;
+uint64_t BufferCache::MaxRequestSize() const noexcept {
+	return m_graphics.max_buffer_size - 2 * (CACHING_PAGESIZE + STREAM_LEAP_SIZE);
+}
 
-	auto       begin      = vaddr;
-	auto       end        = vaddr + size;
-	const auto find_first = [&](uint64_t address) {
-		auto first = m_buffers.lower_bound(address);
-		if (first != m_buffers.begin()) {
-			const auto  previous = std::prev(first);
-			const auto& buffer   = m_slot_buffers[previous->second];
-			if (buffer.CpuAddress() + buffer.Size() > address) {
-				first = previous;
-			}
+uint64_t BufferCache::FitWindow(uint64_t vaddr, uint64_t size) {
+	const auto limit = MaxRequestSize();
+	if (size <= limit) {
+		return size;
+	}
+	auto begin       = vaddr;
+	auto covered_end = vaddr;
+	auto end         = vaddr + limit;
+	for (auto it = FirstOverlap(vaddr); it != m_buffers.end() && it->first < end; ++it) {
+		const auto& buffer       = m_slot_buffers[it->second];
+		const auto  buffer_end   = buffer.CpuAddress() + buffer.Size();
+		const auto  merged_begin = std::min(begin, buffer.CpuAddress());
+		if (std::max(covered_end, buffer_end) - merged_begin > limit) {
+			end = it->first > vaddr ? it->first : std::min(end, buffer_end);
+			break;
 		}
-		return first;
-	};
-	auto first           = find_first(begin);
+		begin       = merged_begin;
+		covered_end = std::max(covered_end, buffer_end);
+	}
+	return std::min(end, begin + limit) - vaddr;
+}
+
+BufferCache::BufferMap::iterator BufferCache::FirstOverlap(uint64_t address) {
+	auto first = m_buffers.lower_bound(address);
+	if (first != m_buffers.begin()) {
+		const auto  previous = std::prev(first);
+		const auto& buffer   = m_slot_buffers[previous->second];
+		if (buffer.CpuAddress() + buffer.Size() > address) {
+			first = previous;
+		}
+	}
+	return first;
+}
+
+BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size,
+                                                        bool allow_stream_leap) {
+	static constexpr int StreamLeapThreshold = 16;
+
+	auto begin           = vaddr;
+	auto end             = vaddr + size;
+	auto first           = FirstOverlap(begin);
 	auto last            = first;
 	int  stream_score    = 0;
 	bool has_stream_leap = false;
@@ -355,23 +382,27 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 		const bool  expands_right = buffer_end > end;
 		begin                     = std::min(begin, buffer_begin);
 		end                       = std::max(end, buffer_end);
-		if (!has_stream_leap && (stream_score += buffer.StreamScore()) > StreamLeapThreshold) {
+		if (allow_stream_leap && !has_stream_leap &&
+		    (stream_score += buffer.StreamScore()) > StreamLeapThreshold) {
 			has_stream_leap = true;
 			// Reserve space in the incoming stream's direction of growth.
 			// The old buffer extending left of the request predicts growth to the right, and vice versa.
 			if (expands_left) {
-				end += std::min(StreamLeapSize, (vaddr < LOWER_ADDRESS_SIZE ? LOWER_ADDRESS_SIZE
-				                                       : LibKernel::Memory::kExtendedMemoryBase +
-				                                             LibKernel::Memory::kExtendedMemorySize) - end);
+				end +=
+				    std::min(STREAM_LEAP_SIZE, (vaddr < LOWER_ADDRESS_SIZE
+				                                    ? LOWER_ADDRESS_SIZE
+				                                    : LibKernel::Memory::kExtendedMemoryBase +
+				                                          LibKernel::Memory::kExtendedMemorySize) -
+				                                   end);
 			}
 			if (expands_right) {
 				const auto minimum = vaddr < LOWER_ADDRESS_SIZE
 				                         ? CACHING_PAGESIZE * 2
 				                         : LibKernel::Memory::kExtendedMemoryBase;
 				if (begin > minimum) {
-					begin -= std::min(StreamLeapSize, begin - minimum);
+					begin -= std::min(STREAM_LEAP_SIZE, begin - minimum);
 				}
-				first = find_first(begin);
+				first = FirstOverlap(begin);
 				begin = std::min(begin, first->first);
 			}
 		}
@@ -394,7 +425,10 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const auto end = Common::AlignUp(vaddr + size, CACHING_PAGESIZE);
 	vaddr = Common::AlignDown(vaddr, CACHING_PAGESIZE);
 	size               = end - vaddr;
-	const auto overlap = ResolveOverlaps(vaddr, size);
+	auto overlap       = ResolveOverlaps(vaddr, size, true);
+	if (overlap.end - overlap.begin > m_graphics.max_buffer_size) {
+		overlap = ResolveOverlaps(vaddr, size, false);
+	}
 
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,

@@ -5686,6 +5686,21 @@ public:
         }
       }
 
+      constexpr uint64_t stream_floor = 2 * stream_page;
+      constexpr uint64_t clamped_stream_begin = stream_leap + 19 * stream_page;
+      auto clamped = cache.FindBuffer(clamped_stream_begin, stream_page * 2);
+      uint64_t clamped_begin = clamped_stream_begin;
+      for (uint32_t step = 1; step <= 18; ++step) {
+        clamped = cache.FindBuffer(clamped_begin - 4, 8);
+        clamped_begin -= stream_page;
+      }
+      const auto &clamped_buffer = cache.GetBuffer(clamped);
+      Require(name, "backward stream clamped to the floor",
+              clamped_buffer.CpuAddress() == stream_floor &&
+                  clamped_buffer.StreamScore() == 0,
+              "a backward stream leap moved a buffer below the lowest guest "
+              "address");
+
       resources.UnmapMemory(index_begin, index_span);
       resources.UnmapMemory(base + recycled_offset, index_page);
       Require(name, "invalidation retains owners",
@@ -6466,6 +6481,75 @@ public:
               "owner's dirty prefix");
       cache.ReadMemory(base + reacquire_disjoint_offset,
                        sizeof(reacquire_value));
+
+      {
+        constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+        constexpr uint64_t limit_pages = 4;
+        constexpr uint64_t capped_size = 8 * page;
+        auto &buffer_limit = m_runtime_context.max_buffer_size;
+        const auto original_buffer_limit = buffer_limit;
+        buffer_limit = 2 * (page + BufferCache::STREAM_LEAP_SIZE) + limit_pages * page;
+        const uint64_t free_window = base + 0x4000000 + 0x100;
+        Require(name, "window below the limit unchanged",
+                cache.FitWindow(free_window, 3 * page) == 3 * page &&
+                    cache.FitWindow(free_window, capped_size) == limit_pages * page,
+                "a window without cached overlaps was not capped at the request limit");
+
+        const uint64_t left_begin = base + 0x4100000;
+        const auto left = cache.FindBuffer(left_begin, 2 * page);
+        const uint64_t left_window = left_begin + page + 0x100;
+        const auto left_size = cache.FitWindow(left_window, capped_size);
+        const auto merged = cache.FindBuffer(left_window, left_size);
+        Require(name, "capped window merged within the limit",
+                left && left_size == left_begin + limit_pages * page - left_window &&
+                    cache.GetBuffer(merged).CpuAddress() == left_begin &&
+                    cache.GetBuffer(merged).Size() <= cache.MaxRequestSize() &&
+                    BufferCacheTestAccess::PageOwner(cache, left_begin) == merged,
+                "a capped window merged with a cached buffer above the device limit");
+        Require(name, "capped window keeps its merged buffer",
+                cache.FitWindow(left_window, capped_size) == left_size &&
+                    cache.FindBuffer(left_window, left_size) == merged,
+                "refitting a capped window created another buffer");
+
+        const uint64_t right_window = base + 0x4200000 + 0x100;
+        const uint64_t right_begin = base + 0x4200000 + 3 * page;
+        const auto right = cache.FindBuffer(right_begin, 2 * page);
+        const auto right_size = cache.FitWindow(right_window, capped_size);
+        const auto before_right = cache.FindBuffer(right_window, right_size);
+        Require(name, "capped window ends before a buffer it cannot merge",
+                right && right_size == right_begin - right_window && before_right != right &&
+                    BufferCacheTestAccess::PageOwner(cache, right_begin) == right,
+                "a capped window took a cached buffer past the device limit");
+
+        constexpr uint64_t stream_limit_pages = 32;
+        constexpr uint64_t stream_pages = 19;
+        constexpr int stream_score = 17;
+        constexpr uint64_t far_offset_pages = 64;
+        constexpr uint64_t far_pages = 256;
+        buffer_limit = 2 * (page + BufferCache::STREAM_LEAP_SIZE) + stream_limit_pages * page;
+        const uint64_t stream_begin = base + 0x4300000;
+        auto stream = cache.FindBuffer(stream_begin, 2 * page);
+        for (uint64_t grown_end = stream_begin + 2 * page; grown_end < stream_begin + stream_pages * page;
+             grown_end += page) {
+          stream = cache.FindBuffer(grown_end - 4, 8);
+        }
+        const uint64_t far_begin = stream_begin + far_offset_pages * page;
+        const auto far_buffer = cache.FindBuffer(far_begin, far_pages * page);
+        Require(name, "stream before a capped window",
+                cache.GetBuffer(stream).CpuAddress() == stream_begin &&
+                    cache.GetBuffer(stream).Size() == stream_pages * page &&
+                    cache.GetBuffer(stream).StreamScore() == stream_score && far_buffer &&
+                    cache.GetBuffer(far_buffer).Size() < buffer_limit,
+                "the cached stream buffer did not reach the stream-leap score");
+        const uint64_t stream_window = stream_begin + page + 0x100;
+        const auto stream_size = cache.FitWindow(stream_window, 2 * stream_limit_pages * page);
+        const auto stream_merged = cache.FindBuffer(stream_window, stream_size);
+        Require(name, "capped window with a stream leap within the limit",
+                cache.GetBuffer(stream_merged).Size() <= buffer_limit &&
+                    BufferCacheTestAccess::PageOwner(cache, far_begin) == far_buffer,
+                "a stream leap merged a capped window into a buffer above the device limit");
+        buffer_limit = original_buffer_limit;
+      }
 
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
@@ -17579,6 +17663,13 @@ public:
         Require(name, "finite read exceeds mock cap unchanged", writer_bindings.buffer_sources[0].size == 0x3000,
                 "read-only window changed a finite descriptor's declared range");
         storage_limit = original_limit;
+        auto &buffer_limit = graphics.max_buffer_size;
+        const auto original_buffer_limit = buffer_limit;
+        buffer_limit = 2 * (BufferCache::CACHING_PAGESIZE + BufferCache::STREAM_LEAP_SIZE) + 0x2000;
+        executor.FindBuffers(stages);
+        buffer_limit = original_buffer_limit;
+        Require(name, "finite window within device buffer size", writer_bindings.buffer_sources[0].size == 0x2000,
+                "a finite descriptor window exceeded the device's buffer size limit");
         check_range(0x3000, "finite structured read preserves native range");
         value.dwords[2] = UINT32_MAX;
         check_range(mapped_tail, "read-only structured sentinel preserves smaller mapping");
@@ -22872,6 +22963,97 @@ public:
                       bound.offsets[2] == 0 && bound.sizes[2] == 0,
                   "overlapping vertex buffers did not share their merged range, or the "
                   "empty one bound bytes");
+
+          constexpr uint64_t fitted_prefix = 128;
+          constexpr uint64_t limit_overhead =
+              2 * (BufferCache::CACHING_PAGESIZE + BufferCache::STREAM_LEAP_SIZE);
+          constexpr uint32_t second_slot_stride = 32;
+          constexpr uint32_t second_slot_records = 6;
+          const auto second_slot_address = vertices_address + fitted_prefix;
+          auto &graphics = context.GetGraphics();
+          auto &buffer_limit = graphics.max_buffer_size;
+          const auto original_buffer_limit = buffer_limit;
+          buffers[4] = static_cast<u32>(second_slot_address);
+          buffers[5] = static_cast<u32>(second_slot_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          buffer_limit = limit_overhead + fitted_prefix;
+          RecordedCommandCounter::vertex_buffers = {};
+          const bool limited_drawn = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          const auto &limited_bound = RecordedCommandCounter::vertex_buffers;
+          buffer_limit = original_buffer_limit;
+          buffers[4] = static_cast<u32>(second_address);
+          buffers[5] = static_cast<u32>(second_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          Require("VertexBufferMerge", "fitted prefix",
+                  limited_drawn && limited_bound.sizes.size() == 3 &&
+                      limited_bound.buffers[0] == limited_bound.buffers[1] &&
+                      limited_bound.offsets[1] ==
+                          limited_bound.offsets[0] + fitted_prefix &&
+                      limited_bound.sizes[0] == fitted_prefix &&
+                      limited_bound.sizes[1] == fitted_prefix &&
+                      limited_bound.buffers[2] == null_buffer &&
+                      limited_bound.offsets[2] == 0 && limited_bound.sizes[2] == 0,
+                  "a vertex slot after the fitted prefix was not acquired and bound");
+
+          constexpr uint64_t partial_slot_offset = fitted_prefix / 2;
+          constexpr uint32_t partial_slot_records = fitted_prefix / second_slot_stride;
+          const auto partial_slot_address = vertices_address + partial_slot_offset;
+          buffers[4] = static_cast<u32>(partial_slot_address);
+          buffers[5] = static_cast<u32>(partial_slot_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = partial_slot_records;
+          buffer_limit = limit_overhead + fitted_prefix;
+          RecordedCommandCounter::vertex_buffers = {};
+          const bool partial_drawn = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          const auto &partial_bound = RecordedCommandCounter::vertex_buffers;
+          buffer_limit = original_buffer_limit;
+          buffers[4] = static_cast<u32>(second_address);
+          buffers[5] = static_cast<u32>(second_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          Require("VertexBufferMerge", "slot crossing the fitted prefix",
+                  partial_drawn && partial_bound.sizes.size() == 3 &&
+                      partial_bound.buffers[0] == partial_bound.buffers[1] &&
+                      partial_bound.offsets[1] ==
+                          partial_bound.offsets[0] + partial_slot_offset &&
+                      partial_bound.sizes[0] == fitted_prefix &&
+                      partial_bound.sizes[1] == fitted_prefix &&
+                      partial_bound.buffers[2] == null_buffer &&
+                      partial_bound.offsets[2] == 0 && partial_bound.sizes[2] == 0,
+                  "a vertex slot crossing the fitted prefix was bound only up to its end");
+
+          constexpr uint64_t merged_window =
+              depth_address + allocation_size - vertices_address;
+          constexpr uint32_t window_slot_records =
+              static_cast<uint32_t>(merged_window / second_slot_stride);
+          const auto window_slot_address =
+              vertices_address + partial_slot_offset;
+          buffers[4] = static_cast<u32>(window_slot_address);
+          buffers[5] = static_cast<u32>(window_slot_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = window_slot_records;
+          RecordedCommandCounter::vertex_buffers = {};
+          const bool window_drawn = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          const auto &window_bound = RecordedCommandCounter::vertex_buffers;
+          buffers[4] = static_cast<u32>(second_address);
+          buffers[5] = static_cast<u32>(second_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          Require("VertexBufferMerge", "slot past the merged window",
+                  window_drawn && window_bound.sizes.size() == 3 &&
+                      window_bound.buffers[1] == window_bound.buffers[0] &&
+                      window_bound.offsets[1] ==
+                          window_bound.offsets[0] + partial_slot_offset &&
+                      window_bound.sizes[1] ==
+                          merged_window - partial_slot_offset &&
+                      window_bound.buffers[2] == null_buffer &&
+                      window_bound.offsets[2] == 0 && window_bound.sizes[2] == 0,
+                  "a vertex slot past the merged window was bound with unmapped bytes");
         }
       }
 

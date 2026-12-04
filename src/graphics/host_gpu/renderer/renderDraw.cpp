@@ -707,8 +707,9 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	auto& cache = buffer.GetContext().GetBufferCache();
 	for (auto& range: merged_ranges) {
 		// PPSA20298
-		const auto size =
-		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize());
+		const auto size = cache.FitWindow(
+		    range.base_address,
+		    Libs::LibKernel::Memory::ClampRangeSize(range.base_address, range.RequestedSize()));
 		range.acquired_end = range.base_address + size;
 		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
 	}
@@ -730,16 +731,22 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		}
 
 		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
-			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end &&
+			       size <= value.acquired_end - vertex.addr;
 		});
 		if (range == merged_ranges.end()) {
-			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
-			     vertex.addr);
+			const auto fitted = cache.FitWindow(
+			    vertex.addr, Libs::LibKernel::Memory::ClampRangeSize(vertex.addr, size));
+			const auto [own_buffer, own_offset] = cache.ObtainBuffer(vertex.addr, fitted, false);
+			prepared.buffers[i]                 = own_buffer->Handle();
+			prepared.offsets[i]                 = own_offset;
+			prepared.sizes[i]                   = std::min(size, fitted);
+			continue;
 		}
 
 		prepared.buffers[i] = range->buffer->Handle();
 		prepared.offsets[i] = range->offset + vertex.addr - range->base_address;
-		prepared.sizes[i]   = std::min(size, range->acquired_end - vertex.addr);
+		prepared.sizes[i]   = size;
 	}
 }
 

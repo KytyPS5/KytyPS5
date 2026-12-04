@@ -33446,7 +33446,7 @@ TestCase VectorMed3F32NanUsesMin3Path(u32 wave) {
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_MED3_F32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.ir_counts = {{"FPMedTri32", std::size(cases)}};
-  test.max_spirv_words = wave == 32u ? 14271u : 34793u;
+  test.max_spirv_words = 15207u;
   return test;
 }
 

@@ -8173,6 +8173,42 @@ public:
       Require(name, "first-sample layer zero copy",
               layer_zero_view != nullptr && read_first_sample(0) == layer_zero,
               "sample 0 of layer 0 was not copied into the companion");
+      auto &sample0_source = texture_cache.GetImage(ms_id);
+      const auto sample0_saved_binding = sample0_source.binding;
+      sample0_source.binding.is_target = true;
+      sample0_source.binding.attachment_layout =
+          vk::ImageLayout::eColorAttachmentOptimal;
+      ShaderRecompiler::IR::ImageResource sample0_resource{};
+      sample0_resource.resource_class =
+          ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      sample0_resource.dimension =
+          ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      sample0_resource.read = true;
+      sample0_resource.heap = true;
+      ShaderModule sample0_module;
+      auto &sample0_program = sample0_module.info;
+      sample0_program.stage = ShaderType::Compute;
+      sample0_program.info.images.push_back(sample0_resource);
+      ShaderRecompiler::IR::ResourceSnapshot sample0_snapshot{};
+      ShaderStageRuntime sample0_runtime{&sample0_module, &sample0_snapshot};
+      PreparedBindings sample0_binding;
+      sample0_binding.runtime = &sample0_runtime;
+      sample0_binding.images.resize(1);
+      sample0_binding.images[0].image_id = ms_id;
+      sample0_binding.images[0].image_view = layer_zero_view;
+      sample0_binding.images[0].desc = first_sample_zero_desc;
+      sample0_binding.images[0].first_sample = true;
+      const auto sample0_pipeline = RenderExecutorTestAccess::CommitBindings(
+          context.GetRenderExecutor(), scheduler.Current(), sample0_binding);
+      Require(name, "first-sample companion layout",
+              sample0_binding.images[0].layout ==
+                  vk::ImageLayout::eShaderReadOnlyOptimal &&
+                  sample0_source.backing.state.layout ==
+                      vk::ImageLayout::eColorAttachmentOptimal,
+              "a first-sample descriptor carried the source image layout");
+      RenderExecutorTestAccess::DestroyDescriptorPipelines(
+          context.GetRenderExecutor(), std::span{&sample0_pipeline, 1});
+      sample0_source.binding = sample0_saved_binding;
 
       constexpr uint64_t first_sample_charged_offset = 0x24a0000;
       constexpr uint64_t first_sample_charged_size = 0x10000;

@@ -238,11 +238,11 @@ int main(int argc, char** argv) {
 	passed = CheckLatestStatus("first poll after Open") && passed;
 	passed = CheckLatestStatus("second poll after Open") && passed;
 	if (!consistency_only) {
-		passed = TestMsgDialogUserText() && passed;
 		passed = TestRunningThenFinished(param) && passed;
 		passed = TestCloseAndReset(param) && passed;
 	}
 	Save::SaveDataDialogTerminate();
 	passed = CheckLatestStatus("terminated") && passed;
+	passed = (consistency_only || TestMsgDialogUserText()) && passed;
 	return passed ? 0 : 1;
 }

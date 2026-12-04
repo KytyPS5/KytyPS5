@@ -83,7 +83,7 @@ void TestLocalization() {
       {"th-TH", "ได้รับถ้วยรางวัลแล้ว!"},
       {"vi-VN", "Đã nhận cúp!"},
       {"id-ID", "Trofi diperoleh!"},
-      {"uk-UA", "Trophy earned!"},
+      {"uk-UA", "Приз отримано!"},
   };
   constexpr std::string_view key = "trophy.toast.earned";
   const auto japanese = Common::Localization::Get(0, key);

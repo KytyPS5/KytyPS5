@@ -3982,6 +3982,9 @@ int KYTY_SYSV_ABI Ngs2RackGetInfo(uintptr_t rack_handle, Ngs2RackInfo* info, siz
 		case Ngs2RackType::CustomSubmixer:
 			info->max_inputs = rack->option.custom_submixer.max_inputs;
 			break;
+		case Ngs2RackType::CustomMastering:
+			info->max_inputs = rack->option.custom_mastering.max_inputs;
+			break;
 		default: break;
 	}
 

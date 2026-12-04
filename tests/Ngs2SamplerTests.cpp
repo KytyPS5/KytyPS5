@@ -3295,6 +3295,19 @@ void TestRackInfo() {
 	Check(AllBytes(extended.begin() + sizeof(Ngs2RackInfo), extended.end(), 0),
 	      "the larger layout was not zeroed");
 
+	// A custom-mastering rack reports the input limit it was created with.
+	Ngs2CustomMasteringRackOption mastering_option {};
+	auto&                         mastering = mastering_option.custom_rack_option;
+	mastering.rack_option.size       = sizeof(mastering_option);
+	mastering.rack_option.max_voices = 1;
+	mastering.num_buffers            = 1;
+	mastering_option.max_inputs      = 2;
+	RenderRack   mastering_rack(system, 0x4003, mastering.rack_option);
+	Ngs2RackInfo mastering_info {};
+	Check(Ngs2RackGetInfo(mastering_rack.handle, &mastering_info, sizeof(mastering_info)) == OK &&
+	          mastering_info.type == 4 && mastering_info.max_inputs == 2,
+	      "rack info did not report the custom mastering input limit");
+
 	Check(Ngs2RackGetInfo(rack.handle, &info, sizeof(info) - 1) == NGS2_ERROR_INVALID_OUT_SIZE,
 	      "a short rack info buffer was accepted");
 	Check(Ngs2RackGetInfo(0, &info, sizeof(info)) == NGS2_ERROR_INVALID_RACK_HANDLE,

@@ -2508,6 +2508,40 @@ void TestNewShaderRecompilerF32DenormExecutionMode() {
       EncodeVop2(0x08, 2, 256, 1),
       EncodeSopp(0x01),
   };
+  constexpr uint8_t kDenormPreservingMode = 0xf0;
+  constexpr uint32_t kMadDenormFlushes    = 5;
+  constexpr uint32_t kExp2DenormFlushes   = 1;
+  const std::vector<uint32_t> mad_shader = {
+      EncodeVop3Word0(0x141, 3), EncodeVop3Word1(256, 257, 258),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(3, 0, 0),
+      EncodeSopp(0x01),
+  };
+  const std::vector<uint32_t> exp2_shader = {
+      EncodeVop1(0x25, 3, 256),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(3, 0, 0),
+      EncodeSopp(0x01),
+  };
+  const std::vector<uint32_t> recip_shader = {
+      EncodeVop1(0x2a, 3, 256),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(3, 0, 0),
+      EncodeSopp(0x01),
+  };
+  const auto compile_denorms = [](const std::vector<uint32_t> &code, bool preserves) {
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.float_mode = kDenormPreservingMode;
+    options.input_info.compute = &compute;
+    auto profile = *options.profile;
+    profile.denorm_preserve_f32 = preserves;
+    profile.relaxed_float = false;
+    options.profile = &profile;
+    return RecompileForTest(code, options);
+  };
+  const auto count_denorm_flushes = [&compile_denorms](const std::vector<uint32_t> &code) {
+    const auto result = compile_denorms(code, true);
+    CheckSpirvBinaryValidates(result.spirv);
+    return CountSourceOccurrences(DisassembleSpirvBinary(result.spirv), "OpFOrdLessThan ");
+  };
   for (const uint8_t mode : {0xc0, 0xd0, 0xe0, 0xf0}) {
     for (const bool host_preserves : {false, true}) {
       auto options = MakeCompileOptions(ShaderType::Compute);
@@ -2528,6 +2562,38 @@ void TestNewShaderRecompilerF32DenormExecutionMode() {
             "compute shader declared another denorm execution mode");
     }
   }
+  GraphicContext graphics;
+  graphics.denorm_preserve_f32 = true;
+  Check(SpirvProfile(graphics).denorm_preserve_f32,
+        "SPIR-V profile dropped the host f32 denorm preservation");
+  graphics.denorm_preserve_f32 = false;
+  Check(!SpirvProfile(graphics).denorm_preserve_f32,
+        "SPIR-V profile invented f32 denorm preservation");
+  const auto reciprocal = compile_denorms(recip_shader, true);
+  constexpr uint32_t kFloatOneBits = 0x3f800000u;
+  uint32_t one_id     = 0;
+  uint32_t divisor_id = 0;
+  for (size_t i = 5; i < reciprocal.spirv.size();) {
+    const uint32_t word       = reciprocal.spirv[i];
+    const uint32_t word_count = word >> spv::WordCountShift;
+    Check(word_count != 0 && i + word_count <= reciprocal.spirv.size(),
+          "f32 reciprocal shader has a malformed SPIR-V instruction");
+    if ((word & spv::OpCodeMask) == spv::OpConstant && word_count == 4 &&
+        reciprocal.spirv[i + 3] == kFloatOneBits) {
+      one_id = reciprocal.spirv[i + 2];
+    }
+    if ((word & spv::OpCodeMask) == spv::OpFDiv && word_count == 5) {
+      divisor_id = reciprocal.spirv[i + 4];
+    }
+    i += word_count;
+  }
+  Check(one_id != 0 && divisor_id != 0, "f32 reciprocal shader lost its division");
+  Check(divisor_id != one_id,
+        "f32 reciprocal divided the source by 1 instead of 1 by the source");
+  Check(count_denorm_flushes(mad_shader) >= kMadDenormFlushes,
+        "compute shader dropped the V_MAD_F32 result denormal flush");
+  Check(count_denorm_flushes(exp2_shader) >= kExp2DenormFlushes,
+        "compute shader dropped the V_EXP_F32 result denormal flush");
 }
 
 void TestFloatComparisonInputModes() {

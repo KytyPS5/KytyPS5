@@ -437,8 +437,8 @@ bool MainDialog::RunInterpreter(QProcess* process, const Configuration& info, bo
 	if (!launch) {
 		QMessageBox::critical(
 		    this, tr("Error"),
-		    tr("The emulator arguments are longer than %1 characters or contain a "
-		       "NUL character; cmd.exe cannot pass them on")
+		    tr("The emulator arguments do not fit in cmd.exe's %1-character command line "
+		       "or contain a NUL character")
 		        .arg(CmdArgumentsLimit));
 		return false;
 	}
@@ -525,7 +525,6 @@ void MainDialogPrivate::Run(const QString& activity) {
 	item->SetRunning(true);
 	m_running_games++;
 	m_controller_preview.SetSuspended(true);
-	m_title_sound.SetTitle({});
 
 	auto* process = new QProcess(this);
 	connect(process, &QProcess::stateChanged, this,
@@ -547,6 +546,8 @@ void MainDialogPrivate::Run(const QString& activity) {
 		}
 		m_running_games--;
 		process->deleteLater();
+	} else {
+		m_title_sound.SetTitle({});
 	}
 
 	Update();

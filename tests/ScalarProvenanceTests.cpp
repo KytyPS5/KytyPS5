@@ -811,10 +811,11 @@ void TestCompleteWaveReduction(bool butterfly) {
                       test == Case::Wave32Maximum || test == Case::Wave32SameRow;
     const auto endpoints = rows ? prefix : final;
     uint32_t low_lane = butterfly ? 5u : (rows ? 15u : 31u);
-    const uint32_t high_lane = butterfly ? (rows ? 24u : 56u) : (rows ? 31u : 63u);
+    uint32_t high_lane = butterfly ? (rows ? 24u : 56u) : (rows ? 31u : 63u);
     if (test == Case::Endpoint) low_lane = 30u;
     if (test == Case::SameHalf) low_lane = 32u;
     if (test == Case::Wave32SameRow) low_lane = high_lane - 1u;
+    if (test == Case::DynamicEndpoint) high_lane = 31u;
     const auto low = fixture.Emit(ValueOpcode::ReadLane,
         {endpoints, test == Case::DynamicEndpoint ? source : Value(low_lane)}, 0, result_block);
     const auto high = fixture.Emit(ValueOpcode::ReadLane,

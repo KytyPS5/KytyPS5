@@ -2544,6 +2544,68 @@ void TestFloatComparisonInputModes() {
   check_graphics_keys(ShaderPixelInputInfo{});
 }
 
+void TestNewShaderRecompilerF32CompareFlushSkipsNormalImmediate() {
+  constexpr uint32_t LiteralSource = 255u;
+  constexpr uint32_t PositiveDenormal = 0x00400000u;
+  constexpr uint32_t SmallestNormal = 0x00800000u;
+  constexpr uint32_t NegativeDenormal = 0x80400000u;
+  constexpr uint8_t FlushInputDenorms = 0xc0;
+  constexpr uint8_t PreserveInputDenorms = 0xd0;
+  constexpr std::string_view FAbs = " FAbs ";
+  constexpr uint32_t Vcc = 106u;
+  constexpr uint32_t V0 = 256u;
+  struct Variant {
+    uint32_t src0;
+    size_t flushes;
+    uint32_t literal = 0u;
+    uint8_t float_mode = FlushInputDenorms;
+    bool as_src1 = false;
+  };
+  for (const auto [src0, flushes, literal, float_mode, as_src1] :
+       {Variant{240u, 0u}, Variant{128u, 1u}, Variant{256u + 1u, 2u},
+        Variant{LiteralSource, 1u, PositiveDenormal}, Variant{LiteralSource, 0u, SmallestNormal},
+        Variant{LiteralSource, 1u, NegativeDenormal},
+        Variant{256u + 1u, 0u, 0u, PreserveInputDenorms},
+        Variant{240u, 0u, 0u, FlushInputDenorms, true}}) {
+    std::vector<uint32_t> shader = {
+        EncodeMubuf0(0x0c, 0, false),
+        EncodeMubuf1(0, 12, 0),
+        EncodeMubuf0(0x0c, 4, false),
+        EncodeMubuf1(1, 12, 0),
+        EncodeVopc(0x01, src0, 0),
+        EncodeVop2(0x01, 3, 128, 1),
+        EncodeMubuf0(0x1c, 8, false),
+        EncodeMubuf1(3, 12, 0),
+        EncodeSopp(0x01),
+    };
+    if (as_src1) {
+      shader[4] = EncodeVop3Word0(0x01, Vcc);
+      shader.insert(shader.begin() + 5, EncodeVop3Word1(V0, src0, 0));
+    }
+    if (src0 == LiteralSource) {
+      shader.insert(shader.begin() + 5, literal);
+    }
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.float_mode = float_mode;
+    options.input_info.compute = &compute;
+    const auto result = RecompileForTest(shader, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto source = DisassembleSpirvBinary(result.spirv);
+    size_t found = 0;
+    std::unordered_set<std::string> operands;
+    for (auto pos = source.find(FAbs); pos != std::string::npos; pos = source.find(FAbs, pos + 1)) {
+      const auto operand = pos + FAbs.size();
+      operands.insert(source.substr(operand, source.find('\n', operand) - operand));
+      found++;
+    }
+    Check(
+        found == flushes,
+        "flushed f32 compare did not flush exactly its non-immediate operands");
+    Check(operands.size() == found, "flushed f32 compare flushed the same operand twice");
+  }
+}
+
 void CheckNewDecoderUnsupported(const uint32_t *shader, uint32_t words,
                                 const char *family, const char *opcode_name) {
   ShaderRecompiler::Decoder::Program program;
@@ -13728,6 +13790,7 @@ int main() {
   TestNewShaderRecompilerMoveRelDestinationReadsExecOnce();
   TestNewShaderRecompilerInteger64CompareEncodings();
   TestFloatComparisonInputModes();
+  TestNewShaderRecompilerF32CompareFlushSkipsNormalImmediate();
   TestPsInputCountRegisterDecode();
   TestPixelAncillaryLayerInput();
   TestNewShaderRecompilerUnbasedFlatUsesBda();

@@ -247,20 +247,20 @@ struct Ngs2WaveformFormat {
 	uint32_t num_channels  = 0;
 	uint32_t sample_rate   = 0;
 	uint32_t config_data   = 0;
-	uint32_t frame_margin  = 0;
 	uint32_t frame_offset  = 0;
+	uint32_t frame_margin  = 0;
 };
 
-// A fully zero format defers the stream until a later setup names it. Any other setup must already
-// carry a usable rate and channel count, and the sampler cannot trim gapless frame margins yet.
+// A zero waveform type means the game has not selected a format yet: clear the sampler and wait
+// for a later setup. The remaining fields are not part of that decision and may be uninitialized
+// in guest memory, so they must not be read here.
 [[nodiscard]] static bool Ngs2SamplerSetupIsDeferred(const Ngs2WaveformFormat& format) {
-	return format.waveform_type == 0 && format.num_channels == 0 && format.sample_rate == 0 &&
-	       format.config_data == 0 && format.frame_margin == 0 && format.frame_offset == 0;
+	return format.waveform_type == 0;
 }
 
 [[nodiscard]] static bool Ngs2SamplerSetupIsRejected(const Ngs2WaveformFormat& format) {
 	return !Ngs2SamplerSetupIsDeferred(format) &&
-	       (format.frame_margin != 0 || format.frame_offset != 0 || format.sample_rate == 0 ||
+	       (format.frame_offset != 0 || format.frame_margin != 0 || format.sample_rate == 0 ||
 	        format.num_channels == 0);
 }
 
@@ -1179,18 +1179,16 @@ struct Ngs2VoiceInternal {
 		if (rejected) {
 			Log::WriteToConsoleAndLog(fmt::sprintf(
 			    "error: NGS2 sampler setup rejected: waveform_type=0x%08x num_channels=%u "
-			    "sample_rate=%u config_data=0x%08x frame_margin=%u "
-			    "frame_offset=%u deferred=%s\n",
+			    "sample_rate=%u config_data=0x%08x frame_offset=%u frame_margin=%u\n",
 			    format.waveform_type, format.num_channels, format.sample_rate,
-			    format.config_data, format.frame_margin, format.frame_offset,
-			    deferred ? "true" : "false"));
+			    format.config_data, format.frame_offset, format.frame_margin));
 		}
 		EXIT_NOT_IMPLEMENTED(rejected);
 		ResetSetupState();
 		ClearWaveformBlocks();
-		channels        = format.num_channels;
-		waveform_type   = format.waveform_type;
-		sample_rate     = format.sample_rate;
+		channels        = deferred ? 0 : format.num_channels;
+		waveform_type   = deferred ? 0 : format.waveform_type;
+		sample_rate     = deferred ? 0 : format.sample_rate;
 		pitch_ratio     = 1.0f;
 		ResetResampler();
 		decoded_samples = 0;
@@ -1461,8 +1459,8 @@ static_assert(sizeof(Ngs2CustomMasteringVoiceState) == 16);
 static_assert(sizeof(Ngs2SamplerVoiceState) == 56);
 static_assert(sizeof(Ngs2CustomSamplerVoiceState) == 48);
 static_assert(sizeof(Ngs2WaveformFormat) == 24);
-static_assert(offsetof(Ngs2WaveformFormat, frame_margin) == 16 &&
-              offsetof(Ngs2WaveformFormat, frame_offset) == 20);
+static_assert(offsetof(Ngs2WaveformFormat, frame_offset) == 16 &&
+              offsetof(Ngs2WaveformFormat, frame_margin) == 20);
 static_assert(sizeof(Ngs2WaveformBlock) == 40);
 static_assert(sizeof(Ngs2WaveformInfo) == 232);
 

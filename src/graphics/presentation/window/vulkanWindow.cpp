@@ -544,10 +544,16 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.r4g4b4a4_render_targets =
 	    (graphics.GetFormatProperties(vk::Format::eR4G4B4A4UnormPack16).optimalTilingFeatures &
 	     blended_target) == blended_target;
-	// The device clock ticks at timestampPeriod nanoseconds.
-	if (shader_clock.shaderDeviceClock) {
+	// The device clock ticks at timestampPeriod nanoseconds. A device without shaderDeviceClock
+	// (Intel Arc) still advances its subgroup clock, which S_MEMREALTIME reads instead.
+	if (shader_clock.shaderDeviceClock || shader_clock.shaderSubgroupClock) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
 		    std::lround(graphics.physical_device_properties.limits.timestampPeriod * 1000.0f));
+		graphics.subgroup_clock = !shader_clock.shaderDeviceClock;
+	}
+	if (graphics.subgroup_clock) {
+		LOGF("Vulkan shader clock: no shaderDeviceClock, S_MEMREALTIME reads the subgroup "
+		     "clock\n");
 	}
 	graphics.conditional_rendering_enabled = conditional_rendering.conditionalRendering;
 	LOGF("Vulkan maintenance8 support: %s\n",

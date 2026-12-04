@@ -13,8 +13,10 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv {
 struct Profile {
 	bool maintenance8         = false; // Dynamic texel offsets on image samples.
 	bool native_float_min_max = false; // NMin/NMax give the guest's NaN and signed-zero results.
-	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
+	// OpReadClockKHR tick in picoseconds; 0 without a usable shader clock.
 	uint32_t device_clock_period_ps = 0;
+	// Read OpReadClockKHR at Subgroup scope: the device has shaderSubgroupClock only.
+	bool subgroup_clock = false;
 	// Storage buffer elements past the descriptor range, to the byte, read zero and drop writes.
 	bool robust_buffer_access = false;
 	// 8 and 8_8 sRGB textures sample through sRGB views; without one the shader decodes them.

@@ -5686,6 +5686,21 @@ public:
         }
       }
 
+      constexpr uint64_t stream_floor = 2 * stream_page;
+      constexpr uint64_t clamped_stream_begin = stream_leap + 19 * stream_page;
+      auto clamped = cache.FindBuffer(clamped_stream_begin, stream_page * 2);
+      uint64_t clamped_begin = clamped_stream_begin;
+      for (uint32_t step = 1; step <= 18; ++step) {
+        clamped = cache.FindBuffer(clamped_begin - 4, 8);
+        clamped_begin -= stream_page;
+      }
+      const auto &clamped_buffer = cache.GetBuffer(clamped);
+      Require(name, "backward stream clamped to the floor",
+              clamped_buffer.CpuAddress() == stream_floor &&
+                  clamped_buffer.StreamScore() == 0,
+              "a backward stream leap moved a buffer below the lowest guest "
+              "address");
+
       resources.UnmapMemory(index_begin, index_span);
       resources.UnmapMemory(base + recycled_offset, index_page);
       Require(name, "invalidation retains owners",

@@ -178,6 +178,14 @@ static_assert(!HasPolicyDetileImage<TileManager>);
 static_assert(!HasPolicyTileImageBacking<TileManager>);
 static_assert(BlitHelper::ColorToMsDepthLayout ==
               vk::ImageLayout::eDepthStencilAttachmentOptimal);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR32Uint) ==
+              BlitHelper::FirstSampleClass::Uint);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR16G16Sint) ==
+              BlitHelper::FirstSampleClass::Sint);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR32Sfloat) ==
+              BlitHelper::FirstSampleClass::Float);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR8G8B8A8Unorm) ==
+              BlitHelper::FirstSampleClass::Float);
 
 struct BufferCacheTestAccess {
   static_assert(std::same_as<decltype(BufferCache::m_slot_buffers),
@@ -351,6 +359,10 @@ struct TextureCacheTestAccess {
   // Suspend points that collect nothing.
   static void SkipFrames(TextureCache &cache, uint64_t frames) {
     cache.m_gc_tick += frames;
+  }
+
+  static uint64_t TotalUsedMemory(const TextureCache &cache) {
+    return cache.m_total_used_memory;
   }
 
   static std::unique_lock<TrackingSpinLock> Lock(TextureCache &cache) {
@@ -8088,6 +8100,155 @@ public:
             vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &barrier,
             0, nullptr);
       };
+
+      constexpr uint64_t first_sample_offset = 0x2480000;
+      constexpr uint64_t first_sample_size = 0x10000;
+      auto ms_target = sampled;
+      ms_target.type = BindingType::RenderTarget;
+      ms_target.info.data = {base + first_sample_offset, first_sample_size};
+      ms_target.info.pixel_format = vk::Format::eR32Sfloat;
+      ms_target.info.guest_format = Prospero::BufferFormat::k32Float;
+      ms_target.info.extent = {4, 4, 1};
+      ms_target.info.pitch = 128;
+      ms_target.info.bytes_per_block = 4;
+      ms_target.info.samples = 4;
+      ms_target.info.resources.layers = 2;
+      ms_target.info.tile_mode = Prospero::TileMode::kRenderTarget;
+      ms_target.info.UpdateSize();
+      ms_target.view_info.format = ms_target.info.pixel_format;
+      ms_target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      const auto ms_id = texture_cache.FindImage(ms_target);
+      (void)texture_cache.FindRenderTarget(ms_id, ms_target);
+      Require(name, "first-sample source image",
+              ms_id && texture_cache.GetImage(ms_id).info.samples == 4 &&
+                  texture_cache.GetImage(ms_id).info.resources.layers == 2,
+              "the multisampled array target kept four samples and two layers");
+      vk::ClearValue first_sample_clear{};
+      first_sample_clear.color.float32[0] = 0.25f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), ms_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, first_sample_clear);
+      first_sample_clear.color.float32[0] = 0.75f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), ms_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 1, 1}, first_sample_clear);
+
+      const auto read_first_sample = [&](uint32_t layer) {
+        std::vector<vk::BufferImageCopy> copies(1);
+        copies[0].imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
+        copies[0].imageExtent = {4, 4, 1};
+        auto readback = CreateHostBuffer(name, 16 * sizeof(u32),
+                                         vk::BufferUsageFlagBits::eTransferDst,
+                                         std::vector<u32>(16));
+        texture_cache.GetImage(texture_cache.GetImage(ms_id).first_sample_id)
+            .Download(copies, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size, vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto words = ReadBuffer(name, readback, 16);
+        DestroyBuffer(&readback);
+        return words;
+      };
+      auto first_sample_desc = ms_target;
+      first_sample_desc.type = BindingType::Texture;
+      first_sample_desc.view_info.base_layer = 1;
+      first_sample_desc.view_info.layer_count = 1;
+      first_sample_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      const auto layer_one_view =
+          texture_cache.FindFirstSampleTexture(ms_id, first_sample_desc);
+      const auto companion_id = texture_cache.GetImage(ms_id).first_sample_id;
+      Require(name, "first-sample companion",
+              layer_one_view != nullptr && companion_id &&
+                  texture_cache.GetImage(companion_id).info.samples == 1 &&
+                  texture_cache.GetImage(companion_id).info.extent == vk::Extent3D{4, 4, 1},
+              "a sampled multisampled layer did not get a one-sample companion");
+      const std::vector<u32> layer_one(16, std::bit_cast<u32>(0.75f));
+      Require(name, "first-sample layer copy", read_first_sample(1) == layer_one,
+              "sample 0 of layer 1 was not copied into the companion");
+      auto first_sample_zero_desc = first_sample_desc;
+      first_sample_zero_desc.view_info.base_layer = 0;
+      const auto layer_zero_view =
+          texture_cache.FindFirstSampleTexture(ms_id, first_sample_zero_desc);
+      const std::vector<u32> layer_zero(16, std::bit_cast<u32>(0.25f));
+      Require(name, "first-sample layer zero copy",
+              layer_zero_view != nullptr && read_first_sample(0) == layer_zero,
+              "sample 0 of layer 0 was not copied into the companion");
+      auto &sample0_source = texture_cache.GetImage(ms_id);
+      const auto sample0_saved_binding = sample0_source.binding;
+      sample0_source.binding.is_target = true;
+      sample0_source.binding.attachment_layout =
+          vk::ImageLayout::eColorAttachmentOptimal;
+      ShaderRecompiler::IR::ImageResource sample0_resource{};
+      sample0_resource.resource_class =
+          ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      sample0_resource.dimension =
+          ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      sample0_resource.read = true;
+      sample0_resource.heap = true;
+      ShaderModule sample0_module;
+      auto &sample0_program = sample0_module.info;
+      sample0_program.stage = ShaderType::Compute;
+      sample0_program.info.images.push_back(sample0_resource);
+      ShaderRecompiler::IR::ResourceSnapshot sample0_snapshot{};
+      ShaderStageRuntime sample0_runtime{&sample0_module, &sample0_snapshot};
+      PreparedBindings sample0_binding;
+      sample0_binding.runtime = &sample0_runtime;
+      sample0_binding.images.resize(1);
+      sample0_binding.images[0].image_id = ms_id;
+      sample0_binding.images[0].image_view = layer_zero_view;
+      sample0_binding.images[0].desc = first_sample_zero_desc;
+      sample0_binding.images[0].first_sample = true;
+      const auto sample0_pipeline = RenderExecutorTestAccess::CommitBindings(
+          context.GetRenderExecutor(), scheduler.Current(), sample0_binding);
+      Require(name, "first-sample companion layout",
+              sample0_binding.images[0].layout ==
+                  vk::ImageLayout::eShaderReadOnlyOptimal &&
+                  sample0_source.backing.state.layout ==
+                      vk::ImageLayout::eColorAttachmentOptimal,
+              "a first-sample descriptor carried the source image layout");
+      RenderExecutorTestAccess::DestroyDescriptorPipelines(
+          context.GetRenderExecutor(), std::span{&sample0_pipeline, 1});
+      sample0_source.binding = sample0_saved_binding;
+
+      constexpr uint64_t first_sample_charged_offset = 0x24a0000;
+      constexpr uint64_t first_sample_charged_size = 0x10000;
+      auto charged_target = ms_target;
+      charged_target.info.data = {base + first_sample_charged_offset,
+                                  first_sample_charged_size};
+      charged_target.info.resources.layers = 1;
+      charged_target.info.UpdateSize();
+      const auto charged_id = texture_cache.FindImage(charged_target);
+      (void)texture_cache.FindRenderTarget(charged_id, charged_target);
+      vk::ClearValue charged_clear{};
+      charged_clear.color.float32[0] = 0.5f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), charged_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, charged_clear);
+      texture_cache.MarkGpuWritten(charged_id);
+      const auto charged_source = texture_cache.GetImage(charged_id).AccountedSize();
+      const auto charged_samples = texture_cache.GetImage(charged_id).info.samples;
+      const auto memory_before = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      auto charged_desc = charged_target;
+      charged_desc.type = BindingType::Texture;
+      charged_desc.view_info.base_layer = 0;
+      charged_desc.view_info.layer_count = 1;
+      charged_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      (void)texture_cache.FindFirstSampleTexture(charged_id, charged_desc);
+      const auto charged_companion = texture_cache.GetImage(charged_id).first_sample_id;
+      const auto memory_charged = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      const auto charged_companion_size =
+          charged_companion ? texture_cache.GetImage(charged_companion).AccountedSize() : 0;
+      Require(name, "first-sample memory charge",
+              charged_samples == 4 && charged_companion &&
+                  memory_charged - memory_before ==
+                      charged_companion_size / charged_samples,
+              "the companion's per-sample memory was not charged");
+      TextureCacheTestAccess::DeleteImage(texture_cache, charged_id);
+      scheduler.Finish();
+      const auto memory_released = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      Require(name, "first-sample memory release",
+              memory_released == memory_before - charged_source,
+              "deleting the source did not release the companion's memory");
 
       constexpr uint64_t mip_layout_offset = 0x27f0000;
       std::vector<u32> mip_guest(0x2000 / sizeof(u32));

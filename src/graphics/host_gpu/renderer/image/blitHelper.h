@@ -4,8 +4,11 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <compare>
+#include <string_view>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 
@@ -22,10 +25,29 @@ public:
 	~BlitHelper();
 	KYTY_CLASS_NO_COPY(BlitHelper);
 
+	enum class FirstSampleClass : uint8_t { Float, Uint, Sint };
+
+	[[nodiscard]] static constexpr FirstSampleClass FirstSampleClassOf(vk::Format format) {
+		const std::string_view numeric = vk::componentNumericFormat(format, 0);
+		return numeric == "UINT"   ? FirstSampleClass::Uint
+		       : numeric == "SINT" ? FirstSampleClass::Sint
+		                           : FirstSampleClass::Float;
+	}
+
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
+	void CopyFirstSample(Image& source, Image& destination, uint32_t base_layer,
+	                     uint32_t layer_count);
 
 private:
+	enum class Pass : uint8_t {
+		ColorToMsDepth,
+		FirstSampleFloat,
+		FirstSampleUint,
+		FirstSampleSint
+	};
+
 	struct PipelineKey {
+		Pass       pass    = Pass::ColorToMsDepth;
 		uint32_t   samples = 1;
 		vk::Format format  = vk::Format::eUndefined;
 
@@ -45,6 +67,7 @@ private:
 	vk::PipelineLayout      m_pipeline_layout   = nullptr;
 	vk::ShaderModule        m_vertex_shader     = nullptr;
 	vk::ShaderModule        m_fragment_shader   = nullptr;
+	std::array<vk::ShaderModule, 3> m_first_sample_shaders {};
 	std::vector<Pipeline>   m_pipelines;
 };
 

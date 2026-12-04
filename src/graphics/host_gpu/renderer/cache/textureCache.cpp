@@ -267,6 +267,7 @@ void TextureCache::DeleteImage(ImageId id) {
 	if (!image.registered) {
 		return;
 	}
+	ReleaseFirstSample(image);
 	if (image.depth_id) {
 		std::erase(m_slot_images[image.depth_id].stencil_ids, id);
 	} else {
@@ -288,6 +289,19 @@ void TextureCache::DeleteImage(ImageId id) {
 		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
 	} else {
 		m_slot_images.erase(id);
+	}
+}
+
+void TextureCache::ReleaseFirstSample(Image& image) {
+	const auto companion = std::exchange(image.first_sample_id, {});
+	if (!companion) {
+		return;
+	}
+	m_total_used_memory -= m_slot_images[companion].AccountedSize() / image.info.samples;
+	if (m_scheduler.Active()) {
+		m_scheduler.DeferOperation([this, companion] { m_slot_images.erase(companion); });
+	} else {
+		m_slot_images.erase(companion);
 	}
 }
 
@@ -1522,6 +1536,33 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
 	return image.FindView(desc.view_info);
+}
+
+vk::ImageView TextureCache::FindFirstSampleTexture(ImageId id, const ImageDesc& desc) {
+	(void)FindTexture(id, desc);
+	std::scoped_lock lock {m_lock};
+	if (const auto companion = m_slot_images[id].first_sample_id) {
+		const auto& source_info    = m_slot_images[id].info;
+		const auto& companion_info = m_slot_images[companion].info;
+		if (companion_info.pixel_format != source_info.pixel_format ||
+		    companion_info.extent != source_info.extent) {
+			ReleaseFirstSample(m_slot_images[id]);
+		}
+	}
+	if (!m_slot_images[id].first_sample_id) {
+		auto info                         = m_slot_images[id].info;
+		info.samples                      = 1;
+		info.metadata                     = {};
+		const auto companion              = m_slot_images.insert(m_graphics, m_scheduler, info);
+		m_slot_images[id].first_sample_id = companion;
+		m_total_used_memory +=
+		    m_slot_images[companion].AccountedSize() / m_slot_images[id].info.samples;
+	}
+	auto& source    = m_slot_images[id];
+	auto& companion = m_slot_images[source.first_sample_id];
+	m_blit_helper.CopyFirstSample(source, companion, desc.view_info.base_layer,
+	                              desc.view_info.layer_count);
+	return companion.FindView(desc.view_info);
 }
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {

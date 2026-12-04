@@ -2508,14 +2508,24 @@ void TestFloatComparisonInputModes() {
 }
 
 void TestNewShaderRecompilerF32CompareFlushSkipsNormalImmediate() {
+  constexpr uint32_t LiteralSource = 255u;
+  constexpr uint32_t PositiveDenormal = 0x00400000u;
+  constexpr uint32_t SmallestNormal = 0x00800000u;
+  constexpr uint32_t NegativeDenormal = 0x80400000u;
+  constexpr uint8_t FlushInputDenorms = 0xc0;
+  constexpr uint8_t PreserveInputDenorms = 0xd0;
+  constexpr std::string_view FAbs = " FAbs ";
   struct Variant {
     uint32_t src0;
     size_t flushes;
-    bool has_literal;
+    uint32_t literal = 0u;
+    uint8_t float_mode = FlushInputDenorms;
   };
-  for (const auto [src0, flushes, has_literal] :
-       {Variant{240u, 0u, false}, Variant{128u, 1u, false},
-        Variant{256u + 1u, 2u, false}, Variant{255u, 1u, true}}) {
+  for (const auto [src0, flushes, literal, float_mode] :
+       {Variant{240u, 0u}, Variant{128u, 1u}, Variant{256u + 1u, 2u},
+        Variant{LiteralSource, 1u, PositiveDenormal}, Variant{LiteralSource, 0u, SmallestNormal},
+        Variant{LiteralSource, 1u, NegativeDenormal},
+        Variant{256u + 1u, 0u, 0u, PreserveInputDenorms}}) {
     std::vector<uint32_t> shader = {
         EncodeMubuf0(0x0c, 0, false),
         EncodeMubuf1(0, 12, 0),
@@ -2527,24 +2537,27 @@ void TestNewShaderRecompilerF32CompareFlushSkipsNormalImmediate() {
         EncodeMubuf1(3, 12, 0),
         EncodeSopp(0x01),
     };
-    if (has_literal) {
-      shader.insert(shader.begin() + 5, 0x00400000u);
+    if (src0 == LiteralSource) {
+      shader.insert(shader.begin() + 5, literal);
     }
     auto options = MakeCompileOptions(ShaderType::Compute);
     ShaderComputeInputInfo compute{};
-    compute.float_mode = 0xc0;
+    compute.float_mode = float_mode;
     options.input_info.compute = &compute;
     const auto result = RecompileForTest(shader, options);
     CheckSpirvBinaryValidates(result.spirv);
     const auto source = DisassembleSpirvBinary(result.spirv);
     size_t found = 0;
-    for (auto pos = source.find(" FAbs "); pos != std::string::npos;
-         pos = source.find(" FAbs ", pos + 1)) {
+    std::unordered_set<std::string> operands;
+    for (auto pos = source.find(FAbs); pos != std::string::npos; pos = source.find(FAbs, pos + 1)) {
+      const auto operand = pos + FAbs.size();
+      operands.insert(source.substr(operand, source.find('\n', operand) - operand));
       found++;
     }
     Check(
         found == flushes,
         "flushed f32 compare did not flush exactly its non-immediate operands");
+    Check(operands.size() == found, "flushed f32 compare flushed the same operand twice");
   }
 }
 

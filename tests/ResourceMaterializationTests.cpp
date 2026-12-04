@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 
 namespace {
 
@@ -39,17 +38,6 @@ bool RejectSpecializationRead(void *userdata, uint64_t, std::span<uint32_t>) {
   return false;
 }
 
-Libs::Graphics::ShaderRecompiler::IR::Block &
-AddValueBlock(Libs::Graphics::ShaderRecompiler::IR::Program &program) {
-  using namespace Libs::Graphics::ShaderRecompiler::IR;
-  auto block = std::make_unique<Block>();
-  auto *result = block.get();
-  program.blocks.push_back(result);
-  result->id = static_cast<uint32_t>(program.blocks.size() - 1u);
-  program.block_storage.push_back(std::move(block));
-  return *result;
-}
-
 // Lists one extra source per block and walks the plan: each source's activity is its block's reachability.
 std::vector<uint8_t> ReachedBlocks(Libs::Graphics::ShaderRecompiler::IR::ResourcePlan &plan,
                                    const Libs::Graphics::ShaderRecompiler::IR::SrtRuntime &runtime) {
@@ -66,39 +54,6 @@ std::vector<uint8_t> ReachedBlocks(Libs::Graphics::ShaderRecompiler::IR::Resourc
   for (uint32_t block = 0; block < plan.control_flow.size(); ++block)
     reached.push_back(WalkedActive(plan, first + block));
   return reached;
-}
-
-Libs::Graphics::ShaderRecompiler::IR::Program SrtProgram(uint64_t address) {
-  using namespace Libs::Graphics::ShaderRecompiler::IR;
-  Program program;
-  program.stage = Libs::Graphics::ShaderType::Compute;
-  program.srt_plan_complete = true;
-  program.resource_tracking_complete = true;
-  auto &value_block = AddValueBlock(program);
-
-  MemoryInfo memory;
-  memory.kind = ResourceKind::ScalarAddress;
-  memory.planning_only = true;
-  program.memory_info.push_back(memory);
-  const auto low = Value(static_cast<uint32_t>(address));
-  const auto high = Value(static_cast<uint32_t>(address >> 32u));
-  auto &handle =
-      value_block.AppendNewInst(ValueOpcode::GetAddressResource, {low, high});
-  auto &raw = value_block.AppendNewInst(
-      ValueOpcode::LoadAddressU32,
-      {Value(&handle), Value(0u), Value(0u), Value(true)});
-  raw.SetFlags(MemoryFlags{.index = 0, .pc = 0x40});
-  program.srt_reads.push_back({Value(&raw), 0});
-
-  auto &srt = value_block.AppendNewInst(ValueOpcode::GetSrtResource);
-  auto &flat = value_block.AppendNewInst(ValueOpcode::ReadConst,
-                                         {Value(&srt), Value(0u)});
-  DescriptorSource source;
-  source.dwords[0] = Value(&flat);
-  source.dwords[1] = Value(0u);
-  source.dword_count = 2;
-  program.descriptor_sources.push_back(source);
-  return program;
 }
 
 Libs::Graphics::ShaderRecompiler::IR::ResourcePlan UnbasedFlatPlan() {
@@ -157,8 +112,8 @@ Libs::Graphics::ShaderRecompiler::IR::Program MixedSamplerProgram() {
   program.descriptor_sources[image1].dwords[0] = Value(1u);
   program.descriptor_sources[image1].dwords[1] = Value(static_cast<uint32_t>(
       Libs::Graphics::Prospero::BufferFormat::k11_11_10UInt) << 20u);
-  program.descriptor_sources[image1].dwords[3] = Value(static_cast<uint32_t>(
-      Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
+  program.descriptor_sources[image1].dwords[3] = Value(Libs::Graphics::DstSel(4, 5, 6, 7) |
+      uint32_t(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
   for (uint32_t index = 0; index < 2; ++index) {
     auto &value = block.AppendNewInst(
         ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(index))});
@@ -563,7 +518,7 @@ void TestWrittenDescriptorPredicateReads(bool memory_condition) {
        Value(memory_condition ? 0x8000u : 4u)});
   auto &store_block = AddValueBlock(program);
   AddValueBlock(program);
-  program.blocks[0]->condition = Value(&condition);
+  program.blocks[0]->SetCondition(Value(&condition));
   program.blocks[0]->terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   program.blocks[0]->terminator.true_block = program.blocks[1];
@@ -645,7 +600,7 @@ void TestSharedControlPredicates() {
     condition = emit(ValueOpcode::ConditionRef, {condition});
     for (uint32_t i = 0; i < 3; ++i) AddValueBlock(program);
     for (uint32_t i = 0; i < 2; ++i) {
-      program.blocks[i]->condition = condition;
+      program.blocks[i]->SetCondition(condition);
       program.blocks[i]->terminator.kind = TerminatorKind::ConditionalBranch;
       program.blocks[i]->terminator.true_block = program.blocks[i == 0 ? 1 : 3];
       program.blocks[i]->terminator.false_block = program.blocks[2];
@@ -702,7 +657,7 @@ void TestNestedExecPredicatesReuseReads() {
     condition = emit(ValueOpcode::LogicalAnd,
         {mask, emit(ValueOpcode::LogicalOr, {condition, condition})});
   }
-  entry.condition = condition;
+  entry.SetCondition(condition);
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use;
   entry.terminator.false_block = &exit;
@@ -855,7 +810,7 @@ void TestEmptyTraversalSkipsUnmappedDescriptor(bool independent_mask, bool count
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -999,7 +954,7 @@ void TestCyclicControlPredicatesRemainUnknown() {
   q.AddPhiOperand(&entry, Value(true));
   q.AddPhiOperand(&left, a);
   const auto branch = [](Block &block, Value condition, Block &yes, Block &no) {
-    block.condition = condition;
+    block.SetCondition(condition);
     block.terminator.kind = TerminatorKind::ConditionalBranch;
     block.terminator.true_block = &yes;
     block.terminator.false_block = &no;
@@ -1035,7 +990,7 @@ void TestBackEdgeReachesPhiPredecessor() {
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -1302,6 +1257,81 @@ void TestMixedSamplerVariantsShareRuntimeDescriptor() {
         "sampler variants retained stale or duplicated descriptors after refresh");
 }
 
+// A storage table with filtered accesses materializes when its candidates share one swizzle,
+// whatever their formats.
+void TestIndirectStorageSwizzles() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using F = Libs::Graphics::Prospero::BufferFormat;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  const auto x001 = Libs::Graphics::DstSel(4, 0, 0, 1);
+  for (const auto format : {F::k8UNorm, F::k8_8UNorm}) {
+    DescriptorSource source;
+    source.dword_count = 8u;
+    source.dwords.fill(Value(0u));
+    source.dwords[0] = Value(0x100u);
+    source.dwords[1] = Value(uint32_t(format) << 20u);
+    source.dwords[3] =
+        Value(x001 | (uint32_t(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u));
+    program.descriptor_sources.push_back(source);
+  }
+  DescriptorSource root;
+  root.dword_count = 8u;
+  root.dwords.fill(Value(0u));
+  root.indirect_descriptor.emplace(DescriptorSource::IndirectDescriptor{}).sources = {0, 1};
+  program.descriptor_sources.push_back(root);
+  program.info.images.push_back({.source = 2u, .resource_class = ImageResourceClass::Storage,
+      .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+      .written = true, .unfiltered_access_only = false});
+  auto plan = Extract(program);
+  const SrtRuntime runtime{};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "indirect storage candidates sharing one swizzle were incompatible");
+}
+
+// A storage swizzle that fills only the channels an unconverted format lacks becomes the identity.
+void TestStorageFillSwizzle() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::DstSel;
+  using F = Libs::Graphics::Prospero::BufferFormat;
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = program.resource_tracking_complete = true;
+  program.user_data_count = 2u;
+  auto &block = AddValueBlock(program);
+  DescriptorSource source;
+  source.dword_count = 8u;
+  source.dwords.fill(Value(0u));
+  source.dwords[0] = Value(0x100u);
+  source.dwords[1] = Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(0))}));
+  source.dwords[3] = Value(&block.AppendNewInst(ValueOpcode::GetUserData, {Value(ScalarReg(1))}));
+  program.descriptor_sources.push_back(source);
+  program.info.images.push_back({.source = 0u, .resource_class = ImageResourceClass::Storage,
+      .dimension = Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D, .written = true});
+  auto plan = Extract(program);
+  std::array<uint32_t, 2> data{};
+  const SrtRuntime runtime{.user_data = data};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto x001 = DstSel(4, 0, 0, 1), xyz1 = DstSel(4, 5, 6, 1);
+  struct Case { F format; uint32_t swizzle; uint32_t expected; };
+  for (const auto test : {Case{F::k8UNorm, x001, ShaderImageIdentitySwizzle},
+                          Case{F::k8_8UNorm, DstSel(4, 5, 0, 1), ShaderImageIdentitySwizzle},
+                          Case{F::k8_8UNorm, x001, x001},
+                          Case{F::k11_11_10Float, xyz1, ShaderImageIdentitySwizzle},
+                          Case{F::k8_8_8_8UNorm, xyz1, xyz1},
+                          Case{F::k16SInt, x001, x001}}) {
+    data[0] = uint32_t(test.format) << 20u;
+    data[1] = test.swizzle | (uint32_t(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              specialization.images[0].shader_swizzle == test.expected,
+          "a storage swizzle was dropped where it stores a channel, or kept where it only fills");
+  }
+}
+
 void TestSignedStorageSpecialization() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   using F = Libs::Graphics::Prospero::BufferFormat;
@@ -1358,7 +1388,7 @@ void TestSignedStorageSpecialization() {
               !MaterializeResources(plan, runtime, snapshot, specialization),
           "signed raw storage view accepted a non-atomic read/write image");
     image.atomic = true;
-    Check((RawSignedStorageFormat(image, format) != F::kInvalid) == (format == F::k32SInt) &&
+    Check(RawSignedStorageFormat(image, format) == F::kInvalid &&
               MaterializeResources(plan, runtime, snapshot, specialization) == (format == F::k32SInt),
           "signed storage conversion changed atomic format eligibility");
     image.atomic64 = true;
@@ -1377,6 +1407,18 @@ void TestSignedStorageSpecialization() {
     image.resource_class = ImageResourceClass::Storage;
     image.written = true;
     image.read = false;
+  }
+  // A 32-bit atomic accepts a k8UInt T# only where every use is an OR whose result is unused.
+  auto &image = plan.info.images[0];
+  image.read = image.atomic = true;
+  for (const bool unread_or : {false, true}) {
+    image.unread_or_only = unread_or;
+    for (const auto format : {F::k8UInt, F::k16UInt, F::k8SInt}) {
+      data[0] = uint32_t(format) << 20u;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) ==
+                (unread_or && format == F::k8UInt),
+            "a 32-bit image atomic accepted a format it cannot update, or rejected an unread OR");
+    }
   }
 }
 
@@ -1415,7 +1457,7 @@ void TestUnreachedImageIgnoresSharedDescriptor(bool atomic64) {
   guarded.AppendNewInst(atomic64 ? ValueOpcode::ImageAtomicUMax64 : ValueOpcode::ImageAtomicUMax32,
                         {Value(0u), Value(0u), Value(0u), Value(true)})
       .SetFlags(MemoryFlags{.index = 1});
-  entry.condition = Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)}));
+  entry.SetCondition(Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)})));
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &guarded;
   entry.terminator.false_block = &done;
@@ -1569,6 +1611,8 @@ int main() {
     for (const uint32_t raw_index : {0u, 2u}) TestPlanningReadsSkipBufferFolds(vector_table, raw_index);
   for (const bool vector_table : {false, true}) TestBufferFoldsCoverEveryReadWidth(vector_table);
   TestMixedSamplerVariantsShareRuntimeDescriptor();
+  TestIndirectStorageSwizzles();
+  TestStorageFillSwizzle();
   TestSignedStorageSpecialization();
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);

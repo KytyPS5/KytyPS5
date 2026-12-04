@@ -3,6 +3,7 @@
 #include "additionalContentDialog.h"
 #include "cheatFile.h"
 #include "common/archive.h"
+#include "common/trophies.h"
 #include "compatibilityDatabase.h"
 #include "configuration.h"
 #include "configurationEditDialog.h"
@@ -31,6 +32,7 @@
 #include <QHeaderView>
 #include <QIcon>
 #include <QInputDialog>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
@@ -65,6 +67,7 @@
 #include <QDBusPendingCallWatcher>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -484,7 +487,9 @@ struct GameMetadata {
 	QString title_id;
 	QString gameVersion;
 	QString firmwareVer;
-	bool    pro_supported = false;
+	bool    pro_supported   = false;
+	bool    vr_supported    = false;
+	bool    activity_intent = false;
 };
 
 static QString GetJsonString(const QJsonObject& obj, const QString& key) {
@@ -578,8 +583,15 @@ static GameMetadata GetGameMetadata(const QByteArray& param_data, const QString&
 	if (ret.gameVersion.isEmpty()) {
 		ret.gameVersion = GetJsonString(root, QStringLiteral("contentVersion"));
 	}
-	ret.firmwareVer   = GetFirmwareVersion(root);
-	ret.pro_supported = (root.value(QStringLiteral("attribute3")).toInteger() & (1 << 22)) != 0;
+	ret.firmwareVer       = GetFirmwareVersion(root);
+	const auto attribute3 = root.value(QStringLiteral("attribute3")).toInteger();
+	ret.pro_supported     = (attribute3 & (1 << 22)) != 0;
+	ret.vr_supported      = (attribute3 & 0xC00) != 0;
+
+	const auto intents  = root.value("gameIntent").toObject().value("permittedIntents").toArray();
+	ret.activity_intent = std::any_of(intents.begin(), intents.end(), [](const QJsonValue& intent) {
+		return intent.toObject().value("intentType").toString() == "launchActivity";
+	});
 
 	return ret;
 }
@@ -595,10 +607,12 @@ static void SetGameFiles(Configuration& info, const QString& game_dir, const QSt
 	info.gameVersion   = metadata.gameVersion;
 	info.firmwareVer   = metadata.firmwareVer;
 	info.pro_supported = metadata.pro_supported;
+	info.vr_supported  = metadata.vr_supported;
 
 	if (info.name.isEmpty()) {
 		info.name = archive ? game.completeBaseName() : QDir(game_dir).dirName();
 	}
+	info.activity_intent = metadata.activity_intent;
 }
 
 static Configuration* FindCustomInfo(QMap<QString, Configuration*>* custom_infos,
@@ -1272,6 +1286,28 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 	    item != nullptr && TrophyViewerDialog::HasTrophyData(&item->GetInfo());
 
 	QAction* action_run = menu.addAction(tr("Run"), this, SIGNAL(Run()));
+	if (item != nullptr && item->GetInfo().activity_intent) {
+		auto* action_activity = menu.addAction(
+		    tr("Launch activity..."), this, [this, base = item->GetInfo().basedir]() {
+			    QStringList activities;
+			    for (const auto& id: Common::Trophies::LoadActivityIds(GameContent::Resolve(
+			             base, GameContent::FromPath(Common::Trophies::UdsPackagePath(0))))) {
+				    activities.append(QString::fromStdString(id));
+			    }
+			    if (activities.isEmpty()) {
+				    QMessageBox::information(this, tr("Launch activity"),
+					                         tr("The game lists no activities."));
+				    return;
+			    }
+			    bool       ok       = false;
+			    const auto activity = QInputDialog::getItem(
+			        this, tr("Launch activity"), tr("Activity:"), activities, 0, false, &ok);
+			    if (ok) {
+				    emit Run(activity);
+			    }
+		    });
+		action_activity->setDisabled(item->IsRunning() || !m_run_enabled);
+	}
 	QAction* action_open_folder =
 	    menu.addAction(style()->standardIcon(QStyle::SP_DirOpenIcon), tr("Open game folder"), this,
 	                   SLOT(open_game_folder()));
@@ -1279,7 +1315,7 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 	    style()->standardIcon(QStyle::SP_FileDialogContentsView), tr("View trophies..."));
 	connect(action_view_trophies, &QAction::triggered, this,
 	        &ConfigurationListWidget::ViewTrophies);
-	QAction* action_patches = menu.addAction(tr("Cheats (experimental)..."));
+	QAction* action_patches = menu.addAction(tr("Cheats and patches (experimental)..."));
 	connect(action_patches, &QAction::triggered, this,
 	        [this, item = QPointer<ConfigurationItem>(item)]() {
 		        if (item != nullptr) {

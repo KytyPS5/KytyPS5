@@ -294,6 +294,20 @@ void TestInvariantAndDivergentPhi() {
         "divergent phi was accepted");
 }
 
+// A Phi that is not loop-invariant is rejected before its arms are walked.
+void TestNonInvariantPhiSkipsArmWalk() {
+  Fixture fixture(3);
+  Value chain(0u);
+  for (uint32_t depth = 0; depth < 200000u; ++depth)
+    chain = fixture.Emit(ValueOpcode::IAdd32, {chain, Value(1u)});
+  auto &phi = fixture.BlockAt(2).AppendNewInst(ValueOpcode::Phi);
+  phi.SetFlags(Type::U32);
+  phi.AddPhiOperand(&fixture.BlockAt(0), chain);
+  phi.AddPhiOperand(&fixture.BlockAt(1), Value(9u));
+  Check(!ValidateRuntimeValue(fixture.program, Value(&phi), RuntimeValueType::Integer),
+        "non-invariant phi was accepted as a runtime integer");
+}
+
 void TestOperandMutationLifecycle() {
   Fixture fixture(6);
   const auto definition = fixture.Emit(ValueOpcode::IAdd32, {Value(0x55u), Value(0u)});
@@ -581,14 +595,18 @@ void TestSharedIntegerRuntimeDependencies() {
   const auto lane = fixture.Emit(ValueOpcode::LaneId);
   const auto active =
       fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
-  auto inactive = lane;
-  for (uint32_t level = 0; level < 36; level++) {
-    const auto left =
-        fixture.Emit(ValueOpcode::IAdd32, {inactive, Value(1u)});
-    const auto right =
-        fixture.Emit(ValueOpcode::IMul32, {inactive, Value(3u)});
-    inactive = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
-  }
+  const auto shared = [&](Value value) {
+    for (uint32_t level = 0; level < 36; level++) {
+      const auto left = fixture.Emit(ValueOpcode::IAdd32, {value, Value(1u)});
+      const auto right = fixture.Emit(ValueOpcode::IMul32, {value, Value(3u)});
+      value = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
+    }
+    return value;
+  };
+  Check(ValidateRuntimeValue(fixture.program, shared(Value(42u)),
+                             RuntimeValueType::Integer),
+        "shared uniform integer dependencies were rejected");
+  const auto inactive = shared(lane);
   const auto selected = fixture.Emit(
       ValueOpcode::SelectU32, {active, Value(42u), inactive});
   const auto first =
@@ -616,6 +634,14 @@ void TestSharedIntegerRuntimeDependencies() {
   selected.ResolveInstruction()->SetArg(2, mixed);
   Check(!ValidateRuntimeValue(fixture.program, first, RuntimeValueType::Integer),
         "shared integer dependencies hid a floating-point sibling");
+
+  const auto condition = fixture.Emit(ValueOpcode::IEqual32, {Value(0u), Value(1u)});
+  const auto cyclic = fixture.Emit(ValueOpcode::SelectU32, {condition, Value(1u), Value(0u)});
+  const auto masked = fixture.Emit(ValueOpcode::ReadFirstLane, {cyclic, condition});
+  cyclic.Instruction()->SetArg(2, masked);
+  Check(ValidateRuntimeValue(fixture.program, masked) &&
+            !ValidateRuntimeValue(fixture.program, fixture.Emit(ValueOpcode::IAdd32, {masked, cyclic})),
+        "a completed masked lane read hid a cycle in an unmasked use");
 }
 
 void TestConstantBufferBounds() {
@@ -695,7 +721,8 @@ void TestCompleteWaveReduction() {
     Shift, FetchInactive, BoundControl, Dpp8, MoveExec, UpdateExec,
     Previous, DppSource, CrossExec, CrossRow, CrossSelectorLow,
     CrossSelectorHigh, CrossFetch, CrossBound, CrossSource, FinalExec,
-    Endpoint, EndpointSource, CrossBlock, WrongOperation, Or
+    Endpoint, EndpointSource, CrossBlock, WrongOperation, MixedJoin, MixedRows,
+    Or, Add, SignedMin, SignedMax, And, Xor
   };
   for (const auto test : {Case::Masked, Case::ScalarExec, Case::Wave32,
        Case::Wave32Rows, Case::Wave32Maximum, Case::RowMask, Case::BankMask,
@@ -704,7 +731,8 @@ void TestCompleteWaveReduction() {
        Case::CrossExec, Case::CrossRow, Case::CrossSelectorLow,
        Case::CrossSelectorHigh, Case::CrossFetch, Case::CrossBound,
        Case::CrossSource, Case::FinalExec, Case::Endpoint, Case::EndpointSource,
-       Case::CrossBlock, Case::WrongOperation, Case::Or}) {
+       Case::CrossBlock, Case::WrongOperation, Case::MixedJoin, Case::MixedRows,
+       Case::Or, Case::Add, Case::SignedMin, Case::SignedMax, Case::And, Case::Xor}) {
     Fixture fixture(test == Case::CrossBlock ? 2 : 1);
     const auto source = fixture.Emit(ValueOpcode::LaneId);
     const auto mask = fixture.Emit(ValueOpcode::ULessThan32, {source, Value(19u)});
@@ -720,20 +748,27 @@ void TestCompleteWaveReduction() {
       enabled = fixture.Emit(ValueOpcode::INotEqual32,
           {fixture.Emit(ValueOpcode::BitwiseAnd32, {shifted, Value(1u)}), Value(0u)});
     }
-    // UMax and OR scans seed lanes outside EXEC with zero.
-    const bool maximum = test == Case::Wave32Maximum;
-    const bool bitwise_or = test == Case::Or;
-    const uint32_t neutral = maximum || bitwise_or ? 0u : UINT32_MAX;
+    // Scans seed lanes outside EXEC with their operation's identity.
+    const auto [operation, neutral] = [&]() -> std::pair<ValueOpcode, uint32_t> {
+      switch (test) {
+        case Case::Wave32Maximum: return {ValueOpcode::UMax32, 0u};
+        case Case::Or: return {ValueOpcode::BitwiseOr32, 0u};
+        case Case::Add: return {ValueOpcode::IAdd32, 0u};
+        case Case::SignedMin: return {ValueOpcode::SMin32, INT32_MAX};
+        case Case::SignedMax: return {ValueOpcode::SMax32, 0x80000000u};
+        case Case::And: return {ValueOpcode::BitwiseAnd32, UINT32_MAX};
+        case Case::Xor: return {ValueOpcode::BitwiseXor32, 0u};
+        case Case::WrongOperation: return {ValueOpcode::ISub32, UINT32_MAX};
+        default: return {ValueOpcode::UMin32, UINT32_MAX};
+      }
+    }();
+    // Mixed cases scan rows with UMin but join the rows (MixedRows) or only combine the
+    // endpoints (MixedJoin) with IAdd.
+    const auto join = test == Case::MixedRows ? ValueOpcode::IAdd32 : operation;
+    const auto last = test == Case::MixedJoin ? ValueOpcode::IAdd32 : join;
     const auto seed = fixture.Emit(ValueOpcode::SelectU32, {mask, source, Value(neutral)});
     auto prefix = fixture.Emit(ValueOpcode::SelectU32, {enabled, seed, source});
     Value preserved;
-    auto operation = maximum ? ValueOpcode::UMax32 : ValueOpcode::UMin32;
-    auto reduction_opcode = maximum ? ValueOpcode::SubgroupUMaxU32 : ValueOpcode::SubgroupUMinU32;
-    if (bitwise_or) {
-      operation = ValueOpcode::BitwiseOr32;
-      reduction_opcode = ValueOpcode::SubgroupOrU32;
-    }
-    if (test == Case::WrongOperation) operation = ValueOpcode::IAdd32;
     for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
       DppMoveFlags flags{.control = 0x110u + shift};
       if (shift == 2) {
@@ -765,12 +800,13 @@ void TestCompleteWaveReduction() {
         .x16 = test != Case::CrossRow, .fetch_inactive = test == Case::CrossFetch,
         .bound_control = test != Case::CrossBound});
     const auto cross_write = fixture.Emit(ValueOpcode::SelectU32, {enabled, cross, source});
-    const auto combined = fixture.Emit(operation, {prefix, cross_write});
+    const auto combined = fixture.Emit(join, {prefix, cross_write});
     const auto final = fixture.Emit(ValueOpcode::SelectU32,
         {test == Case::FinalExec ? mask : enabled, combined, prefix});
     const uint32_t result_block = test == Case::CrossBlock ? 1u : 0u;
     // Wave32 reads each half's row endpoint from the scan itself.
-    const bool rows = test == Case::Wave32Rows || test == Case::ScalarExec || maximum;
+    const bool rows = test == Case::Wave32Rows || test == Case::ScalarExec ||
+                      test == Case::Wave32Maximum;
     const auto endpoints = rows ? prefix : final;
     uint32_t low_lane = test == Case::Endpoint ? 30u : 31u;
     if (rows) low_lane = 15u;
@@ -779,7 +815,7 @@ void TestCompleteWaveReduction() {
     const auto high = fixture.Emit(ValueOpcode::ReadLane,
         {test == Case::EndpointSource ? prefix : endpoints, Value(rows ? 31u : 63u)}, 0,
         result_block);
-    const auto result = fixture.Emit(operation, {high, low}, 0, result_block);
+    const auto result = fixture.Emit(last, {high, low}, 0, result_block);
     const auto use = fixture.Emit(ValueOpcode::ReferenceU32, {result}, 0, result_block);
     using Terminator = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
     fixture.BlockAt(result_block).terminator.kind = Terminator::Return;
@@ -793,12 +829,15 @@ void TestCompleteWaveReduction() {
     const uint32_t wave_size = test == Case::Wave32 || rows ? 32u : 64u;
     ConstantPropagationPass(fixture.program.blocks, wave_size);
     const auto stats = EliminateReadLane(fixture.program, wave_size);
-    const bool matches = test == Case::Masked || rows || bitwise_or;
+    // Each case that sets an operation other than UMin, except WrongOperation, matches.
+    const bool matches = test == Case::Masked || rows ||
+                         (operation != ValueOpcode::UMin32 && test != Case::WrongOperation);
     Check(stats.rewritten_reductions == (matches ? 1u : 0u) && stats.rewritten_reads == 0,
           ("wave reduction proof failed case " + std::to_string(static_cast<unsigned>(test))).c_str());
     if (matches) {
       const auto *reduction = use.Instruction()->Arg(0).ResolveInstruction();
-      Check(reduction->GetOpcode() == reduction_opcode &&
+      Check(reduction->GetOpcode() == ValueOpcode::SubgroupReduceU32 &&
+                reduction->Flags<ValueOpcode>() == operation &&
                 reduction->Arg(0).Resolve() == seed.Resolve(),
             "wave reduction changed the neutral-masked input");
       RemoveIdentities(fixture.program);
@@ -817,6 +856,26 @@ void TestCompleteWaveReduction() {
       Check(use.Instruction()->Arg(0).Resolve() == result,
             "rejected wave reduction proof changed its original result");
     }
+  }
+}
+
+void TestSignedMinDescriptorInputs() {
+  Fixture fixture;
+  const auto user = fixture.Emit(ValueOpcode::GetUserData,
+                                 {Value(static_cast<ScalarReg>(2))});
+  const auto low = fixture.Emit(ValueOpcode::SMin32, {user, Value(2u)});
+  fixture.program.descriptor_sources.push_back(
+      {.dwords = {low}, .dword_count = 1});
+
+  auto plan = ExtractResourcePlan(fixture.program);
+  for (const auto [input, expected] :
+       std::array<std::pair<uint32_t, uint32_t>, 2>{
+           {{7u, 2u}, {0xfffffffdu, 0xfffffffdu}}}) {
+    const std::array user_data{input};
+    DescriptorValue result;
+    Check(EvaluateSource(plan, {.user_data = user_data}, 0, result) &&
+              result.dwords[0] == expected,
+          "descriptor signed minimum compared unsigned");
   }
 }
 
@@ -861,9 +920,8 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   const auto write =
       fixture.Emit(ValueOpcode::WriteLane, {undef, Value(42u), Value(5u)});
   const auto read = fixture.Emit(ValueOpcode::ReadLane, {write, Value(5u)});
-  entry_info.condition =
-      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)});
-  fixture.Emit(ValueOpcode::Reference, {entry_info.condition});
+  entry_info.SetCondition(
+      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)}));
 
   Check(EliminateReadLane(fixture.program, 64).rewritten_reads == 1,
         "control-flow fixture did not eliminate its fixed-lane read");
@@ -871,7 +929,7 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   RemoveIdentities(fixture.program);
   EliminateDeadCode(fixture.program.blocks);
 
-  Check(entry_info.condition == Value(true),
+  Check(entry_info.Condition() == Value(true),
         "folded branch condition did not survive identity removal");
   ValidateProgram(fixture.program);
 }
@@ -925,17 +983,11 @@ void TestUndefinedRuntimeValueFails() {
 
 namespace Common {
 
-int DbgExitIfHandler(const char *, const char *, int) { return 1; }
+void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 
-int DbgExitHandler(const char *, int, std::string_view text) {
+void DbgExitHandler(const char *, int, std::string_view text) {
   throw std::runtime_error(std::string(text));
 }
-
-int DbgExitHandler(const char *, int, fmt::text_style, std::string_view text) {
-  throw std::runtime_error(std::string(text));
-}
-
-void DbgExit(int) { std::abort(); }
 
 } // namespace Common
 
@@ -956,7 +1008,9 @@ int main() {
     TestUniformFirstLaneSamplerLod();
     TestFloatComparisonDescriptorInputs();
     TestSignedConversionDescriptorInputs();
+    TestSignedMinDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
+    TestNonInvariantPhiSkipsArmWalk();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteWaveReduction();

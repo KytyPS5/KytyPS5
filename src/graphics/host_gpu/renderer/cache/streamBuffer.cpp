@@ -256,6 +256,7 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 		m_invalidation_mark    = invalidation_mark;
 		m_current_watch_cursor = 0;
 		std::swap(m_previous_watches, m_current_watches);
+		m_lap_start += Size();
 	}
 	m_wait_cursor = wait_cursor;
 	m_wait_bound  = wait_bound;
@@ -281,6 +282,15 @@ void StreamBuffer::Commit() {
 	auto& watch       = m_current_watches[m_current_watch_cursor++];
 	watch.upper_bound = m_offset;
 	watch.tick        = tick;
+}
+
+StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
+	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
+		Commit();
+		return {this, mapped, offset, nullptr};
+	}
+	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size);
+	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
 }
 
 uint64_t StreamBuffer::Copy(const void* source, uint64_t size, uint64_t alignment) {

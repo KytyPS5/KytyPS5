@@ -73,6 +73,7 @@ struct MemoryInfo {
 	bool                    formatted                                             = false;
 	bool                    image_has_mip                                         = false;
 	bool                    image_r128                                            = false;
+	bool                    image_cube                                            = false;
 	bool                    idxen                                                 = false;
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
@@ -84,16 +85,11 @@ struct MemoryInfo {
 	}
 
 	[[nodiscard]] bool SupportsIndirectBufferLoad(ValueOpcode opcode) const {
-		if (typed) return false;
 		if (data_bits == 8u) return !formatted && opcode == ValueOpcode::LoadBufferU8;
 		if (data_bits == 16u) return !formatted && opcode == ValueOpcode::LoadBufferU16;
-		return data_bits == 32u &&
-		       (formatted ? opcode == ValueOpcode::LoadBufferU32
-		                  : opcode == ValueOpcode::ReadConstBuffer ||
-		                        opcode == ValueOpcode::LoadBufferU32 ||
-		                        opcode == ValueOpcode::LoadBufferU32x2 ||
-		                        opcode == ValueOpcode::LoadBufferU32x3 ||
-		                        opcode == ValueOpcode::LoadBufferU32x4);
+		return data_bits == 32u && ((!formatted && opcode == ValueOpcode::ReadConstBuffer) ||
+		       opcode == ValueOpcode::LoadBufferU32 || opcode == ValueOpcode::LoadBufferU32x2 ||
+		       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
 	}
 
 	bool operator==(const MemoryInfo& other) const = default;
@@ -157,7 +153,9 @@ struct ImageResource {
 	bool                          written           = false;
 	bool                          atomic            = false;
 	bool                          atomic64          = false;
+	bool                          unread_or_only    = false; // Every use is a 32-bit atomic OR with an unused result.
 	bool                          unfiltered_access_only = true;
+	bool                          sample_access_only     = true; // Every use is a sample.
 	bool                          depth_compare     = false;
 	bool                          skip_degamma      = false; // A sampler reads sRGB as stored.
 	bool                          cube              = false;
@@ -171,13 +169,27 @@ struct ImageResource {
 	bool operator==(const ImageResource& other) const = default;
 };
 
+[[nodiscard]] constexpr bool IsSupportedAtomicImageFormat(Prospero::BufferFormat format, bool wide) {
+	using F = Prospero::BufferFormat;
+	// An atomic treats one or two 32-bit channels as a single word regardless of their numeric type.
+	return wide ? format >= F::k32_32UInt && format <= F::k32_32Float
+	            : format >= F::k32UInt && format <= F::k32Float;
+}
+
+// A k8UInt T# has no 32-bit texels for an atomic to update. The host binds the null descriptor,
+// which drops the update, and allows this only for ORs whose result is unused.
+[[nodiscard]] constexpr bool DropsAtomicUpdates(const ImageResource& image,
+                                                Prospero::BufferFormat format) {
+	return image.unread_or_only && format == Prospero::BufferFormat::k8UInt;
+}
+
 [[nodiscard]] constexpr Prospero::BufferFormat
 RawSignedStorageFormat(const ImageResource& image, Prospero::BufferFormat format) {
-	if (image.resource_class != ImageResourceClass::Storage || !image.written)
+	if (image.resource_class != ImageResourceClass::Storage || !image.written || image.read || image.atomic)
 		return Prospero::BufferFormat::kInvalid;
-	if (format == Prospero::BufferFormat::k32SInt && (image.atomic ? !image.atomic64 : !image.read))
+	if (format == Prospero::BufferFormat::k32SInt)
 		return Prospero::BufferFormat::k32UInt;
-	if (format == Prospero::BufferFormat::k16SInt && !image.read && !image.atomic)
+	if (format == Prospero::BufferFormat::k16SInt)
 		return Prospero::BufferFormat::k16UInt;
 	return Prospero::BufferFormat::kInvalid;
 }
@@ -370,22 +382,31 @@ struct PushData {
 	static constexpr uint32_t NoStart    = UINT32_MAX;
 	std::array<uint32_t, DwordCount> dwords {};
 
-	// User clip planes 0..N follow the mesh draw parameters or object ID, four dwords each.
+	// User clip planes follow the mesh parameters. The object's register value occupies the
+	// opposite end so both stages can use their draw data in the same pipeline.
 	static constexpr uint32_t UserClipPlaneDword = MeshDrawDwordCount;
+	static constexpr uint32_t ObjectIdDword      = DwordCount - 1;
 
-	[[nodiscard]] static constexpr uint32_t GraphicsDrawDwords(bool mesh, bool object_id,
-	                                                           uint32_t user_clip_planes = 0) {
-		if (user_clip_planes != 0) {
-			return UserClipPlaneDword + 4u * std::bit_width(user_clip_planes);
+	// The dwords [begin, end) no stage has taken. The pixel stage takes the end, so where the
+	// other stages start does not depend on its size.
+	struct Window {
+		uint32_t begin = 0;
+		uint32_t end   = DwordCount;
+
+		[[nodiscard]] constexpr uint32_t StartFor(uint32_t size, ShaderType stage) const {
+			if (size == 0 || size > end - begin) return NoStart;
+			return stage == ShaderType::Pixel ? end - size : begin;
 		}
-		return mesh ? MeshDrawDwordCount : static_cast<uint32_t>(object_id);
-	}
+	};
 
-	[[nodiscard]] static constexpr bool CanFit(uint32_t start, uint32_t size) {
-		return size != 0 && start <= DwordCount && size <= DwordCount - start;
-	}
-	[[nodiscard]] static constexpr uint32_t StartFor(uint32_t cursor, uint32_t size) {
-		return CanFit(cursor, size) ? cursor : NoStart;
+	[[nodiscard]] static constexpr Window GraphicsWindow(bool mesh, bool object_id,
+	                                                     uint32_t user_clip_planes = 0) {
+		Window window {.begin = mesh ? MeshDrawDwordCount : 0u,
+		               .end = object_id ? ObjectIdDword : DwordCount};
+		if (user_clip_planes != 0) {
+			window.begin = UserClipPlaneDword + 4u * std::bit_width(user_clip_planes);
+		}
+		return window;
 	}
 };
 
@@ -494,6 +515,7 @@ struct Bindings {
 	uint64_t descriptor_mask = 0;
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
+	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
 	uint32_t memory_offset_dword = 0;
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
@@ -509,9 +531,12 @@ struct Bindings {
 	[[nodiscard]] bool UsesPushData() const {
 		return push_data_start_dword != PushData::NoStart;
 	}
-	void AdvancePushData(uint32_t& cursor) const {
-		if (UsesPushData()) {
-			cursor = push_data_start_dword + ShaderDataDwords();
+	void AdvancePushData(PushData::Window& window, ShaderType stage) const {
+		if (!UsesPushData()) return;
+		if (stage == ShaderType::Pixel) {
+			window.end = push_data_start_dword;
+		} else {
+			window.begin = push_data_start_dword + ShaderDataDwords();
 		}
 	}
 
@@ -527,6 +552,9 @@ struct ShaderInfo {
 	std::vector<ImageResource>       images;
 	std::vector<SamplerResource>     samplers;
 	std::vector<SampledResourcePair> sampled_pairs;
+	std::vector<std::array<uint32_t, 2>> address_bases; // Flattened SRT slots of global bases.
+	std::vector<std::array<uint32_t, 2>> user_address_bases; // User data dwords of global bases.
+	std::array<uint32_t, 2>          ray_query_tlas {}; // Flattened SRT slots of the TLAS header.
 	std::vector<StageInput>          inputs;
 	std::vector<StageOutput>         outputs;
 	std::vector<uint32_t>            user_data_registers;
@@ -540,10 +568,12 @@ struct ShaderInfo {
 	bool                            uses_gds                      = false;
 	bool                            uses_flattened_srt            = false;
 	bool                            uses_image_heap               = false;
+	bool                            uses_device_address           = false;
 	bool                            uses_dispatch_threads         = false;
 	bool                            bvh                           = false;
 	bool                            bvh8                          = false;
 	bool                            bvh_stack                     = false;
+	bool                            ray_query                     = false;
 	bool                            subgroup_ballot               = false;
 	bool                            subgroup_vote                 = false;
 	bool                            subgroup_barrier              = false;
@@ -562,6 +592,7 @@ struct ShaderInfo {
 	bool                            shared_int64_atomics          = false;
 	bool                            coherent_buffers              = false;
 	bool                            float64                       = false;
+	bool                            reads_queue_id                = false; // HW_ID2 QUEUE or ME.
 
 	bool operator==(const ShaderInfo& other) const = default;
 };
@@ -589,7 +620,7 @@ struct DescriptorSource {
 			uint32_t first_record = 0;
 			uint32_t record_step = 1;
 			uint32_t maximum = UINT32_MAX;
-			bool non_negative = false; // Signed-negative fields read as zero before the maximum.
+			uint32_t zero_above = UINT32_MAX; // Larger fields select row zero before the maximum.
 			uint32_t bit_offset = 0;
 			uint32_t bit_mask = UINT32_MAX;
 			bool global = false;
@@ -735,7 +766,13 @@ struct Program: ResourcePlan {
 	uint32_t                      wave_size      = 64;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
-	struct ScalarWrite { uint32_t pc; ScalarReg reg; Value value; };
+	// The first identity removal keeps only the folded U32 constant of the SetScalarRegister.
+	struct ScalarWrite {
+		uint32_t    pc;
+		ScalarReg   reg;
+		const Inst* set;
+		Value       value;
+	};
 	std::vector<ScalarWrite>      scalar_writes;
 	// Typed memory and export instructions reference shader-local metadata by dense index.
 	// Decoder-only details (such as NSA register numbers) have already become IR operands.
@@ -749,7 +786,6 @@ struct Program: ResourcePlan {
 uint32_t StorageBufferElementBits(const Program& program, const MemoryInfo& memory);
 
 std::string ProgramToString(const Program& program);
-bool        HasShaderMemoryWrites(const Program& program);
 
 void  ValidateProgram(const Program& program);
 bool  EquivalentValue(const ResourcePlan& program, Value left, Value right);

@@ -4,6 +4,7 @@
 
 #include <fmt/format.h>
 #include <xbyak/xbyak.h>
+#include <cstdlib>
 #include <map>
 #include <new>
 #include <unordered_map>
@@ -226,22 +227,6 @@ uint32_t StorageBufferElementBits(const Program& program, const MemoryInfo& memo
 	           ? 32u : info.component_bits[0];
 }
 
-bool HasShaderMemoryWrites(const Program& program) {
-	for (const auto* block: program.blocks) {
-		for (const auto& inst: *block) {
-			const auto op     = inst.GetOpcode();
-			const auto buffer = BufferAccessOf(op);
-			const auto image  = ImageOpcodeInfoOf(op).access;
-			if (buffer == BufferAccess::Write || buffer == BufferAccess::Atomic ||
-			    image == ImageAccess::Write || image == ImageAccess::Atomic ||
-			    AddressOpcodeInfoOf(op).access == AddressAccess::Write) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 void ValidateProgram(const Program& program) {
 	if (program.blocks.size() != program.block_storage.size()) {
 		return Fail("value IR block storage is inconsistent");
@@ -313,14 +298,7 @@ void ValidateProgram(const Program& program) {
 			expected_successors.insert(target);
 			return true;
 		};
-		const auto& terminator             = block->terminator;
-		const auto  validate_control_value = [&](Value value, Type type) {
-			if (value.IsEmpty() || value.GetType() != type) {
-				return false;
-			}
-			const auto* definition = value.TryInstruction();
-			return definition == nullptr || instruction_positions.contains(definition);
-		};
+		const auto& terminator = block->terminator;
 		switch (terminator.kind) {
 			case CFG::TerminatorKind::Branch:
 				if (!add_target(terminator.true_block)) {
@@ -331,12 +309,12 @@ void ValidateProgram(const Program& program) {
 				if (!add_target(terminator.true_block) || !add_target(terminator.false_block)) {
 					return Fail("value IR conditional branch target is missing");
 				}
-				if (!validate_control_value(block->condition, Type::U1)) {
+				if (block->Condition().IsEmpty()) {
 					return Fail("value IR conditional branch condition is invalid");
 				}
 				break;
 			case CFG::TerminatorKind::IndirectBranch: {
-				if (!validate_control_value(block->indirect_target, Type::U32)) {
+				if (block->IndirectTarget().IsEmpty()) {
 					return Fail("value IR indirect branch selector is invalid");
 				}
 				std::unordered_set<uint32_t> values;
@@ -481,7 +459,7 @@ void ValidateProgram(const Program& program) {
 				if (memory.kind == ResourceKind::IndirectBuffer &&
 				    !memory.SupportsIndirectBufferLoad(inst.GetOpcode())) {
 					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					            "or formatted X load");
+					            "or formatted DWORD load");
 				}
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				const bool packed_formatted =
@@ -639,14 +617,8 @@ void ValidateProgram(const Program& program) {
 	const auto dominates = [&](const Block* definition, const Block* use) {
 		return dominators[block_indices.at(use)][block_indices.at(definition)];
 	};
-	const auto control_dominates = [&](Value value, const Block* use) {
-		const auto* definition = value.TryInstruction();
-		return definition == nullptr || definition->Parent() == use ||
-		       dominates(definition->Parent(), use);
-	};
 
-	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
-		const auto* block = program.blocks[block_index];
+	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
 				const auto* definition = inst.Arg(arg_index).TryInstruction();
@@ -667,13 +639,6 @@ void ValidateProgram(const Program& program) {
 					return Fail("value IR instruction definition does not dominate its use");
 				}
 			}
-		}
-		const auto& info = *program.blocks[block_index];
-		if (!info.condition.IsEmpty() && !control_dominates(info.condition, block)) {
-			return Fail("value IR branch condition definition does not dominate its use");
-		}
-		if (!info.indirect_target.IsEmpty() && !control_dominates(info.indirect_target, block)) {
-			return Fail("value IR indirect selector definition does not dominate its use");
 		}
 	}
 }

@@ -20526,6 +20526,19 @@ public:
           !RenderExecutorTestAccess::TryConsumeComputeFill(executor, stencil_compute,
               scheduler.Current(), 1, 1, 1, 0x41u),
           "a texture with no mapped byte was consumed as a uniform image clear");
+      {
+        RenderContext fresh(m_runtime_context);
+        HW::Context fresh_registers{};
+        HW::UserConfig fresh_user_config{};
+        HW::Shader fresh_shaders{};
+        auto &fresh_scheduler = fresh.GetCommandScheduler();
+        fresh_scheduler.Begin(fresh_registers, fresh_user_config, fresh_shaders);
+        Require(name, "stencil fill unmapped image on an empty cache",
+                !RenderExecutorTestAccess::TryConsumeComputeFill(fresh.GetRenderExecutor(),
+                    stencil_compute, fresh_scheduler.Current(), 1, 1, 1, 0x41u),
+                "a texture with no mapped byte reached the image of an empty cache");
+        fresh_scheduler.Finish();
+      }
       stencil_image = mapped_image;
       Require(name, "stencil IMAGE_STORE clear",
           RenderExecutorTestAccess::TryConsumeComputeFill(executor, stencil_compute,
@@ -58922,6 +58935,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--unmapped-texture-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnmappedTexture();
+    vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--msaa-storage-only") == 0) {

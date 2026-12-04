@@ -8194,6 +8194,13 @@ void TestQueryOnlyImageWaterfall() {
   enum class Variant { Query, QueryThenSample, WiderExec, SelectedLane };
   constexpr uint32_t SelectedKey = 1u;
   constexpr uint32_t MaskedSentinel = 0xffffu;
+  {
+    auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
+    auto &f = *fixture;
+    f.Emit(ValueOpcode::ImageQueryLod,
+        {f.Image({Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)}),
+         f.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}), f.ImageAddress(), Value(true)});
+  }
   const auto make = [](Variant variant, bool loop) {
     auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
     auto &f = *fixture;

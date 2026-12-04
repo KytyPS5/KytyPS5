@@ -3120,6 +3120,40 @@ void TestDeferredSamplerSetup() {
 	      "sampler did not play after deferred stream setup");
 }
 
+// The setup guard defers only a fully zero format; every other format must name a rate and channel
+// count and cannot ask for gapless frame trimming yet.
+void TestSamplerSetupGuard() {
+	const Ngs2WaveformFormat deferred {};
+	Check(Ngs2SamplerSetupIsDeferred(deferred) && !Ngs2SamplerSetupIsRejected(deferred),
+	      "an all-zero format was not deferred");
+
+	const Ngs2WaveformFormat pcm {0x12, 2, 48000};
+	Check(!Ngs2SamplerSetupIsDeferred(pcm) && !Ngs2SamplerSetupIsRejected(pcm),
+	      "a complete PCM format was rejected");
+
+	const Ngs2WaveformFormat configured {0x12, 2, 48000, 0x1234};
+	Check(!Ngs2SamplerSetupIsDeferred(configured) && !Ngs2SamplerSetupIsRejected(configured),
+	      "a configured format was treated as deferred");
+
+	struct Rejected {
+		Ngs2WaveformFormat format;
+		const char*        message;
+	};
+	const Rejected rejected[] = {
+	    {{0x12, 2, 48000, 0, 1, 0}, "a non-zero frame margin did not hit the guard"},
+	    {{0x12, 2, 48000, 0, 0, 1}, "a non-zero frame offset did not hit the guard"},
+	    {{0x12, 2, 0, 0}, "a zero sample rate did not hit the guard"},
+	    {{0x12, 0, 48000, 0}, "a zero channel count did not hit the guard"},
+	    {{0, 2, 0, 0}, "a partial format with only a channel count did not hit the guard"},
+	    {{0, 0, 48000, 0}, "a partial format with only a sample rate did not hit the guard"},
+	    {{0, 0, 0, 0x1234}, "a config-only format did not hit the guard"},
+	};
+	for (const auto& c: rejected) {
+		Check(!Ngs2SamplerSetupIsDeferred(c.format) && Ngs2SamplerSetupIsRejected(c.format),
+		      c.message);
+	}
+}
+
 void TestClearReopensClosedList() {
 	Fixture       f(48000);
 	const int16_t first = 8192, second = -16384;
@@ -4358,6 +4392,7 @@ int main() {
 	TestResamplerStarvation();
 	TestSamplerReuseResetsRouting();
 	TestDeferredSamplerSetup();
+	TestSamplerSetupGuard();
 	TestLoopCallbacksAndExit(Ngs2RackType::Sampler);
 	TestLoopCallbacksAndExit(Ngs2RackType::CustomSampler);
 	TestAtrac9Looping();

@@ -251,6 +251,19 @@ struct Ngs2WaveformFormat {
 	uint32_t frame_offset  = 0;
 };
 
+// A fully zero format defers the stream until a later setup names it. Any other setup must already
+// carry a usable rate and channel count, and the sampler cannot trim gapless frame margins yet.
+[[nodiscard]] static bool Ngs2SamplerSetupIsDeferred(const Ngs2WaveformFormat& format) {
+	return format.waveform_type == 0 && format.num_channels == 0 && format.sample_rate == 0 &&
+	       format.config_data == 0 && format.frame_margin == 0 && format.frame_offset == 0;
+}
+
+[[nodiscard]] static bool Ngs2SamplerSetupIsRejected(const Ngs2WaveformFormat& format) {
+	return !Ngs2SamplerSetupIsDeferred(format) &&
+	       (format.frame_margin != 0 || format.frame_offset != 0 || format.sample_rate == 0 ||
+	        format.num_channels == 0);
+}
+
 struct Ngs2WaveformBlock {
 	uintptr_t data_offset      = 0;
 	size_t    data_size        = 0;
@@ -1161,12 +1174,18 @@ struct Ngs2VoiceInternal {
 	}
 
 	void SetupSampler(const Ngs2WaveformFormat& format) {
-		const bool deferred = format.waveform_type == 0 && format.num_channels == 0 &&
-		                      format.sample_rate == 0 && format.config_data == 0 &&
-		                      format.frame_margin == 0 && format.frame_offset == 0;
-		EXIT_NOT_IMPLEMENTED(!deferred &&
-		                     (format.frame_margin != 0 || format.frame_offset != 0 ||
-		                      format.sample_rate == 0 || format.num_channels == 0));
+		const bool deferred = Ngs2SamplerSetupIsDeferred(format);
+		const bool rejected = Ngs2SamplerSetupIsRejected(format);
+		if (rejected) {
+			Log::WriteToConsoleAndLog(fmt::sprintf(
+			    "error: NGS2 sampler setup rejected: waveform_type=0x%08x num_channels=%u "
+			    "sample_rate=%u config_data=0x%08x frame_margin=%u "
+			    "frame_offset=%u deferred=%s\n",
+			    format.waveform_type, format.num_channels, format.sample_rate,
+			    format.config_data, format.frame_margin, format.frame_offset,
+			    deferred ? "true" : "false"));
+		}
+		EXIT_NOT_IMPLEMENTED(rejected);
 		ResetSetupState();
 		ClearWaveformBlocks();
 		channels        = format.num_channels;

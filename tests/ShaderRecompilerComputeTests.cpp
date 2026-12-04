@@ -59368,6 +59368,7 @@ int main(int argc, char **argv) {
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", 4096, {});
     vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", 6144, {0, 2, 8, 9, 11});
+    vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", 6144, {0, 1});
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
     return 0;
@@ -59644,6 +59645,7 @@ int main(int argc, char **argv) {
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", 4096, {});
   vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", 6144, {0, 2, 8, 9, 11});
+  vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", 6144, {0, 1});
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();

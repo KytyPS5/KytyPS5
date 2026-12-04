@@ -189,13 +189,22 @@ bool CheckOpenOutput(const MsgParam& param, const std::filesystem::path& console
 	return true;
 }
 
+std::filesystem::path CreateCaptureFolder() {
+	const auto folder = [](auto count) {
+		return std::filesystem::temp_directory_path() / ("kyty_msg_dialog_" + std::to_string(count));
+	};
+	auto count = std::chrono::steady_clock::now().time_since_epoch().count();
+	while (!std::filesystem::create_directory(folder(count))) {
+		++count;
+	}
+	return folder(count);
+}
+
 bool TestMsgDialogUserText() {
 	constexpr int32_t mode_user_msg     = 1;
 	constexpr int32_t mode_progress_bar = 2;
-	const auto        console =
-	    std::filesystem::temp_directory_path() /
-	    ("kyty_msg_dialog_console_" +
-	     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
+	const auto        folder            = CreateCaptureFolder();
+	const auto        console           = folder / "console.txt";
 	MsgUserMessage    user {};
 	user.msg = "Unable to launch: missing base entitlement.";
 	MsgParam param {};
@@ -214,7 +223,7 @@ bool TestMsgDialogUserText() {
 	param.user_msg_param = nullptr;
 	passed               = CheckText(&param, "", "null user message param") && passed;
 	std::freopen(NULL_DEVICE, "wb", stdout);
-	std::filesystem::remove(console);
+	std::filesystem::remove_all(folder);
 	return passed;
 }
 } // namespace

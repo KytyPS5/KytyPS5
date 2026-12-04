@@ -47,6 +47,13 @@ target_link_libraries(launcher_game_views_tests Qt6::Widgets common)
 target_include_directories(launcher_game_views_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(launcher_game_views_tests PROPERTIES AUTOUIC ON AUTORCC ON)
 
+add_executable(launcher_game_folders_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/LauncherGameFoldersTests.cpp"
+	src/gameContent.cpp
+)
+target_link_libraries(launcher_game_folders_tests Qt6::Core common)
+target_include_directories(launcher_game_folders_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+
 add_executable(launcher_cheat_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LauncherCheatTests.cpp"
 	include/cheatRepository.h

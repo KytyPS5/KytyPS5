@@ -4,6 +4,7 @@
 #include "common/file.h"
 #include "common/stringUtils.h"
 
+#include <QDir>
 #include <QFileInfo>
 
 #include <limits>
@@ -75,6 +76,26 @@ QStringList ListFiles(const QString& base, const QString& relative) {
 		}
 	}
 	return result;
+}
+
+QList<ScannedFolder> ScanGameFolder(const QString& root) {
+	QList<ScannedFolder> folders;
+	QList<QDir>          pending {QDir(root)};
+	while (!pending.isEmpty()) {
+		const QDir folder = pending.takeFirst();
+		const bool game   = folder.exists(QStringLiteral("eboot.bin"));
+		folders.append({folder.absolutePath(), game});
+		if (game) {
+			continue;
+		}
+
+		const auto subdirs =
+		    folder.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+		for (const auto& subdir: subdirs) {
+			pending.append(QDir(subdir.absoluteFilePath()));
+		}
+	}
+	return folders;
 }
 
 } // namespace GameContent

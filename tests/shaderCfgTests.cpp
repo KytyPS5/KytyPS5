@@ -2552,17 +2552,21 @@ void TestNewShaderRecompilerF32CompareFlushSkipsNormalImmediate() {
   constexpr uint8_t FlushInputDenorms = 0xc0;
   constexpr uint8_t PreserveInputDenorms = 0xd0;
   constexpr std::string_view FAbs = " FAbs ";
+  constexpr uint32_t Vcc = 106u;
+  constexpr uint32_t V0 = 256u;
   struct Variant {
     uint32_t src0;
     size_t flushes;
     uint32_t literal = 0u;
     uint8_t float_mode = FlushInputDenorms;
+    bool as_src1 = false;
   };
-  for (const auto [src0, flushes, literal, float_mode] :
+  for (const auto [src0, flushes, literal, float_mode, as_src1] :
        {Variant{240u, 0u}, Variant{128u, 1u}, Variant{256u + 1u, 2u},
         Variant{LiteralSource, 1u, PositiveDenormal}, Variant{LiteralSource, 0u, SmallestNormal},
         Variant{LiteralSource, 1u, NegativeDenormal},
-        Variant{256u + 1u, 0u, 0u, PreserveInputDenorms}}) {
+        Variant{256u + 1u, 0u, 0u, PreserveInputDenorms},
+        Variant{240u, 0u, 0u, FlushInputDenorms, true}}) {
     std::vector<uint32_t> shader = {
         EncodeMubuf0(0x0c, 0, false),
         EncodeMubuf1(0, 12, 0),
@@ -2574,6 +2578,10 @@ void TestNewShaderRecompilerF32CompareFlushSkipsNormalImmediate() {
         EncodeMubuf1(3, 12, 0),
         EncodeSopp(0x01),
     };
+    if (as_src1) {
+      shader[4] = EncodeVop3Word0(0x01, Vcc);
+      shader.insert(shader.begin() + 5, EncodeVop3Word1(V0, src0, 0));
+    }
     if (src0 == LiteralSource) {
       shader.insert(shader.begin() + 5, literal);
     }

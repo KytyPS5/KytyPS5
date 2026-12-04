@@ -53,12 +53,32 @@ std::span<Block* const> Block::ImmSuccessors() const {
 	return successors;
 }
 
-void Block::SsaSeal() {
-	ssa_sealed = true;
+Value Block::Condition() const {
+	return BranchArg(ValueOpcode::Reference);
 }
 
-bool Block::IsSsaSealed() const {
-	return ssa_sealed;
+Value Block::IndirectTarget() const {
+	return BranchArg(ValueOpcode::ReferenceU32);
+}
+
+Value Block::BranchArg(ValueOpcode opcode) const {
+	return branch != nullptr && branch->GetOpcode() == opcode ? branch->Arg(0) : Value {};
+}
+
+void Block::SetCondition(Value value) {
+	SetBranch(ValueOpcode::Reference, value);
+}
+
+void Block::SetIndirectTarget(Value value) {
+	SetBranch(ValueOpcode::ReferenceU32, value);
+}
+
+void Block::SetBranch(ValueOpcode opcode, Value value) {
+	if (branch == nullptr) {
+		branch = &AppendNewInst(opcode, {value});
+	} else {
+		branch->SetArg(0, value);
+	}
 }
 
 Block::iterator Block::begin() {

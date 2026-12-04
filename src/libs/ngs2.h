@@ -10,6 +10,7 @@ namespace Ngs2 {
 
 struct Ngs2SystemOption;
 struct Ngs2SystemInfo;
+struct Ngs2RackInfo;
 struct Ngs2RackOption;
 struct Ngs2BufferAllocator;
 struct Ngs2VoiceParamHeader;
@@ -54,6 +55,7 @@ int KYTY_SYSV_ABI Ngs2RackLock(uintptr_t rack_handle);
 int KYTY_SYSV_ABI Ngs2RackUnlock(uintptr_t rack_handle);
 int KYTY_SYSV_ABI Ngs2RackGetVoiceHandle(uintptr_t rack_handle, uint32_t voice_id,
                                          uintptr_t* handle);
+int KYTY_SYSV_ABI Ngs2RackGetInfo(uintptr_t rack_handle, Ngs2RackInfo* info, size_t info_size);
 int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHeader* param_list);
 int KYTY_SYSV_ABI Ngs2VoiceRunCommands(uintptr_t voice_handle, const void* commands,
                                        size_t num_commands);

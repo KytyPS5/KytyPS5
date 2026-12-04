@@ -3261,6 +3261,48 @@ void TestPortInfo() {
 	      "port info did not report the port routing and volume");
 }
 
+// The rack info reports the rack option and its live voices; a short buffer and a null address are
+// rejected, and the larger layout is zeroed past the current one.
+void TestRackInfo() {
+	RenderSystem render(4);
+	auto&        system = render.Internal();
+	Ngs2RackOptionUnion option {};
+	Ngs2FillDefaultRackOption(0x1000, &option);
+	option.common.max_voices         = 2;
+	option.sampler.max_channel_works = 3;
+	std::memcpy(option.common.name, "rack", 5);
+	RenderRack rack(system, 0x1000, option.common);
+	rack.Voice().state    = Ngs2VoicePlayState::Playing;
+	rack.Voice().channels = 2;
+
+	Ngs2RackInfo info {};
+	Check(Ngs2RackGetInfo(rack.handle, &info, sizeof(info)) == OK, "rack info failed");
+	Check(info.rack_handle == rack.handle &&
+	          info.system_handle == reinterpret_cast<uintptr_t>(&system) && info.rack_id == 0x1000 &&
+	          info.type == 1 && info.min_grain == 64 &&
+	          info.max_grain == option.common.max_grain_samples && info.max_voices == 2 &&
+	          info.max_channel_works == 3 && info.max_matrices == option.common.max_matrices &&
+	          info.max_ports == option.common.max_ports && info.state_flags == 1 &&
+	          info.active_voices == 1 && info.active_channel_works == 2,
+	      "rack info did not report the rack option and its live voices");
+	Check(std::strcmp(info.name, "rack") == 0, "rack info did not report the name");
+
+	alignas(Ngs2RackInfo) std::array<uint8_t, 232> extended;
+	extended.fill(0xa5);
+	Check(Ngs2RackGetInfo(rack.handle, reinterpret_cast<Ngs2RackInfo*>(extended.data()),
+	                      extended.size()) == OK,
+	      "rack info rejected the larger layout");
+	Check(AllBytes(extended.begin() + sizeof(Ngs2RackInfo), extended.end(), 0),
+	      "the larger layout was not zeroed");
+
+	Check(Ngs2RackGetInfo(rack.handle, &info, sizeof(info) - 1) == NGS2_ERROR_INVALID_OUT_SIZE,
+	      "a short rack info buffer was accepted");
+	Check(Ngs2RackGetInfo(0, &info, sizeof(info)) == NGS2_ERROR_INVALID_RACK_HANDLE,
+	      "an invalid rack handle was accepted");
+	Check(Ngs2RackGetInfo(rack.handle, nullptr, sizeof(info)) == NGS2_ERROR_INVALID_OUT_ADDRESS,
+	      "a null rack info address was accepted");
+}
+
 // Until the next render a played voice reads as in use with nothing played, also when it was
 // playing.
 void TestPlayStateBeforeRender() {
@@ -4401,6 +4443,7 @@ int main() {
 	TestWaveformBlockAdditionErrors();
 	TestSetupQuery();
 	TestPortInfo();
+	TestRackInfo();
 	TestPlayStateBeforeRender();
 	TestIdleVoiceStateReadsZero();
 	TestSamplerVoiceStateSizes();

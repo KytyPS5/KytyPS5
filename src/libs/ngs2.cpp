@@ -235,6 +235,33 @@ struct Ngs2SystemInfo {
 	uint32_t              num_grain_samples = 0;
 };
 
+struct Ngs2RackInfo {
+	char                  name[64]             = {};
+	uintptr_t             rack_handle          = 0;
+	Ngs2ContextBufferInfo buffer_info;
+	uintptr_t             system_handle        = 0;
+	uint32_t              type                 = 0;
+	uint32_t              rack_id              = 0;
+	uint32_t              uid                  = 0;
+	uint32_t              min_grain            = 0;
+	uint32_t              max_grain            = 0;
+	uint32_t              max_voices           = 0;
+	uint32_t              max_channel_works    = 0;
+	uint32_t              max_inputs           = 0;
+	uint32_t              max_matrices         = 0;
+	uint32_t              max_ports            = 0;
+	uint32_t              state_flags          = 0;
+	float                 last_process_ratio   = 0.0f;
+	uint64_t              last_process_tick    = 0;
+	uint64_t              render_count         = 0;
+	uint32_t              active_voices        = 0;
+	uint32_t              active_channel_works = 0;
+};
+static_assert(sizeof(Ngs2RackInfo) == 216);
+static_assert(offsetof(Ngs2RackInfo, max_voices) == 164);
+static_assert(offsetof(Ngs2RackInfo, render_count) == 200);
+static_assert(offsetof(Ngs2RackInfo, active_channel_works) == 212);
+
 struct Ngs2RenderBufferInfo {
 	void*    buffer        = nullptr;
 	size_t   buffer_size   = 0;
@@ -486,9 +513,10 @@ static bool Ngs2RackIsCustom(Ngs2RackType type) {
 }
 
 struct Ngs2RackInternal {
-	Ngs2Internal*                        ngs  = nullptr;
-	Ngs2RackInternal*                    next = nullptr;
-	Ngs2RackType                         type = Ngs2RackType::Sampler;
+	Ngs2Internal*                        ngs     = nullptr;
+	Ngs2RackInternal*                    next    = nullptr;
+	Ngs2RackType                         type    = Ngs2RackType::Sampler;
+	uint32_t                             rack_id = 0;
 	Ngs2RackOptionUnion                  option;
 	Ngs2ContextBufferInfo                buffer_info;
 	Ngs2BufferAllocator                  allocator;
@@ -1980,6 +2008,7 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
 	rack->allocator   = Ngs2BufferAllocator();
 	rack->buffer_info = *buffer_info;
 	rack->ngs         = ngs;
+	rack->rack_id     = rack_id;
 
 	{
 		Common::LockGuard racks_lock(g_racks_mutex);
@@ -3899,6 +3928,70 @@ int KYTY_SYSV_ABI Ngs2RackGetVoiceHandle(uintptr_t rack_handle, uint32_t voice_i
 
 	auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(rack + 1);
 	*handle      = reinterpret_cast<uintptr_t>(voices + voice_id);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI Ngs2RackGetInfo(uintptr_t rack_handle, Ngs2RackInfo* info, size_t info_size) {
+	PRINT_NAME();
+
+	// The current layout, and the larger one the same call also accepts; the extra bytes stay zero.
+	constexpr size_t RACK_INFO_SIZE          = sizeof(Ngs2RackInfo);
+	constexpr size_t RACK_INFO_SIZE_EXTENDED = 232;
+
+	if (info == nullptr) {
+		return NGS2_ERROR_INVALID_OUT_ADDRESS;
+	}
+	if (info_size != RACK_INFO_SIZE && info_size != RACK_INFO_SIZE_EXTENDED) {
+		return NGS2_ERROR_INVALID_OUT_SIZE;
+	}
+
+	auto* rack = Ngs2FindRack(rack_handle);
+	if (rack == nullptr) {
+		return NGS2_ERROR_INVALID_RACK_HANDLE;
+	}
+
+	Common::LockGuard lock(rack->ngs->mutex);
+
+	std::memset(info, 0, info_size);
+
+	std::memcpy(info->name, rack->option.common.name, sizeof(info->name));
+	info->rack_handle   = rack_handle;
+	info->buffer_info   = rack->buffer_info;
+	info->system_handle = reinterpret_cast<uintptr_t>(rack->ngs);
+	info->type          = rack->rack_id >> 12u;
+	info->rack_id       = rack->rack_id;
+	info->min_grain     = 64;
+	info->max_grain     = rack->option.common.max_grain_samples;
+	info->max_voices    = rack->option.common.max_voices;
+	info->max_matrices  = rack->option.common.max_matrices;
+	info->max_ports     = rack->option.common.max_ports;
+	info->state_flags   = 1;
+	info->render_count  = rack->ngs->render_count;
+
+	switch (rack->type) {
+		case Ngs2RackType::Sampler:
+			info->max_channel_works = rack->option.sampler.max_channel_works;
+			break;
+		case Ngs2RackType::CustomSampler:
+			info->max_channel_works = rack->option.custom_sampler.max_channel_works;
+			break;
+		case Ngs2RackType::Submixer:
+			info->max_inputs = rack->option.submixer.max_inputs;
+			break;
+		case Ngs2RackType::CustomSubmixer:
+			info->max_inputs = rack->option.custom_submixer.max_inputs;
+			break;
+		default: break;
+	}
+
+	auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(rack + 1);
+	for (uint32_t i = 0; i < rack->option.common.max_voices; ++i) {
+		if (voices[i].state != Ngs2VoicePlayState::Empty) {
+			info->active_voices++;
+			info->active_channel_works += voices[i].channels;
+		}
+	}
 
 	return OK;
 }

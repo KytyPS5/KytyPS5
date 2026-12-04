@@ -74,6 +74,10 @@ namespace LibRtc {
 LIB_DEFINE(InitRtc_1);
 } // namespace LibRtc
 
+namespace LibVoice {
+LIB_DEFINE(InitVoice_1);
+} // namespace LibVoice
+
 namespace LibGen5 {
 LIB_DEFINE(InitVideoOut_1);
 namespace VrrStatus {
@@ -161,12 +165,13 @@ void InitAll(Loader::SymbolDatabase* s) {
 	Vdecsw::InitVdecsw_1(s);
 	LibGen5::InitVideoOut_1(s);
 	LibGen5::VrrStatus::InitVideoOutVrrStatus_1(s);
+	LibVoice::InitVoice_1(s);
 	InitWebBrowserDialog_1(s);
 }
 
 namespace LibContentExport {
 
-LIB_VERSION("ContentExport", 1, "ContentExport", 1, 1);
+LIB_NAME("ContentExport", "ContentExport");
 
 namespace ContentExport {
 
@@ -216,7 +221,7 @@ LIB_DEFINE(InitContentExport_1) {
 
 namespace LibContentSearch {
 
-LIB_VERSION("ContentSearch", 1, "ContentSearch", 1, 0);
+LIB_NAME("ContentSearch", "ContentSearch");
 
 namespace ContentSearch {
 
@@ -254,7 +259,7 @@ LIB_DEFINE(InitContentSearch_1) {
 
 namespace LibContentDelete {
 
-LIB_VERSION("ContentDelete", 1, "ContentDelete", 1, 1);
+LIB_NAME("ContentDelete", "ContentDelete");
 
 namespace ContentDelete {
 

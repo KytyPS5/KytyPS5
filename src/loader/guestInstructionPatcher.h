@@ -12,9 +12,11 @@
 namespace Loader {
 
 struct GuestInstructionHostFeatures {
-	bool sse4a = false;
-	bool rdpid = false;
-	bool clwb  = false;
+	bool sse4a    = false;
+	bool rdpid    = false;
+	bool clwb     = false;
+	bool clzero   = false;
+	bool monitorx = false;
 };
 
 GuestInstructionHostFeatures GetGuestInstructionHostFeatures();
@@ -50,6 +52,8 @@ struct GuestInstructionPatchResult {
 	InstructionPatchCounts insertq;
 	InstructionPatchCounts rdpid;
 	InstructionPatchCounts clwb;
+	InstructionPatchCounts clzero;
+	InstructionPatchCounts monitor_wait;
 	InstructionPatchCounts rdtsc;
 };
 

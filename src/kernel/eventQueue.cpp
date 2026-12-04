@@ -6,12 +6,11 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/descriptors.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
 #include <algorithm>
-#include <fmt/format.h>
-#include <limits>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -321,12 +320,11 @@ int KYTY_SYSV_ABI KernelCreateEqueue(KernelEqueue* eq, const char* name) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	// The handle is (object id << 32) | descriptor.
+	const int fd = Descriptors::Allocate();
 	{
 		Common::LockGuard lock(g_equeues_mutex);
-		if (g_next_equeue > static_cast<uint64_t>(std::numeric_limits<KernelEqueue>::max())) {
-			EXIT("event queue handle space exhausted\n");
-		}
-		*eq        = static_cast<KernelEqueue>(g_next_equeue++);
+		*eq        = static_cast<KernelEqueue>(g_next_equeue++ << 32 | static_cast<uint32_t>(fd));
 		auto owner = std::make_shared<KernelEqueuePrivate>(*eq);
 		owner->SetName(std::string(name));
 		g_equeues.emplace(*eq, std::move(owner));
@@ -379,6 +377,7 @@ int KYTY_SYSV_ABI KernelDeleteEqueue(KernelEqueue eq) {
 		owner = std::move(entry->second);
 		g_equeues.erase(entry);
 	}
+	Descriptors::Release(static_cast<int>(static_cast<uint32_t>(eq)));
 
 	LOGF("\tEqueue delete: %s\n", owner->GetName().c_str());
 	owner->Close();
@@ -405,13 +404,6 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 
 	EXIT_NOT_IMPLEMENTED(out == nullptr);
 
-	LOGF("\tEqueue wait: %s, caller = 0x%016" PRIx64 ", eq = 0x%016" PRIx64 ", ev = 0x%016" PRIx64
-	     ", num = %d, timo = %s, thread_id = %d\n",
-	     owner->GetName().c_str(), reinterpret_cast<uint64_t>(__builtin_return_address(0)),
-	     static_cast<uint64_t>(eq), reinterpret_cast<uint64_t>(ev), num,
-	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
-	     Common::Thread::GetThreadIdUnique());
-
 	if (timo == nullptr) {
 		*out = owner->WaitForEvents(ev, num, 0);
 	}
@@ -431,12 +423,6 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		LOGF("\tEqueue wait timedout: %s\n", owner->GetName().c_str());
 		return KERNEL_ERROR_ETIMEDOUT;
 	}
-
-	LOGF("\tEqueue wait received %u events: ident = 0x%016" PRIx64
-	     ", filter = %d, flags = 0x%04" PRIx16 ", fflags = 0x%08" PRIx32 ", data = 0x%016" PRIx64
-	     ", udata = 0x%016" PRIx64 "\n",
-	     *out, static_cast<uint64_t>(ev[0].ident), ev[0].filter, ev[0].flags, ev[0].fflags,
-	     static_cast<uint64_t>(ev[0].data), reinterpret_cast<uint64_t>(ev[0].udata));
 
 	return OK;
 }

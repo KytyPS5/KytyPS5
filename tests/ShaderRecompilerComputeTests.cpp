@@ -23010,6 +23010,35 @@ public:
                       partial_bound.buffers[2] == null_buffer &&
                       partial_bound.offsets[2] == 0 && partial_bound.sizes[2] == 0,
                   "a vertex slot crossing the fitted prefix was bound only up to its end");
+
+          constexpr uint64_t merged_window =
+              depth_address + allocation_size - vertices_address;
+          constexpr uint32_t window_slot_records =
+              static_cast<uint32_t>(merged_window / second_slot_stride);
+          const auto window_slot_address =
+              vertices_address + partial_slot_offset;
+          buffers[4] = static_cast<u32>(window_slot_address);
+          buffers[5] = static_cast<u32>(window_slot_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = window_slot_records;
+          RecordedCommandCounter::vertex_buffers = {};
+          const bool window_drawn = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+          const auto &window_bound = RecordedCommandCounter::vertex_buffers;
+          buffers[4] = static_cast<u32>(second_address);
+          buffers[5] = static_cast<u32>(second_address >> 32u) |
+                       (second_slot_stride << 16u);
+          buffers[6] = second_slot_records;
+          Require("VertexBufferMerge", "slot past the merged window",
+                  window_drawn && window_bound.sizes.size() == 3 &&
+                      window_bound.buffers[1] == window_bound.buffers[0] &&
+                      window_bound.offsets[1] ==
+                          window_bound.offsets[0] + partial_slot_offset &&
+                      window_bound.sizes[1] ==
+                          merged_window - partial_slot_offset &&
+                      window_bound.buffers[2] == null_buffer &&
+                      window_bound.offsets[2] == 0 && window_bound.sizes[2] == 0,
+                  "a vertex slot past the merged window was bound with unmapped bytes");
         }
       }
 

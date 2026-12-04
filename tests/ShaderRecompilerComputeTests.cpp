@@ -16278,6 +16278,19 @@ public:
               "a k32UInt comparison did not compare the texel bits as a float "
               "depth");
       DestroyBuffer(&output);
+      constexpr uint32_t format_shift = 20u;
+      constexpr uint32_t format_mask = 0x1ffu << format_shift;
+      ShaderRecompiler::IR::DescriptorValue scaled_value{};
+      scaled_value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, scaled_value.dwords.begin());
+      scaled_value.dwords[1] =
+          (scaled_value.dwords[1] & ~format_mask) |
+          (static_cast<uint32_t>(Prospero::BufferFormat::k8UScaled) << format_shift);
+      const auto scaled = RenderExecutorTestAccess::ResolveTexture(
+          executor, compiled.program.info.images[0], scaled_value);
+      Require(name, "scaled comparison format",
+              scaled.desc.info.guest_format == Prospero::BufferFormat::k8UScaled,
+              "a depth comparison remapped a scaled texture before the compare");
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();

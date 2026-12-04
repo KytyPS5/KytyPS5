@@ -4142,6 +4142,29 @@ void TestPixelAncillaryLayerInput() {
         "nested high-word write kept ancillary bits covered by the low word");
   CheckSpirvBinaryValidates(nested_word_result.spirv);
 
+  constexpr uint32_t v_mov_b32 = 0x01;
+  constexpr uint32_t sdwa_byte0 = 0;
+  constexpr uint32_t sdwa_byte1 = 1;
+  const uint32_t byte_chain[] = {
+      EncodeSop1(0x04, 8, 126), EncodeSop1(0x0a, 10, 126),
+      EncodeSop1(0x04, 126, 10),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop1(v_mov_b32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_byte0, sdwa_preserve),
+      EncodeVop1(v_mov_b32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_byte1, sdwa_preserve),
+      EncodeSop1(0x04, 126, 8), EncodeExp0(0x00, 0x3),
+      EncodeExp1(5, 6, 0, 0), EncodeSopp(0x01),
+  };
+  auto byte_chain_result = RecompileForTest(byte_chain, options);
+  Check(ProgramHasInput(byte_chain_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(byte_chain_result.program,
+                             StageInputKind::PackedAncillary),
+        "byte writes after a high-word write kept ancillary bits they overwrite");
+  CheckSpirvBinaryValidates(byte_chain_result.spirv);
+
   const uint32_t loop[] = {
       EncodeSop1(0x04, 8, 126),  // Save the original EXEC mask.
       EncodeSop1(0x0a, 126, 8),   // Widen for helper lanes.

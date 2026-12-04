@@ -219,7 +219,7 @@ bool MatchLoop(const Program& program, Inst& bvh, Value extent, Traversal& t) {
 		t.lanes.push_back(&inst);
 	}
 	const auto& term = t.latch->terminator;
-	t.vote           = Producer(t.latch->condition, ValueOpcode::ConditionRef);
+	t.vote           = Producer(t.latch->Condition(), ValueOpcode::ConditionRef);
 	if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.true_block != t.header ||
 	    t.vote == nullptr || t.vote->Arg(0) != alive ||
 	    t.vote->Flags<CFG::BranchCondition>() != CFG::BranchCondition::ExecNonZero) {
@@ -797,8 +797,8 @@ bool MatchWalk(const Program& program, Inst& bvh, std::span<Inst* const> interse
 	// The body runs from a vote after the header; a vote before the latch leaves.
 	auto* enter = w.header->terminator.true_block;
 	auto* vote  = w.latch->ImmPredecessors()[0];
-	w.skip      = Producer(enter->condition, ValueOpcode::ConditionRef);
-	w.leave     = Producer(vote->condition, ValueOpcode::ConditionRef);
+	w.skip      = Producer(enter->Condition(), ValueOpcode::ConditionRef);
+	w.leave     = Producer(vote->Condition(), ValueOpcode::ConditionRef);
 	if (w.skip == nullptr || w.leave == nullptr ||
 	    enter->terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
 	    enter->terminator.false_block != vote ||
@@ -854,7 +854,7 @@ bool MatchWalk(const Program& program, Inst& bvh, std::span<Inst* const> interse
 	// values over record loop phis, which the BLAS loop's phis start from the walk's header phis;
 	// exit phis take those past a skipped body.
 	for (auto* block: records.loop) {
-		const auto* ref = Producer(block->condition, ValueOpcode::ConditionRef);
+		const auto* ref = Producer(block->Condition(), ValueOpcode::ConditionRef);
 		if (ref == nullptr || block->terminator.kind != CFG::TerminatorKind::ConditionalBranch) {
 			continue;
 		}
@@ -900,7 +900,7 @@ bool MatchWalk(const Program& program, Inst& bvh, std::span<Inst* const> interse
 	}
 	const auto* address = AddressWord(program, w.flags, InstanceFlags);
 	const auto* ref     = address != nullptr
-	                          ? Producer(w.flags->Parent()->condition, ValueOpcode::ConditionRef)
+	                          ? Producer(w.flags->Parent()->Condition(), ValueOpcode::ConditionRef)
 	                          : nullptr;
 	if (ref == nullptr || w.flags->Parent()->terminator.true_block != blases.preheader) {
 		return false;

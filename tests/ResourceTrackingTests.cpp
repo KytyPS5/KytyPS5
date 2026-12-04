@@ -8194,14 +8194,7 @@ void TestQueryOnlyImageWaterfall() {
   enum class Variant { Query, QueryThenSample, WiderExec, SelectedLane };
   constexpr uint32_t SelectedKey = 1u;
   constexpr uint32_t MaskedSentinel = 0xffffu;
-  {
-    auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
-    auto &f = *fixture;
-    f.Emit(ValueOpcode::ImageQueryLod,
-        {f.Image({Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)}),
-         f.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}), f.ImageAddress(), Value(true)});
-  }
-  const auto make = [](Variant variant, bool loop) {
+  const auto make = [](Variant variant, bool loop, bool lod = false) {
     auto fixture = std::make_unique<Fixture>(ShaderType::Pixel);
     auto &f = *fixture;
     const auto index = f.Emit(ValueOpcode::GetInterpolationParameter, {Value(1u), Value(1u), Value(2u)});
@@ -8250,9 +8243,13 @@ void TestQueryOnlyImageWaterfall() {
       f.block = exit;
     };
     waterfall([&](Value image, Value active) {
-      const auto size = f.Emit(ValueOpcode::ImageQueryDimensions,
-          {image, f.ImageAddress(), variant == Variant::WiderExec ? Value(true) : active},
-          f.AddMemory(memory, 0x1b4u));
+      const auto exec = variant == Variant::WiderExec ? Value(true) : active;
+      const auto size = lod
+          ? f.Emit(ValueOpcode::ImageQueryLod,
+                {image, f.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}), f.ImageAddress(), exec},
+                f.AddMemory(memory, 0x1b4u))
+          : f.Emit(ValueOpcode::ImageQueryDimensions, {image, f.ImageAddress(), exec},
+                f.AddMemory(memory, 0x1b4u));
       f.Emit(ValueOpcode::ReferenceU32, {f.Emit(ValueOpcode::CompositeExtractU32x4, {size, Value(0u)})});
     });
     if (variant == Variant::QueryThenSample)
@@ -8264,8 +8261,9 @@ void TestQueryOnlyImageWaterfall() {
       });
     return fixture;
   };
-  for (const bool loop : {false, true}) {
-    auto fixture = make(Variant::SelectedLane, loop);
+  for (const auto [loop, lod] : std::array{std::pair{false, false}, std::pair{true, false},
+                                           std::pair{false, true}, std::pair{true, true}}) {
+    auto fixture = make(Variant::SelectedLane, loop, lod);
     fixture->PlanAndTrack();
     const auto plan = ExtractResourcePlan(fixture->program);
     Check(plan.info.images.size() == 1u, "selected-lane query lost its image");
@@ -8301,6 +8299,7 @@ void TestQueryOnlyImageWaterfall() {
                        span.first + span.second <= memory.base + TableOffset + (SelectedKey + 1u) * RowBytes;
               }),
           "selected-lane query did not materialize only the selected key's rows");
+    ApplyResourceSpecialization(fixture->program, specialization);
   }
   for (const bool loop : {false, true}) {
     for (const auto variant : {Variant::Query, Variant::QueryThenSample}) {

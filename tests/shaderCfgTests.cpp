@@ -4101,6 +4101,26 @@ void TestPixelAncillaryLayerInput() {
         "high-word write kept ancillary bits that are never read");
   CheckSpirvBinaryValidates(high_word_result.spirv);
 
+  constexpr uint32_t v_cmp_eq_f32 = 0x02;
+  constexpr uint32_t s_and_saveexec_b64 = 0x24;
+  constexpr uint32_t vcc = 106;
+  const uint32_t partial_exec_word[] = {
+      EncodeVopc(v_cmp_eq_f32, 256, 1),
+      EncodeSop1(s_and_saveexec_b64, 10, vcc),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop3Word0(0x148, 7), EncodeVop3Word1(5 + 256, 128 + 16, 128 + 16),
+      EncodeVop1(0x01, 5, 3 + 256),
+      EncodeExp0(0x00, 0x7), EncodeExp1(5, 6, 7, 0), EncodeSopp(0x01),
+  };
+  auto partial_exec_result = RecompileForTest(partial_exec_word, options);
+  Check(ProgramHasInput(partial_exec_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(partial_exec_result.program,
+                             StageInputKind::PackedAncillary),
+        "a later write under the same partial EXEC kept the high-word write's ancillary bits");
+  CheckSpirvBinaryValidates(partial_exec_result.spirv);
+
   constexpr uint32_t sdwa_low_word = 4;
   const uint32_t nested_word[] = {
       EncodeSop1(0x04, 8, 126), EncodeSop1(0x0a, 10, 126),

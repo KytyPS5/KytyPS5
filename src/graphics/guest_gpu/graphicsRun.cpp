@@ -74,15 +74,23 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
-	Common::LockGuard lock(m_queue_mutex);
-	EXIT_IF(!m_accepting);
-	m_commands.push_back(std::move(command));
-	m_pending_commands.fetch_add(1, std::memory_order_release);
-	m_work_available.Signal();
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		EXIT_IF(!m_accepting);
+		m_commands.push_back(std::move(command));
+		m_pending_commands.fetch_add(1, std::memory_order_release);
+		m_work_available.Signal();
+	}
+
+	auto* video_out = m_renderer.GetVideoOut();
+	if (video_out != nullptr) {
+		video_out->NotifyGpuCommandQueued();
+	}
+	
 }
 
 void GuestGpu::ProcessCommands() {
-	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
+	while (HasPendingCommands()) {
 		Common::UniqueFunction<void> command;
 		{
 			Common::LockGuard lock(m_queue_mutex);
@@ -93,6 +101,10 @@ void GuestGpu::ProcessCommands() {
 		}
 		command();
 	}
+}
+
+bool GuestGpu::HasPendingCommands() const {
+	return m_pending_commands.load(std::memory_order_acquire) != 0;
 }
 
 void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
@@ -583,7 +595,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();
-			continue;
+			continue; 
 		}
 
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
@@ -912,7 +924,8 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	BufferFlush();
 
-	m_renderer.GetVideoOut().WaitFlipDone(label);
+	EXIT_NOT_IMPLEMENTED(m_renderer.GetVideoOut() == nullptr);
+	m_renderer.GetVideoOut()->WaitFlipDone(label);
 }
 
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
@@ -1084,15 +1097,18 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(
-	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
+	    [&renderer = m_renderer, request] { 
+			EXIT_NOT_IMPLEMENTED(renderer.GetVideoOut() == nullptr);
+			renderer.GetVideoOut()->CompleteFlip(request); });
 	GetScheduler().Flush();
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	auto& command = CurrentBuffer();
-	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
+	EXIT_NOT_IMPLEMENTED(m_renderer.GetVideoOut() == nullptr);
+	m_renderer.GetVideoOut()->PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
-	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
+	    [this, request_id] { m_renderer.GetVideoOut()->CompleteFlip(request_id); });
 	GetScheduler().Flush();
 }
 

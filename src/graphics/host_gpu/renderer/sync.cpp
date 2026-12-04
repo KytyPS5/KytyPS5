@@ -53,9 +53,10 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
                              int64_t flip_arg) {
 	for (;;) {
 		uint64_t   request_id = 0;
-		auto&      video_out  = buffer.GetContext().GetVideoOut();
+		auto*      video_out  = buffer.GetContext().GetVideoOut();
+		EXIT_NOT_IMPLEMENTED(video_out == nullptr);
 		const auto result =
-		    video_out.SubmitFlipFromGpu(buffer, handle, index, flip_mode, flip_arg, request_id);
+		    video_out->SubmitFlipFromGpu(buffer, handle, index, flip_mode, flip_arg, request_id);
 		if (result == OK) {
 			EXIT_IF(request_id == 0);
 			return request_id;
@@ -65,7 +66,7 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 			     "\n",
 			     result, handle, index, flip_mode, flip_arg);
 		}
-		video_out.WaitForSubmitSlot(handle);
+		video_out->WaitForSubmitSlot(handle);
 	}
 }
 

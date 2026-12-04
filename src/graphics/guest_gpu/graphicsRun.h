@@ -44,6 +44,8 @@ public:
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
+	void              ProcessCommands();
+	[[nodiscard]] bool HasPendingCommands() const;
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
 	static constexpr uint32_t QueuesPerComputePipe = 8;
@@ -63,7 +65,7 @@ private:
 	};
 
 	void              Enqueue(Submission submission);
-	void              ProcessCommands();
+	
 	bool              Process(Submission& submission);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);

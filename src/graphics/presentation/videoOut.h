@@ -38,6 +38,7 @@ public:
 	void CompleteFlip(uint64_t request_id);
 	void WaitForSubmitSlot(int handle);
 	void WaitFlipDone(const uint64_t* label);
+    void NotifyGpuCommandQueued();
 
 	[[nodiscard]] Impl& State() noexcept;
 

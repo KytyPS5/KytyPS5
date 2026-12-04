@@ -54,9 +54,8 @@ GuestGpu& RenderContext::GetGpu() const {
 	return *m_gpu;
 }
 
-VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
-	EXIT_IF(m_video_out == nullptr);
-	return *m_video_out;
+VideoOut::VideoOutDriver* RenderContext::GetVideoOut() const {
+	return m_video_out;
 }
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {

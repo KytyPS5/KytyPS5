@@ -3435,7 +3435,7 @@ int KYTY_SYSV_ABI PthreadSetcanceltype(int type, int* old_type) {
 	switch (type) {
 		case 0: ptype = PTHREAD_CANCEL_DEFERRED; break;
 		case 2: ptype = PTHREAD_CANCEL_ASYNCHRONOUS; break;
-		default: EXIT("unknown type: %d", type);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
 	int result = pthread_setcanceltype(ptype, old_type);
@@ -4045,6 +4045,12 @@ int KYTY_SYSV_ABI pthread_setcancelstate(int state, int* old_state) {
 	PRINT_NAME();
 
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadSetcancelstate(state, old_state));
+}
+
+int KYTY_SYSV_ABI pthread_setcanceltype(int type, int* old_type) {
+	PRINT_NAME();
+
+	return POSIX_PTHREAD_CALL(LibKernel::PthreadSetcanceltype(type, old_type));
 }
 
 int KYTY_SYSV_ABI pthread_setprio(LibKernel::Pthread thread, int prio) {

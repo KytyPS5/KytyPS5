@@ -2221,6 +2221,7 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC("EotR8a3ASf4", Posix::pthread_self);
 	LIB_FUNC("9vyP6Z7bqzc", Posix::pthread_rename_np);
 	LIB_FUNC_POSIX_KERNEL("lZzFeSxPl08", Posix::pthread_setcancelstate);
+	LIB_FUNC_POSIX_KERNEL("2dEhvvjlq30", Posix::pthread_setcanceltype);
 	LIB_FUNC("a2P9wYGeZvc", Posix::pthread_setprio);
 	LIB_FUNC("FIs3-UQT9sg", Posix::pthread_getschedparam);
 	LIB_FUNC_IN("libkernel", "P41kTWUS3EI", Posix::pthread_getschedparam);

@@ -5,6 +5,7 @@
 #include "common/timer.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "libs/errno.h"
 
 #include <gtest/gtest.h>
 
@@ -32,6 +33,20 @@ TEST(KernelThread, PosixSoloschedAttributeRoundTrips) {
 	EXPECT_EQ(LibKernel::PthreadAttrGetsolosched(&attr, &solosched), 0);
 	EXPECT_EQ(solosched, 1);
 	EXPECT_EQ(LibKernel::PthreadAttrDestroy(&attr), 0);
+}
+
+TEST(KernelThread, PosixCancelTypeRoundTrips) {
+	int old_type = 0;
+	ASSERT_EQ(Libs::Posix::pthread_setcanceltype(2, &old_type), 0);
+	EXPECT_EQ(old_type, 0);
+	ASSERT_EQ(Libs::Posix::pthread_setcanceltype(0, &old_type), 0);
+	EXPECT_EQ(old_type, 2);
+}
+
+TEST(KernelThread, PosixCancelTypeRejectsUnknownValues) {
+	int old_type = 7;
+	EXPECT_EQ(Libs::Posix::pthread_setcanceltype(1, &old_type), Libs::Posix::POSIX_EINVAL);
+	EXPECT_EQ(old_type, 7);
 }
 
 TEST(KernelThread, ThreadsWithoutACpuSetTakeTheCreatorsCpus) {

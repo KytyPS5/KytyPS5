@@ -2429,6 +2429,11 @@ public:
     constexpr VkDeviceSize hole = 1ull << 20;
     constexpr uint32_t written = 0x5a3c5a3cu;
     constexpr uint32_t stale = 0;
+    constexpr uint64_t edge_page = small_offset + TRACKER_PAGE_SIZE;
+    constexpr uint64_t edge_offset = edge_page + TRACKER_PAGE_SIZE / 2;
+    constexpr uint32_t edge_extent = 32;
+    constexpr uint64_t edge_bytes = uint64_t{edge_extent} * edge_extent * sizeof(uint32_t);
+    constexpr uint32_t guest_edge = 0x11223344u;
     constexpr auto earlier_publication = std::chrono::milliseconds(200);
     EnsureRuntimeContext();
     VmaBudget runtime[VK_MAX_MEMORY_HEAPS]{};
@@ -2493,6 +2498,15 @@ public:
                                          written),
               "failed to write the small image the allocation retires");
       LibKernel::Memory::WriteBacking(base + small_offset, &stale, sizeof(stale));
+      auto edge_desc = MakeLinearDesc(base + edge_offset, edge_bytes, vk::Format::eR8G8B8A8Unorm,
+                                      Prospero::BufferFormat::k8_8_8_8UNorm,
+                                      Prospero::ImageType::kColor2D, {edge_extent, edge_extent, 1}, 1,
+                                      4, 1);
+      const auto edge_image = cache.FindImage(edge_desc);
+      Require(name, "written edge image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + edge_offset, edge_bytes,
+                                         written),
+              "failed to write the edge image the allocation retires");
       auto desc = MakeLinearDesc(base, image_size, vk::Format::eR8G8B8A8Unorm,
                                  Prospero::BufferFormat::k8_8_8_8UNorm,
                                  Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
@@ -2522,6 +2536,8 @@ public:
       cache.InvalidateMemory(base + small_offset + small_bytes, sizeof(stale));
       Require(name, "maybe-dirty small image", cache.GetImage(small_image).IsMaybeCpuDirty(),
               "a CPU write next to the small image did not leave it maybe-dirty");
+      cache.InvalidateMemory(base + edge_page, sizeof(stale));
+      LibKernel::Memory::WriteBacking(base + edge_offset, &guest_edge, sizeof(guest_edge));
       TextureCacheTestAccess::SkipFrames(cache, 1);
       scheduler.DeferPriorityOperation(
           [earlier_publication] { std::this_thread::sleep_for(earlier_publication); });
@@ -2542,6 +2558,12 @@ public:
               "the small image was not released");
       Require(name, "published maybe-dirty GPU write", published_small == written,
               "a maybe-dirty image was released without its GPU write");
+      uint32_t edge_word = 0;
+      LibKernel::Memory::TryReadBacking(base + edge_offset, &edge_word, sizeof(edge_word));
+      Require(name, "retired edge image", !TextureCacheTestAccess::Contains(cache, edge_image),
+              "the image with a guest write on its untracked edge was not released");
+      Require(name, "guest write on an untracked edge", edge_word == guest_edge,
+              "an idle image was written back over a guest write to its untracked edge");
       for (const auto filler : fillers) {
         vmaFreeMemory(graphics.allocator, filler);
       }

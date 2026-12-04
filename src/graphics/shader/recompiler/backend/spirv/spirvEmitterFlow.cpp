@@ -216,24 +216,19 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	                                  ? IR::StageInputKind::BaryCoordNoPerspective
 	                                  : IR::StageInputKind::BaryCoordSmooth;
 	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
-	uint32_t   sum              = 0;
-	for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+	// V_INTERP_P1/P2 compute P0 + I * (P1 - P0) + J * (P2 - P0); I and J are weights 1 and 2.
+	const auto base = select(LoadVertexParameter(state, input, 0, chan));
+	auto       sum  = base;
+	for (uint32_t vertex = 1; vertex < 3u; vertex++) {
 		const auto pointer = state.builder.AllocateId();
 		const auto weight  = state.builder.AllocateId();
-		const auto product = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain,
 		                          TypePointer(state, spv::StorageClassInput, TypeF32(state)),
 		                          pointer, barycentric, ConstantU32(state, vertex));
 		state.builder.AddFunction(spv::OpLoad, TypeF32(state), weight, pointer);
-		state.builder.AddFunction(spv::OpFMul, TypeF32(state), product,
-		                          select(LoadVertexParameter(state, input, vertex, chan)), weight);
-		if (vertex == 0u) {
-			sum = product;
-		} else {
-			const auto next = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpFAdd, TypeF32(state), next, sum, product);
-			sum = next;
-		}
+		const auto delta = Binary(state, spv::OpFSub, TypeF32(state),
+		                          select(LoadVertexParameter(state, input, vertex, chan)), base);
+		sum = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, delta, weight, sum);
 	}
 	return sum;
 }
@@ -532,8 +527,12 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto data = ctx.Arg(inst, 0);
 		if (exp.kind == IR::ExportTargetKind::Primitive) {
 			if (state.program.stage == ShaderType::Mesh) {
-				state.builder.AddFunction(spv::OpStore, MeshPrimitivePointer(state),
-				                          ExportRawComponent(ctx, data, 0));
+				for (uint32_t component = 0; component < state.mesh_primitive_data.size(); ++component) {
+					if (state.mesh_primitive_data[component] && (exp.en & (1u << component))) {
+						state.builder.AddFunction(spv::OpStore, MeshPrimitivePointer(state, component),
+						                          ExportRawComponent(ctx, data, component));
+					}
+				}
 			}
 			return;
 		}

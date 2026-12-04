@@ -1300,20 +1300,23 @@ static uint32_t CpWaitFlipDone(CommandProcessor& cp, const uint32_t* block, uint
 KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	KYTY_PROFILER_FUNCTION();
 
-	// Driver user data has R = 1 in a DCB and R = 0 on a compute queue.
-	if ((KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue()) &&
-	    buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2) {
+	const bool user_data = (buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2);
+	// Tagged driver operations have R = 1 in a DCB and R = 0 on a compute queue; internal packets,
+	// among them a DCB semaphore's R = 0 begin tag, are skipped on any queue.
+	if (user_data && (KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue())) {
 		switch (buffer[1] & 0xff000000u) {
 			case Pm4::USERDATA_TAG_FLIP: return CpFlip(cp, KYTY_PM4_R(cmd_id), buffer, dw);
 			case Pm4::USERDATA_TAG_WAIT_FLIP_DONE: return CpWaitFlipDone(cp, buffer, dw);
+			case Pm4::USERDATA_TAG_WORKLOAD_ACTIVE: return Pm4::WORKLOAD_ACTIVE_PACKET_DW - 1u;
+			case Pm4::USERDATA_TAG_WORKLOAD_COMPLETE: return Pm4::WORKLOAD_COMPLETE_PACKET_DW - 1u;
 			case Pm4::USERDATA_TAG_RESET_QUEUE:
 				cp.ResetQueue(buffer[1]);
 				return KYTY_PM4_LEN(cmd_id) - 1u;
 			default: break;
 		}
-		if (Agc::AgcIsInternalDataPacket(cmd_id, buffer)) {
-			return KYTY_PM4_LEN(cmd_id) - 1u;
-		}
+	}
+	if (user_data && Agc::AgcIsInternalDataPacket(cmd_id, buffer)) {
+		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
 	auto raw_cmd_offset = buffer[0];
@@ -1791,7 +1794,6 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::VGT_HOS_MAX_TESS_LEVEL,
 	                             Pm4::VGT_HOS_MIN_TESS_LEVEL,
 	                             Pm4::VGT_ESGS_RING_ITEMSIZE,
-	                             Pm4::VGT_PRIMITIVEID_EN,
 	                             Pm4::VGT_REUSE_OFF,
 	                             Pm4::VGT_TESS_DISTRIBUTION,
 	                             Pm4::VGT_PRIMITIVEID_RESET,
@@ -1828,6 +1830,7 @@ static constexpr auto MakeContextIndirectTable() {
 		cp.GetCtx().SetGsOutPrimType(value);
 	};
 	table[Pm4::VGT_TF_PARAM]          = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetTfParam(value); };
+	table[Pm4::VGT_PRIMITIVEID_EN] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetPrimitiveIdEnable(value & 1u); };
 	table[Pm4::VGT_DRAW_PAYLOAD_CNTL] = [](KYTY_HW_REG_ARGS) {
 		cp.GetCtx().SetDrawPayloadControl(value);
 	};
@@ -1868,6 +1871,8 @@ static constexpr auto MakeContextIndirectTable() {
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, EXEC_ON_NOOP) != 0;
 		db_shader_control.alpha_to_mask_disable =
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, ALPHA_TO_MASK_DISABLE) != 0;
+		db_shader_control.depth_before_shader =
+		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, DEPTH_BEFORE_SHADER) != 0;
 		cp.GetCtx().SetDepthShaderControl(db_shader_control);
 	};
 

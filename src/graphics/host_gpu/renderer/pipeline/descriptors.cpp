@@ -483,7 +483,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 
 	auto& texture_cache = m_context.GetTextureCache();
-	if (descriptor.IsNull()) {
+	if (descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	// Image heap resolves do not follow the draws that sample them and storage access is not

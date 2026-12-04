@@ -1838,6 +1838,7 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   using WriteAddress = int (KYTY_SYSV_ABI *)(void *, volatile uint64_t *, uint64_t);
   using WriteImmediately = int (KYTY_SYSV_ABI *)(void *, volatile uint64_t *, uint64_t,
                                                uint32_t);
+  using MeasureWaitAddress = int (KYTY_SYSV_ABI *)(volatile uint64_t *, uint64_t, uint8_t, uint8_t);
   using MeasureWriteAddress = uint64_t (KYTY_SYSV_ABI *)(volatile uint64_t *, uint64_t);
   using MeasureWriteImmediately = uint64_t (KYTY_SYSV_ABI *)(volatile uint64_t *, uint64_t,
                                                            uint32_t);
@@ -1856,6 +1857,8 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
   const auto set_buffer = reinterpret_cast<SetBuffer>(find("N-FSPA4S3nI"));
   const auto offset = reinterpret_cast<Offset>(find("GnxKOHEawhk"));
   const auto wait_address = reinterpret_cast<WaitAddress>(find("DLfoNxTFNVk"));
+  const auto measure_wait_address = reinterpret_cast<MeasureWaitAddress>(find("0BMj1hgG+kE"));
+  const auto measure_wait_address_alias = reinterpret_cast<MeasureWaitAddress>(find("jIlc4p5dSD0"));
   const auto wait_counter = reinterpret_cast<WaitCounter>(find("cQb8Zr8Q0Y0"));
   const auto write_counter = reinterpret_cast<WriteCounter>(find("jK+yuYCI7MA"));
   const auto write_counter_on_completion =
@@ -1920,6 +1923,25 @@ void CheckAmprOrdering(Loader::SymbolDatabase &symbols, uint32_t file_id) {
                 fence == literal.value,
             "bounded write preserves all sixty-four literal bits");
     }
+  }
+  struct LiteralWait { uint64_t value; int size; };
+  for (const auto &literal : {LiteralWait{0, 8}, LiteralWait{1, 12}, LiteralWait{UINT32_MAX, 12},
+                              LiteralWait{uint64_t{1} << 32, 16}}) {
+    reset(1, literal.size);
+    auto *command_buffer = buffers[0].header.data();
+    uint64_t fence = 0;
+    Check(measure_wait_address(&fence, literal.value, 6, 1) == literal.size &&
+              measure_wait_address_alias(&fence, literal.value, 0, 0) == literal.size &&
+              wait_address(command_buffer, &fence, literal.value, 0, 0) == OK &&
+              offset(command_buffer) == literal.size,
+          "wait on address fits exactly its measured command size");
+    constexpr auto Invalid = Libs::LibKernel::KERNEL_ERROR_EINVAL;
+    auto *misaligned = reinterpret_cast<uint64_t *>(reinterpret_cast<char *>(&fence) + 4);
+    Check(measure_wait_address(misaligned, literal.value, 0, 0) == Invalid &&
+              measure_wait_address(&fence, literal.value, 7, 0) == Invalid &&
+              measure_wait_address(&fence, literal.value, 0, 2) == Invalid &&
+              wait_address(command_buffer, &fence, literal.value, 0, 2) == Invalid,
+          "wait on address rejects a misaligned address, comparison or flush");
   }
   reset(1, 24);
   auto *short_batch = buffers[0].header.data();

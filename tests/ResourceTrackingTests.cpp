@@ -139,11 +139,6 @@ struct Fixture {
   void PlanAndTrack() { PlanAndTrack({.compute = &compute_info}); }
 
   void PlanAndTrack(Libs::Graphics::ShaderStageInputInfo input) {
-    for (size_t index = 0; index < program.blocks.size(); ++index) {
-      const auto condition = program.blocks[index]->condition;
-      if (!condition.IsEmpty())
-        Emit(ValueOpcode::Reference, {condition}, 0, program.blocks[index]);
-    }
     for (auto *target : program.blocks) {
       for (auto &inst : *target) {
         if (inst.HasUses() || inst.MayHaveSideEffects() ||
@@ -818,7 +813,7 @@ void TestWaterfallImageTable() {
               {guard, fixture->Emit(ValueOpcode::IEqual32, {image_words[word], local})});
       }
     }
-    fixture->program.blocks[0]->condition = guard;
+    fixture->program.blocks[0]->SetCondition(guard);
     fixture->program.blocks[0]->terminator = {
         .kind = CFG::TerminatorKind::ConditionalBranch,
         .true_block = fixture->program.blocks[1u],
@@ -977,7 +972,7 @@ void TestNestedPointerImageTable() {
       carried->AddPhiOperand(entry, Value(0u));
       carried->AddPhiOperand(fixture->block,
           fixture->Emit(ValueOpcode::SelectU32, {active, key, Value(carried)}));
-      fixture->block->condition = active;
+      fixture->block->SetCondition(active);
       key = Value(carried);
     }
     const auto unbounded_key = key;
@@ -1221,7 +1216,7 @@ void TestIndexedPointerImageTable() {
     auto* merge = fixture->AddBlock();
     entry->AddBranch(left);
     entry->AddBranch(right);
-    entry->condition = choice;
+    entry->SetCondition(choice);
     entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                         .true_block = left, .false_block = right};
     for (auto* from : {left, right}) {
@@ -1641,7 +1636,8 @@ void TestGuardedDirectImageTable() {
     if (guard != Guard::Plain && guard != Guard::SccNonZero) {
       condition = fixture.Emit(ValueOpcode::ConditionRef, {condition}, kind, finite ? middle : entry);
     }
-    fixture.program.blocks[0]->condition = condition;
+    if (!finite && guard != Guard::BoundBranchSpecific && guard != Guard::BoundMismatched)
+      fixture.program.blocks[0]->SetCondition(condition);
     fixture.program.blocks[0]->terminator = {
         .kind = CFG::TerminatorKind::ConditionalBranch,
         .true_block = fixture.program.blocks[guard == Guard::Zero ? 1u : 4u],
@@ -1655,12 +1651,11 @@ void TestGuardedDirectImageTable() {
         .kind = bypass ? CFG::TerminatorKind::Branch : CFG::TerminatorKind::Return,
         .true_block = fixture.program.blocks[3u]};
     if (finite) {
-      entry->condition = {};
       entry->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = middle};
-      middle->condition = condition;
+      middle->SetCondition(condition);
       middle->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = guard == Guard::FiniteXor ? latch : exit, .false_block = before_sample};
-      before_sample->condition = fixture.Emit(ValueOpcode::IEqual32, {varying, Value(0u)}, 0, before_sample);
+      before_sample->SetCondition(fixture.Emit(ValueOpcode::IEqual32, {varying, Value(0u)}, 0, before_sample));
       before_sample->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = sample, .false_block = latch};
       sample->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = latch};
@@ -1672,21 +1667,21 @@ void TestGuardedDirectImageTable() {
       }
     }
     if (guard == Guard::BoundDiamond || exec_bound) {
-      middle->condition = fixture.Emit(ValueOpcode::IEqual32,
-          {mask, Value(1u)});
+      middle->SetCondition(fixture.Emit(ValueOpcode::IEqual32,
+          {mask, Value(1u)}));
       middle->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = before_sample, .false_block = sample};
     } else if (guard == Guard::BoundBranchSpecific || guard == Guard::BoundMismatched) {
-      entry->condition = fixture.Emit(ValueOpcode::IEqual32,
-          {mask, Value(1u)});
+      entry->SetCondition(fixture.Emit(ValueOpcode::IEqual32,
+          {mask, Value(1u)}));
       entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = middle, .false_block = before_sample};
-      middle->condition = condition;
+      middle->SetCondition(condition);
       middle->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = exit, .false_block = sample};
       if (guard == Guard::BoundMismatched) {
-        before_sample->condition = fixture.Emit(ValueOpcode::UGreaterThanEqual32,
-            {key, fixture.UserData(2)});
+        before_sample->SetCondition(fixture.Emit(ValueOpcode::UGreaterThanEqual32,
+            {key, fixture.UserData(2)}));
         before_sample->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
             .true_block = exit, .false_block = sample};
       }
@@ -2127,13 +2122,13 @@ void TestBoundedComputeImageLoop() {
       }
       if (variant == Variant::ForwardedBranch) {
         forward->AddBranch(exit);
-        forward->condition = initial_active;
+        forward->SetCondition(initial_active);
         forward->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                               .true_block = header, .false_block = exit};
       }
       if (detour != nullptr) {
         latch->AddBranch(detour);
-        latch->condition = initial_active;
+        latch->SetCondition(initial_active);
         latch->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                             .true_block = forward, .false_block = detour};
         detour->AddBranch(forward);
@@ -2193,8 +2188,8 @@ void TestBoundedComputeImageLoop() {
         block->AddBranch(fixture.program.blocks[yes]);
         block->AddBranch(fixture.program.blocks[no]);
         const auto inverse = fixture.Emit(ValueOpcode::LogicalNot, {predicate}, 0, block);
-        fixture.program.blocks[index]->condition =
-            fixture.Emit(ValueOpcode::ConditionRef, {inverse}, kind, block);
+        fixture.program.blocks[index]->SetCondition(
+            fixture.Emit(ValueOpcode::ConditionRef, {inverse}, kind, block));
         fixture.program.blocks[index]->terminator = {
             .kind = CFG::TerminatorKind::ConditionalBranch,
             .true_block = fixture.program.blocks[yes],
@@ -2237,15 +2232,15 @@ void TestBoundedComputeImageLoop() {
                     : CFG::BranchCondition::ExecZero, header);
       if (variant == Variant::Nonzero || variant == Variant::WrongPolarity)
         condition = fixture.Emit(ValueOpcode::LogicalNot, {condition}, 0, header);
-      fixture.program.blocks[1]->condition = condition;
+      fixture.program.blocks[1]->SetCondition(condition);
       if (variant == Variant::PreviousBound) {
         previous->AddPhiOperand(entry, Value(false));
         previous->AddPhiOperand(latch, in_range);
         const auto continuing = fixture.Emit(ValueOpcode::LogicalOr,
             {in_range, Value(previous)}, 0, latch);
-        fixture.program.blocks[3]->condition =
+        fixture.program.blocks[3]->SetCondition(
             fixture.Emit(ValueOpcode::ConditionRef, {continuing},
-                         CFG::BranchCondition::SccNonZero, latch);
+                         CFG::BranchCondition::SccNonZero, latch));
       }
     }
     const auto step = fixture.Emit(ValueOpcode::IAdd32,
@@ -2259,7 +2254,7 @@ void TestBoundedComputeImageLoop() {
       const auto choose = [](Block *from, Block *yes, Block *no, Value condition) {
         from->AddBranch(yes);
         from->AddBranch(no);
-        from->condition = condition;
+        from->SetCondition(condition);
         from->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                            .true_block = yes, .false_block = no};
       };
@@ -2596,7 +2591,7 @@ void TestDescendingImageRange() {
     const auto choose = [](Block *from, Block *yes, Block *no, Value condition) {
       from->AddBranch(yes);
       from->AddBranch(no);
-      from->condition = condition;
+      from->SetCondition(condition);
       from->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                          .true_block = yes, .false_block = no};
     };
@@ -3028,11 +3023,11 @@ void TestUniformizedMaterialImageKeys() {
         ValueOpcode::Phi, {}, static_cast<uint64_t>(Type::U32));
     const auto mask = Value(&mask_phi);
     const auto active = Value(&active_phi);
-    fixture.program.blocks[2]->condition =
+    fixture.program.blocks[2]->SetCondition(
         branch(fixture.Emit(ValueOpcode::LogicalNot, {active}, 0, inactive),
                variant == Variant::WrongExit ? CFG::BranchCondition::ExecNonZero
                                              : CFG::BranchCondition::ExecZero,
-               inactive);
+               inactive));
     fixture.program.blocks[2]->terminator = {
         .kind = CFG::TerminatorKind::ConditionalBranch,
         .true_block = fixture.program.blocks[5u],
@@ -3041,9 +3036,9 @@ void TestUniformizedMaterialImageKeys() {
         ValueOpcode::INotEqual32, {Value(0u), mask}, 0, sentinel);
     const auto bit_guard = fixture.Emit(
         ValueOpcode::LogicalAnd, {active, nonzero}, 0, sentinel);
-    fixture.program.blocks[3]->condition =
+    fixture.program.blocks[3]->SetCondition(
         branch(fixture.Emit(ValueOpcode::LogicalNot, {bit_guard}, 0, sentinel),
-               CFG::BranchCondition::ExecZero, sentinel);
+               CFG::BranchCondition::ExecZero, sentinel));
     fixture.program.blocks[3]->terminator = {
         .kind = CFG::TerminatorKind::ConditionalBranch,
         .true_block = fixture.program.blocks[5u],
@@ -3064,8 +3059,8 @@ void TestUniformizedMaterialImageKeys() {
         {mask, removed}, 0, bit);
     const auto continuation = fixture.Emit(
         ValueOpcode::LogicalAnd, {bit_guard, active_on_entry}, 0, bit);
-    fixture.program.blocks[4]->condition =
-        branch(continuation, CFG::BranchCondition::ExecNonZero, bit);
+    fixture.program.blocks[4]->SetCondition(
+        branch(continuation, CFG::BranchCondition::ExecNonZero, bit));
     fixture.program.blocks[4]->terminator = {
         .kind = CFG::TerminatorKind::ConditionalBranch,
         .true_block = fixture.program.blocks[1u],
@@ -3183,9 +3178,9 @@ void TestUniformizedMaterialImageKeys() {
         sample_active_phi->AddPhiOperand(sample_entry, initial);
         sample_active = Value(sample_active_phi);
       }
-      fixture.program.blocks[6]->condition =
+      fixture.program.blocks[6]->SetCondition(
           branch(variant == Variant::EmptyFirstEntry ? enabled : initial,
-                 CFG::BranchCondition::ExecNonZero, choose);
+                 CFG::BranchCondition::ExecNonZero, choose));
       fixture.program.blocks[6]->terminator = {
           .kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = fixture.program.blocks[sample_entry_id],
@@ -3201,9 +3196,9 @@ void TestUniformizedMaterialImageKeys() {
     const auto sample_guard = fixture.Emit(
         ValueOpcode::LogicalAnd, {sample_active, compared}, 0, key_block);
     if (!first_lane) {
-      fixture.program.blocks[6]->condition = branch(
+      fixture.program.blocks[6]->SetCondition(branch(
           fixture.Emit(ValueOpcode::LogicalNot, {sample_guard}, 0, choose),
-          CFG::BranchCondition::ExecZero, choose);
+          CFG::BranchCondition::ExecZero, choose));
       fixture.program.blocks[6]->terminator = {
           .kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = fixture.program.blocks[8u],
@@ -3257,9 +3252,9 @@ void TestUniformizedMaterialImageKeys() {
       if (variant == Variant::WideningFirstBackedge)
         remaining = fixture.Emit(ValueOpcode::LogicalOr, {remaining, enabled}, 0, sample);
       sample_active_phi->AddPhiOperand(sample, remaining);
-      fixture.program.blocks[7]->condition = branch(
+      fixture.program.blocks[7]->SetCondition(branch(
           variant == Variant::WrongFirstBackedge ? sample_guard : remaining,
-          CFG::BranchCondition::ExecNonZero, sample);
+          CFG::BranchCondition::ExecNonZero, sample));
       fixture.program.blocks[7]->terminator = {
           .kind = CFG::TerminatorKind::ConditionalBranch,
           .true_block = fixture.program.blocks[9u],
@@ -3450,7 +3445,8 @@ void TestIndexedMaterialImageKeys() {
     const auto lane = f.Emit(ValueOpcode::GetBuiltin,
         {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
     const auto active = f.Emit(ValueOpcode::INotEqual32, {lane, Value(UINT32_MAX)});
-    entry->condition = f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero);
+    if (!shared)
+      entry->SetCondition(f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero));
     entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                          .true_block = body, .false_block = done};
     body->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = shared ? later : done};
@@ -3481,7 +3477,7 @@ void TestIndexedMaterialImageKeys() {
           owner_key = key;
           const auto equal = f.Emit(ValueOpcode::IEqual32, {key, selected}, 0, entry);
           const auto guard = f.Emit(ValueOpcode::LogicalAnd, {active, equal}, 0, entry);
-          entry->condition = f.Emit(ValueOpcode::ConditionRef, {guard}, CFG::BranchCondition::ExecNonZero, entry);
+          entry->SetCondition(f.Emit(ValueOpcode::ConditionRef, {guard}, CFG::BranchCondition::ExecNonZero, entry));
         }
       }
       const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(5u)}, 0, use);
@@ -3715,7 +3711,7 @@ void TestPointerTableIndexedMaterialKeys() {
   const auto key = f.Emit(ValueOpcode::ReadLane, {selected, f.UserData(6)});
   const auto guard = f.Emit(ValueOpcode::LogicalAnd,
       {active, f.Emit(ValueOpcode::IEqual32, {key, selected})});
-  entry->condition = f.Emit(ValueOpcode::ConditionRef, {guard}, CFG::BranchCondition::ExecNonZero);
+  entry->SetCondition(f.Emit(ValueOpcode::ConditionRef, {guard}, CFG::BranchCondition::ExecNonZero));
   entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                        .true_block = body, .false_block = done};
   body->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = done};
@@ -3818,7 +3814,7 @@ void TestGuardedMaterialImageKey() {
         f.AddMemory({.kind = ResourceKind::Buffer, .offset = 4u, .idxen = true}, 0x10u));
     const auto active = f.Emit(ValueOpcode::IEqual32, {index, Value(0u)});
     const auto branch = f.Emit(ValueOpcode::IEqual32, {f.UserData(0), Value(0u)});
-    entry->condition = f.Emit(ValueOpcode::ConditionRef, {branch}, CFG::BranchCondition::SccNonZero);
+    entry->SetCondition(f.Emit(ValueOpcode::ConditionRef, {branch}, CFG::BranchCondition::SccNonZero));
     entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = other, .false_block = merge};
     other->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
     merge->terminator.kind = CFG::TerminatorKind::Return;
@@ -4155,8 +4151,8 @@ void TestCompactScalarImageTable() {
         if (sharing == Sharing::Sibling) {
           owner_block = fixture.AddBlock();
           entry->AddBranch(owner_block);
-          entry->condition = fixture.Emit(ValueOpcode::INotEqual32,
-                                          {fixture.UserData(8u), Value(0u)});
+          entry->SetCondition(fixture.Emit(ValueOpcode::INotEqual32,
+                                           {fixture.UserData(8u), Value(0u)}));
         }
         target_block = fixture.AddBlock();
         entry->AddBranch(target_block);
@@ -4631,7 +4627,7 @@ void TestPrivateLdsForwarding() {
     entry->AddBranch(body);
     entry->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = body};
     if (variant == Variant::Bypass) {
-      entry->condition = active;
+      entry->SetCondition(active);
       entry->AddBranch(exit);
       entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                           .true_block = body, .false_block = exit};
@@ -4730,8 +4726,8 @@ void TestCountedRowImageSelector() {
         auto &mask = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U1));
         auto *restore = fixture.AddBlock();
         body->AddBranch(restore);
-        body->condition = fixture.Emit(ValueOpcode::INotEqual32,
-            {fixture.UserData(13u), Value(0u)}, 0, body);
+        body->SetCondition(fixture.Emit(ValueOpcode::INotEqual32,
+            {fixture.UserData(13u), Value(0u)}, 0, body));
         body->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                             .true_block = latch, .false_block = restore};
         branch(restore, latch);
@@ -4743,12 +4739,13 @@ void TestCountedRowImageSelector() {
         active = Value(&mask);
       } else {
         active = fixture.Emit(ValueOpcode::INotEqual32, {local, Value(0u)});
-        entry->condition = fixture.Emit(ValueOpcode::ConditionRef, {active},
-                                         CFG::BranchCondition::ExecNonZero);
+        auto condition = fixture.Emit(ValueOpcode::ConditionRef, {active},
+                                      CFG::BranchCondition::ExecNonZero);
         if (variant == Variant::UnprovenMask) {
-          entry->condition = fixture.Emit(ValueOpcode::INotEqual32,
+          condition = fixture.Emit(ValueOpcode::INotEqual32,
               {fixture.UserData(13u), Value(0u)});
         }
+        entry->SetCondition(condition);
         entry->AddBranch(prepare);
         entry->AddBranch(exit);
         entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
@@ -4759,8 +4756,8 @@ void TestCountedRowImageSelector() {
     Value initial(0u);
     if (variant == Variant::MergedInitial) {
       auto *zero = fixture.AddBlock();
-      prepare->condition = fixture.Emit(ValueOpcode::INotEqual32,
-          {fixture.UserData(13u), Value(0u)}, 0, prepare);
+      prepare->SetCondition(fixture.Emit(ValueOpcode::INotEqual32,
+          {fixture.UserData(13u), Value(0u)}, 0, prepare));
       prepare->AddBranch(zero);
       prepare->AddBranch(preheader);
       prepare->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
@@ -4803,24 +4800,28 @@ void TestCountedRowImageSelector() {
     if (variant == Variant::PreviousIteration) {
       header->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = body};
       latch->AddBranch(exit);
-      latch->condition = guard;
+      latch->SetCondition(guard);
       latch->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                             .true_block = header, .false_block = exit};
     } else {
       auto *outside = variant == Variant::SkippedIteration ? latch : exit;
       header->AddBranch(outside);
-      header->condition = variant == Variant::AnyBound
-          ? fixture.Emit(ValueOpcode::ConditionRef, {guard}, CFG::BranchCondition::ExecNonZero, header)
-          : variant == Variant::MissingBound
-              ? fixture.Emit(ValueOpcode::INotEqual32, {fixture.UserData(13u), Value(0u)}, 0, header)
-              : guard;
+      if (variant == Variant::AnyBound) {
+        header->SetCondition(fixture.Emit(ValueOpcode::ConditionRef, {guard},
+            CFG::BranchCondition::ExecNonZero, header));
+      } else if (variant == Variant::MissingBound) {
+        header->SetCondition(fixture.Emit(ValueOpcode::INotEqual32,
+            {fixture.UserData(13u), Value(0u)}, 0, header));
+      } else {
+        header->SetCondition(guard);
+      }
       header->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                             .true_block = body, .false_block = outside};
     }
     if (stable_index) {
       const auto backedge_count = fixture.Emit(ValueOpcode::ReadConstBuffer,
           {keys, count_offset}, fixture.AddMemory(scalar, 0x14), latch);
-      latch->condition = fixture.Emit(ValueOpcode::ULessThan32, {index, backedge_count}, 0, latch);
+      latch->SetCondition(fixture.Emit(ValueOpcode::ULessThan32, {index, backedge_count}, 0, latch));
       latch->AddBranch(body);
       latch->AddBranch(exit);
       latch->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
@@ -5106,7 +5107,7 @@ void TestSharedAppendSelectorBounds() {
                             CFG::BranchCondition kind) {
       from->AddBranch(yes);
       from->AddBranch(no);
-      from->condition = fixture.Emit(ValueOpcode::ConditionRef, {condition}, kind, from);
+      from->SetCondition(fixture.Emit(ValueOpcode::ConditionRef, {condition}, kind, from));
       from->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                          .true_block = yes, .false_block = no};
     };
@@ -5716,6 +5717,29 @@ void TestImagesSamplersAndAliases() {
         "unused sampler border color was not canonicalized");
 }
 
+// Tracking marks an image only when every use is a 32-bit atomic OR with an unused result.
+void TestUnreadAtomicOrImages() {
+  Fixture fixture;
+  const auto address = fixture.ImageAddress();
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Image;
+  memory.image_dimension = Decoder::ImageDimension::Dim2D;
+  const auto atomic = [&](ValueOpcode op, uint32_t source, uint32_t pc) {
+    const auto image = fixture.Image({Value(source), Value(0u), Value(0u), Value(0u), Value(0u),
+                                      Value(0u), Value(0u), Value(0u)}, pc);
+    return fixture.Emit(op, {image, address, Value(1u), Value(true)}, fixture.AddMemory(memory, pc));
+  };
+  atomic(ValueOpcode::ImageAtomicOr32, 0, 0);
+  fixture.Emit(ValueOpcode::ReferenceU32, {atomic(ValueOpcode::ImageAtomicOr32, 1, 4)});
+  atomic(ValueOpcode::ImageAtomicOr32, 2, 8);
+  atomic(ValueOpcode::ImageAtomicIAdd32, 2, 12);
+  fixture.PlanAndTrack();
+  const auto &images = fixture.program.info.images;
+  Check(images.size() == 3 && images[0].unread_or_only && !images[1].unread_or_only &&
+            !images[2].unread_or_only,
+        "image marking missed an unread atomic OR, or kept a used OR or another atomic");
+}
+
 void TestIndependentImageSamplerPairs() {
   Fixture fixture(ShaderType::Pixel);
   const auto address = fixture.ImageAddress();
@@ -6224,7 +6248,7 @@ void TestScalarDataReadControlFlow() {
       const auto lane = fixture.Emit(ValueOpcode::GetBuiltin,
           {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
       const auto varying = fixture.Emit(ValueOpcode::INotEqual32, {lane, Value(0u)});
-      fixture.block->condition = fixture.Emit(ValueOpcode::LogicalAnd, {varying, enabled});
+      fixture.block->SetCondition(fixture.Emit(ValueOpcode::LogicalAnd, {varying, enabled}));
       use = fixture.AddBlock();
       auto* done = fixture.AddBlock();
       fixture.block->AddBranch(use);
@@ -6368,8 +6392,8 @@ void TestBoundedFormattedBufferStore() {
     auto& phi = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
     phi.AddPhiOperand(entry, Value(0u));
     phi.AddPhiOperand(latch, f.Emit(ValueOpcode::IAdd32, {Value(&phi), Value(step)}, 0, latch));
-    header->condition = f.Emit(signed_count ? ValueOpcode::SLessThan32 : ValueOpcode::ULessThan32,
-                               {Value(&phi), count}, 0, header);
+    header->SetCondition(f.Emit(signed_count ? ValueOpcode::SLessThan32 : ValueOpcode::ULessThan32,
+                                {Value(&phi), count}, 0, header));
     f.block = body;
     const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {Value(&phi), Value(4u)});
     std::array<Value, 4> words;
@@ -6534,7 +6558,7 @@ std::unique_ptr<Fixture> MakeBufferRecordFixture(uint32_t step = 1u, bool bypass
     auto& phi = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
     phi.AddPhiOperand(entry, Value(0u));
     phi.AddPhiOperand(latch, f.Emit(ValueOpcode::IAdd32, {Value(&phi), Value(step)}, 0, latch));
-    header->condition = f.Emit(ValueOpcode::SLessThan32, {Value(&phi), count}, 0, header);
+    header->SetCondition(f.Emit(ValueOpcode::SLessThan32, {Value(&phi), count}, 0, header));
     f.block = body;
     key = Value(&phi);
   }
@@ -7150,7 +7174,7 @@ void TestPackedMaterialBufferStore() {
   f.block->AddBranch(body);
   f.block->AddBranch(exit);
   f.block->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = body, .false_block = exit};
-  f.block->condition = f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero);
+  f.block->SetCondition(f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero));
   f.block = body;
   const auto key = f.Emit(ValueOpcode::ReadFirstLane, {selected, active});
   const auto equal = f.Emit(ValueOpcode::IEqual32, {key, selected});
@@ -7884,8 +7908,8 @@ ResourcePlan ConditionalSamplerPlan(bool diamond, bool reverse, bool reverse_phi
   if (nonuniform) {
     flag = fixture.Emit(ValueOpcode::LaneId);
   }
-  fixture.program.blocks[0]->condition =
-      fixture.Emit(ValueOpcode::SGreaterThanEqual32, {flag, Value(0u)});
+  fixture.program.blocks[0]->SetCondition(
+      fixture.Emit(ValueOpcode::SGreaterThanEqual32, {flag, Value(0u)}));
   if (writable) {
     MemoryInfo memory;
     memory.kind = ResourceKind::Buffer;
@@ -8201,7 +8225,7 @@ void TestFiniteImageWaterfall() {
       (variant == Variant::Cycle ? merge : entry)->AddBranch(right);
       left->AddBranch(merge);
       right->AddBranch(merge);
-      entry->condition = variant == Variant::Cycle ? Value{} : choose;
+      if (variant != Variant::Cycle) entry->SetCondition(choose);
       entry->terminator = variant == Variant::Cycle
           ? Block::Terminator{.kind = CFG::TerminatorKind::Branch, .true_block = left}
           : Block::Terminator{.kind = CFG::TerminatorKind::ConditionalBranch,
@@ -8329,7 +8353,7 @@ void TestFiniteInlineSampler() {
   defined->AddBranch(merge);
   const auto lane = fixture.Emit(ValueOpcode::GetBuiltin,
       {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
-  entry->condition = fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
+  entry->SetCondition(fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)}));
   entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                       .true_block = defined, .false_block = merge};
   defined->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
@@ -8416,8 +8440,8 @@ void TestFiniteInlineSampler() {
   initial->AddBranch(alternate);
   initial->AddBranch(join);
   alternate->AddBranch(join);
-  initial->condition = adjusted.Emit(ValueOpcode::IEqual32,
-      {adjusted.Emit(ValueOpcode::LaneId), Value(0u)});
+  initial->SetCondition(adjusted.Emit(ValueOpcode::IEqual32,
+      {adjusted.Emit(ValueOpcode::LaneId), Value(0u)}));
   initial->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
                         .true_block = alternate, .false_block = join};
   alternate->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = join};
@@ -8460,7 +8484,7 @@ void TestFiniteImageBitScanSentinel() {
     const auto condition = fixture.Emit(nonzero ? ValueOpcode::INotEqual32 : ValueOpcode::IEqual32,
                                         {mask, Value(0u)});
     auto &guard = *fixture.program.blocks[0];
-    guard.condition = condition;
+    guard.SetCondition(condition);
     guard.terminator.kind = CFG::TerminatorKind::ConditionalBranch;
     guard.terminator.true_block = dispatch;
     guard.terminator.false_block = exit;
@@ -8468,9 +8492,8 @@ void TestFiniteImageBitScanSentinel() {
     const auto first = fixture.Emit(ValueOpcode::FindILsb32, {mask});
     const auto minimum = fixture.Emit(ValueOpcode::UMin32, {first, Value(32u)});
     const auto selector = fixture.Emit(ValueOpcode::ShiftLeftLogical32, {minimum, Value(2u)});
-    fixture.Emit(ValueOpcode::ReferenceU32, {selector});
     auto &table = *fixture.program.blocks[1];
-    table.indirect_target = selector;
+    table.SetIndirectTarget(selector);
     table.terminator.kind = CFG::TerminatorKind::IndirectBranch;
     table.terminator.indexed = true;
     table.terminator.cases = {{0u, load}, {128u, merge}};
@@ -8621,8 +8644,8 @@ void TestLoopExitAtomicBindsCarriedBuffer() {
           {f.Buffer(entry_words), lane, Value(0u), Value(0u), Value(uint8_t{42u}), Value(true)},
           f.AddMemory({.kind = ResourceKind::Buffer, .data_bits = 8u, .idxen = true}, 0x48u));
     }
-    header->condition = f.Emit(ValueOpcode::IEqual32, {lane, Value(0u)}, 0, header);
-    latch->condition = f.Emit(ValueOpcode::IEqual32, {lane, Value(1u)}, 0, latch);
+    header->SetCondition(f.Emit(ValueOpcode::IEqual32, {lane, Value(0u)}, 0, header));
+    latch->SetCondition(f.Emit(ValueOpcode::IEqual32, {lane, Value(1u)}, 0, latch));
     for (uint32_t word = 0; word < 4u; ++word) {
       auto &loop = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
       auto &merge = latch->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
@@ -8767,7 +8790,7 @@ void TestBoundedRelativeRegisterWrites() {
     const auto lane = fixture.Emit(ValueOpcode::GetBuiltin,
         {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
     const auto enabled = fixture.Emit(ValueOpcode::ULessThan32, {lane, Value(32u)});
-    fixture.program.blocks[0]->condition = enabled;
+    fixture.program.blocks[0]->SetCondition(enabled);
     const auto chunk = fixture.Emit(ValueOpcode::SelectU32,
                                     {enabled, Value(64u), Value(512u)});
     const auto initial_bound = fixture.Emit(ValueOpcode::ShiftRightLogical32,
@@ -8779,9 +8802,9 @@ void TestBoundedRelativeRegisterWrites() {
     auto &records = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
     const auto in_range = fixture.Emit(ValueOpcode::ULessThan32,
                                        {Value(&counter), Value(&bound)}, 0, header);
-    fixture.program.blocks[1]->condition =
+    fixture.program.blocks[1]->SetCondition(
         fixture.Emit(ValueOpcode::ConditionRef, {in_range},
-                     CFG::BranchCondition::VccNonZero, header);
+                     CFG::BranchCondition::VccNonZero, header));
     const auto tripled = fixture.Emit(ValueOpcode::IMul32, {Value(&counter), Value(3u)}, 0, body);
     const auto m0 = fixture.Emit(ValueOpcode::BitwiseAnd32,
         {fixture.Emit(ValueOpcode::ShiftLeftLogical32,
@@ -8852,8 +8875,8 @@ void TestBoundedRelativeRegisterReads() {
   auto &read = header->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
   const auto in_range = fixture.Emit(ValueOpcode::ULessThan32,
                                      {Value(&counter), Value(&bound)}, 0, header);
-  header->condition = fixture.Emit(ValueOpcode::ConditionRef, {in_range},
-                                   CFG::BranchCondition::VccNonZero, header);
+  header->SetCondition(fixture.Emit(ValueOpcode::ConditionRef, {in_range},
+                                    CFG::BranchCondition::VccNonZero, header));
   const auto upper = [&](uint32_t first, Value high, Value low) {
     const auto reached = fixture.Emit(ValueOpcode::ULessThan32,
                                       {Value(first - 1u), Value(&counter)}, 0, body);
@@ -9082,8 +9105,8 @@ ResourcePlan ConditionalBufferPlan(ConditionalBufferUse use) {
     phi.AddPhiOperand(optional, Value(1u));
     flag = Value(&phi);
   }
-  fixture.program.blocks[condition_index]->condition = fixture.Emit(
-      ValueOpcode::INotEqual32, {flag, Value(0u)}, 0, condition_block);
+  fixture.program.blocks[condition_index]->SetCondition(fixture.Emit(
+      ValueOpcode::INotEqual32, {flag, Value(0u)}, 0, condition_block));
 
   const auto payload = fixture.Buffer(
       {fixture.UserData(4), fixture.UserData(5), fixture.UserData(6),
@@ -9184,8 +9207,8 @@ void TestGuardedScalarDescriptorReads() {
           {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
       const auto varying = fixture.Emit(ValueOpcode::INotEqual32, {lane, Value(0u)});
       const auto enabled = fixture.Emit(ValueOpcode::INotEqual32, {flag, Value(0u)});
-      fixture.program.blocks[0]->condition =
-          fixture.Emit(ValueOpcode::LogicalAnd, {varying, enabled});
+      fixture.program.blocks[0]->SetCondition(
+          fixture.Emit(ValueOpcode::LogicalAnd, {varying, enabled}));
       const auto root = fixture.Address(fixture.UserData(4), Value(0u));
       const auto Load = [&](Block *block) {
         fixture.block = block;
@@ -9300,8 +9323,8 @@ void TestConditionalIndirectImageMaterialization() {
   body->AddBranch(done);
   const auto flag = fixture->Emit(ValueOpcode::GetUserData,
                                   {Value(static_cast<ScalarReg>(8))}, 0, entry);
-  fixture->program.blocks[1]->condition =
-      fixture->Emit(ValueOpcode::INotEqual32, {flag, Value(0u)}, 0, entry);
+  fixture->program.blocks[1]->SetCondition(
+      fixture->Emit(ValueOpcode::INotEqual32, {flag, Value(0u)}, 0, entry));
   fixture->program.blocks[1]->terminator = {
       .kind = CFG::TerminatorKind::ConditionalBranch,
       .true_block = fixture->program.blocks[0],
@@ -9628,6 +9651,7 @@ int main() {
     Run("runtime clamp", TestRuntimeClampedDescriptor);
     Run("images and samplers", TestImagesSamplersAndAliases);
     Run("independent image/sampler pairs", TestIndependentImageSamplerPairs);
+    Run("unread atomic OR images", TestUnreadAtomicOrImages);
     Run("SampleAdjust sampler scratch", TestSampleAdjustSamplerScratch);
     Run("FMASK load specialization", TestFmaskLoadSpecialization);
     Run("folded image operation memory", TestFoldedImageOperationMemory);

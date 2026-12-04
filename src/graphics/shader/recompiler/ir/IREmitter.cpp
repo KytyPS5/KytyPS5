@@ -19,8 +19,8 @@ U32 IREmitter::GetScalarReg(ScalarReg reg) {
 	return U32(Emit(ValueOpcode::GetScalarRegister, {Value(reg)}));
 }
 
-void IREmitter::SetScalarReg(ScalarReg reg, U32 value) {
-	Emit(ValueOpcode::SetScalarRegister, {Value(reg), value});
+const Inst& IREmitter::SetScalarReg(ScalarReg reg, U32 value) {
+	return block->AppendNewInst(ValueOpcode::SetScalarRegister, {Value(reg), value});
 }
 
 U1 IREmitter::GetThreadBitScalarReg(ScalarReg reg) {

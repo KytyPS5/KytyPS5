@@ -5412,6 +5412,7 @@ public:
     constexpr uint64_t hot_offset = 0x10000;
     constexpr uint64_t cold_offset = 0x80000;
     constexpr uint32_t stale = 0x0badf00du;
+    constexpr uint32_t color_metadata_keys = 1u;
 
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -5470,6 +5471,8 @@ public:
 
       GpuWrite(hot_offset, 0x22222222u);
       GpuWrite(cold_offset, 0x33333333u);
+      cache.MarkColorMetadataChecked(base + hot_offset, sizeof(uint32_t),
+                                     color_metadata_keys);
       cache.PublishReadHot();
       scheduler.Finish();
       Require(name, "hot page publish",
@@ -5478,6 +5481,11 @@ public:
       Require(name, "cold page untouched",
               Backing(cold_offset) == stale && Dirty(cold_offset),
               "a page that was never read was published or cleaned");
+      Require(name, "publish forgets color-metadata checks",
+              !cache.IsColorMetadataChecked(base + hot_offset, sizeof(uint32_t),
+                                            color_metadata_keys),
+              "a publish kept a color-metadata check of the bytes it "
+              "published");
 
       GpuWrite(hot_offset, 0x44444444u);
       cache.PublishReadHot();
@@ -5640,6 +5648,72 @@ public:
                 Backing(offset) == supersede_second && Dirty(offset),
                 "SupersedeAllPublishes missed a queued publish");
       }
+      constexpr uint64_t refreshed_offset = 0x410000;
+      constexpr uint64_t expired_offset = 0x510000;
+      constexpr uint32_t refreshed_first = 0x1a2b3c4du;
+      constexpr uint32_t refreshed_second = 0x2b3c4d5eu;
+      constexpr uint32_t refreshed_third = 0x3c4d5e6fu;
+      constexpr uint32_t expired_first = 0x4d5e6f70u;
+      constexpr uint32_t expired_second = 0x5e6f7081u;
+      constexpr int refreshed_flips = 4;
+      constexpr int expired_flips = 9;
+      GpuWrite(refreshed_offset, refreshed_first);
+      GpuWrite(expired_offset, expired_first);
+      scheduler.Flush();
+      cache.ReadMemory(base + refreshed_offset, sizeof(uint32_t));
+      cache.ReadMemory(base + expired_offset, sizeof(uint32_t));
+      Require(name, "re-read page setup",
+              Backing(refreshed_offset) == refreshed_first &&
+                  Backing(expired_offset) == expired_first &&
+                  Clean(refreshed_offset) && Clean(expired_offset),
+              "the read-hot pages were not downloaded");
+      for (int flip = 0; flip != refreshed_flips; ++flip) {
+        cache.DecayReadHot();
+      }
+      GpuWrite(refreshed_offset, refreshed_second);
+      scheduler.Flush();
+      cache.ReadMemory(base + refreshed_offset, sizeof(uint32_t));
+      Require(name, "re-read page downloads again",
+              Backing(refreshed_offset) == refreshed_second &&
+                  Clean(refreshed_offset),
+              "the re-read page was not downloaded again");
+      cache.PublishReadHot();
+      scheduler.Finish();
+      for (int flip = refreshed_flips; flip != expired_flips; ++flip) {
+        cache.DecayReadHot();
+      }
+      GpuWrite(refreshed_offset, refreshed_third);
+      GpuWrite(expired_offset, expired_second);
+      cache.PublishReadHot();
+      scheduler.Finish();
+      Require(name, "re-read page stays hot",
+              Backing(refreshed_offset) == refreshed_third &&
+                  Clean(refreshed_offset),
+              "a page re-read four flips ago was dropped from the hot set");
+      Require(name, "page expired after nine flips",
+              Backing(expired_offset) == expired_first && Dirty(expired_offset),
+              "a page read nine flips ago was still published");
+      cache.ReadMemory(base + expired_offset, sizeof(uint32_t));
+
+      constexpr uint64_t publish_offset = 0x2f8000;
+      constexpr uint64_t publish_read_offset = publish_offset + 0x9000;
+      constexpr uint64_t publish_size = 0x10000;
+      constexpr uint32_t publish_first = 0x61524301u;
+      constexpr uint32_t publish_second = 0x72635412u;
+      GpuFill(publish_offset, publish_size, publish_first);
+      scheduler.Flush();
+      cache.ReadMemory(base + publish_offset, publish_size);
+      Require(name, "download supersede setup",
+              Backing(publish_offset) == publish_first && Clean(publish_offset),
+              "the publish pages were not downloaded first");
+      GpuFill(publish_offset, publish_size, publish_second);
+      cache.PublishReadHot();
+      cache.ReadMemory(base + publish_read_offset, sizeof(uint32_t));
+      scheduler.Finish();
+      Require(name, "download supersedes queued publish",
+              Backing(publish_offset) == publish_second && Dirty(publish_offset),
+              "a download dropped the unpublished half of a queued publish");
+      cache.ReadMemory(base + publish_offset, sizeof(uint32_t));
 
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();

@@ -255,6 +255,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 			TrackImage(id);
 			image->ResolveMaybeCpuHash(image->HashGuestEdges());
 		}
+		MarkDirtyIfEdgesModified(*image);
 		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadImageMemory(id))) {
 			continue;
 		}

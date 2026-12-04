@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/rangeSet.h"
 
 namespace Libs::Graphics {
 class RenderContext;

@@ -192,17 +192,23 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) 
 	QueueOperation(std::move(operation), false);
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation) {
-	QueueOperation(std::move(operation), true);
+void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
+                                              std::optional<GuestRange> range) {
+	QueueOperation(std::move(operation), true, range);
 }
 
-void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority) {
+void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
+                                      std::optional<GuestRange> affected_range) {
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
-		auto& queue = priority ? m_priority_operations : m_pending_operations;
-		queue.push({std::move(operation), CurrentTick()});
+		PendingOperation pending {std::move(operation), CurrentTick(), affected_range};
+		if (priority) {
+			m_priority_operations.push_back(std::move(pending));
+		} else {
+			m_pending_operations.push(std::move(pending));
+		}
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();
@@ -217,9 +223,25 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	operation();
 }
 
-bool CommandScheduler::HasPendingPriorityOperations() {
+bool CommandScheduler::HasPendingPriorityOperations(std::optional<GuestRange> range) {
 	std::lock_guard lock(m_operation_mutex);
-	return !m_priority_operations.empty() || m_priority_active_tick != 0;
+	if (!range) {
+		return !m_priority_operations.empty() || m_priority_active_tick != 0;
+	}
+	if (range->size == 0) {
+		return false;
+	}
+	const auto overlaps = [&range](const std::optional<GuestRange>& affected) {
+		if (!affected.has_value()) {
+			return true;
+		}
+		return affected->size != 0 && affected->address < range->End() &&
+		       range->address < affected->End();
+	};
+	return (m_priority_active_tick != 0 && overlaps(m_priority_active_range)) ||
+	       std::ranges::any_of(m_priority_operations, [&](const PendingOperation& operation) {
+		       return overlaps(operation.affected_range);
+	       });
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
@@ -234,8 +256,9 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 				return;
 			}
 			operation = std::move(m_priority_operations.front());
-			m_priority_operations.pop();
+			m_priority_operations.pop_front();
 			m_priority_active_tick = operation.tick;
+			m_priority_active_range = operation.affected_range;
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {
@@ -244,6 +267,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		{
 			std::lock_guard lock(m_operation_mutex);
 			m_priority_active_tick = 0;
+			m_priority_active_range.reset();
 		}
 		m_operation_available.notify_all();
 	}

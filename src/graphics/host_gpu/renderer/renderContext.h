@@ -21,6 +21,8 @@
 
 #include <memory>
 #include <shared_mutex>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -62,6 +64,8 @@ public:
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	void               UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	void               UnmapMemoryBatch(const RangeSet& ranges);
 	void               PrepareBda();
 	void               RunGarbageCollector();
 
@@ -70,6 +74,9 @@ public:
 	void TriggerInterrupt(int event_id, uint32_t context_id);
 
 private:
+	template <typename Ranges>
+	void UnmapMemoryRanges(Ranges ranges);
+
 	struct InterruptEqRegistration {
 		LibKernel::EventQueue::KernelEqueue eq       = LibKernel::EventQueue::KERNEL_EQUEUE_INVALID;
 		int                                 event_id = 0;

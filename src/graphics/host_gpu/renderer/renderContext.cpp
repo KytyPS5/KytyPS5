@@ -7,6 +7,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <ranges>
 
 namespace Libs::Graphics {
 
@@ -123,30 +124,51 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
-	if (CommandScheduler::InDeferredOperation()) {
-		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
-		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
-		     vaddr, size);
+	const std::pair<uint64_t, uint64_t> range {vaddr, size};
+	UnmapMemoryBatch({&range, 1});
+}
+
+void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	UnmapMemoryRanges(ranges);
+}
+
+void RenderContext::UnmapMemoryBatch(const RangeSet& ranges) {
+	UnmapMemoryRanges(ranges | std::views::transform([](const auto& range) {
+		const auto& [begin, end] = range;
+		return std::pair {begin, end - begin};
+	}));
+}
+
+template <typename Ranges>
+void RenderContext::UnmapMemoryRanges(Ranges ranges) {
+	if (ranges.empty()) {
+		return;
 	}
-	const auto unmap = [this, vaddr, size] {
-		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
-		// access a range with no cached data, so they must finish before it is unmapped.
+	if (CommandScheduler::InDeferredOperation()) {
+		EXIT("unsupported memory unmap from an asynchronous GPU completion\n");
+	}
+	const auto unmap = [this, ranges] {
 		if (m_command_scheduler.Active() &&
-		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
-		     m_command_scheduler.HasPendingPriorityOperations())) {
+		    std::ranges::any_of(ranges, [this](const auto& range) {
+			    const auto& [vaddr, size] = range;
+			    return m_buffer_cache.IsRegionRegistered(vaddr, size) ||
+			           m_texture_cache.IsRegionRegistered(vaddr, size) ||
+			           m_command_scheduler.HasPendingPriorityOperations(GuestRange{.address = vaddr, .size = size});
+		    })) {
 			const auto tick = m_command_scheduler.CurrentTick();
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
-		m_buffer_cache.InvalidateMemory(vaddr, size);
-		m_texture_cache.UnmapMemory(vaddr, size);
-		m_image_heap.UnmapMemory(vaddr, size);
+		for (const auto& [vaddr, size]: ranges) {
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+			m_texture_cache.UnmapMemory(vaddr, size);
+			m_image_heap.UnmapMemory(vaddr, size);
+		}
 		std::lock_guard lock(m_mapped_ranges_mutex);
-		m_mapped_ranges.Subtract(vaddr, size);
+		for (const auto& [vaddr, size]: ranges) {
+			m_mapped_ranges.Subtract(vaddr, size);
+		}
 	};
-	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
-	// longer accepts external work. Use the guest GPU's state for the teardown route.
 	if (m_gpu == nullptr || m_gpu->IsStopping()) {
 		unmap();
 		return;

@@ -8088,6 +8088,48 @@ public:
                 "a compressed replacement retired the source without a copy");
         TextureCacheTestAccess::DeleteImage(texture_cache, compressed_replacement_id);
         TextureCacheTestAccess::DeleteImage(texture_cache, compressed_id);
+        constexpr uint64_t stencil_retired_offset = 0x4bd8000;
+        constexpr uint64_t stencil_plane_offset = 0x4bd9000;
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        auto stencil_retired = MakeLinearDesc(
+            base + stencil_retired_offset, 3 * sizeof(float),
+            vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
+            Prospero::ImageType::kColor2D, {2, 1, 1}, 1, sizeof(float), 1);
+        stencil_retired.type = BindingType::DepthTarget;
+        stencil_retired.info.stencil = {base + stencil_plane_offset, 3};
+        stencil_retired.info.resources = {retired_levels, 1};
+        stencil_retired.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        stencil_retired.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        stencil_retired.view_info.aspect = depth_stencil;
+        stencil_retired.view_info.level_count = retired_levels;
+        const auto stencil_retired_id = texture_cache.FindImage(stencil_retired);
+        vk::ClearValue stencil_clear{};
+        stencil_clear.depthStencil = vk::ClearDepthStencilValue{0.25f, 0x5a};
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), stencil_retired_id,
+            {depth_stencil, 0, retired_levels, 0, 1}, stencil_clear);
+        Require(name, "GPU-written stencil source",
+                texture_cache.GetImage(stencil_retired_id).SafeToDownload() &&
+                    TextureCacheTestAccess::CanDownload(texture_cache,
+                                                        stencil_retired_id),
+                "the depth-stencil source was not a downloadable GPU write");
+        auto stencil_replacement = stencil_retired;
+        stencil_replacement.info.resources = {replacement_levels,
+                                              replacement_layers};
+        stencil_replacement.view_info.level_count = replacement_levels;
+        const auto stencil_replacement_id =
+            TextureCacheTestAccess::InsertImage(texture_cache,
+                                                stencil_replacement.info);
+        Require(name, "stencil source kept",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, stencil_replacement_id, stencil_retired_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache,
+                                                     stencil_retired_id),
+                "a GPU-written stencil was retired through guest memory, which "
+                "holds only its depth");
+        TextureCacheTestAccess::DeleteImage(texture_cache, stencil_replacement_id);
+        TextureCacheTestAccess::DeleteImage(texture_cache, stencil_retired_id);
       }
       const auto linear_d32 = [](uint64_t address, uint64_t size,
                                  uint32_t levels, uint32_t layers) {

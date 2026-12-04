@@ -313,8 +313,7 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 	switch (operand.kind) {
 		case Decoder::OperandKind::Sgpr: {
 			const auto reg = static_cast<IR::ScalarReg>(operand.reg);
-			ir.SetScalarReg(reg, value);
-			program.scalar_writes.push_back({current_pc, reg, value});
+			program.scalar_writes.push_back({current_pc, reg, &ir.SetScalarReg(reg, value)});
 			ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
 			if (IR::RegIndex(reg) > 0u) {
 				ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(IR::RegIndex(reg) - 1u),
@@ -688,14 +687,13 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 				ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(IR::RegIndex(reg) - 1u),
 				                    IR::U1(IR::Value(false)));
 			}
-			ir.SetScalarReg(reg, mask[0]);
-			program.scalar_writes.push_back({current_pc, reg, mask[0]});
+			program.scalar_writes.push_back({current_pc, reg, &ir.SetScalarReg(reg, mask[0])});
 			// A wave32 VALU mask destination must not overwrite the neighboring SGPR.
 			if ((write_64 || program.wave_size == 64u) &&
 			    IR::RegIndex(reg) + 1u < IR::NumScalarRegs) {
 				const auto high = static_cast<IR::ScalarReg>(IR::RegIndex(reg) + 1u);
-				ir.SetScalarReg(high, mask[1]);
-				program.scalar_writes.push_back({current_pc, high, mask[1]});
+				program.scalar_writes.push_back(
+				    {current_pc, high, &ir.SetScalarReg(high, mask[1])});
 				ir.SetThreadBitScalarReg(high, IR::U1(IR::Value(false)));
 				ir.SetScalarMaskTag(high, IR::U1(IR::Value(false)));
 			}
@@ -780,21 +778,18 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 	const auto& term = source.terminator;
 	if (term.kind == CFG::TerminatorKind::IndirectBranch) {
 		if (term.indirect_selector_code != UINT32_MAX) {
-			info.indirect_target = ReadScalarCode(term.indirect_selector_code);
+			info.SetIndirectTarget(ReadScalarCode(term.indirect_selector_code));
 		} else if (term.indirect_pc_sgpr != UINT32_MAX) {
-			info.indirect_target = ir.GetScalarReg(static_cast<IR::ScalarReg>(term.indirect_pc_sgpr));
+			info.SetIndirectTarget(
+			    ir.GetScalarReg(static_cast<IR::ScalarReg>(term.indirect_pc_sgpr)));
 		} else {
 			EXIT("block %u has no indirect branch selector", source.id);
 		}
-		ir.Emit(IR::ValueOpcode::ReferenceU32, {info.indirect_target});
 		return;
 	}
 	if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
-		const auto condition = term.expression != UINT32_MAX
-		                           ? expression(expression, term.expression)
-		                           : native_condition(term.condition);
-		info.condition = condition;
-		ir.Emit(IR::ValueOpcode::Reference, {condition});
+		info.SetCondition(term.expression != UINT32_MAX ? expression(expression, term.expression)
+		                                                : native_condition(term.condition));
 	}
 }
 

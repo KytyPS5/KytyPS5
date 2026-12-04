@@ -762,41 +762,63 @@ static void KYTY_SYSV_ABI ProgramExitHandler() {
 }
 
 // Standard ELF carries no DT_OS_SYMTABSZ; derive the dynamic symbol count from the
-// hash tables so defined exports and undefined imports are visited.
-static void DeriveDynsymCount(Elf64* elf, DynamicInfo* info) {
+// hash tables so defined exports and undefined imports are visited. All table
+// accesses are bounded by the loaded image: dynamic pointers are attacker-controlled.
+static void DeriveDynsymCount(Program* program) {
+	auto* elf = program->elf.get();
+	auto* info = program->dynamic_info.get();
 	if (info->symbol_table == nullptr || info->symbol_table_total_size != 0) {
 		return;
 	}
+
+	const auto* image_begin = reinterpret_cast<const uint8_t*>(program->base_vaddr);
+	const auto* image_end   = image_begin + program->mapped_size;
+	const auto  bytes_left  = [&](const void* p) -> uint64_t {
+		const auto* b = static_cast<const uint8_t*>(p);
+		return b >= image_begin && b <= image_end ? static_cast<uint64_t>(image_end - b) : 0;
+	};
+
 	const auto entry_size = info->symbol_table_entry_size;
 	uint64_t   count      = 0;
-	if (elf->HasDynValue(DT_HASH) && info->hash_table != nullptr) {
+	if (elf->HasDynValue(DT_HASH) && info->hash_table != nullptr &&
+	    bytes_left(info->hash_table) >= 2 * sizeof(uint32_t)) {
 		// SysV hash table: nbucket, nchain, buckets[], chains[].
 		count = reinterpret_cast<const uint32_t*>(info->hash_table)[1];
-	} else if (info->gnu_hash_table != nullptr) {
+	} else if (info->gnu_hash_table != nullptr &&
+	           bytes_left(info->gnu_hash_table) >= 4 * sizeof(uint32_t)) {
 		// GNU hash: header, bloom[], buckets[], chains[]. The highest hashed symbol
 		// index plus one bounds the table; buckets below symoffset are not hashed.
 		const auto* h          = static_cast<const uint32_t*>(info->gnu_hash_table);
 		const auto  nbuckets   = h[0];
 		const auto  symoffset  = h[1];
 		const auto  bloom_size = h[2];
-		const auto* buckets    = reinterpret_cast<const uint32_t*>(
-		    reinterpret_cast<const uint64_t*>(h + 4) + bloom_size);
-		const auto* chain      = buckets + nbuckets;
-		uint32_t    last       = symoffset;
-		for (uint32_t b = 0; b < nbuckets; ++b) {
-			uint32_t index = buckets[b];
-			if (index < symoffset) {
-				continue;
-			}
-			for (uint32_t guard = 0; guard < (1u << 22); ++guard) {
-				last = std::max(last, index + 1);
-				if ((chain[index - symoffset] & 1u) != 0) {
-					break;
+		const auto  bloom_bytes = static_cast<uint64_t>(bloom_size) * sizeof(uint64_t);
+		const auto  buckets_bytes = static_cast<uint64_t>(nbuckets) * sizeof(uint32_t);
+		const auto* bloom    = reinterpret_cast<const uint8_t*>(h + 4);
+		uint64_t    avail    = bytes_left(bloom);
+		if (avail >= bloom_bytes && avail - bloom_bytes >= buckets_bytes) {
+			const auto* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_bytes);
+			const auto* chain   = reinterpret_cast<const uint32_t*>(
+			    bloom + bloom_bytes + buckets_bytes);
+			const auto chain_entries =
+			    (avail - bloom_bytes - buckets_bytes) / sizeof(uint32_t);
+			uint32_t last = symoffset;
+			for (uint32_t b = 0; b < nbuckets; ++b) {
+				uint32_t index = buckets[b];
+				if (index < symoffset) {
+					continue;
 				}
-				++index;
+				for (uint32_t guard = 0; guard < (1u << 22); ++guard) {
+					last = std::max(last, index + 1);
+					if (index - symoffset >= chain_entries ||
+					    (chain[index - symoffset] & 1u) != 0) {
+						break;
+					}
+					++index;
+				}
 			}
+			count = last;
 		}
-		count = last;
 	}
 	// Cap the derived count: a corrupt hash table must not turn into a multi-GB
 	// symbol walk in CreateSymbolDatabase.
@@ -1455,8 +1477,16 @@ void RuntimeLinker::Resolve(const std::string& name, SymbolType type, Program* p
 
 	if (ids.size() != 3) {
 		// Standard ELF exports carry bare names without library/module qualifiers.
+		// An undefined STT_NOTYPE reference must still bind to a typed export, so
+		// fall back across the symbol types when the exact type does not match.
 		if (find({name, "", "", type})) {
 			return;
+		}
+		for (const auto fallback: {SymbolType::Func, SymbolType::Object, SymbolType::NoType,
+		                           SymbolType::Unknown}) {
+			if (fallback != type && find({name, "", "", fallback})) {
+				return;
+			}
 		}
 		if (program->dynamic_info != nullptr) {
 			for (const auto& needed: program->dynamic_info->needed_libs) {
@@ -1699,14 +1729,15 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	bool is_shared   = program->elf->IsShared();
 	bool is_next_gen = program->elf->IsNextGen();
 
-	// Modules are accepted whatever their ELF type; only the main executable must be
-	// a next-gen or shared object.
-	EXIT_NOT_IMPLEMENTED(program->is_main_executable && !is_shared && !is_next_gen);
-
 	const auto* ehdr = program->elf->GetEhdr();
 	const auto* phdr = program->elf->GetPhdr();
 
 	EXIT_IF(phdr == nullptr || ehdr == nullptr);
+
+	// Modules are accepted whatever their ELF type; the main executable must be a
+	// shared object, a next-gen type, or a standard ET_DYN/ET_DYNEXEC image.
+	EXIT_NOT_IMPLEMENTED(program->is_main_executable && !is_shared && !is_next_gen &&
+	                     ehdr->e_type != ET_DYN && ehdr->e_type != ET_DYNEXEC);
 
 	program->base_size = CalcBaseSize(ehdr, phdr);
 	EXIT_IF(program->base_size > UINT64_MAX - (GUEST_PAGE_SIZE - 1));
@@ -1992,7 +2023,7 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 		program->dynamic_info->symbol_table_entry_size = sizeof(Elf64_Sym);
 	}
 
-	DeriveDynsymCount(elf, program->dynamic_info.get());
+	DeriveDynsymCount(program);
 
 	GetDynPtr(elf, &program->dynamic_info->init_vaddr, DT_INIT);
 	GetDynPtr(elf, &program->dynamic_info->fini_vaddr, DT_FINI);
@@ -2090,10 +2121,15 @@ void RuntimeLinker::Relocate(Program* program) {
 	           Common::PathToString(program->file_name).c_str());
 
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->symbol_table_entry_size != sizeof(Elf64_Sym));
-	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table_entry_size != sizeof(Elf64_Rela));
+	// The ordinary relocation table is optional: a shared object may carry only
+	// PLT relocations.
+	if (program->dynamic_info->rela_table_total_size != 0) {
+		EXIT_NOT_IMPLEMENTED(
+		    program->dynamic_info->rela_table_entry_size != sizeof(Elf64_Rela));
+		EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table == nullptr);
+	}
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->jmprela_table == nullptr &&
 	                     program->dynamic_info->jmprela_table_size != 0);
-	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table == nullptr);
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->symbol_table == nullptr);
 
 	const auto rela_count = static_cast<uint32_t>(
@@ -2179,7 +2215,17 @@ void RuntimeLinker::CreateSymbolDatabase(Program* program) {
 			if (sym->st_name >= program->dynamic_info->str_table_size) {
 				continue;
 			}
-			std::string id   = std::string(program->dynamic_info->str_table + sym->st_name);
+			// st_name may point at the last byte of the table; require a terminator
+			// inside the table before constructing the string.
+			const auto* name_begin = program->dynamic_info->str_table + sym->st_name;
+			const auto* name_end   = program->dynamic_info->str_table +
+			                          program->dynamic_info->str_table_size;
+			const auto* name_nul = static_cast<const char*>(
+			    std::memchr(name_begin, '\0', static_cast<size_t>(name_end - name_begin)));
+			if (name_nul == nullptr) {
+				continue;
+			}
+			std::string id   = std::string(name_begin, name_nul);
 			auto        bind = sym->GetBind();
 			auto        type = sym->GetType();
 			auto        ids  = Common::Split(id, '#');
@@ -2218,7 +2264,9 @@ void RuntimeLinker::CreateSymbolDatabase(Program* program) {
 					case STT_OBJECT: sr.type = SymbolType::Object; break;
 					default: sr.type = SymbolType::Unknown; break;
 				}
-				symbols->Add(sr, sym->st_value + program->base_vaddr);
+				// SHN_ABS values are absolute and must not be rebased.
+				symbols->Add(sr, sym->st_shndx == SHN_ABS ? sym->st_value
+				                                    : sym->st_value + program->base_vaddr);
 			}
 		}
 	};

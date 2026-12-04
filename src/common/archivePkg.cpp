@@ -536,13 +536,17 @@ private:
 						    table_blocks != 0 && table_block <= image_blocks &&
 						    table_blocks <= image_blocks - table_block &&
 						    inode_count <= table_blocks * inodes_per_block) {
-							// Sanity: the root directory inode must be a directory.
+							// Sanity: the root directory inode must be a directory whose
+							// data extent lies inside the inner image; otherwise keep
+							// scanning for an earlier usable superblock.
 							const auto table_off = table_block * PfsBlockSize;
 							const auto root_off =
 							    table_off + (kRootInode % per_block) * InodeSize;
 							uint8_t raw[InodeSize] {};
 							if (ReadInnerAt(root_off, sizeof(raw), raw) &&
-							    Read16(raw) == InodeDirMode) {
+							    Read16(raw) == InodeDirMode &&
+							    Read64(raw + 0x60) <= m_inner_size &&
+							    Read64(raw + 8) <= m_inner_size - Read64(raw + 0x60)) {
 								m_inner_header.inode_count  = inode_count;
 								m_inner_header.total_blocks = Read64(hdr + 0x38);
 								m_inner_header.table_blocks = table_blocks;

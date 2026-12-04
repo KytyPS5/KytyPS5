@@ -4101,6 +4101,27 @@ void TestPixelAncillaryLayerInput() {
         "high-word write kept ancillary bits that are never read");
   CheckSpirvBinaryValidates(high_word_result.spirv);
 
+  constexpr uint32_t sdwa_low_word = 4;
+  const uint32_t nested_word[] = {
+      EncodeSop1(0x04, 8, 126), EncodeSop1(0x0a, 10, 126),
+      EncodeSop1(0x04, 126, 10),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_low_word, sdwa_preserve),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop3Word0(0x148, 7), EncodeVop3Word1(5 + 256, 128 + 16, 128 + 16),
+      EncodeVop1(0x01, 5, 3 + 256),
+      EncodeSop1(0x04, 126, 8), EncodeExp0(0x00, 0x7),
+      EncodeExp1(5, 6, 7, 0), EncodeSopp(0x01),
+  };
+  auto nested_word_result = RecompileForTest(nested_word, options);
+  Check(ProgramHasInput(nested_word_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(nested_word_result.program,
+                             StageInputKind::PackedAncillary),
+        "nested high-word write kept ancillary bits covered by the low word");
+  CheckSpirvBinaryValidates(nested_word_result.spirv);
+
   const uint32_t loop[] = {
       EncodeSop1(0x04, 8, 126),  // Save the original EXEC mask.
       EncodeSop1(0x0a, 126, 8),   // Widen for helper lanes.

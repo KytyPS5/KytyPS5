@@ -2594,6 +2594,9 @@ void TestNewShaderRecompilerF32DenormExecutionMode() {
         "compute shader dropped the V_MAD_F32 result denormal flush");
   Check(count_denorm_flushes(exp2_shader) >= kExp2DenormFlushes,
         "compute shader dropped the V_EXP_F32 result denormal flush");
+  Check(CountSourceOccurrences(DisassembleSpirvBinary(compile_denorms(mad_shader, false).spirv),
+                               "OpFOrdLessThan ") == 0,
+        "compute shader flushed V_MAD_F32 denormals without host preservation");
 }
 
 void TestFloatComparisonInputModes() {

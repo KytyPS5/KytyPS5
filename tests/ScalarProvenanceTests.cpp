@@ -294,6 +294,20 @@ void TestInvariantAndDivergentPhi() {
         "divergent phi was accepted");
 }
 
+// A Phi that is not loop-invariant is rejected before its arms are walked.
+void TestNonInvariantPhiSkipsArmWalk() {
+  Fixture fixture(3);
+  Value chain(0u);
+  for (uint32_t depth = 0; depth < 200000u; ++depth)
+    chain = fixture.Emit(ValueOpcode::IAdd32, {chain, Value(1u)});
+  auto &phi = fixture.BlockAt(2).AppendNewInst(ValueOpcode::Phi);
+  phi.SetFlags(Type::U32);
+  phi.AddPhiOperand(&fixture.BlockAt(0), chain);
+  phi.AddPhiOperand(&fixture.BlockAt(1), Value(9u));
+  Check(!ValidateRuntimeValue(fixture.program, Value(&phi), RuntimeValueType::Integer),
+        "non-invariant phi was accepted as a runtime integer");
+}
+
 void TestOperandMutationLifecycle() {
   Fixture fixture(6);
   const auto definition = fixture.Emit(ValueOpcode::IAdd32, {Value(0x55u), Value(0u)});
@@ -581,14 +595,18 @@ void TestSharedIntegerRuntimeDependencies() {
   const auto lane = fixture.Emit(ValueOpcode::LaneId);
   const auto active =
       fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
-  auto inactive = lane;
-  for (uint32_t level = 0; level < 36; level++) {
-    const auto left =
-        fixture.Emit(ValueOpcode::IAdd32, {inactive, Value(1u)});
-    const auto right =
-        fixture.Emit(ValueOpcode::IMul32, {inactive, Value(3u)});
-    inactive = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
-  }
+  const auto shared = [&](Value value) {
+    for (uint32_t level = 0; level < 36; level++) {
+      const auto left = fixture.Emit(ValueOpcode::IAdd32, {value, Value(1u)});
+      const auto right = fixture.Emit(ValueOpcode::IMul32, {value, Value(3u)});
+      value = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
+    }
+    return value;
+  };
+  Check(ValidateRuntimeValue(fixture.program, shared(Value(42u)),
+                             RuntimeValueType::Integer),
+        "shared uniform integer dependencies were rejected");
+  const auto inactive = shared(lane);
   const auto selected = fixture.Emit(
       ValueOpcode::SelectU32, {active, Value(42u), inactive});
   const auto first =
@@ -616,6 +634,14 @@ void TestSharedIntegerRuntimeDependencies() {
   selected.ResolveInstruction()->SetArg(2, mixed);
   Check(!ValidateRuntimeValue(fixture.program, first, RuntimeValueType::Integer),
         "shared integer dependencies hid a floating-point sibling");
+
+  const auto condition = fixture.Emit(ValueOpcode::IEqual32, {Value(0u), Value(1u)});
+  const auto cyclic = fixture.Emit(ValueOpcode::SelectU32, {condition, Value(1u), Value(0u)});
+  const auto masked = fixture.Emit(ValueOpcode::ReadFirstLane, {cyclic, condition});
+  cyclic.Instruction()->SetArg(2, masked);
+  Check(ValidateRuntimeValue(fixture.program, masked) &&
+            !ValidateRuntimeValue(fixture.program, fixture.Emit(ValueOpcode::IAdd32, {masked, cyclic})),
+        "a completed masked lane read hid a cycle in an unmasked use");
 }
 
 void TestConstantBufferBounds() {
@@ -894,9 +920,8 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   const auto write =
       fixture.Emit(ValueOpcode::WriteLane, {undef, Value(42u), Value(5u)});
   const auto read = fixture.Emit(ValueOpcode::ReadLane, {write, Value(5u)});
-  entry_info.condition =
-      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)});
-  fixture.Emit(ValueOpcode::Reference, {entry_info.condition});
+  entry_info.SetCondition(
+      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)}));
 
   Check(EliminateReadLane(fixture.program, 64).rewritten_reads == 1,
         "control-flow fixture did not eliminate its fixed-lane read");
@@ -904,7 +929,7 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   RemoveIdentities(fixture.program);
   EliminateDeadCode(fixture.program.blocks);
 
-  Check(entry_info.condition == Value(true),
+  Check(entry_info.Condition() == Value(true),
         "folded branch condition did not survive identity removal");
   ValidateProgram(fixture.program);
 }
@@ -985,6 +1010,7 @@ int main() {
     TestSignedConversionDescriptorInputs();
     TestSignedMinDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
+    TestNonInvariantPhiSkipsArmWalk();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteWaveReduction();

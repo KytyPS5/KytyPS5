@@ -1,9 +1,12 @@
+#include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/shader/shader.h"
 #include "libs/agc.h"
 #include "loader/symbolDatabase.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <tuple>
 
 namespace Libs {
 void InitAgcDriver_1(Loader::SymbolDatabase*);
@@ -38,6 +41,69 @@ TEST(Agc, AcquireMemWritesBackInvalidatedGl2) {
 		Agc::AgcDcbAcquireMem(dcb.Buf(), 0, 0, gcr, nullptr, 0, 0);
 		EXPECT_EQ(dcb.dw[7], expected);
 	}
+}
+
+TEST(Agc, AcquireMemSetEnginePatchesOnlyEngineBit) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	const auto* symbol = symbols.Find({"W0WEyog0f74", "Agc", "Agc", Loader::SymbolType::Func});
+	ASSERT_NE(symbol, nullptr);
+	using SetEngine = int(KYTY_SYSV_ABI*)(uint32_t*, uint8_t);
+	const auto set_engine = reinterpret_cast<SetEngine>(symbol->vaddr);
+
+	Packet<8> dcb;
+	auto* cmd = Agc::AgcDcbAcquireMem(dcb.Buf(), 1, 0x40u, 0x100u, nullptr, 0, 400);
+	auto expected = dcb.dw;
+	for (uint8_t engine: {0, 1}) {
+		expected[1] = 0x40u | (uint32_t{engine} << 31u);
+		EXPECT_EQ(set_engine(cmd, engine), 0);
+		EXPECT_EQ(dcb.dw, expected);
+	}
+	expected[0] = cmd[0] = 0xc0005900u; // REWIND
+	EXPECT_EQ(set_engine(cmd, 0), static_cast<int>(0x8a6c000cu));
+	EXPECT_EQ(dcb.dw, expected);
+}
+
+TEST(Agc, FixedPacketSizeExportsReturnBytes) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using GetSize = uint64_t(KYTY_SYSV_ABI*)();
+	for (const auto [nid, bytes]: {std::pair {"da1Sm8-QDoU", 36u}, std::pair {"oz6zQq1JwCE", 36u},
+	                               std::pair {"Y-5vneiBtzk", 8u}, std::pair {"0ZOG0jc9nRg", 8u},
+	                               std::pair {"QIXCsbipds0", 8u}, std::pair {"+u6dKSLWM2o", 8u},
+	                               std::pair {"hcIxS8pmXF4", 44u}, std::pair {"1tB0xkLNjcw", 44u},
+	                               std::pair {"M0ttm8h7SKA", 28u}, std::pair {"PxKWV2fVAps", 16u},
+	                               std::pair {"QhPDD513V0w", 12u}, std::pair {"aP1Ki9G3++4", 12u},
+	                               std::pair {"ca4KPvp0qLQ", 12u}, std::pair {"j4emHHndCPY", 12u},
+	                               std::pair {"mljzuGDZRQ4", 8u}, std::pair {"mStuvI0zOtc", 20u},
+	                               std::pair {"pYoKs3lPy88", 64u}, std::pair {"r98I08t+LOg", 64u},
+	                               std::pair {"rUuVjyR+Rd4", 20u}, std::pair {"KjPeVduz6jU", 20u},
+	                               std::pair {"eCjKaqeeQ5s", 20u}}) {
+		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
+		ASSERT_NE(symbol, nullptr) << nid;
+		EXPECT_EQ(reinterpret_cast<GetSize>(symbol->vaddr)(), bytes) << nid;
+	}
+}
+
+TEST(Agc, PrimeUtcl2WritesPacketTheCpSkips) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using PrimeUtcl2    = uint32_t*(KYTY_SYSV_ABI*)(Agc::CommandBuffer*, uint8_t, uint8_t,
+	                                                const volatile void*, uint32_t);
+	const auto* address = reinterpret_cast<const volatile void*>(0x123456789abcull);
+	for (const auto [nid, mode, word1]:
+	     {std::tuple {"jt3pl7EN17o", 0xffu, 0x4000000au}, std::tuple {"szG7hz2yEhA", 0x2u, 0x2u}}) {
+		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
+		ASSERT_NE(symbol, nullptr) << nid;
+		Packet<5> cb;
+		EXPECT_EQ(
+		    reinterpret_cast<PrimeUtcl2>(symbol->vaddr)(cb.Buf(), 0xfa, mode, address, 0xffffffffu),
+		    cb.dw.data())
+		    << nid;
+		EXPECT_EQ(cb.dw, (std::array {0xc0035d00u, word1, 0x56788000u, 0x1234u, 0x3fffu})) << nid;
+	}
+	EXPECT_EQ(g_cp_op_func[Pm4::IT_PRIME_UTCL2], &CpOpNop);
+	EXPECT_TRUE(g_cp_op_keeps_draw_window[Pm4::IT_PRIME_UTCL2]);
 }
 
 TEST(Agc, AcquireMemDbFlushIsGlobal) {
@@ -105,6 +171,30 @@ TEST(Agc, BranchLeavesNullTargetSlotsZero) {
 	                                             0x34567898u, 0x12u, 0x10000010u, 0u, 0u, 0u}));
 }
 
+TEST(Agc, SetShRegistersDirectSizeIsTwelveBytesPerRegister) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using GetSize      = uint32_t(KYTY_SYSV_ABI*)(uint32_t);
+	const auto* symbol = symbols.Find({"yUBESvCCJ4I", "Agc", "Agc", Loader::SymbolType::Func});
+	ASSERT_NE(symbol, nullptr);
+	const auto get_size = reinterpret_cast<GetSize>(symbol->vaddr);
+	for (const auto [count, bytes]: {std::pair {0u, 0u}, std::pair {1u, 12u},
+	                                 std::pair {0x15555556u, 8u},
+	                                 std::pair {0xffffffffu, 0xfffffff4u}}) {
+		EXPECT_EQ(get_size(count), bytes) << count;
+	}
+}
+
+TEST(Agc, SetShRegistersDirectSizeCoversTheWriter) {
+	// No offset is its predecessor + 1, so every register takes its own three-dword packet.
+	const std::array<ShaderRegister, 4> scattered {
+	    {{0x12u, 1u}, {0x11u, 2u}, {0x20u, 3u}, {0xffffu, 4u}}};
+	Packet<12> packet;
+	Agc::AgcCbSetShRegistersDirect(packet.Buf(), scattered.data(), scattered.size());
+	const auto bytes = static_cast<uint32_t>(packet.layout.cursor_up - packet.dw.data()) * 4u;
+	EXPECT_EQ(bytes, Agc::AgcCbSetShRegistersDirectGetSize(scattered.size()));
+}
+
 TEST(Agc, DebugRaiseExceptionFails) {
 	EXPECT_EQ(Agc::AgcDebugRaiseException(0), static_cast<int>(0x8a6d0003u));
 }
@@ -131,6 +221,44 @@ TEST(Agc, RegisterWorkloadStreamChecksRegistrationFirst) {
 	EXPECT_EQ(Agc::AgcDriverRegisterWorkloadStream(5, "x"), 0);
 	EXPECT_EQ(Agc::AgcDriverRegisterWorkloadStream(5, nullptr), static_cast<int>(0x8a6c0033u));
 	EXPECT_EQ(Agc::AgcDriverRegisterWorkloadStream(6, nullptr), static_cast<int>(0x8a6c0035u));
+}
+
+TEST(Agc, WorkloadBlocksMatchDriver) {
+	Loader::SymbolDatabase symbols;
+	Libs::InitAgcDriver_1(&symbols);
+	using Active =
+	    uint32_t*(KYTY_SYSV_ABI*)(Agc::CommandBuffer*, uint32_t, const uint32_t*, uint32_t);
+	using Complete  = uint32_t*(KYTY_SYSV_ABI*)(Agc::CommandBuffer*, uint32_t, uint32_t);
+	const auto find = [&](const char* nid) {
+		const auto* symbol = symbols.Find({nid, "Agc", "Agc", Loader::SymbolType::Func});
+		return symbol == nullptr ? 0 : symbol->vaddr;
+	};
+	ASSERT_EQ(Agc::AgcDriverRegisterWorkloadStream(3, "x"), 0);
+	const std::array<uint32_t, 2> ids {0, 33};
+	for (const auto [active_nid, complete_nid, r, pfp]:
+	     {std::tuple {"LFSPFmGc9Hg", "hEK26Wdny6s", 4u, 0x40000000u},
+	      std::tuple {"rVOmPz2RBlg", "opR1JeJZCBU", 0u, 0u}}) {
+		ASSERT_NE(find(active_nid), 0u) << active_nid;
+		ASSERT_NE(find(complete_nid), 0u) << complete_nid;
+		Packet<18> active;
+		EXPECT_EQ(reinterpret_cast<Active>(find(active_nid))(active.Buf(), 3, ids.data(), 2),
+		          active.dw.data());
+		const auto lo = active.dw[11];
+		const auto hi = active.dw[12];
+		EXPECT_NE(lo | hi, 0u) << active_nid;
+		EXPECT_EQ(active.dw, (std::array<uint32_t, 18> {0xc0027900u | r, 0x342u, 0xcc000003u, 1u,
+		                                                0xc0033700u | r, 0x06010000u, 0xc343u, 0u,
+		                                                2u, 0xc0071e00u, pfp | 0x267u, lo, hi, 1u,
+		                                                2u, 0u, 0u, 0u}))
+		    << active_nid;
+		Packet<12> complete;
+		EXPECT_EQ(reinterpret_cast<Complete>(find(complete_nid))(complete.Buf(), 3, 33),
+		          complete.dw.data());
+		EXPECT_EQ(complete.dw, (std::array<uint32_t, 12> {0xc0017900u | r, 0x342u, 0xcd000423u,
+		                                                  0xc0071e00u, pfp | 0x275u, lo, hi,
+		                                                  0xffffffffu, 0xfffffffdu, 0u, 0u, 0u}))
+		    << complete_nid;
+	}
 }
 
 TEST(Agc, IndexedMultiDrawsAreTagged) {

@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 
 namespace {
 
@@ -39,17 +38,6 @@ bool RejectSpecializationRead(void *userdata, uint64_t, std::span<uint32_t>) {
   return false;
 }
 
-Libs::Graphics::ShaderRecompiler::IR::Block &
-AddValueBlock(Libs::Graphics::ShaderRecompiler::IR::Program &program) {
-  using namespace Libs::Graphics::ShaderRecompiler::IR;
-  auto block = std::make_unique<Block>();
-  auto *result = block.get();
-  program.blocks.push_back(result);
-  result->id = static_cast<uint32_t>(program.blocks.size() - 1u);
-  program.block_storage.push_back(std::move(block));
-  return *result;
-}
-
 // Lists one extra source per block and walks the plan: each source's activity is its block's reachability.
 std::vector<uint8_t> ReachedBlocks(Libs::Graphics::ShaderRecompiler::IR::ResourcePlan &plan,
                                    const Libs::Graphics::ShaderRecompiler::IR::SrtRuntime &runtime) {
@@ -66,39 +54,6 @@ std::vector<uint8_t> ReachedBlocks(Libs::Graphics::ShaderRecompiler::IR::Resourc
   for (uint32_t block = 0; block < plan.control_flow.size(); ++block)
     reached.push_back(WalkedActive(plan, first + block));
   return reached;
-}
-
-Libs::Graphics::ShaderRecompiler::IR::Program SrtProgram(uint64_t address) {
-  using namespace Libs::Graphics::ShaderRecompiler::IR;
-  Program program;
-  program.stage = Libs::Graphics::ShaderType::Compute;
-  program.srt_plan_complete = true;
-  program.resource_tracking_complete = true;
-  auto &value_block = AddValueBlock(program);
-
-  MemoryInfo memory;
-  memory.kind = ResourceKind::ScalarAddress;
-  memory.planning_only = true;
-  program.memory_info.push_back(memory);
-  const auto low = Value(static_cast<uint32_t>(address));
-  const auto high = Value(static_cast<uint32_t>(address >> 32u));
-  auto &handle =
-      value_block.AppendNewInst(ValueOpcode::GetAddressResource, {low, high});
-  auto &raw = value_block.AppendNewInst(
-      ValueOpcode::LoadAddressU32,
-      {Value(&handle), Value(0u), Value(0u), Value(true)});
-  raw.SetFlags(MemoryFlags{.index = 0, .pc = 0x40});
-  program.srt_reads.push_back({Value(&raw), 0});
-
-  auto &srt = value_block.AppendNewInst(ValueOpcode::GetSrtResource);
-  auto &flat = value_block.AppendNewInst(ValueOpcode::ReadConst,
-                                         {Value(&srt), Value(0u)});
-  DescriptorSource source;
-  source.dwords[0] = Value(&flat);
-  source.dwords[1] = Value(0u);
-  source.dword_count = 2;
-  program.descriptor_sources.push_back(source);
-  return program;
 }
 
 Libs::Graphics::ShaderRecompiler::IR::ResourcePlan UnbasedFlatPlan() {
@@ -563,7 +518,7 @@ void TestWrittenDescriptorPredicateReads(bool memory_condition) {
        Value(memory_condition ? 0x8000u : 4u)});
   auto &store_block = AddValueBlock(program);
   AddValueBlock(program);
-  program.blocks[0]->condition = Value(&condition);
+  program.blocks[0]->SetCondition(Value(&condition));
   program.blocks[0]->terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   program.blocks[0]->terminator.true_block = program.blocks[1];
@@ -645,7 +600,7 @@ void TestSharedControlPredicates() {
     condition = emit(ValueOpcode::ConditionRef, {condition});
     for (uint32_t i = 0; i < 3; ++i) AddValueBlock(program);
     for (uint32_t i = 0; i < 2; ++i) {
-      program.blocks[i]->condition = condition;
+      program.blocks[i]->SetCondition(condition);
       program.blocks[i]->terminator.kind = TerminatorKind::ConditionalBranch;
       program.blocks[i]->terminator.true_block = program.blocks[i == 0 ? 1 : 3];
       program.blocks[i]->terminator.false_block = program.blocks[2];
@@ -702,7 +657,7 @@ void TestNestedExecPredicatesReuseReads() {
     condition = emit(ValueOpcode::LogicalAnd,
         {mask, emit(ValueOpcode::LogicalOr, {condition, condition})});
   }
-  entry.condition = condition;
+  entry.SetCondition(condition);
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use;
   entry.terminator.false_block = &exit;
@@ -855,7 +810,7 @@ void TestEmptyTraversalSkipsUnmappedDescriptor(bool independent_mask, bool count
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -999,7 +954,7 @@ void TestCyclicControlPredicatesRemainUnknown() {
   q.AddPhiOperand(&entry, Value(true));
   q.AddPhiOperand(&left, a);
   const auto branch = [](Block &block, Value condition, Block &yes, Block &no) {
-    block.condition = condition;
+    block.SetCondition(condition);
     block.terminator.kind = TerminatorKind::ConditionalBranch;
     block.terminator.true_block = &yes;
     block.terminator.false_block = &no;
@@ -1035,7 +990,7 @@ void TestBackEdgeReachesPhiPredecessor() {
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -1366,7 +1321,7 @@ void TestSignedStorageSpecialization() {
               !MaterializeResources(plan, runtime, snapshot, specialization),
           "signed raw storage view accepted a non-atomic read/write image");
     image.atomic = true;
-    Check((RawSignedStorageFormat(image, format) != F::kInvalid) == (format == F::k32SInt) &&
+    Check(RawSignedStorageFormat(image, format) == F::kInvalid &&
               MaterializeResources(plan, runtime, snapshot, specialization) == (format == F::k32SInt),
           "signed storage conversion changed atomic format eligibility");
     image.atomic64 = true;
@@ -1385,6 +1340,18 @@ void TestSignedStorageSpecialization() {
     image.resource_class = ImageResourceClass::Storage;
     image.written = true;
     image.read = false;
+  }
+  // A 32-bit atomic accepts a k8UInt T# only where every use is an OR whose result is unused.
+  auto &image = plan.info.images[0];
+  image.read = image.atomic = true;
+  for (const bool unread_or : {false, true}) {
+    image.unread_or_only = unread_or;
+    for (const auto format : {F::k8UInt, F::k16UInt, F::k8SInt}) {
+      data[0] = uint32_t(format) << 20u;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) ==
+                (unread_or && format == F::k8UInt),
+            "a 32-bit image atomic accepted a format it cannot update, or rejected an unread OR");
+    }
   }
 }
 
@@ -1423,7 +1390,7 @@ void TestUnreachedImageIgnoresSharedDescriptor(bool atomic64) {
   guarded.AppendNewInst(atomic64 ? ValueOpcode::ImageAtomicUMax64 : ValueOpcode::ImageAtomicUMax32,
                         {Value(0u), Value(0u), Value(0u), Value(true)})
       .SetFlags(MemoryFlags{.index = 1});
-  entry.condition = Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)}));
+  entry.SetCondition(Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)})));
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &guarded;
   entry.terminator.false_block = &done;

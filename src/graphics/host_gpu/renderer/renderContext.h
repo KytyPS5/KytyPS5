@@ -42,6 +42,7 @@ public:
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
+	void                                    RunGpuCommandSync(Common::UniqueFunction<void>&& command);
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
 	Common::Mutex&      GetMutex() { return m_mutex; }
@@ -77,6 +78,7 @@ private:
 
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+	void InvalidateCachedMemory(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;

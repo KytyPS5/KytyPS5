@@ -447,7 +447,7 @@ struct TextureCacheTestAccess {
   }
 
   static bool PendingDownload(const TextureCache &cache, ImageId id) {
-    return cache.m_download_images.contains(id);
+    return cache.m_download_images.contains(id) || cache.m_storage_downloads.contains(id);
   }
 
   static bool WriteBacksPending(TextureCache &cache) {
@@ -5004,6 +5004,58 @@ public:
         // Without storage readback, an image enrolled for linear readback is
         // copied back at the suspend point only, without trapping its pages.
         TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
+        {
+          constexpr uint64_t gpu_fault_address = fault_base + 0x24000;
+          const auto gpu_fault_image =
+              shader_write(gpu_fault_address, {8, 8, 1}, linear);
+          Require("GpuCommandLane",
+                  "GPU-thread pending storage write setup",
+                  GuestGpu::IsGpuThread() &&
+                      TextureCacheTestAccess::PendingDownload(texture_cache,
+                                                              gpu_fault_image) &&
+                      !buffer_cache.IsRegionGpuModified(gpu_fault_address,
+                                                        sizeof(written)),
+                  "GPU-thread storage image did not enter pending storage state");
+          buffer_cache.FillBuffer(gpu_fault_address + sizeof(written),
+                                  sizeof(stale), stale[0], false);
+          std::array<uint32_t, 4> gpu_fault_texel0{};
+          std::array<uint32_t, 4> gpu_fault_texel1{};
+          Require("GpuCommandLane",
+                  "GPU-thread write fault publishes pending storage",
+                  !TextureCacheTestAccess::PendingDownload(texture_cache,
+                                                           gpu_fault_image) &&
+                      LibKernel::Memory::TryReadBacking(
+                          gpu_fault_address, gpu_fault_texel0.data(),
+                          sizeof(gpu_fault_texel0)) &&
+                      LibKernel::Memory::TryReadBacking(
+                          gpu_fault_address + sizeof(written),
+                          gpu_fault_texel1.data(), sizeof(gpu_fault_texel1)) &&
+                      gpu_fault_texel0 == written &&
+                      gpu_fault_texel1 == stale,
+                  "GPU-thread write fault dropped pending storage texels");
+
+          constexpr uint64_t deferred_fault_address = fault_base + 0x28000;
+          const auto deferred_fault_image =
+              shader_write(deferred_fault_address, {8, 8, 1}, linear);
+          bool deferred_handled = false;
+          resources.GetCommandScheduler().DeferOperation([&] {
+            deferred_handled =
+                GuestGpu::IsGpuThread() &&
+                CommandScheduler::InDeferredOperation() &&
+                resources.HandleFault(PageFaultAccess::Write,
+                                      deferred_fault_address + sizeof(written));
+          });
+          resources.GetCommandScheduler().Finish();
+          texture_cache.PublishStorageImages();
+          Require("GpuCommandLane",
+                  "GPU-thread deferred callback skips storage publish exit",
+                  deferred_handled &&
+                      texture_cache.GetImage(deferred_fault_image)
+                          .IsDefinitelyCpuDirty() &&
+                      !TextureCacheTestAccess::PendingDownload(
+                          texture_cache, deferred_fault_image),
+                  "GPU-thread deferred callback failed to invalidate or exited");
+        }
         TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
         constexpr uint64_t enrolled_address = fault_base + 0x38000;
         const auto enrolled = shader_write(enrolled_address, {8, 8, 1}, linear);
@@ -9676,16 +9728,206 @@ public:
         texture_cache.InvalidateMemoryFromGPU(write_address, sizeof(uint32_t));
         (void)texture_cache.FindTexture(buffer_alias_image, buffer_alias_desc);
         const bool exact_base = write_offset == 0;
-        const uint32_t read_texels = exact_base ? 1 : 3;
+        const std::array<u32, 4> expected_alias =
+            exact_base
+                ? std::array{buffer_alias_write_value, buffer_alias_image_value,
+                             buffer_alias_image_value, buffer_alias_image_value}
+                : std::array{buffer_alias_image_value, buffer_alias_image_value,
+                             buffer_alias_image_value, buffer_alias_write_value};
         Require(name, exact_base ? "exact-base buffer write refresh"
                                  : "overlapping buffer preserves untouched texels",
                 ReadCachedTexel(name, context, buffer_alias_image, {},
-                                {read_texels, 1, 1}) ==
-                    std::vector<u32>(read_texels, exact_base ? buffer_alias_write_value
-                                                           : buffer_alias_image_value),
+                                {4, 1, 1}) ==
+                    std::vector<u32>(expected_alias.begin(), expected_alias.end()),
                 exact_base ? "exact-base buffer write did not refresh the native image"
                            : "overlapping buffer write replaced untouched GPU image texels");
       }
+
+      auto storage_alias_desc = buffer_alias_desc;
+      storage_alias_desc.type = BindingType::Storage;
+      storage_alias_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      (void)texture_cache.FindTexture(buffer_alias_image, storage_alias_desc);
+      vk::ClearValue storage_clear{};
+      storage_clear.color.uint32[0] = buffer_alias_image_value;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), buffer_alias_image,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, storage_clear);
+      const auto alias_range = storage_alias_desc.info.data;
+      texture_cache.InvalidateMemory(alias_range.End(), 1);
+      Require(name, "storage alias pending page check",
+              texture_cache.GetImage(buffer_alias_image).IsMaybeCpuDirty() &&
+                  !texture_cache.GetImage(buffer_alias_image).IsTracked(),
+              "a write beside the image did not take it off the page watch");
+      texture_cache.PublishStorageImages();
+      Require(name, "storage alias restored after a neighboring write",
+              !texture_cache.GetImage(buffer_alias_image).IsCpuDirty() &&
+                  texture_cache.GetImage(buffer_alias_image).IsTracked(),
+              "publishing did not resolve and re-track the unchanged image");
+      resources.GetBufferCache().FillBuffer(alias_range.address + 2 * sizeof(u32),
+                                             sizeof(u32), buffer_alias_write_value, false);
+      (void)texture_cache.FindTexture(buffer_alias_image, storage_alias_desc);
+      texture_cache.PublishStorageImages();
+      resources.GetBufferCache().ReadMemory(alias_range.address, alias_range.size);
+      std::array<u32, 4> published_alias{};
+      Require(name, "storage alias preserves a partial buffer write",
+              Libs::LibKernel::Memory::TryReadBacking(
+                  alias_range.address, published_alias.data(), sizeof(published_alias)) &&
+                  published_alias == std::array{buffer_alias_image_value, buffer_alias_image_value,
+                                                buffer_alias_write_value, buffer_alias_image_value},
+              "republishing lost the interior buffer write or an untouched image texel");
+
+      // Publishing first leaves BufferCache GPU-dirty; a later storage write clears the mirror flag
+      // without removing that BufferCache GPU state, so a partial FillBuffer exercises the
+      // unmirrored GPU buffer-write path.
+      (void)texture_cache.FindTexture(buffer_alias_image, storage_alias_desc);
+      texture_cache.PublishStorageImages();
+      (void)texture_cache.FindTexture(buffer_alias_image, storage_alias_desc);
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), buffer_alias_image,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, storage_clear);
+      Require(name, "re-modified storage alias state",
+              !texture_cache.GetImage(buffer_alias_image).HasBufferMirror() &&
+                  resources.GetBufferCache().IsRegionGpuModified(
+                      alias_range.address + sizeof(u32), sizeof(u32)),
+              "re-modified storage alias kept its buffer mirror or lost GPU buffer state");
+      resources.GetBufferCache().FillBuffer(alias_range.address + sizeof(u32),
+                                            sizeof(u32), buffer_alias_write_value, false);
+      (void)texture_cache.FindTexture(buffer_alias_image, storage_alias_desc);
+      Require(name, "re-modified storage alias preserves a partial buffer write",
+              ReadCachedTexel(name, context, buffer_alias_image, {}, {4, 1, 1}) ==
+                  std::vector<u32>{buffer_alias_image_value, buffer_alias_write_value,
+                                   buffer_alias_image_value, buffer_alias_image_value},
+              "partial FillBuffer on a re-modified storage image lost texels or buffer bytes");
+      texture_cache.PublishStorageImages();
+      resources.GetBufferCache().ReadMemory(alias_range.address, alias_range.size);
+      Require(name, "re-modified storage alias backing after publication",
+              Libs::LibKernel::Memory::TryReadBacking(
+                  alias_range.address, published_alias.data(), sizeof(published_alias)) &&
+                  published_alias == std::array{buffer_alias_image_value, buffer_alias_write_value,
+                                                buffer_alias_image_value, buffer_alias_image_value},
+              "republishing lost the partial buffer write or untouched texels after re-modification");
+      {
+        constexpr uint64_t padded_offset = 0x1a08000;
+        constexpr uint32_t pad0 = 0xdeadbeefu;
+        constexpr uint32_t pad1 = 0xcafebabeu;
+        constexpr uint32_t half_bits = 0x3f000000u;
+        const std::array<u32, 8> initial_padded{0u, 0u, 0u, pad0, 0u, 0u, 0u, pad1};
+        std::memcpy(memory + padded_offset, initial_padded.data(), sizeof(initial_padded));
+        auto padded_desc = MakeLinearDesc(
+            base + padded_offset, sizeof(initial_padded), vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {3, 2, 1}, 1, 4, 1);
+        padded_desc.type = BindingType::DepthTarget;
+        padded_desc.info.pitch = 4;
+        padded_desc.info.UpdateSize();
+        padded_desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        padded_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto padded_image = texture_cache.FindImage(padded_desc);
+        (void)texture_cache.FindDepthTarget(padded_image, padded_desc);
+        vk::ClearValue depth_clear{};
+        depth_clear.depthStencil = {0.5f, 0u};
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), padded_image,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, depth_clear);
+        const auto padded_write = padded_desc.info.data.address + sizeof(u32);
+        auto padded_writable = resources.GetBufferCache().ObtainBuffer(
+            padded_write, sizeof(u32), true, false);
+        Require(name, "padded depth alias buffer allocation",
+                padded_writable.first != nullptr,
+                "failed to allocate the padded depth alias write buffer");
+        padded_writable.first->Fill(padded_writable.second, sizeof(u32),
+                                    buffer_alias_write_value);
+        texture_cache.InvalidateMemoryFromGPU(padded_write, sizeof(u32));
+        resources.GetBufferCache().ReadMemory(padded_desc.info.data.address,
+                                              padded_desc.info.data.size);
+        std::array<u32, 8> padded_backing{};
+        Require(name, "partial buffer write preserves pitched image padding",
+                Libs::LibKernel::Memory::TryReadBacking(
+                    padded_desc.info.data.address, padded_backing.data(),
+                    sizeof(padded_backing)) &&
+                    padded_backing == std::array<u32, 8>{
+                                          half_bits, buffer_alias_write_value,
+                                          half_bits, pad0, half_bits, half_bits,
+                                          half_bits, pad1},
+                "partial buffer write corrupted pitched image padding or untouched depth texels");
+      }
+
+      (void)texture_cache.FindTexture(buffer_alias_image, storage_alias_desc);
+      constexpr u32 pending_image_value = 0x10293847u;
+      storage_clear.color.uint32[0] = pending_image_value;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), buffer_alias_image,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, storage_clear);
+      const auto guest_store = alias_range.address + sizeof(u32);
+      Require(name, "guest write before storage publication",
+              !resources.GetBufferCache().IsRegionGpuModified(guest_store, sizeof(u32)) &&
+                  TextureCacheTestAccess::PendingDownload(texture_cache, buffer_alias_image) &&
+                  resources.HandleFault(PageFaultAccess::Write, guest_store),
+              "expected a write fault with an unpublished storage result");
+      std::memcpy(memory + buffer_alias_offset + sizeof(u32), &buffer_alias_write_value,
+                  sizeof(buffer_alias_write_value));
+      texture_cache.PublishStorageImages();
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      Require(name, "pre-publication guest write preserves neighboring texels",
+              Libs::LibKernel::Memory::TryReadBacking(
+                  alias_range.address, published_alias.data(), sizeof(published_alias)) &&
+                  published_alias == std::array{pending_image_value, buffer_alias_write_value,
+                                                pending_image_value, pending_image_value},
+              "handling the guest write lost the rest of the pending image");
+
+      constexpr uint64_t split_page_offset = 0x1a10000;
+      constexpr uint64_t split_image_offset =
+          split_page_offset + TRACKER_PAGE_SIZE - 0x100;
+      std::memset(memory + split_image_offset, 0, 128 * sizeof(u32));
+      auto split_desc = MakeLinearDesc(
+          base + split_image_offset, 128 * sizeof(u32), vk::Format::eR32Uint,
+          Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+          {128, 1, 1}, 1, 4, 1);
+      split_desc.type = BindingType::Storage;
+      split_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      const auto split_image = texture_cache.FindImage(split_desc);
+      (void)texture_cache.FindTexture(split_image, split_desc);
+      storage_clear.color.uint32[0] = pending_image_value;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), split_image,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, storage_clear);
+      texture_cache.InvalidateMemory(base + split_page_offset, 4);
+      Require(name, "split storage partial-watch trim state",
+              texture_cache.GetImage(split_image).IsTracked() &&
+                  texture_cache.GetImage(split_image).IsMaybeCpuDirty(),
+              "neighboring store on head page did not preserve tail watch with maybe-dirty flag");
+      std::memcpy(memory + split_image_offset, &buffer_alias_write_value,
+                  sizeof(buffer_alias_write_value));
+      texture_cache.PublishStorageImages();
+      u32 split_head_after_dirty = 0;
+      std::memcpy(&split_head_after_dirty, memory + split_image_offset,
+                  sizeof(split_head_after_dirty));
+      Require(name, "split storage rejects publish after head store",
+              texture_cache.GetImage(split_image).IsDefinitelyCpuDirty() &&
+                  !resources.GetBufferCache().HasGpuDirtyBytes(
+                      split_desc.info.data.address, split_desc.info.data.size) &&
+                  split_head_after_dirty == buffer_alias_write_value,
+              "publishing overwrote a guest store made after head watch trimming");
+
+      (void)texture_cache.FindTexture(split_image, split_desc);
+      storage_clear.color.uint32[0] = pending_image_value;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), split_image,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, storage_clear);
+      texture_cache.InvalidateMemory(base + split_page_offset, 4);
+      texture_cache.PublishStorageImages();
+      resources.GetBufferCache().ReadMemory(split_desc.info.data.address,
+                                            split_desc.info.data.size);
+      u32 split_head_published = 0;
+      Require(name, "split storage publishes unchanged head page",
+              !texture_cache.GetImage(split_image).IsCpuDirty() &&
+                  texture_cache.GetImage(split_image).IsTracked() &&
+                  Libs::LibKernel::Memory::TryReadBacking(
+                      split_desc.info.data.address, &split_head_published,
+                      sizeof(split_head_published)) &&
+                  split_head_published == pending_image_value,
+              "clean partial-watch storage image failed to resolve or publish");
 
       constexpr uint64_t exact_buffer_offset = 0x90000;
       constexpr uint32_t exact_buffer_value = 0x3f234567u;
@@ -11390,7 +11632,7 @@ public:
                          Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
       submit_readback_desc.type = BindingType::Storage;
       submit_readback_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
-      TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
+      TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
       const auto submit_readback_image =
           texture_cache.FindImage(submit_readback_desc);
       auto submit_buffer = resources.GetBufferCache().ObtainBuffer(
@@ -11420,14 +11662,11 @@ public:
                       submit_readback_desc.info.data.size) ==
                       submit_readback_image,
               "historical GPU Buffer dirtiness rejected newer image contents");
-      TextureCacheTestAccess::TrackDownload(texture_cache,
-                                            submit_readback_image);
       Libs::LibKernel::Memory::WriteBacking(
           submit_readback_desc.info.data.address, &submit_readback_stale,
           sizeof(submit_readback_stale));
       const auto submit_readback_tick = scheduler.CurrentTick();
-      texture_cache.ProcessDownloadImages();
-      TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+      texture_cache.PublishStorageImages();
       uint32_t submit_before_completion = 0;
       Libs::LibKernel::Memory::TryReadBacking(
           submit_readback_desc.info.data.address, &submit_before_completion,
@@ -11438,6 +11677,9 @@ public:
               "submit-time linear readback published synchronously");
       scheduler.Finish();
       scheduler.DrainPriorityOperations();
+      Require(name, "storage result accessible through a guest read fault",
+              resources.HandleFault(PageFaultAccess::Read, submit_readback_desc.info.data.address),
+              "guest read fault did not resolve the updated storage image");
       uint32_t submit_after_completion = 0;
       Libs::LibKernel::Memory::TryReadBacking(
           submit_readback_desc.info.data.address, &submit_after_completion,
@@ -11449,6 +11691,18 @@ public:
                   texture_cache.GetImage(submit_readback_image).IsGpuModified(),
               "submit-time readback did not publish or retained no reusable "
               "GPU-current image");
+
+      (void)texture_cache.FindTexture(submit_readback_image, submit_readback_desc);
+      texture_cache.PublishStorageImages();
+      Require(name, "guest write to pending storage result",
+              resources.HandleFault(PageFaultAccess::Write, submit_readback_desc.info.data.address),
+              "guest write fault did not resolve the pending image copy");
+      std::memcpy(memory + submit_readback_offset, &submit_readback_stale, sizeof(uint32_t));
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      Require(name, "newer guest write survives completion",
+              std::memcmp(memory + submit_readback_offset, &submit_readback_stale, sizeof(uint32_t)) == 0,
+              "a late storage readback overwrote the guest write");
 
       constexpr uint64_t linear_depth_offset = 0x33a000;
       constexpr uint64_t linear_stencil_offset = 0x33b000;
@@ -18469,6 +18723,8 @@ public:
                                                            ordered_sampled_id),
           "production graphics binding did not retain vertex resources "
           "before pixel resources");
+      Libs::LibKernel::Memory::WriteBacking(
+          storage_address, &storage_stale_value, sizeof(storage_stale_value));
       RenderExecutorTestAccess::ResetBindings(executor);
 
       auto graphics_bindings =
@@ -18500,7 +18756,18 @@ public:
                   (vk::AccessFlagBits2::eShaderRead |
                    vk::AccessFlagBits2::eShaderWrite),
               "a later sampled alias dropped an earlier storage write access");
+      constexpr uint32_t storage_reset_stale_value = 0x2468ac00u;
+      Libs::LibKernel::Memory::WriteBacking(
+          storage_address, &storage_reset_stale_value, sizeof(storage_reset_stale_value));
       RenderExecutorTestAccess::ResetBindings(executor);
+      uint32_t reset_published_value = 0;
+      Require(name, "draw publishes storage writes before the next packet",
+              !TextureCacheTestAccess::PendingDownload(texture_cache, storage_id) &&
+                  Libs::LibKernel::Memory::TryReadBacking(
+                      storage_address, &reset_published_value, sizeof(reset_published_value)) &&
+                  reset_published_value ==
+                      ((storage_stale_value & 0xffffff00u) | (storage_native_value & 0xffu)),
+              "a completed draw left storage writes pending or failed to publish");
 
       ShaderRecompiler::IR::Program vertex_sampled_program{};
       vertex_sampled_program.stage = ShaderType::Vertex;
@@ -18724,13 +18991,6 @@ public:
                       depth_views_rendering.depth_stencil_attachment.image_layout,
               "two depth views chose different descriptor layouts or feedback aspects");
 
-      Libs::LibKernel::Memory::WriteBacking(
-          storage_address, &storage_stale_value, sizeof(storage_stale_value));
-      texture_cache.ProcessDownloadImages();
-      Require(
-          name, "storage acquisition download consumption",
-          !TextureCacheTestAccess::PendingDownload(texture_cache, storage_id),
-          "submit-time processing retained an acquired storage request");
       RenderExecutorTestAccess::ResetBindings(executor);
       scheduler.Finish();
       scheduler.DrainPriorityOperations();

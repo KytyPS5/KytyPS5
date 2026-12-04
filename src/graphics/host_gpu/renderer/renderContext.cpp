@@ -7,6 +7,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -54,6 +55,14 @@ GuestGpu& RenderContext::GetGpu() const {
 	return *m_gpu;
 }
 
+void RenderContext::RunGpuCommandSync(Common::UniqueFunction<void>&& command) {
+	if (m_gpu == nullptr) {
+		command();
+	} else {
+		m_gpu->SendCommandSync(std::move(command));
+	}
+}
+
 VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 	EXIT_IF(m_video_out == nullptr);
 	return *m_video_out;
@@ -71,13 +80,36 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		return true;
 	}
 	if (access == PageFaultAccess::Write) {
-		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
-		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
-		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		InvalidateCachedMemory(fault_vaddr, fault_size);
 	} else {
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
 	return true;
+}
+
+void RenderContext::InvalidateCachedMemory(uint64_t vaddr, uint64_t size) {
+	const auto publish_and_invalidate = [this, vaddr, size] {
+		if (CommandScheduler::InDeferredOperation()) {
+			EXIT("unsupported storage image write fault from an asynchronous GPU completion\n");
+		}
+		RunGpuCommandSync([this, vaddr, size] {
+			m_texture_cache.PublishStorageImages();
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+			(void)m_texture_cache.InvalidateMemory(vaddr, size);
+		});
+	};
+	// GPU-thread deferred callbacks run inside RunOperation, where command recording can be closed
+	// during shutdown and synchronous buffer downloads cannot wait on priority completions.
+	const bool can_publish = !GuestGpu::IsGpuThread() || !CommandScheduler::InDeferredOperation();
+	if (can_publish && m_texture_cache.HasPendingStorageDownload(vaddr, size)) {
+		publish_and_invalidate();
+	} else {
+		m_buffer_cache.InvalidateMemory(vaddr, size);
+		if (!m_texture_cache.InvalidateMemory(vaddr, size, can_publish)) {
+			publish_and_invalidate();
+		}
+	}
+	m_image_heap.InvalidateMemory(vaddr, size);
 }
 
 bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
@@ -102,9 +134,7 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
-	m_buffer_cache.InvalidateMemory(vaddr, size);
-	m_texture_cache.InvalidateMemory(vaddr, size);
-	m_image_heap.InvalidateMemory(vaddr, size);
+	InvalidateCachedMemory(vaddr, size);
 	return true;
 }
 
@@ -147,11 +177,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
 	// longer accepts external work. Use the guest GPU's state for the teardown route.
-	if (m_gpu == nullptr || m_gpu->IsStopping()) {
+	if (m_gpu != nullptr && m_gpu->IsStopping()) {
 		unmap();
 		return;
 	}
-	m_gpu->SendCommandSync(unmap);
+	RunGpuCommandSync(unmap);
 }
 
 void RenderContext::PrepareBda() {

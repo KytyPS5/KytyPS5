@@ -1,9 +1,14 @@
 #include "libs/dialog.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 namespace Loader::Timer {
 double GetTimeMs() {
@@ -13,6 +18,12 @@ double GetTimeMs() {
 
 namespace {
 namespace Save = Libs::Dialog::SaveDataDialog;
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+constexpr const char* NULL_DEVICE = "NUL";
+#else
+constexpr const char* NULL_DEVICE = "/dev/null";
+#endif
 
 struct BaseParam {
 	uint64_t size;
@@ -123,6 +134,98 @@ bool TestCloseAndReset(Param& param) {
 	passed = TestRunningThenFinished(param) && passed;
 	return passed;
 }
+
+struct MsgUserMessage {
+	int32_t     button_type;
+	uint32_t    pad;
+	const char* msg;
+	void*       buttons_param;
+	uint8_t     reserved[24];
+};
+
+struct MsgParam {
+	BaseParam       base;
+	uint64_t        size;
+	int32_t         mode;
+	uint32_t        pad0;
+	MsgUserMessage* user_msg_param;
+	void*           prog_bar_param;
+	void*           sys_msg_param;
+	int32_t         user_id;
+	uint8_t         reserved[40];
+	uint32_t        pad1;
+};
+
+static_assert(offsetof(MsgParam, mode) == 0x38);
+static_assert(offsetof(MsgParam, user_msg_param) == 0x40);
+static_assert(offsetof(MsgUserMessage, msg) == 8);
+
+bool CheckText(const MsgParam* param, const char* expected, const char* stage) {
+	const auto text = Libs::Dialog::MsgDialog::UserMessageText(param);
+	if (text != expected) {
+		std::fprintf(stderr, "SaveDataDialogTests: %s: expected \"%s\", got \"%s\"\n", stage,
+		             expected, text.c_str());
+		return false;
+	}
+	return true;
+}
+
+bool CheckOpenOutput(const MsgParam& param, const std::filesystem::path& console, const std::string& text,
+                     const char* stage) {
+	if (std::freopen(console.string().c_str(), "wb", stdout) == nullptr ||
+	    Libs::Dialog::MsgDialog::MsgDialogOpen(&param) != 0) {
+		std::fprintf(stderr, "SaveDataDialogTests: %s: MsgDialogOpen did not run\n", stage);
+		return false;
+	}
+	std::fflush(stdout);
+	std::ifstream     file(console, std::ios::binary);
+	const std::string output {std::istreambuf_iterator<char>(file), {}};
+	const std::string line = "Message dialog: " + text + (text.empty() ? "" : "\n");
+	if ((output.find(line) != std::string::npos) == text.empty()) {
+		std::fprintf(stderr, "SaveDataDialogTests: %s: console output \"%s\"\n", stage,
+		             output.c_str());
+		return false;
+	}
+	return true;
+}
+
+std::filesystem::path CreateCaptureFolder() {
+	const auto folder = [](auto count) {
+		return std::filesystem::temp_directory_path() / ("kyty_msg_dialog_" + std::to_string(count));
+	};
+	auto count = std::chrono::steady_clock::now().time_since_epoch().count();
+	while (!std::filesystem::create_directory(folder(count))) {
+		++count;
+	}
+	return folder(count);
+}
+
+bool TestMsgDialogUserText() {
+	constexpr int32_t mode_user_msg     = 1;
+	constexpr int32_t mode_progress_bar = 2;
+	const auto        folder            = CreateCaptureFolder();
+	const auto        console           = folder / "console.txt";
+	MsgUserMessage    user {};
+	user.msg = "Unable to launch: missing base entitlement.";
+	MsgParam param {};
+	param.size           = sizeof(MsgParam);
+	param.mode           = mode_user_msg;
+	param.user_msg_param = &user;
+	bool passed          = CheckText(&param, user.msg, "user message");
+	passed               = CheckOpenOutput(param, console, user.msg, "user message") && passed;
+	passed               = CheckText(nullptr, "", "null dialog param") && passed;
+	param.mode           = mode_progress_bar;
+	passed               = CheckText(&param, "", "progress bar mode") && passed;
+	passed               = CheckOpenOutput(param, console, "", "progress bar mode") && passed;
+	param.mode           = mode_user_msg;
+	user.msg             = nullptr;
+	passed               = CheckText(&param, "", "null message") && passed;
+	param.user_msg_param = nullptr;
+	passed               = CheckText(&param, "", "null user message param") && passed;
+	std::freopen(NULL_DEVICE, "wb", stdout);
+	std::filesystem::remove_all(folder);
+	return passed;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -162,5 +265,6 @@ int main(int argc, char** argv) {
 	}
 	Save::SaveDataDialogTerminate();
 	passed = CheckLatestStatus("terminated") && passed;
+	passed = (consistency_only || TestMsgDialogUserText()) && passed;
 	return passed ? 0 : 1;
 }

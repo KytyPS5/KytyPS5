@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 
@@ -154,7 +155,10 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 	// EXPCLEAR permits an HTile acceleration state; the host attachment is already expanded.
 	if (z.z_info.max_mip_level != 0 || unsupported_shading_rate_encoding ||
 	    (has_depth && (depth_address == 0 || (depth_address & 0xffffu) != 0))) {
-		DepthFatal("unsupported depth register state");
+		DepthFatal("unsupported depth register state: max_mip=%u, shading_rate=%u, htile=%u, "
+		           "depth_addr=0x%" PRIx64 ", depth_format=%u",
+		           z.z_info.max_mip_level, z.shading_rate_encoding, has_htile, depth_address,
+		           static_cast<uint32_t>(z.z_info.format));
 	}
 	if (has_stencil) {
 		if (z.stencil_info.format != Prospero::StencilFormat::k8UInt || stencil_address == 0 ||
@@ -256,12 +260,24 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	if (!depth_active && !stencil_active) {
 		return;
 	}
-	if (rc.copy_stencil_to_color || dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
+	// COPY_STENCIL_TO_COLOR is not implemented: Vulkan cannot blit the stencil aspect into a
+	// color attachment. Tolerate it so the draw proceeds with normal color output.
+	static std::atomic_bool stencil_copy_warned = false;
+	if (rc.copy_stencil_to_color && !stencil_copy_warned.exchange(true, std::memory_order_relaxed)) {
+		std::printf("Warning: COPY_STENCIL_TO_COLOR is not implemented; stencil will not reach "
+		            "the color target\n");
+	}
+	if (dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
 	    (has_depth && !z.depth_view.depth_write_disable &&
 	     z.z_write_base_addr != z.z_read_base_addr) ||
 	    (has_stencil && !z.depth_view.stencil_write_disable &&
 	     z.stencil_write_base_addr != z.stencil_read_base_addr)) {
-		DepthFatal("unsupported depth register state");
+		DepthFatal("unsupported depth register state: copy_stencil=%u, zfunc=%u, "
+		           "depth_write_disable=%u, z_read=0x%" PRIx64 ", z_write=0x%" PRIx64
+		           ", stencil_write_disable=%u, s_read=0x%" PRIx64 ", s_write=0x%" PRIx64,
+		           rc.copy_stencil_to_color, dc.zfunc, z.depth_view.depth_write_disable,
+		           z.z_read_base_addr, z.z_write_base_addr, z.depth_view.stencil_write_disable,
+		           z.stencil_read_base_addr, z.stencil_write_base_addr);
 	}
 	if (rc.copy_depth_to_color &&
 	    (z.z_info.num_samples != 0 || rc.copy_sample != 0 ||

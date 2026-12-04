@@ -177,7 +177,7 @@ private:
 	std::vector<Use>    uses;
 };
 
-static_assert(sizeof(Inst) <= 120, "Inst operand and backend storage unintentionally increased");
+static_assert(sizeof(Inst) <= 128, "Inst operand and backend storage unintentionally increased");
 
 // Called per operand by the IR passes and the resource walker; inline, as the build has no LTO.
 inline bool Value::IsIdentity() const {

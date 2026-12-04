@@ -2422,15 +2422,11 @@ static constexpr auto MakeShaderIndirectTable() {
 
 static constexpr auto MakeUconfigIndirectTable() {
 	std::array<hw_reg_func_t, Pm4::UC_NUM> table {};
-	// The host does not read the FSR setup registers.
-	for (uint32_t i = 0; i < 4; ++i) {
-		table[Pm4::FSR_CONTROL_POINTS_LEFT_X + i] = IgnoreRegister;
-		table[Pm4::FSR_CONTROL_POINTS_LEFT_Y + i] = IgnoreRegister;
-	}
-	for (uint32_t i = 0; i < 2; ++i) {
-		table[Pm4::FSR_ALPHA_LEFT_X + i] = IgnoreRegister;
-		table[Pm4::FSR_ALPHA_LEFT_Y + i] = IgnoreRegister;
-		table[Pm4::FSR_WINDOW_LEFT + i]  = IgnoreRegister;
+	// The host does not read the FSR setup registers. The block spans
+	// 0x2BC..0x2FF and includes unnamed control-point registers the guest
+	// writes (e.g. 0x2C8).
+	for (uint32_t cmd_offset = Pm4::FSR_WINDOW_LEFT; cmd_offset < 0x300; ++cmd_offset) {
+		table[cmd_offset] = IgnoreRegister;
 	}
 
 	table[Pm4::GE_CNTL] = [](KYTY_HW_REG_ARGS) {

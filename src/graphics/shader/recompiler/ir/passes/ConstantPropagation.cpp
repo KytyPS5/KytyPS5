@@ -1081,6 +1081,27 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 		}
 		drain();
 	} while (normalized);
+	// A packed-ancillary read that survived field extraction still needs a value. The guest
+	// packs the sample id at bits 8..11; the layer field needs multiview, which the host does
+	// not enable, so those bits stay zero.
+	for (auto* block: blocks) {
+		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+			if (inst->GetOpcode() != ValueOpcode::GetBuiltin || !inst->HasUses()) {
+				continue;
+			}
+			const auto kind = inst->Arg(0).Resolve();
+			if (!kind.IsImmediate() || kind.GetType() != Type::U32 ||
+			    kind.U32() != static_cast<uint32_t>(StageInputKind::PackedAncillary)) {
+				continue;
+			}
+			const auto sample = worklist.Prepend(*block, inst, ValueOpcode::GetBuiltin,
+			                                     {Value(static_cast<uint32_t>(StageInputKind::SampleId)),
+			                                      Value(0u)});
+			const auto shifted = worklist.Prepend(*block, inst, ValueOpcode::ShiftLeftLogical32,
+			                                      {Value(&*sample), Value(8u)});
+			Replace(*inst, Value(&*shifted));
+		}
+	}
 	// Repeated register reads share a bitcast only within the same SSA block.
 	std::unordered_map<const Inst*, Inst*> bitcasts;
 	for (auto* block: blocks) {

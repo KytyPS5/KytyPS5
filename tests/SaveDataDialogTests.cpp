@@ -1,5 +1,6 @@
 #include "libs/dialog.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,12 @@ double GetTimeMs() {
 
 namespace {
 namespace Save = Libs::Dialog::SaveDataDialog;
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+constexpr const char* NULL_DEVICE = "NUL";
+#else
+constexpr const char* NULL_DEVICE = "/dev/null";
+#endif
 
 struct BaseParam {
 	uint64_t size;
@@ -163,8 +170,8 @@ bool CheckText(const MsgParam* param, const char* expected, const char* stage) {
 	return true;
 }
 
-bool CheckOpenOutput(const MsgParam& param, const std::string& text, const char* stage) {
-	const auto console = std::filesystem::temp_directory_path() / "kyty_msg_dialog_console.txt";
+bool CheckOpenOutput(const MsgParam& param, const std::filesystem::path& console, const std::string& text,
+                     const char* stage) {
 	if (std::freopen(console.string().c_str(), "wb", stdout) == nullptr ||
 	    Libs::Dialog::MsgDialog::MsgDialogOpen(&param) != 0) {
 		std::fprintf(stderr, "SaveDataDialogTests: %s: MsgDialogOpen did not run\n", stage);
@@ -185,6 +192,10 @@ bool CheckOpenOutput(const MsgParam& param, const std::string& text, const char*
 bool TestMsgDialogUserText() {
 	constexpr int32_t mode_user_msg     = 1;
 	constexpr int32_t mode_progress_bar = 2;
+	const auto        console =
+	    std::filesystem::temp_directory_path() /
+	    ("kyty_msg_dialog_console_" +
+	     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
 	MsgUserMessage    user {};
 	user.msg = "Unable to launch: missing base entitlement.";
 	MsgParam param {};
@@ -192,16 +203,18 @@ bool TestMsgDialogUserText() {
 	param.mode           = mode_user_msg;
 	param.user_msg_param = &user;
 	bool passed          = CheckText(&param, user.msg, "user message");
-	passed               = CheckOpenOutput(param, user.msg, "user message") && passed;
+	passed               = CheckOpenOutput(param, console, user.msg, "user message") && passed;
 	passed               = CheckText(nullptr, "", "null dialog param") && passed;
 	param.mode           = mode_progress_bar;
 	passed               = CheckText(&param, "", "progress bar mode") && passed;
-	passed               = CheckOpenOutput(param, "", "progress bar mode") && passed;
+	passed               = CheckOpenOutput(param, console, "", "progress bar mode") && passed;
 	param.mode           = mode_user_msg;
 	user.msg             = nullptr;
 	passed               = CheckText(&param, "", "null message") && passed;
 	param.user_msg_param = nullptr;
 	passed               = CheckText(&param, "", "null user message param") && passed;
+	std::freopen(NULL_DEVICE, "wb", stdout);
+	std::filesystem::remove(console);
 	return passed;
 }
 } // namespace

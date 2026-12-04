@@ -2434,6 +2434,9 @@ public:
     constexpr uint32_t edge_extent = 32;
     constexpr uint64_t edge_bytes = uint64_t{edge_extent} * edge_extent * sizeof(uint32_t);
     constexpr uint32_t guest_edge = 0x11223344u;
+    constexpr uint64_t paired_page = edge_page + 2 * TRACKER_PAGE_SIZE;
+    constexpr uint64_t paired_offset = paired_page + TRACKER_PAGE_SIZE / 2;
+    constexpr uint32_t guest_paired = 0x55667788u;
     constexpr auto earlier_publication = std::chrono::milliseconds(200);
     EnsureRuntimeContext();
     VmaBudget runtime[VK_MAX_MEMORY_HEAPS]{};
@@ -2500,13 +2503,20 @@ public:
       LibKernel::Memory::WriteBacking(base + small_offset, &stale, sizeof(stale));
       auto edge_desc = MakeLinearDesc(base + edge_offset, edge_bytes, vk::Format::eR8G8B8A8Unorm,
                                       Prospero::BufferFormat::k8_8_8_8UNorm,
-                                      Prospero::ImageType::kColor2D, {edge_extent, edge_extent, 1}, 1,
-                                      4, 1);
+                                      Prospero::ImageType::kColor2D,
+                                      {edge_extent, edge_extent, 1}, 1, 4, 1);
       const auto edge_image = cache.FindImage(edge_desc);
       Require(name, "written edge image",
               cache.ClearImageFromBuffer(scheduler.Current(), base + edge_offset, edge_bytes,
                                          written),
               "failed to write the edge image the allocation retires");
+      auto paired_desc = edge_desc;
+      paired_desc.info.data.address = base + paired_offset;
+      const auto paired_image = cache.FindImage(paired_desc);
+      Require(name, "written paired edge image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + paired_offset, edge_bytes,
+                                         written),
+              "failed to write the paired edge image the allocation retires");
       auto desc = MakeLinearDesc(base, image_size, vk::Format::eR8G8B8A8Unorm,
                                  Prospero::BufferFormat::k8_8_8_8UNorm,
                                  Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
@@ -2538,6 +2548,14 @@ public:
               "a CPU write next to the small image did not leave it maybe-dirty");
       cache.InvalidateMemory(base + edge_page, sizeof(stale));
       LibKernel::Memory::WriteBacking(base + edge_offset, &guest_edge, sizeof(guest_edge));
+      Require(name, "edge image keeps its tail tracked",
+              !cache.GetImage(edge_image).IsMaybeCpuDirty(),
+              "a CPU write beside the edge image's head left it maybe-dirty");
+      cache.InvalidateMemory(base + paired_page, sizeof(stale));
+      LibKernel::Memory::WriteBacking(base + paired_offset, &guest_paired, sizeof(guest_paired));
+      cache.InvalidateMemory(base + paired_offset + edge_bytes, sizeof(stale));
+      Require(name, "maybe-dirty paired edge image", cache.GetImage(paired_image).IsMaybeCpuDirty(),
+              "CPU writes beside both edges of the paired image did not leave it maybe-dirty");
       TextureCacheTestAccess::SkipFrames(cache, 1);
       scheduler.DeferPriorityOperation(
           [earlier_publication] { std::this_thread::sleep_for(earlier_publication); });
@@ -2564,6 +2582,13 @@ public:
               "the image with a guest write on its untracked edge was not released");
       Require(name, "guest write on an untracked edge", edge_word == guest_edge,
               "an idle image was written back over a guest write to its untracked edge");
+      uint32_t paired_word = 0;
+      LibKernel::Memory::TryReadBacking(base + paired_offset, &paired_word, sizeof(paired_word));
+      Require(name, "retired paired edge image",
+              !TextureCacheTestAccess::Contains(cache, paired_image),
+              "the image with guest writes beside both edges was not released");
+      Require(name, "guest write before the other edge", paired_word == guest_paired,
+              "a maybe-dirty image was written back over a guest write to its edge");
       for (const auto filler : fillers) {
         vmaFreeMemory(graphics.allocator, filler);
       }

@@ -16546,6 +16546,36 @@ public:
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
+    {
+      constexpr const char *packed_name = "ComparisonPackedUintRefusal";
+      ShaderTextureResource packed_descriptor{{static_cast<uint32_t>(base >> 8u),
+          (static_cast<uint32_t>(Prospero::BufferFormat::k11_11_10UInt) << 20u) | (3u << 30u),
+          0x0000c000u,
+          (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u) |
+              (static_cast<uint32_t>(Prospero::TileMode::kStandard4KB) << 20u) |
+              DstSel(4, 4, 4, 4),
+          0, 0x00700000u, 0, 0}};
+      ShaderSamplerResource packed_sampler{{1u << 12u, 0, 1u << 24u, 0}};
+      TestCase test;
+      test.name = packed_name;
+      test.has_user_data = true;
+      test.image_descriptor_swizzle = packed_descriptor.DstSelXYZW();
+      std::copy_n(packed_descriptor.fields, 8, test.user_data.begin());
+      std::copy_n(packed_sampler.fields, 4, test.user_data.begin() + 8);
+      test.user_data[50] = sizeof(uint32_t);
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(0.5f));
+      AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+      AppendVMovLiteral(&test.code, 22, std::bit_cast<uint32_t>(0.5f));
+      test.code.push_back(EncodeMimg0(0x2f, 1, 0, false, 1));
+      test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+      AppendStoreVgpr(&test.code, 0, 0);
+      AppendEnd(&test.code);
+      Require(packed_name, "packed comparison refused", !MaterializeCase(test),
+              "an 11_11_10 texture was compared as a float depth without the k32UInt "
+              "substitution");
+    }
     for (const u32 wave : {32u, 64u}) {
       TestCase test;
       test.name = wave == 32u ? "ImageGatherCompareLod32" : "ImageGatherCompareLod64";

@@ -1343,6 +1343,14 @@ void TestSignedStorageSpecialization() {
     image.written = true;
     image.read = false;
   }
+  data[0] = uint32_t(F::k16_16UInt) << 20u;
+  Check(MaterializeResources(plan, runtime, snapshot, specialization),
+        "write-only unsigned R16G16 storage image failed materialization");
+  Check(specialization.images[0].numeric_class == N::Uint &&
+            specialization.images[0].conversion_format == F::kInvalid &&
+            snapshot.images[0].dwords[1] == data[0] &&
+            RawSignedStorageFormat(plan.info.images[0], F::k16_16UInt) == F::kInvalid,
+        "a write-only unsigned R16G16 image acquired the signed raw view");
   // A 32-bit atomic accepts a k8UInt T# only where every use is an OR whose result is unused.
   auto &image = plan.info.images[0];
   image.read = image.atomic = true;

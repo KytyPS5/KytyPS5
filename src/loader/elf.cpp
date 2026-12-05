@@ -346,7 +346,12 @@ std::vector<uint64_t> Elf64::GetFunctionSymbolAddresses() {
 		const auto symbol_count = static_cast<uint32_t>(shdr.sh_size / shdr.sh_entsize);
 		auto       symbols      = std::make_unique<Elf64_Sym[]>(symbol_count);
 		m_f->Seek(shdr.sh_offset);
-		m_f->Read(symbols.get(), static_cast<uint32_t>(symbol_count * sizeof(Elf64_Sym)));
+		uint32_t got = 0;
+		m_f->Read(symbols.get(), static_cast<uint32_t>(symbol_count * sizeof(Elf64_Sym)),
+		          &got);
+		if (got != symbol_count * sizeof(Elf64_Sym)) {
+			continue;
+		}
 		for (uint32_t j = 0; j < symbol_count; j++) {
 			const auto& sym = symbols[j];
 			if (sym.GetType() == STT_FUNC && sym.st_shndx != SHN_UNDEF && sym.st_value != 0) {

@@ -236,7 +236,8 @@ private:
 		const auto file_size = m_pkg.Size();
 		// Compare against the remaining file size: m_pfs_offset + m_pfs_size could wrap.
 		if (m_pfs_offset >= file_size || m_pfs_size == 0 ||
-		    m_pfs_size > file_size - m_pfs_offset || m_pfs_size < PfsBlockSize) {
+		    m_pfs_size > file_size - m_pfs_offset || m_pfs_size < PfsBlockSize ||
+		    m_pfs_size % PfsBlockSize != 0) {
 			SetError(error, "invalid PKG header (bad PFS offset/size)");
 			return false;
 		}

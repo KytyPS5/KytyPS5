@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/hostException.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "loader/symbolDatabase.h"
@@ -12,6 +13,9 @@
 #include <vector>
 
 namespace Loader {
+
+// The emulator's host exception handler: emulated instructions, walker loads, GPU-tracked pages.
+bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info);
 
 struct EntryParams {
 	int         argc;
@@ -31,24 +35,12 @@ using application_heap_malloc_func_t         = KYTY_SYSV_ABI void* (*)(uint64_t)
 using application_heap_posix_memalign_func_t = KYTY_SYSV_ABI int (*)(void**, uint64_t, uint64_t);
 
 struct ModuleId {
-	bool operator==(const ModuleId& other) const {
-		return version_major == other.version_major && version_minor == other.version_minor &&
-		       name == other.name;
-	}
-
 	std::string id;
-	int         version_major;
-	int         version_minor;
 	std::string name;
 };
 
 struct LibraryId {
-	bool operator==(const LibraryId& other) const {
-		return version == other.version && name == other.name;
-	}
-
 	std::string id;
-	int         version;
 	std::string name;
 };
 

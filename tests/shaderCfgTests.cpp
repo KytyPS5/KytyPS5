@@ -144,7 +144,7 @@ struct TestCompileResult {
 TestCompileResult RecompileForTest(
     std::span<const uint32_t> code,
     const ShaderRecompiler::CompileOptions &options,
-    uint32_t push_data_start_dword = 0) {
+    ShaderRecompiler::IR::PushData::Window push_data = {}) {
   auto translated = ShaderRecompiler::TranslateProgram(code, options);
   auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
   ShaderRecompiler::IR::ResourceSnapshot resources;
@@ -158,7 +158,7 @@ TestCompileResult RecompileForTest(
             plan, runtime, resources, specialization),
         "test shader resources did not materialize");
   auto compiled = ShaderRecompiler::CompileProgram(
-      std::move(translated), options, specialization, push_data_start_dword);
+      std::move(translated), options, specialization, push_data);
   return {std::move(compiled.spirv), std::move(compiled.decoded_dump),
           std::move(compiled.ir_dump), std::move(compiled.program),
           std::move(resources)};
@@ -2120,7 +2120,7 @@ void TestSopkCompareImmediateExtension() {
         });
     Check(branch != translated.program.blocks.end(),
           "captured LUT parameter export branch was lost");
-    const auto condition = (*branch)->condition.Resolve();
+    const auto condition = (*branch)->Condition().Resolve();
     Check(condition.IsImmediate() && condition.U1() == (counts != 6u),
           "captured LUT unsigned compare suppressed a live parameter export");
   }
@@ -2530,6 +2530,18 @@ void TestFloatComparisonInputModes() {
     }
     Check(comparisons == 2, "comparison input-mode fixture did not translate both precisions");
   }
+
+  const auto check_graphics_keys = [](auto input) {
+    input.float_mode = 0;
+    const auto flush_key = MakeStageStaticKey(input);
+    for (const uint8_t mode : {0x40, 0x80, 0xc0}) {
+      input.float_mode = mode;
+      Check((MakeStageStaticKey(input) == flush_key) == (mode == 0x80),
+            "graphics shaders must specialize on the FP16 input denormal bit");
+    }
+  };
+  check_graphics_keys(ShaderVertexInputInfo{});
+  check_graphics_keys(ShaderPixelInputInfo{});
 }
 
 void CheckNewDecoderUnsupported(const uint32_t *shader, uint32_t words,
@@ -3397,6 +3409,49 @@ void TestNewShaderRecompilerIrLookupMissFailsExplicitly() {
   }
 }
 
+// Every candidate register of an indexed write is gated by the same EXEC value.
+void TestNewShaderRecompilerMoveRelDestinationReadsExecOnce() {
+  namespace Decoder = ShaderRecompiler::Decoder;
+  namespace CFG = ShaderRecompiler::CFG;
+  namespace Frontend = ShaderRecompiler::Frontend;
+  namespace IR = ShaderRecompiler::IR;
+
+  Decoder::Program decoded;
+  decoded.instructions.emplace_back();
+  auto &store = decoded.instructions.front();
+  store.family = Decoder::Family::VOP1;
+  store.opcode = Decoder::Opcode::V_MOVRELD_B32;
+  store.dst.kind = Decoder::OperandKind::Vgpr;
+  store.dst.reg = 0u;
+  store.src0.kind = Decoder::OperandKind::Vgpr;
+  store.src0.reg = 7u;
+  store.src_count = 1u;
+
+  CFG::Graph cfg;
+  CFG::BasicBlock block;
+  block.inst_end = 1u;
+  cfg.blocks.push_back(block);
+  cfg.entry_block = 0u;
+
+  ShaderComputeInputInfo compute{};
+  Frontend::TranslateOptions options{};
+  options.stage = ShaderType::Compute;
+  options.wave_size = 64u;
+  options.input_info.compute = &compute;
+
+  const auto ir = Frontend::TranslateProgram(decoded, cfg, options);
+  size_t candidates = 0;
+  size_t exec_reads = 0;
+  for (const auto *typed_block : ir.blocks) {
+    for (const auto &typed_inst : *typed_block) {
+      candidates += typed_inst.GetOpcode() == IR::ValueOpcode::IEqual32;
+      exec_reads += typed_inst.GetOpcode() == IR::ValueOpcode::GetExec;
+    }
+  }
+  Check(candidates == 8u, "V_MOVRELD_B32 did not compare M0 with every candidate");
+  Check(exec_reads == 1u, "V_MOVRELD_B32 read EXEC once per candidate register");
+}
+
 void TestNewShaderRecompilerScalarMemoryBindingDomains() {
   const auto count_live_memory_ops =
       [](const ShaderRecompiler::IR::Program &program,
@@ -4079,7 +4134,7 @@ void TestPixelAncillaryLayerInput() {
 void TestGraphicsCreateInterpolantMapping() {
   ShaderRegister regs[32] = {};
 
-  Check(Gen5::AgcCreateInterpolantMapping(regs, nullptr, nullptr) == 0,
+  Check(Agc::AgcCreateInterpolantMapping(regs, nullptr, nullptr) == 0,
         "null pixel shader interpolant mapping failed");
   for (uint32_t i = 0; i < 32u; i++) {
     Check(regs[i].offset == Pm4::SPI_PS_INPUT_CNTL_0 + i,
@@ -4089,7 +4144,7 @@ void TestGraphicsCreateInterpolantMapping() {
   }
 
   ShaderRegister native_regs[32] = {};
-  Check(Gen5::AgcCreateInterpolantMapping2(native_regs, nullptr, nullptr) == 0,
+  Check(Agc::AgcCreateInterpolantMapping2(native_regs, nullptr, nullptr) == 0,
         "native interpolant mapping identity path failed");
   for (uint32_t i = 0; i < 32u; i++) {
     Check(native_regs[i].offset == Pm4::SPI_PS_INPUT_CNTL_0 + i,
@@ -4135,7 +4190,7 @@ void TestGraphicsCreateInterpolantMapping() {
   ps.input_semantics = ps_semantics;
   ps.num_input_semantics = static_cast<uint32_t>(std::size(ps_semantics));
 
-  Check(Gen5::AgcCreateInterpolantMapping(regs, &gs, &ps) == 0,
+  Check(Agc::AgcCreateInterpolantMapping(regs, &gs, &ps) == 0,
         "shader interpolant mapping failed");
   Check(regs[0].value == 0x00000005u,
         "matched interpolant mapping did not use GS hardware mapping");
@@ -4148,7 +4203,7 @@ void TestGraphicsCreateInterpolantMapping() {
   Check(regs[6].offset == Pm4::SPI_PS_INPUT_CNTL_0 + 6u && regs[6].value == 6u,
         "interpolant identity tail was not filled");
 
-  Check(Gen5::AgcCreateInterpolantMapping2(native_regs, &gs, &ps) == 0,
+  Check(Agc::AgcCreateInterpolantMapping2(native_regs, &gs, &ps) == 0,
         "native shader interpolant mapping failed");
   Check(native_regs[0].value == 0x00000005u &&
             native_regs[1].value == 0x00000220u &&
@@ -6104,7 +6159,7 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   Check(!materialize(), "material selection accepted a non-buffer descriptor type");
   batch_root[11] &= ~(1u << 30u);
   Check(materialize(), "restored material batch failed to materialize");
-  auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+  auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
   CheckSpirvBinaryValidates(result.spirv);
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto unbounded = code;
@@ -6866,7 +6921,7 @@ void TestNewShaderRecompilerPlanningOnlyLoads() {
   ir.Emit(IR::ValueOpcode::ReferenceU32, {read});
   program.shader_info_complete = false;
   IR::CollectShaderInfo(program, options.input_info);
-  const auto spirv = Spirv::EmitProgram(program, options.input_info, 0, {}, true);
+  const auto spirv = Spirv::EmitProgram(program, options.input_info, {}, {}, true);
   CheckSpirvBinaryValidates(spirv);
   Check(spirv == result.spirv,
         "planning-only loads or references emitted GPU operands/instructions");
@@ -7324,10 +7379,12 @@ void TestGraphicsComputeGetreg() {
               decoded.src0.value == (word & 0xffffu), "GETREG field or VCC destination decoded incorrectly");
     for (const auto wave : {32u, 64u}) {
       IR::Program program;
+      program.stage = ShaderType::Compute;
       program.wave_size = wave;
       IR::Block block;
-      Frontend::Translator translator(program, &block, 1, Frontend::NoLaneSpills, false, true);
+      Frontend::Translator translator(program, &block, 1, Frontend::NoLaneSpills, 0xc0);
       translator.TranslateInstruction(decoded);
+      Check(program.info.reads_queue_id, "GETREG did not record its queue read");
       bool wrote_vcc = false;
       for (const auto& inst : block) {
         Check(inst.GetOpcode() != IR::ValueOpcode::SetScc, "GETREG changed SCC");
@@ -7351,13 +7408,10 @@ void TestGraphicsComputeGetreg() {
   (void)PrepareProgram(regs, graphics);
   (void)PrepareProgram(regs, async);
   Check(!graphics.async_compute && async.async_compute &&
-            MakeStageStaticKey(graphics) != MakeStageStaticKey(async) &&
-            MakeStageStaticKey(graphics).size() == MakeStageStaticKey(async).size(),
-        "compute input reset or cache identity lost queue provenance");
+            MakeStageStaticKey(graphics) == MakeStageStaticKey(async),
+        "compute input reset lost the queue, or the queue split the cache identity");
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto options = MakeCompileOptions(ShaderType::Compute);
-  options.input_info.compute = &async;
-  ExpectFatal([&] { (void)TranslateProgram(shader, options); }, "async GETREG used graphics constants");
   auto vertex = MakeCompileOptions(ShaderType::Vertex);
   ExpectFatal([&] { (void)TranslateProgram(shader, vertex); }, "vertex GETREG used compute constants");
   options.input_info.compute = &graphics;
@@ -7708,7 +7762,7 @@ void TestMeshExportStorage() {
     options.back_code = split ? std::span{back} : std::span<const uint32_t>{};
     const auto result = RecompileForTest(
         split ? std::span{front} : std::span<const uint32_t>{monolithic},
-        options, push_data_start);
+        options, {.begin = push_data_start});
     CheckSpirvBinaryValidates(result.spirv);
     const auto &layout = result.program.bindings;
     Check(layout.UsesPushData() == (push_data_start == PushData::MeshDrawDwordCount) &&
@@ -9105,7 +9159,7 @@ void TestEmitterValidatesFinalProgram() {
 }
 #endif
 
-void TestSsaRewriteSealsFilledBlocks() {
+void TestSsaRewriteRemovesRegisterReads() {
   using namespace ShaderRecompiler::IR;
   constexpr ScalarReg s0{0};
 
@@ -9144,10 +9198,26 @@ void TestSsaRewriteSealsFilledBlocks() {
     const auto *right_use = use(right);
     const auto *join_use = use(join);
     RewriteToSsa(program.blocks);
-    Check(right_use->Arg(0) == Value(7u) && right->Instructions().size() == 2u,
-          "SSA read in a single-predecessor block went through a trivial Phi");
+    Check(right_use->Arg(0) == Value(7u) && right->Instructions().size() == 1u,
+          "SSA read in a single-predecessor block kept its read or a trivial Phi");
     Check(is_phi(join_use->Arg(0), left, Value(9u), right, Value(7u)),
           "SSA join Phi lost a predecessor value");
+  }
+
+  {
+    // PC order lists body before cond(s0 = 5), its only predecessor: entry -> cond <-> body.
+    Program program;
+    const auto [entry, body, cond, tail] = add_blocks(program);
+    entry->AddBranch(cond);
+    cond->AddBranch(body);
+    cond->AddBranch(tail);
+    body->AddBranch(cond);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(cond).SetScalarReg(s0, U32(Value(5u)));
+    const auto *body_use = use(body);
+    RewriteToSsa(program.blocks);
+    Check(body_use->Arg(0) == Value(5u),
+          "SSA read missed the definition of a predecessor listed after it");
   }
 
   // entry(s0 = 1) -> header <-> latch(s0 += 1), header -> tail.
@@ -9166,8 +9236,8 @@ void TestSsaRewriteSealsFilledBlocks() {
   const auto phi = header_use->Arg(0);
   Check(is_phi(phi, entry, Value(1u), latch, sum),
         "SSA loop header Phi lost its entry or back-edge value");
-  Check(sum.Instruction()->Arg(0) == phi && latch->Instructions().size() == 3u,
-        "SSA read after a loop header went through a trivial Phi");
+  Check(sum.Instruction()->Arg(0) == phi && latch->Instructions().size() == 2u,
+        "SSA read after a loop header kept its read or a trivial Phi");
 }
 
 void TestValuePhiValidation() {
@@ -9206,7 +9276,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     program.blocks[1]->terminator.kind =
         ShaderRecompiler::CFG::TerminatorKind::Branch;
     program.blocks[1]->terminator.true_block = program.blocks[3];
@@ -9307,7 +9377,7 @@ void TestValuePhiValidation() {
     indirect.terminator.kind =
         ShaderRecompiler::CFG::TerminatorKind::IndirectBranch;
     indirect.terminator.cases = {{0, program.blocks[2]}};
-    indirect.indirect_target = Value(0u);
+    indirect.SetIndirectTarget(Value(0u));
     program.blocks[0]->AddBranch(program.blocks[1]);
     program.blocks[1]->AddBranch(program.blocks[1]);
     expect_invalid(program,
@@ -9337,7 +9407,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::IndirectBranch;
     indirect.terminator.cases = {{0, program.blocks[1]},
                                  {0, program.blocks[1]}};
-    indirect.indirect_target = Value(0u);
+    indirect.SetIndirectTarget(Value(0u));
     program.blocks[0]->AddBranch(program.blocks[1]);
     program.blocks[1]->AddBranch(program.blocks[1]);
     expect_invalid(
@@ -9378,7 +9448,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     for (uint32_t id : {1u, 2u}) {
       program.blocks[id]->terminator.kind =
           ShaderRecompiler::CFG::TerminatorKind::Branch;
@@ -9406,7 +9476,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     for (uint32_t id : {1u, 2u}) {
       program.blocks[id]->terminator.kind =
           ShaderRecompiler::CFG::TerminatorKind::Branch;
@@ -9437,7 +9507,7 @@ void TestValuePhiValidation() {
         ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
     program.blocks[0]->terminator.true_block = program.blocks[1];
     program.blocks[0]->terminator.false_block = program.blocks[2];
-    program.blocks[0]->condition = Value(true);
+    program.blocks[0]->SetCondition(Value(true));
     program.blocks[1]->terminator.kind =
         ShaderRecompiler::CFG::TerminatorKind::Branch;
     program.blocks[1]->terminator.true_block = program.blocks[3];
@@ -9456,7 +9526,7 @@ void TestValuePhiValidation() {
     program.blocks[3]->AddBranch(program.blocks[4]);
     auto &condition = program.blocks[1]->AppendNewInst(ValueOpcode::IEqual32,
                                                        {Value(1u), Value(2u)});
-    program.blocks[2]->condition = Value(&condition);
+    program.blocks[2]->SetCondition(Value(&condition));
     expect_invalid(program,
                    "non-dominating branch condition did not terminate IR "
                    "validation");
@@ -9555,7 +9625,7 @@ void TestLaneMaskProjection() {
     mask.AddPhiOperand(loop, remaining);
     predicate.AddPhiOperand(entry, initial_predicate);
     predicate.AddPhiOperand(loop, remaining_predicate);
-    program.blocks[1]->condition = remaining_predicate;
+    program.blocks[1]->SetCondition(remaining_predicate);
 
     ConstantPropagationPass(program.blocks, wave_size);
     Check(full.Resolve() == Value(true) && empty.Resolve() == Value(false) &&
@@ -9637,7 +9707,6 @@ void TestLateConstantPropagation() {
       IREmitter e(entry);
       const auto raw = e.GetUserData(static_cast<ScalarReg>(0));
       const auto active = e.INotEqual(raw, U32(Value(0u)));
-      header->condition = active;
       auto &predicate = header->AppendNewInst(ValueOpcode::Phi);
       predicate.SetFlags(Type::U1);
       auto &mask = header->AppendNewInst(ValueOpcode::Phi);
@@ -9661,7 +9730,8 @@ void TestLateConstantPropagation() {
       predicate.AddPhiOperand(latch, full);
       mask.AddPhiOperand(entry, Value(UINT32_MAX));
       mask.AddPhiOperand(latch, full_word);
-      exit->condition = projected;
+      header->SetCondition(active);
+      exit->SetCondition(projected);
       if (reverse) std::ranges::reverse(program.blocks);
 
       ConstantPropagationPass(program.blocks, wave_size);
@@ -9672,7 +9742,7 @@ void TestLateConstantPropagation() {
                 absorbed.Resolve() == active.Resolve(),
             "late constants did not reach Phi, nested mask patterns or new logical nodes");
       RemoveIdentities(program);
-      Check(exit->condition == Value(true), "late constant lost its control-flow use");
+      Check(exit->Condition() == Value(true), "late constant lost its control-flow use");
       ValidateProgram(program);
     }
   }
@@ -10503,13 +10573,13 @@ void TestAutomaticObjectPrimitiveId() {
   auto options = MakeCompileOptions(ShaderType::Pixel);
   options.input_info.pixel = &pixel;
   options.user_data = user_data;
-  const auto prefix = PushData::GraphicsDrawDwords(false, true);
-  Check(prefix == 1 && PushData::GraphicsDrawDwords(false, false) == 0 &&
-            PushData::GraphicsDrawDwords(true, false) == PushData::MeshDrawDwordCount,
-        "graphics draw data reserved an incorrect prefix");
-  for (const uint32_t start : {prefix, PushData::DwordCount}) {
-    const auto result = RecompileForTest(shader, options, start);
-    Check(result.program.bindings.UsesPushData() == (start == prefix),
+  const auto window = PushData::GraphicsWindow(false, true);
+  Check(window.begin == 0 && window.end == PushData::ObjectIdDword &&
+            PushData::GraphicsWindow(true, true).begin == PushData::MeshDrawDwordCount,
+        "object ID and mesh draw parameters need separate push constants");
+  for (const uint32_t start : {window.begin, window.end}) {
+    const auto result = RecompileForTest(shader, options, {.begin = start, .end = window.end});
+    Check(result.program.bindings.UsesPushData() == (start == window.begin),
           "object ID changed shader-data push/spill selection");
     Check(std::ranges::any_of(result.program.info.outputs, [](const StageOutput& output) {
             return output.kind == StageOutputKind::Mrt && output.location == 0;
@@ -10525,7 +10595,7 @@ void TestAutomaticObjectPrimitiveId() {
   }
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   pixel.target_shader_mask = 0xf0000000u;
-  ExpectFatal([&] { (void)RecompileForTest(shader, options, prefix); },
+  ExpectFatal([&] { (void)RecompileForTest(shader, options, window); },
               "automatic RT7 silently overlapped an explicit MRT7 export");
 #endif
 }
@@ -10942,47 +11012,41 @@ void TestLogicalAlphaBlendExport() {
         "guest dual-source export was replaced by synthetic alpha");
 }
 
-void TestNewShaderRecompilerEarlyZDisabledWhenPixelKillEnabled() {
+void TestNewShaderRecompilerPixelDepthOrder() {
   constexpr uint32_t ExecutionModeEarlyFragmentTests = 9;
-
-  const uint32_t shader[] = {
-      EncodeExp0(0x00, 0xf, true, false, true),
-      EncodeExp1(0, 1, 2, 3),
-      0xbf810000u,
-  };
-
-  ShaderPixelInputInfo ps_info;
-  ps_info.ps_early_z = true;
-  ps_info.ps_pixel_kill_enable = true;
-
-  auto options = MakeCompileOptions(ShaderType::Pixel);
-  options.input_info.pixel = &ps_info;
-
-  auto result = RecompileForTest(shader, options);
-  Check(SpirvInstructionOpcodeCount(result.spirv, 252) != 0,
-        "pixel valid-mask export should still lower to OpKill");
-  Check(!SpirvContainsExecutionMode(result.spirv,
-                                    ExecutionModeEarlyFragmentTests),
-        "pixel shaders that may kill fragments must not request "
-        "EarlyFragmentTests");
-  CheckSpirvBinaryValidates(result.spirv);
-
-  const uint32_t ordinary_shader[] = {
-      EncodeExp0(0x00, 0xf),
-      EncodeExp1(0, 1, 2, 3),
-      0xbf810000u,
-  };
-  ps_info.ps_pixel_kill_enable = false;
-  auto ordinary_result = RecompileForTest(ordinary_shader, options);
-  const auto ordinary_source = DisassembleSpirvBinary(ordinary_result.spirv);
-  Check(SpirvInstructionOpcodeCount(ordinary_result.spirv, 252) == 0,
-        "ordinary pixel shader unexpectedly contains OpKill");
-  Check((ordinary_source.find("pixel_valid_mask_active") == std::string::npos),
-        "ordinary pixel shader allocated pixel-valid state");
-  Check(SpirvContainsExecutionMode(ordinary_result.spirv,
-                                   ExecutionModeEarlyFragmentTests),
-        "ordinary early-Z pixel shader lost EarlyFragmentTests");
-  CheckSpirvBinaryValidates(ordinary_result.spirv);
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  const std::array cases{std::array{false, false, true},
+                         std::array{true, false, false},
+                         std::array{true, true, true}};
+  for (const auto &[kill, depth_before_shader, early_tests] : cases) {
+    const uint32_t shader[] = {EncodeExp0(0x00, 0xf, true, false, kill),
+                               EncodeExp1(0, 1, 2, 3), EncodeSopp(0x01)};
+    HW::PixelShaderInfo regs{};
+    regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader);
+    ShaderMappedData mapped{};
+    mapped.code_size_bytes = sizeof(shader);
+    ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+    HW::ShaderRegisters sh{};
+    sh.db_shader_control.shader_z_behavior = 1;
+    sh.db_shader_control.shader_kill_enable = kill;
+    sh.db_shader_control.depth_before_shader = depth_before_shader;
+    ShaderPixelInputInfo input{};
+    const auto params = PrepareProgram(regs, sh, mappings, input);
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &input;
+    const auto result = RecompileForTest(params.code, options);
+    Check(SpirvContainsExecutionMode(result.spirv, ExecutionModeEarlyFragmentTests) ==
+              early_tests,
+          "pixel depth ordering did not match DB_SHADER_CONTROL");
+    Check((SpirvInstructionOpcodeCount(result.spirv, 252) != 0) == kill,
+          "pixel discard did not match the valid-mask export");
+    if (!kill) {
+      Check(DisassembleSpirvBinary(result.spirv).find("pixel_valid_mask_active") ==
+                std::string::npos,
+            "ordinary pixel shader allocated pixel-valid state");
+    }
+    CheckSpirvBinaryValidates(result.spirv);
+  }
 }
 
 void TestNewShaderRecompilerNativeBindingPlan() {
@@ -11062,7 +11126,7 @@ void TestNewShaderRecompilerNativeBindingPlan() {
   const auto bindings = result.program.bindings;
   result.program.bindings = {};
   result.program.info.buffers[0].descriptor_index = UINT32_MAX;
-  Check(ShaderRecompiler::Spirv::EmitProgram(result.program, options.input_info, 0, {}, true) ==
+  Check(ShaderRecompiler::Spirv::EmitProgram(result.program, options.input_info, {}, {}, true) ==
                 result.spirv &&
             result.program.bindings == bindings &&
             result.program.info.buffers[0].descriptor_index == 0,
@@ -11587,6 +11651,71 @@ void TestUniformSelectedWritableDescriptor() {
               descriptor[2] == 14u && descriptor[3] == 0x16204u,
           "uniform writable descriptor lost its branch, carry, or post-merge stride");
   }
+}
+
+void TestGuardedScalarDescriptor() {
+  using namespace ShaderRecompiler::IR;
+  // The counter's optional base and its atomic are gated by two compares of the saved flag.
+  std::vector<uint32_t> shader{
+      EncodeSmem0(0, 10, 0), (125u << 25u) | 0x18u,
+      EncodeSop1(0x04, 4, 128),                // s_mov_b64 s[4:5], 0
+      EncodeSopc(0x07, 128, 10), EncodeSopp(0x04, 2),
+      EncodeSmem0(1, 4, 0), (125u << 25u) | 0x50u,
+      EncodeSop1(0x1d, 5, 146),                // s_bitset1_b32 s5, 18
+      EncodeSMovB32(6, 144), EncodeSMovB32(7, 255), 0x16204u,
+      EncodeSopc(0x07, 128, 10), EncodeSopp(0x04, 8),
+      EncodeVopc(0xc2, 128, 0),                // v_cmp_eq_u32 vcc, 0, v0
+      EncodeSop1(0x24, 12, 106),               // s_and_saveexec_b64 s[12:13], vcc
+      EncodeSopp(0x08, 2),                     // s_cbranch_execz restore
+      EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0),
+      EncodeSop1(0x04, 126, 12),               // s_mov_b64 exec, s[12:13]
+      EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0), EncodeSopp(0x01)};
+  std::array<uint32_t, 2> user_data{0x1000u, 0u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  auto translated = ShaderRecompiler::TranslateProgram(shader, options);
+  auto plan = ExtractResourcePlan(translated.program);
+  Check(plan.info.buffers.size() == 1u && plan.info.buffers[0].written,
+        "guarded atomic lost its direct buffer binding");
+  struct Memory { uint32_t enabled; uint32_t base_reads; } memory{};
+  FakeGuestMemory fake(+[](void *data, uint64_t address, std::span<uint32_t> words) {
+    auto &memory = *static_cast<Memory *>(data);
+    if (address == 0x1018u) {
+      words[0] = memory.enabled;
+      return true;
+    }
+    if (address != 0x1050u && address != 0x1054u) return false;
+    ++memory.base_reads;
+    words[0] = address == 0x1050u ? 0x5000u : 1u;
+    return memory.enabled != 0u;
+  }, &memory);
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  for (const uint32_t enabled : {0u, 1u, 0u}) {
+    memory = {enabled, 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              memory.base_reads == 2u * enabled,
+          "guarded atomic read an inactive base or lost its enabled address");
+    const auto &words = snapshot.buffers[0].dwords;
+    Check(enabled ? words[0] == 0x5000u && words[1] == 0x40001u &&
+                        words[2] == 16u && words[3] == 0x16204u
+                  : words[0] == 0u,
+          "guarded atomic used the wrong V# source");
+  }
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  auto unguarded = shader;
+  unguarded.insert(unguarded.end() - 1, {EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0)});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unguarded, options); },
+              "unguarded use shared a conditional buffer binding");
+  auto address_write = shader;
+  address_write.insert(address_write.end() - 1,
+                       {EncodeFlat0(0x1c, 2, 0), EncodeFlat1(0, 0x7d, 3, 0)});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(address_write, options); },
+              "ungated address writes allowed host reads of an optional base");
+  shader.insert(shader.begin() + 11, {EncodeSmem0(0, 10, 0), (125u << 25u) | 0x18u});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(shader, options); },
+              "a second load from the flag address was mistaken for the original SSA value");
+#endif
 }
 
 void TestUniformSelectedDescriptorLoadAddress() {
@@ -12153,8 +12282,7 @@ void TestEmptyBranchScalarReadDce() {
       const auto read = ir.Emit(ValueOpcode::LoadAddressU32,
                                 {address, Value(24u), Value(0u), Value(true)});
       const auto predicate = ir.INotEqual(U32(read), U32(Value(0u)));
-      entry.condition = ir.Emit(ValueOpcode::ConditionRef, {predicate});
-      ir.Emit(ValueOpcode::Reference, {entry.condition});
+      entry.SetCondition(ir.Emit(ValueOpcode::ConditionRef, {predicate}));
       ir.Emit(ValueOpcode::Barrier);
       detour.AppendNewInst(ValueOpcode::ControlNop, {});
       if (mode == 1) detour.AppendNewInst(ValueOpcode::Barrier, {});
@@ -12167,7 +12295,7 @@ void TestEmptyBranchScalarReadDce() {
       }
       if (mode == 3) merge.AppendNewInst(ValueOpcode::ReferenceU32, {read});
       EliminateDeadCode(blocks);
-      Check(entry.condition.IsImmediate() == (mode == 0 || mode == 3),
+      Check(entry.Condition().IsImmediate() == (mode == 0 || mode == 3),
             "empty branch cleanup changed side effects or a live Phi");
       const auto contains = [&](ValueOpcode op) {
         return std::ranges::any_of(entry, [=](const Inst& inst) {
@@ -12644,36 +12772,40 @@ void TestGraphicsPushConstantPlacement() {
   options.input_info.pixel = &pixel_info;
   options.user_data = user_data;
 
-  constexpr uint32_t PushDataStart = 7;
-  auto placed =
-      RecompileForTest(shader, options, PushDataStart);
+  using ShaderRecompiler::IR::PushData;
+  auto placed = RecompileForTest(shader, options, {.begin = 7});
   Check(placed.program.bindings.UsesPushData() &&
-            placed.program.bindings.push_data_start_dword == PushDataStart &&
+            placed.program.bindings.push_data_start_dword == 28 &&
             placed.program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] == 0,
-        "pixel shader did not use its assigned shared push-data position");
+        "pixel shader data did not take the end of the push space");
   Check(SpirvHasMemberDecorationValue(placed.spirv, OffsetDecoration, 0),
         "SPIR-V push-data block did not use the canonical zero base");
   CheckSpirvBinaryValidates(placed.spirv);
+  PushData::Window window{.begin = 7};
+  placed.program.bindings.AdvancePushData(window, ShaderType::Pixel);
+  Check(window.StartFor(21, ShaderType::Vertex) == 7 &&
+            window.StartFor(22, ShaderType::Vertex) == PushData::NoStart,
+        "pixel shader data moved the vertex stages' start or let them overlap it");
 
-  auto exact = RecompileForTest(shader, options, 28);
+  auto exact = RecompileForTest(shader, options, {.begin = 28});
   Check(exact.program.bindings.UsesPushData() &&
             exact.program.bindings.push_data_start_dword == 28 &&
             exact.program.bindings.ShaderDataDwords() == 4,
         "exact-fit shader data did not use the remaining push space");
-  uint32_t cursor = 28;
-  exact.program.bindings.AdvancePushData(cursor);
-  Check(cursor == 32, "exact-fit shader data advanced the cursor incorrectly");
+  window = {.begin = 28};
+  exact.program.bindings.AdvancePushData(window, ShaderType::Pixel);
+  Check(window.begin == 28 && window.end == 28, "exact-fit shader data left push space free");
   CheckSpirvBinaryValidates(exact.spirv);
 
-  auto spill = RecompileForTest(shader, options, 29);
-  auto full = RecompileForTest(shader, options, 32);
+  auto spill = RecompileForTest(shader, options, {.begin = 29});
+  auto full = RecompileForTest(shader, options, {.begin = 32});
   Check(!spill.program.bindings.UsesPushData() &&
             spill.program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] == 1 &&
             spill.program.bindings == full.program.bindings && spill.spirv == full.spirv,
         "insufficient push space did not produce canonical storage-backed data");
-  cursor = 29;
-  spill.program.bindings.AdvancePushData(cursor);
-  Check(cursor == 29, "spilled shader data consumed push space");
+  window = {.begin = 29};
+  spill.program.bindings.AdvancePushData(window, ShaderType::Pixel);
+  Check(window.begin == 29 && window.end == 32, "spilled shader data consumed push space");
   CheckSpirvBinaryValidates(spill.spirv);
 }
 
@@ -13239,7 +13371,7 @@ void CheckSpirvBlockSourceMapping(TestCompileResult &result) {
             SpirvInstructionOpcodeCount(plain, spv::OpName) == 0,
         "default emission unexpectedly contains debug info");
   const auto mapped =
-      Spirv::EmitProgram(result.program, options.input_info, 0, {}, true);
+      Spirv::EmitProgram(result.program, options.input_info, {}, {}, true);
   Check(SpirvInstructionOpcodeCount(mapped, spv::OpName) != 0,
         "debug emission omitted names");
   CheckSpirvBinaryValidates(mapped);
@@ -13593,6 +13725,7 @@ int main() {
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();
   TestNewShaderRecompilerIrLookupMissFailsExplicitly();
+  TestNewShaderRecompilerMoveRelDestinationReadsExecOnce();
   TestNewShaderRecompilerInteger64CompareEncodings();
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
@@ -13687,7 +13820,7 @@ int main() {
   TestFinalSsaRejectsRegisterStatePseudos();
   TestEmitterValidatesFinalProgram();
 #endif
-  TestSsaRewriteSealsFilledBlocks();
+  TestSsaRewriteRemovesRegisterReads();
   TestValuePhiValidation();
   TestLaneMaskProjection();
   TestLateConstantPropagation();
@@ -13708,12 +13841,13 @@ int main() {
   TestRenderTargetReverseExportMapping();
   TestBlendMappingClassification();
   TestLogicalAlphaBlendExport();
-  TestNewShaderRecompilerEarlyZDisabledWhenPixelKillEnabled();
+  TestNewShaderRecompilerPixelDepthOrder();
   TestTypedDescriptorRealWideMoveTranslation();
   TestComputeImageFill();
   TestPatternFill();
   TestGpuProducedWritableDescriptor();
   TestUniformSelectedWritableDescriptor();
+  TestGuardedScalarDescriptor();
   TestUniformSelectedDescriptorLoadAddress();
   TestBoundedScalarMaterialImageKeys();
   TestImmutableDescriptorPredicate();

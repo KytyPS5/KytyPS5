@@ -345,19 +345,32 @@ std::vector<uint64_t> Elf64::GetFunctionSymbolAddresses() {
 		}
 
 		const auto symbol_count = static_cast<uint32_t>(shdr.sh_size / shdr.sh_entsize);
-		auto       symbols      = std::make_unique<Elf64_Sym[]>(symbol_count);
-		m_f->Seek(shdr.sh_offset);
-		uint32_t got = 0;
-		m_f->Read(symbols.get(), static_cast<uint32_t>(symbol_count * sizeof(Elf64_Sym)),
-		          &got);
-		if (got != symbol_count * sizeof(Elf64_Sym)) {
-			continue;
-		}
-		for (uint32_t j = 0; j < symbol_count; j++) {
-			const auto& sym = symbols[j];
-			if (sym.GetType() == STT_FUNC && sym.st_shndx != SHN_UNDEF && sym.st_value != 0) {
-				addresses.push_back(sym.st_value);
+		// Stream the table in bounded chunks: a valid large symtab must not require
+		// a full temporary copy, and the file-size check above already guarantees
+		// the reads below stay inside the file.
+		constexpr uint32_t kChunkSymbols = 8192;
+		std::vector<Elf64_Sym> chunk(kChunkSymbols);
+		uint64_t              offset = shdr.sh_offset;
+		for (uint32_t done = 0; done < symbol_count;) {
+			const auto count = std::min(kChunkSymbols, symbol_count - done);
+			m_f->Seek(offset);
+			uint32_t got = 0;
+			m_f->Read(chunk.data(), static_cast<uint32_t>(count * sizeof(Elf64_Sym)),
+			          &got);
+			if (got != count * sizeof(Elf64_Sym)) {
+				break;
 			}
+			for (uint32_t j = 0; j < count; j++) {
+				const auto& sym = chunk[j];
+				// Only section-defined symbols are function boundaries: SHN_ABS
+				// st_value is absolute and must not be treated as an offset.
+				if (sym.GetType() == STT_FUNC && sym.st_shndx != SHN_UNDEF &&
+				    sym.st_shndx < SHN_LORESERVE && sym.st_value != 0) {
+					addresses.push_back(sym.st_value);
+				}
+			}
+			done += count;
+			offset += count * sizeof(Elf64_Sym);
 		}
 	}
 

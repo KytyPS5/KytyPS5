@@ -2124,8 +2124,13 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	// region; a null result keeps the declared size so the checks in Relocate()
 	// fail loudly instead of silently dropping relocations.
 	auto select_table = [&](auto*& field, auto* os_ptr, uint64_t size) {
-		if (field != nullptr && !region_ok(field, size)) {
-			field = (os_ptr != nullptr && region_ok(os_ptr, size)) ? os_ptr : nullptr;
+		if (field != nullptr && region_ok(field, size)) {
+			return;
+		}
+		if (os_ptr != nullptr && region_ok(os_ptr, size)) {
+			field = os_ptr;
+		} else if (field != nullptr) {
+			field = nullptr;
 		}
 	};
 	select_table(program->dynamic_info->str_table, os_str_table,

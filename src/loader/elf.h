@@ -140,6 +140,7 @@ constexpr uint8_t STT_FUNC   = 2;
 constexpr Elf64_Word SHT_SYMTAB = 2;
 constexpr Elf64_Half SHN_UNDEF  = 0;
 constexpr Elf64_Half SHN_ABS    = 0xfff1;
+constexpr Elf64_Half SHN_LORESERVE = 0xff00;
 
 #pragma pack(1)
 

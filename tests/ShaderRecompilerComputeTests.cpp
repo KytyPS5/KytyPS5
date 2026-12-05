@@ -56073,6 +56073,51 @@ void CheckPm4ConsecutiveIndirectRegisters(RenderContext &renderer) {
               ps.rsrc1.vgprs == 13u && ps.rsrc2.user_sgpr == 30u,
           "LOAD_SH_REG_INDEX values were not written from the first "
           "register on");
+  constexpr std::array<uint32_t, 6> interleaved_pairs{
+      0x0000a001u, 0x11112222u, 0x0000a002u, 0x33334444u, 0u, 0u};
+  constexpr uint32_t interleaved_count = 2u;
+  const auto interleaved_address = reinterpret_cast<uint64_t>(interleaved_pairs.data());
+  const std::array<uint32_t, 5> interleaved_packet{
+      KYTY_PM4(5, Pm4::IT_SET_CONTEXT_REG_INDIRECT, Pm4::R_ZERO),
+      static_cast<uint32_t>(interleaved_address),
+      static_cast<uint32_t>(interleaved_address >> 32u),
+      Pm4::LOAD_REG_INDEX_OFFSET_AND_DATA, interleaved_count};
+  const auto dump_path = std::filesystem::temp_directory_path() /
+      fmt::format("kyty_pm4_indirect_dump_{}.txt",
+                  std::chrono::steady_clock::now().time_since_epoch().count());
+  Common::File dump;
+  const bool dump_created = dump.Create(dump_path);
+  if (dump_created) {
+    Pm4::DumpPm4PacketStream(&dump, interleaved_packet.data(), 0, interleaved_packet.size());
+    dump.Close();
+  }
+  std::string dump_text;
+  if (dump_created) {
+    const auto dump_size = static_cast<uint32_t>(Common::File::Size(dump_path));
+    Common::File read;
+    if (dump_size != 0 && read.Open(dump_path, Common::File::Mode::Read)) {
+      dump_text.resize(dump_size);
+      read.Read(dump_text.data(), dump_size);
+      read.Close();
+    }
+    std::filesystem::remove(dump_path);
+  }
+  size_t dump_entries = 0;
+  for (auto at = dump_text.find("offset = 0x"); at != std::string::npos;
+       at = dump_text.find("offset = 0x", at + 1)) {
+    ++dump_entries;
+  }
+  Require(name, "interleaved dump entries",
+          dump_created && dump_entries == interleaved_count,
+          "the indirect packet dump did not print one entry per register");
+  for (uint32_t i = 0; i < interleaved_count; ++i) {
+    Require(name, "interleaved dump entry",
+            dump_text.find(fmt::format("| offset = 0x{:08x}, value = 0x{:08x}",
+                                       interleaved_pairs[i * 2u],
+                                       interleaved_pairs[i * 2u + 1u])) != std::string::npos,
+            "the indirect dump mixed up an offset and its value or read them from "
+            "the count dword");
+  }
   std::printf("[host]    %-32s ok\n", name);
 }
 

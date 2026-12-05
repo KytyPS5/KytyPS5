@@ -698,6 +698,18 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			text += "\n";
 		}
+		// The faulting instruction is usually deep in its function, so also dump the bytes before
+		// it: the prologue shows how the loop's registers (the base and the count) were loaded.
+		constexpr uint64_t kPrologue = 0x300;
+		if (IsReadableRange(info->exception_address - kPrologue, kPrologue + 64)) {
+			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - kPrologue);
+			text += "prologue (pc-0x300 .. pc+0x40):";
+			for (uint64_t i = 0; i < kPrologue + 64; i++) {
+				text += fmt::format("{}{:02x}", (i % 16 == 0) ? "\n " : " ",
+				                    static_cast<unsigned>(code[i]));
+			}
+			text += "\n";
+		}
 		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
 			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
 			text += "stack:";

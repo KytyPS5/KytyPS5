@@ -294,9 +294,13 @@ public:
 
 	template <class T>
 	[[nodiscard]] T GetDynamicData(uint64_t offset) const {
-		return (m_dynamic_data == nullptr ? nullptr
-		                                  : reinterpret_cast<T>(m_dynamic_data.get() + offset));
+		if (m_dynamic_data == nullptr || offset > m_dynamic_data_size) {
+			return nullptr;
+		}
+		return reinterpret_cast<T>(m_dynamic_data.get() + offset);
 	}
+	[[nodiscard]] const uint8_t* GetDynamicDataBegin() const { return m_dynamic_data.get(); }
+	[[nodiscard]] uint64_t        GetDynamicDataSize() const { return m_dynamic_data_size; }
 
 private:
 	void Clear();
@@ -309,6 +313,7 @@ private:
 	std::unique_ptr<Elf64_Shdr[]>  m_shdr;
 	std::unique_ptr<uint8_t[]>     m_dynamic;
 	std::unique_ptr<uint8_t[]>     m_dynamic_data;
+	uint64_t                       m_dynamic_data_size = 0;
 	std::unique_ptr<char[]>        m_str_table;
 	uint32_t                       m_str_table_size = 0;
 	// uint64_t    m_base_vaddr   = 0;

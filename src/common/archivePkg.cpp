@@ -546,6 +546,8 @@ private:
 							uint8_t raw[InodeSize] {};
 							if (ReadInnerAt(root_off, sizeof(raw), raw) &&
 							    Read16(raw) == InodeDirMode &&
+							    Read64(raw + 8) != 0 &&
+							    Read64(raw + 8) <= MaxDirectoryDataSize &&
 							    Read64(raw + 0x60) <= m_inner_size &&
 							    Read64(raw + 8) <= m_inner_size - Read64(raw + 0x60)) {
 								m_inner_header.inode_count  = inode_count;

@@ -339,7 +339,8 @@ std::vector<uint64_t> Elf64::GetFunctionSymbolAddresses() {
 	for (Elf64_Half i = 0; i < m_ehdr->e_shnum; i++) {
 		const auto& shdr = m_shdr[i];
 		if (shdr.sh_type != SHT_SYMTAB || shdr.sh_entsize != sizeof(Elf64_Sym) ||
-		    shdr.sh_size < shdr.sh_entsize || shdr.sh_size > UINT32_MAX) {
+		    shdr.sh_size < shdr.sh_entsize || shdr.sh_size > UINT32_MAX ||
+		    shdr.sh_offset > m_f->Size() || shdr.sh_size > m_f->Size() - shdr.sh_offset) {
 			continue;
 		}
 
@@ -378,6 +379,7 @@ void Elf64::Clear() {
 	m_str_table_size = 0;
 	m_dynamic.reset();
 	m_dynamic_data.reset();
+	m_dynamic_data_size = 0;
 }
 
 void Elf64::DbgDump(const std::string& folder) {
@@ -615,6 +617,7 @@ void Elf64::Open(const std::filesystem::path& file_name) {
 					break;
 				case PT_OS_DYNLIBDATA:
 					m_dynamic_data = LoadDynamic64(this, m_phdr[i].p_offset, m_phdr[i].p_filesz);
+					m_dynamic_data_size = m_phdr[i].p_filesz;
 					break;
 				default: break;
 			}

@@ -689,6 +689,11 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		    registers[0], registers[1], registers[2], registers[3], registers[4], registers[5],
 		    registers[6], registers[7], registers[8], registers[9], registers[10], registers[11],
 		    registers[12], registers[13], registers[14], registers[15]);
+		// Emit the thread name and the registers before reading guest memory: the dumps below can
+		// fault if another thread unmaps a range that IsReadableRange just checked, and then the
+		// context that is already known would be lost.
+		Log::WriteToConsoleAndLog(text);
+		text.clear();
 		if (IsReadableRange(info->exception_address - 48, 96)) {
 			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
 			text += "code (pc-48 .. pc+48, fault at byte 48):";
@@ -808,7 +813,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			text += "\n";
 		}
-		Log::WriteToConsoleAndLog(text);
+		if (!text.empty()) {
+			Log::WriteToConsoleAndLog(text);
+		}
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
 	     " access=%u address=0x%016" PRIx64 "\n",

@@ -45,6 +45,7 @@ constexpr int EV_CURRENT = 1;
 
 constexpr char ELFOSABI_FREEBSD = 9; // FreeBSD operating system
 
+constexpr Elf64_Half ET_DYN     = 3;      // Shared object or position-independent executable
 constexpr Elf64_Half ET_DYNEXEC = 0xfe10; // Executable file
 constexpr Elf64_Half ET_DYNAMIC = 0xfe18; // Shared
 
@@ -118,6 +119,7 @@ constexpr Elf64_Sxword DT_PLTRELSZ  = 0x00000002;
 constexpr Elf64_Sxword DT_RELASZ    = 0x00000008;
 constexpr Elf64_Sxword DT_RELAENT   = 0x00000009;
 constexpr Elf64_Sxword DT_RELACOUNT = 0x6ffffff9;
+constexpr Elf64_Sxword DT_GNU_HASH  = 0x6ffffef5;
 
 constexpr Elf64_Sxword DT_NULL = 0;
 
@@ -134,6 +136,11 @@ constexpr uint8_t STB_WEAK   = 2;
 constexpr uint8_t STT_NOTYPE = 0;
 constexpr uint8_t STT_OBJECT = 1;
 constexpr uint8_t STT_FUNC   = 2;
+
+constexpr Elf64_Word SHT_SYMTAB = 2;
+constexpr Elf64_Half SHN_UNDEF  = 0;
+constexpr Elf64_Half SHN_ABS    = 0xfff1;
+constexpr Elf64_Half SHN_LORESERVE = 0xff00;
 
 #pragma pack(1)
 
@@ -259,6 +266,10 @@ public:
 
 	const char* GetSectionName(int index) const;
 
+	// st_value of every defined STT_FUNC symbol in the section symbol table, in file order.
+	// Used as a fallback for guest instruction patching when no .eh_frame is present.
+	std::vector<uint64_t> GetFunctionSymbolAddresses();
+
 	[[nodiscard]] bool IsSelf() const;
 	[[nodiscard]] bool IsValid() const;
 	[[nodiscard]] bool IsShared() const;
@@ -284,9 +295,13 @@ public:
 
 	template <class T>
 	[[nodiscard]] T GetDynamicData(uint64_t offset) const {
-		return (m_dynamic_data == nullptr ? nullptr
-		                                  : reinterpret_cast<T>(m_dynamic_data.get() + offset));
+		if (m_dynamic_data == nullptr || offset > m_dynamic_data_size) {
+			return nullptr;
+		}
+		return reinterpret_cast<T>(m_dynamic_data.get() + offset);
 	}
+	[[nodiscard]] const uint8_t* GetDynamicDataBegin() const { return m_dynamic_data.get(); }
+	[[nodiscard]] uint64_t        GetDynamicDataSize() const { return m_dynamic_data_size; }
 
 private:
 	void Clear();
@@ -299,6 +314,7 @@ private:
 	std::unique_ptr<Elf64_Shdr[]>  m_shdr;
 	std::unique_ptr<uint8_t[]>     m_dynamic;
 	std::unique_ptr<uint8_t[]>     m_dynamic_data;
+	uint64_t                       m_dynamic_data_size = 0;
 	std::unique_ptr<char[]>        m_str_table;
 	uint32_t                       m_str_table_size = 0;
 	// uint64_t    m_base_vaddr   = 0;

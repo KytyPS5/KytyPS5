@@ -21,9 +21,10 @@ static void PrintUsage() {
 	::printf("%s, %s, ver = %s, git = %s, date = %s\n",
 	         KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release", KYTY_TOOLCHAIN, KYTY_VERSION,
 	         KYTY_GIT_VERSION, __DATE__);
-	::printf("kyty_emulator --game <dir|elf|zar> [options]\n\n");
+	::printf("kyty_emulator --game <dir|elf|zar|pkg> [options]\n\n");
 	::printf("Options:\n");
-	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
+	::printf("  --game <dir|elf|zar|pkg>               Game directory, ELF, ZArchive, or\n"
+	         "                                         unencrypted SharpEmu-style PKG to load.\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
@@ -273,6 +274,13 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				options.app0_dir = path;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::IsSupportedArchive(path) && Common::File::IsFileExisting(path)) {
+				std::string open_error;
+				const auto reader = Common::OpenArchive(path, &open_error);
+				if (reader == nullptr) {
+					::printf("Cannot open archive %s: %s\n", value.c_str(),
+					         open_error.empty() ? "unknown error" : open_error.c_str());
+					return false;
+				}
 				const auto root = Common::MakeArchivePath(path);
 				if (!Common::File::IsFileExisting(root / "eboot.bin")) {
 					::printf("Archive does not contain eboot.bin: %s\n", value.c_str());

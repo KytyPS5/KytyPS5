@@ -34,6 +34,8 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -759,28 +761,138 @@ static void KYTY_SYSV_ABI ProgramExitHandler() {
 	LOGF("exit!!!\n");
 }
 
+// Standard ELF carries no DT_OS_SYMTABSZ; derive the dynamic symbol count from the
+// hash tables so defined exports and undefined imports are visited. All table
+// accesses are bounded by the loaded image: dynamic pointers are attacker-controlled.
+static void DeriveDynsymCount(Program* program) {
+	auto* elf = program->elf.get();
+	auto* info = program->dynamic_info.get();
+	if (info->symbol_table == nullptr || info->symbol_table_total_size != 0) {
+		return;
+	}
+
+	const auto* image_begin = reinterpret_cast<const uint8_t*>(program->base_vaddr);
+	const auto* image_end   = image_begin + program->mapped_size;
+	const auto  bytes_left  = [&](const void* p) -> uint64_t {
+		const auto* b = static_cast<const uint8_t*>(p);
+		return b >= image_begin && b <= image_end ? static_cast<uint64_t>(image_end - b) : 0;
+	};
+
+	const auto entry_size = info->symbol_table_entry_size;
+	uint64_t   count      = 0;
+	if (elf->HasDynValue(DT_HASH) && info->hash_table != nullptr &&
+	    bytes_left(info->hash_table) >= 2 * sizeof(uint32_t)) {
+		// SysV hash table: nbucket, nchain, buckets[], chains[].
+		count = reinterpret_cast<const uint32_t*>(info->hash_table)[1];
+	} else if (info->gnu_hash_table != nullptr &&
+	           bytes_left(info->gnu_hash_table) >= 4 * sizeof(uint32_t)) {
+		// GNU hash: header, bloom[], buckets[], chains[]. The highest hashed symbol
+		// index plus one bounds the table; buckets below symoffset are not hashed.
+		const auto* h          = static_cast<const uint32_t*>(info->gnu_hash_table);
+		const auto  nbuckets   = h[0];
+		const auto  symoffset  = h[1];
+		const auto  bloom_size = h[2];
+		const auto  bloom_bytes = static_cast<uint64_t>(bloom_size) * sizeof(uint64_t);
+		const auto  buckets_bytes = static_cast<uint64_t>(nbuckets) * sizeof(uint32_t);
+		const auto* bloom    = reinterpret_cast<const uint8_t*>(h + 4);
+		uint64_t    avail    = bytes_left(bloom);
+		if (avail >= bloom_bytes && avail - bloom_bytes >= buckets_bytes) {
+			const auto* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_bytes);
+			const auto* chain   = reinterpret_cast<const uint32_t*>(
+			    bloom + bloom_bytes + buckets_bytes);
+			const auto chain_entries =
+			    (avail - bloom_bytes - buckets_bytes) / sizeof(uint32_t);
+			uint32_t last   = symoffset;
+			// One budget for the whole table: buckets may alias the same chain, so
+			// a per-bucket limit would still allow O(nbuckets * chain) work.
+			uint64_t budget = 1u << 22;
+			for (uint32_t b = 0; b < nbuckets && budget != 0; ++b) {
+				uint32_t index = buckets[b];
+				if (index < symoffset) {
+					continue;
+				}
+				--budget;
+				for (; budget != 0; --budget) {
+					if (index - symoffset >= chain_entries) {
+						break;
+					}
+					last = std::max(last, index + 1);
+					if ((chain[index - symoffset] & 1u) != 0) {
+						break;
+					}
+					++index;
+				}
+			}
+			count = last;
+		}
+	}
+	// Cap the derived count by both a sane maximum and the image bytes actually
+	// available after the symbol table: a corrupt hash table must not turn into a
+	// multi-GB symbol walk in CreateSymbolDatabase.
+	const auto available = bytes_left(info->symbol_table) / entry_size;
+	count = std::min<uint64_t>(count, available);
+	if (count != 0 && count <= (1u << 22) && count <= UINT64_MAX / entry_size) {
+		info->symbol_table_total_size = count * entry_size;
+	}
+}
+
+// Copies a NUL-terminated string from a dynamic string table, requiring the
+// terminator to lie inside the declared table bounds.
+static std::string DynString(const char* table, uint64_t table_size, uint64_t offset) {
+	if (table == nullptr || offset >= table_size) {
+		return {};
+	}
+	const auto* begin = table + offset;
+	const auto* end   = table + table_size;
+	const auto* nul   = static_cast<const char*>(
+	    std::memchr(begin, '\0', static_cast<size_t>(end - begin)));
+	return nul != nullptr ? std::string(begin, nul) : std::string {};
+}
+
 template <class T>
-static void GetDynModules(Elf64* elf, T* out, const char* names, Elf64_Sxword tag) {
+static void GetDynModules(Elf64* elf, T* out, const char* names, uint64_t names_size,
+                          Elf64_Sxword tag) {
 	std::vector<uint64_t> needed_modules;
 	GetDynValues(elf, &needed_modules, tag);
 	for (auto need: needed_modules) {
 		ModuleId id {};
 		EncodeId64(static_cast<uint16_t>((need >> 48u) & 0xffffu), &id.id);
-		id.name = names + (need & 0xffffffff);
+		id.name = DynString(names, names_size, need & 0xffffffff);
 		out->push_back(id);
 	}
 }
 
 template <class T>
-static void GetDynLibs(Elf64* elf, T* out, const char* names, Elf64_Sxword tag) {
+static void GetDynLibs(Elf64* elf, T* out, const char* names, uint64_t names_size,
+                       Elf64_Sxword tag) {
 	std::vector<uint64_t> needed_modules;
 	GetDynValues(elf, &needed_modules, tag);
 	for (auto need: needed_modules) {
 		LibraryId id {};
 		EncodeId64(static_cast<uint16_t>((need >> 48u) & 0xffffu), &id.id);
-		id.name = names + (need & 0xffffffff);
+		id.name = DynString(names, names_size, need & 0xffffffff);
 		out->push_back(id);
 	}
+}
+
+static std::pair<std::string, std::string> PlainLibraryModule(const std::string& needed) {
+	auto name = needed;
+
+	if (const auto slash = name.find_last_of("/\\"); slash != std::string::npos) {
+		name = name.substr(slash + 1);
+	}
+	for (const char* extension: {".sprx", ".prx", ".so"}) {
+		const auto size = std::string_view(extension).size();
+		if (name.size() > size && name.ends_with(extension)) {
+			name.resize(name.size() - size);
+			break;
+		}
+	}
+	if (name.starts_with("libSce")) {
+		name = Common::RemoveFirst(name, 6);
+	}
+
+	return {name, name};
 }
 
 static RelocationInfo GetRelocationInfo(Elf64_Rela* r, Program* program) {
@@ -802,6 +914,14 @@ static RelocationInfo GetRelocationInfo(Elf64_Rela* r, Program* program) {
 		case R_X86_64_GLOB_DAT:
 		case R_X86_64_JUMP_SLOT: addend = 0; [[fallthrough]];
 		case R_X86_64_64: {
+			// r_sym indexes the dynamic symbol table; a corrupt relocation must not
+			// read past it.
+			const auto symbol_count =
+			    program->dynamic_info->symbol_table_total_size / sizeof(Elf64_Sym);
+			if (symbol >= symbol_count) {
+				ret.resolved = false;
+				break;
+			}
 			auto         sym          = symbols[symbol];
 			auto         bind         = sym.GetBind();
 			auto         sym_type     = sym.GetType();
@@ -821,7 +941,16 @@ static RelocationInfo GetRelocationInfo(Elf64_Rela* r, Program* program) {
 				case STB_GLOBAL: ret.bind = BindType::Global; [[fallthrough]];
 				case STB_WEAK: {
 					ret.bind = (ret.bind == BindType::Unknown ? BindType::Weak : ret.bind);
-					ret.name = names + sym.st_name;
+					// st_name must select a NUL-terminated string inside the table.
+					if (names != nullptr && sym.st_name < program->dynamic_info->str_table_size) {
+						const auto* name_begin = names + sym.st_name;
+						const auto* name_end   = names + program->dynamic_info->str_table_size;
+						if (const auto* nul = static_cast<const char*>(std::memchr(
+						        name_begin, '\0', static_cast<size_t>(name_end - name_begin)));
+						    nul != nullptr) {
+							ret.name.assign(name_begin, nul);
+						}
+					}
 					program->rt->Resolve(ret.name, ret.type, program, &sr, &ret.bind_self);
 					symbol_vaddr = sr.vaddr;
 				} break;
@@ -1046,7 +1175,7 @@ uint64_t RuntimeLinker::GetEntry() {
 	Common::LockGuard lock(m_mutex);
 
 	for (const auto* p: m_programs) {
-		if (p->elf != nullptr && !p->elf->IsShared()) {
+		if (p->is_main_executable) {
 			return p->elf->GetEntry() + p->base_vaddr;
 		}
 	}
@@ -1059,7 +1188,7 @@ uint64_t RuntimeLinker::GetProcParam() {
 	Common::LockGuard lock(m_mutex);
 
 	for (const auto* p: m_programs) {
-		if (p->elf != nullptr && !p->elf->IsShared()) {
+		if (p->is_main_executable) {
 			return p->proc_param_vaddr;
 		}
 	}
@@ -1160,7 +1289,14 @@ void RuntimeLinker::UnloadProgram(Program* program) {
 			                           type != R_X86_64_JUMP_SLOT)) {
 				return;
 			}
-			const auto& symbol = info.symbol_table[r->GetSymbol()];
+			const auto symbol_index = r->GetSymbol();
+			const auto symbol_count =
+			    info.symbol_table_total_size / sizeof(Elf64_Sym);
+			if (symbol_index >= symbol_count ||
+			    info.symbol_table[symbol_index].st_name >= info.str_table_size) {
+				return;
+			}
+			const auto& symbol = info.symbol_table[symbol_index];
 			if (symbol.GetBind() != STB_GLOBAL && symbol.GetBind() != STB_WEAK) {
 				return;
 			}
@@ -1178,9 +1314,28 @@ void RuntimeLinker::UnloadProgram(Program* program) {
 				case STT_OBJECT: symbol_type = SymbolType::Object; break;
 				default: return;
 			}
-			const std::string name = info.str_table + symbol.st_name;
-			if (program->export_symbols->FindByNid(name.substr(0, name.find('#')), symbol_type,
-			                                       address) != nullptr) {
+			const std::string name = DynString(info.str_table, info.str_table_size,
+			                                   symbol.st_name);
+			if (name.empty()) {
+				return;
+			}
+			const std::string nid = name.substr(0, name.find('#'));
+			// Mirror Resolve(): an untyped import may have bound to a typed export,
+			// so the provider check must try the same fallback types.
+			auto provided = [&](SymbolType t) {
+				return program->export_symbols->FindByNid(nid, t, address) != nullptr;
+			};
+			auto found = provided(symbol_type);
+			if (!found && symbol_type == SymbolType::NoType) {
+				for (const auto fallback: {SymbolType::Func, SymbolType::Object,
+				                           SymbolType::Unknown}) {
+					found = provided(fallback);
+					if (found) {
+						break;
+					}
+				}
+			}
+			if (found) {
 				bits &= ~mask;
 				if (RelocateRecord(index, r, importer, jmprela)) {
 					bits |= mask;
@@ -1199,7 +1354,8 @@ RuntimeLinker::~RuntimeLinker() {
 	Clear();
 }
 
-Program* RuntimeLinker::LoadProgram(const std::filesystem::path& elf_name) {
+Program* RuntimeLinker::LoadProgram(const std::filesystem::path& elf_name,
+                                    bool is_main_executable) {
 	KYTY_PROFILER_FUNCTION();
 
 	Common::LockGuard lock(m_mutex);
@@ -1214,6 +1370,7 @@ Program* RuntimeLinker::LoadProgram(const std::filesystem::path& elf_name) {
 	program->rt        = this;
 	program->file_name = elf_name;
 	program->unique_id = ++id_seq;
+	program->is_main_executable = is_main_executable;
 
 	program->elf = std::make_unique<Elf64>();
 	program->elf->Open(elf_name);
@@ -1228,7 +1385,7 @@ Program* RuntimeLinker::LoadProgram(const std::filesystem::path& elf_name) {
 
 	m_programs.push_back(program_owner.release());
 
-	if (!program->elf->IsShared()) {
+	if (program->is_main_executable) {
 		program->fail_if_global_not_resolved = false;
 		Libs::LibKernel::SetProgName(elf_name.filename().string());
 	}
@@ -1249,7 +1406,7 @@ void RuntimeLinker::SaveMainProgram(const std::filesystem::path& elf_name) {
 	for (const auto* p: m_programs) {
 		EXIT_IF(p->elf == nullptr);
 
-		if (!p->elf->IsShared()) {
+		if (p->is_main_executable) {
 			p->elf->Save(elf_name);
 			break;
 		}
@@ -1367,14 +1524,6 @@ void RuntimeLinker::Resolve(const std::string& name, SymbolType type, Program* p
 	}
 
 	*out_info = {.name = name};
-	if (ids.size() != 3) {
-		return;
-	}
-
-	// The PS5 binds an import by NID, library name and module name.
-	const LibraryId* l = FindLibrary(*program, ids.at(1));
-	const ModuleId*  m = FindModule(*program, ids.at(2));
-	EXIT_IF(l == nullptr || m == nullptr);
 
 	auto find = [&](const SymbolResolve& key) {
 		if (const auto* rec = m_symbols->Find(key); rec != nullptr) {
@@ -1392,6 +1541,80 @@ void RuntimeLinker::Resolve(const std::string& name, SymbolType type, Program* p
 		}
 		return false;
 	};
+
+	if (ids.size() != 3) {
+		// Standard ELF exports carry bare names without library/module qualifiers.
+		// Only an untyped (STT_NOTYPE) import may bind across symbol types: a typed
+		// Func/Object import must never resolve to an export of a different type.
+		auto find_typed = [&](const SymbolResolve& key) {
+			if (find(key)) {
+				return true;
+			}
+			if (key.type != SymbolType::NoType) {
+				return false;
+			}
+			for (const auto fallback: {SymbolType::Func, SymbolType::Object,
+			                           SymbolType::Unknown}) {
+				if (find({key.name, key.library, key.module, fallback})) {
+					return true;
+				}
+			}
+			return false;
+		};
+		if (find_typed({name, "", "", type})) {
+			return;
+		}
+		if (program->dynamic_info != nullptr) {
+			for (const auto& needed: program->dynamic_info->needed_libs) {
+				const auto [library, module] = PlainLibraryModule(needed);
+				if (find_typed({name, library, module, type})) {
+					return;
+				}
+			}
+		}
+
+		auto find_by_nid = [&] {
+			auto nid_find = [&](SymbolType t) {
+				if (const auto* rec = m_symbols->FindByNid(name, t); rec != nullptr) {
+					*out_info = *rec;
+					return true;
+				}
+				for (auto* p: m_programs) {
+					if (const auto* rec = p->export_symbols->FindByNid(name, t);
+					    rec != nullptr) {
+						*out_info = *rec;
+						if (bind_self != nullptr) {
+							*bind_self = (p == program);
+						}
+						return true;
+					}
+				}
+				return false;
+			};
+			if (nid_find(type)) {
+				return true;
+			}
+			if (type != SymbolType::NoType) {
+				return false;
+			}
+			for (const auto fallback: {SymbolType::Func, SymbolType::Object,
+			                           SymbolType::Unknown}) {
+				if (nid_find(fallback)) {
+					return true;
+				}
+			}
+			return false;
+		};
+		if (find_by_nid()) {
+			return;
+		}
+		return;
+	}
+
+	// The PS5 binds an import by NID, library name and module name.
+	const LibraryId* l = FindLibrary(*program, ids.at(1));
+	const ModuleId*  m = FindModule(*program, ids.at(2));
+	EXIT_IF(l == nullptr || m == nullptr);
 
 	const SymbolResolve sr {ids.at(0), l->name, m->name, type};
 	// libc exports the LibcInternal functions under the same NIDs; it serves a LibcInternal import
@@ -1515,7 +1738,7 @@ void RuntimeLinker::StopAllModules() {
 	Common::LockGuard lock(m_mutex);
 
 	for (auto* p: m_programs) {
-		if (p->elf->IsShared() && p->dynamic_info->fini_vaddr != 0) {
+		if (!p->is_main_executable && p->dynamic_info->fini_vaddr != 0) {
 			StopModule(p, 0, nullptr, nullptr);
 		}
 	}
@@ -1526,7 +1749,7 @@ int RuntimeLinker::StartModule(Program* program, size_t args, const void* argp,
 	EXIT_IF(program == nullptr);
 	EXIT_IF(program->dynamic_info == nullptr);
 	EXIT_IF(program->elf == nullptr);
-	EXIT_IF(!program->elf->IsShared());
+	EXIT_IF(program->is_main_executable);
 
 	EXIT_IF(std::find(m_programs.begin(), m_programs.end(), program) == m_programs.end());
 
@@ -1541,7 +1764,7 @@ int RuntimeLinker::StopModule(Program* program, size_t args, const void* argp, m
 	EXIT_IF(program == nullptr);
 	EXIT_IF(program->dynamic_info == nullptr);
 	EXIT_IF(program->elf == nullptr);
-	EXIT_IF(!program->elf->IsShared());
+	EXIT_IF(program->is_main_executable);
 
 	EXIT_IF(std::find(m_programs.begin(), m_programs.end(), program) == m_programs.end());
 
@@ -1597,12 +1820,15 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	bool is_shared   = program->elf->IsShared();
 	bool is_next_gen = program->elf->IsNextGen();
 
-	EXIT_NOT_IMPLEMENTED(!is_shared && !is_next_gen);
-
 	const auto* ehdr = program->elf->GetEhdr();
 	const auto* phdr = program->elf->GetPhdr();
 
 	EXIT_IF(phdr == nullptr || ehdr == nullptr);
+
+	// Modules are accepted whatever their ELF type; the main executable must be a
+	// shared object, a next-gen type, or a standard ET_DYN/ET_DYNEXEC image.
+	EXIT_NOT_IMPLEMENTED(program->is_main_executable && !is_shared && !is_next_gen &&
+	                     ehdr->e_type != ET_DYN && ehdr->e_type != ET_DYNEXEC);
 
 	program->base_size = CalcBaseSize(ehdr, phdr);
 	EXIT_IF(program->base_size > UINT64_MAX - (GUEST_PAGE_SIZE - 1));
@@ -1655,6 +1881,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	}
 
 	std::vector<std::pair<uint64_t, uint64_t>> executable_segments;
+	std::vector<std::tuple<uint64_t, uint64_t, Common::VirtualMemory::Mode>> deferred_exec_segments;
 	uint64_t                                   eh_frame_header_addr = 0;
 	uint64_t                                   eh_frame_header_size = 0;
 
@@ -1683,11 +1910,14 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			}
 
 			if (!skip_protect) {
-				Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr,
-				                                                    segment_memory_size, mode);
-
 				if (Common::VirtualMemory::IsExecute(mode)) {
-					Common::VirtualMemory::FlushInstructionCache(segment_addr, segment_memory_size);
+					// Host protections are page granular: a non-executable segment can share
+					// a page with an executable one. Defer executable segments so they are
+					// applied last and keep shared pages executable.
+					deferred_exec_segments.emplace_back(segment_addr, segment_memory_size, mode);
+				} else {
+					Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr,
+					                                                    segment_memory_size, mode);
 				}
 			}
 		}
@@ -1698,7 +1928,8 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			program->tls.image_vaddr = phdr[i].p_vaddr + program->base_vaddr;
 			program->tls.init_size   = std::min(phdr[i].p_filesz, GetAlignedSize(phdr + i));
 			program->tls.image_size  = GetAlignedSize(phdr + i);
-			program->tls.index       = is_shared ? static_cast<uint32_t>(program->unique_id) : 0;
+			program->tls.index       =
+			    program->is_main_executable ? 0 : static_cast<uint32_t>(program->unique_id);
 
 			LOGF("tls addr = 0x%016" PRIx64 "\n"
 			     "tls init   = %" PRIu64 "\n"
@@ -1719,12 +1950,25 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		}
 	}
 
+	for (const auto& [segment_addr, segment_size, mode]: deferred_exec_segments) {
+		Libs::LibKernel::Memory::SetProgramMemoryProtection(segment_addr, segment_size, mode);
+		Common::VirtualMemory::FlushInstructionCache(segment_addr, segment_size);
+	}
+
 	if (patch_guest_instructions) {
 		std::vector<uintptr_t> function_starts;
-		const bool             have_function_starts =
+		bool                    have_function_starts =
 		    DecodeEhFrameFunctionStarts(eh_frame_header_addr, eh_frame_header_size,
 		                                &function_starts) &&
 		    !function_starts.empty();
+		if (!have_function_starts && program->elf != nullptr) {
+			// No .eh_frame (freestanding/standard ELF): use defined function symbols
+			// from the section symbol table as function boundaries instead.
+			for (const uint64_t address: program->elf->GetFunctionSymbolAddresses()) {
+				function_starts.push_back(program->base_vaddr + address);
+			}
+			have_function_starts = !function_starts.empty();
+		}
 		const auto module_name = Common::PathToString(program->file_name.filename());
 		if (!have_function_starts) {
 			Log::WriteToConsoleAndLog(fmt::format(
@@ -1788,7 +2032,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		}
 	}
 
-	if (!is_shared) {
+	if (program->is_main_executable) {
 		g_tls_main_program = program;
 	}
 
@@ -1833,21 +2077,95 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	GetDynDataOs(elf, &program->dynamic_info->hash_table, DT_OS_HASH);
 	GetDynData(elf, program->base_vaddr, &program->dynamic_info->hash_table, DT_HASH);
 	GetDynValue(elf, &program->dynamic_info->hash_table_size, DT_OS_HASHSZ);
+	GetDynData(elf, program->base_vaddr, &program->dynamic_info->gnu_hash_table, DT_GNU_HASH);
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_STRTAB) && elf->HasDynValue(DT_STRTAB));
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_STRSZ) && elf->HasDynValue(DT_STRSZ));
-	GetDynDataOs(elf, &program->dynamic_info->str_table, DT_OS_STRTAB);
+	// SCE tables may live in the PT_OS_DYNLIBDATA buffer rather than the mapped
+	// image; keep the OS-tag pointer as a fallback when the standard one is invalid.
+	char* os_str_table = nullptr;
+	GetDynDataOs(elf, &os_str_table, DT_OS_STRTAB);
 	GetDynData(elf, program->base_vaddr, &program->dynamic_info->str_table, DT_STRTAB);
 	GetDynValue(elf, &program->dynamic_info->str_table_size, DT_OS_STRSZ);
 	GetDynValue(elf, &program->dynamic_info->str_table_size, DT_STRSZ);
 
+	// Dynamic pointers are file-controlled: tables must lie inside a known region
+	// (the loaded image or the dynlibdata buffer) or every lookup below would read
+	// unmapped memory.
+	const auto* image_begin = reinterpret_cast<const uint8_t*>(program->base_vaddr);
+	const auto* image_end   = image_begin + program->mapped_size;
+	const auto  table_inside = [&](const void* p, uint64_t size) {
+		if (p == nullptr) {
+			return size == 0;
+		}
+		const auto* b = static_cast<const uint8_t*>(p);
+		return b >= image_begin && b <= image_end &&
+		       size <= static_cast<uint64_t>(image_end - b);
+	};
+	const auto* dynlib_begin = elf->GetDynamicDataBegin();
+	const auto  dynlib_size  = elf->GetDynamicDataSize();
+	const auto* dynlib_end =
+	    dynlib_begin == nullptr ? nullptr : dynlib_begin + dynlib_size;
+	const auto in_dynlib = [&](const void* p, uint64_t size) {
+		if (p == nullptr || dynlib_end == nullptr) {
+			return p == nullptr && size == 0;
+		}
+		const auto* b = static_cast<const uint8_t*>(p);
+		return b >= dynlib_begin && b <= dynlib_end &&
+		       size <= static_cast<uint64_t>(dynlib_end - b);
+	};
+	const auto region_ok = [&](const void* p, uint64_t size) {
+		return table_inside(p, size) || in_dynlib(p, size);
+	};
+	// Picks the first pointer that lies fully inside a known region. A null result
+	// keeps the declared size so the EXIT_NOT_IMPLEMENTED checks below fail loudly
+	// instead of silently dropping relocations.
+	// Picks the OS-tag pointer when the standard one falls outside every known
+	// region; a null result keeps the declared size so the checks in Relocate()
+	// fail loudly instead of silently dropping relocations.
+	auto select_table = [&](auto*& field, auto* os_ptr, uint64_t size) {
+		if (field != nullptr && region_ok(field, size)) {
+			return;
+		}
+		if (os_ptr != nullptr && region_ok(os_ptr, size)) {
+			field = os_ptr;
+		} else if (field != nullptr) {
+			field = nullptr;
+		}
+	};
+	select_table(program->dynamic_info->str_table, os_str_table,
+	             program->dynamic_info->str_table_size);
+
+	for (const auto* dyn: elf->GetDynList(DT_NEEDED)) {
+		const auto offset = dyn->d_un.d_val;
+		if (program->dynamic_info->str_table != nullptr &&
+		    offset < program->dynamic_info->str_table_size) {
+			// The offset may point inside the table without a terminator; bound the
+			// search so a malformed image cannot read past it.
+			const auto* begin = program->dynamic_info->str_table + offset;
+			const auto* end   = program->dynamic_info->str_table +
+			                    program->dynamic_info->str_table_size;
+			if (const auto* nul = static_cast<const char*>(
+			        std::memchr(begin, '\0', static_cast<size_t>(end - begin)));
+			    nul != nullptr) {
+				program->dynamic_info->needed_libs.emplace_back(begin, nul);
+			}
+		}
+	}
+
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_SYMTAB) && elf->HasDynValue(DT_SYMTAB));
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_SYMENT) && elf->HasDynValue(DT_SYMENT));
-	GetDynDataOs(elf, &program->dynamic_info->symbol_table, DT_OS_SYMTAB);
+	Elf64_Sym* os_symbol_table = nullptr;
+	GetDynDataOs(elf, &os_symbol_table, DT_OS_SYMTAB);
 	GetDynData(elf, program->base_vaddr, &program->dynamic_info->symbol_table, DT_SYMTAB);
 	GetDynValue(elf, &program->dynamic_info->symbol_table_total_size, DT_OS_SYMTABSZ);
 	GetDynValue(elf, &program->dynamic_info->symbol_table_entry_size, DT_OS_SYMENT);
 	GetDynValue(elf, &program->dynamic_info->symbol_table_entry_size, DT_SYMENT);
+	if (program->dynamic_info->symbol_table_entry_size == 0) {
+		program->dynamic_info->symbol_table_entry_size = sizeof(Elf64_Sym);
+	}
+
+	DeriveDynsymCount(program);
 
 	GetDynPtr(elf, &program->dynamic_info->init_vaddr, DT_INIT);
 	GetDynPtr(elf, &program->dynamic_info->fini_vaddr, DT_FINI);
@@ -1858,28 +2176,41 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	GetDynValue(elf, &program->dynamic_info->fini_array_size, DT_FINI_ARRAYSZ);
 	GetDynValue(elf, &program->dynamic_info->preinit_array_size, DT_PREINIT_ARRAYSZ);
 
-	Elf64_Sxword jmprel_type = 0;
+	Elf64_Sxword jmprel_type   = 0;
+	Elf64_Rela*  os_jmprela_table = nullptr;
+	Elf64_Rela*  os_rela_table    = nullptr;
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTREL) && elf->HasDynValue(DT_PLTREL));
 	GetDynValue(elf, &jmprel_type, DT_OS_PLTREL);
 	GetDynValue(elf, &jmprel_type, DT_PLTREL);
 
-	EXIT_NOT_IMPLEMENTED(jmprel_type != DT_RELA);
-	if (jmprel_type == DT_RELA) {
-		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_JMPREL) && elf->HasDynValue(DT_JMPREL));
-		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTRELSZ) && elf->HasDynValue(DT_PLTRELSZ));
-		GetDynDataOs(elf, &program->dynamic_info->jmprela_table, DT_OS_JMPREL);
-		GetDynData(elf, program->base_vaddr, &program->dynamic_info->jmprela_table, DT_JMPREL);
-		GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_OS_PLTRELSZ);
-		GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_PLTRELSZ);
+	if (jmprel_type != 0) {
+		EXIT_NOT_IMPLEMENTED(jmprel_type != DT_RELA);
+		if (jmprel_type == DT_RELA) {
+			EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_JMPREL) &&
+			                     elf->HasDynValue(DT_JMPREL));
+			EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTRELSZ) &&
+			                     elf->HasDynValue(DT_PLTRELSZ));
+			GetDynDataOs(elf, &os_jmprela_table, DT_OS_JMPREL);
+			GetDynData(elf, program->base_vaddr, &program->dynamic_info->jmprela_table,
+			           DT_JMPREL);
+			GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_OS_PLTRELSZ);
+			GetDynValue(elf, &program->dynamic_info->jmprela_table_size, DT_PLTRELSZ);
+		}
 	}
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_RELA) && elf->HasDynValue(DT_RELA));
-	GetDynDataOs(elf, &program->dynamic_info->rela_table, DT_OS_RELA);
+	GetDynDataOs(elf, &os_rela_table, DT_OS_RELA);
 	GetDynData(elf, program->base_vaddr, &program->dynamic_info->rela_table, DT_RELA);
 	GetDynValue(elf, &program->dynamic_info->rela_table_total_size, DT_OS_RELASZ);
 	GetDynValue(elf, &program->dynamic_info->rela_table_total_size, DT_RELASZ);
 	GetDynValue(elf, &program->dynamic_info->rela_table_entry_size, DT_OS_RELAENT);
 	GetDynValue(elf, &program->dynamic_info->rela_table_entry_size, DT_RELAENT);
+	// Relocation sizes feed rela_bits and the relocation walk; drop tables that
+	// reach outside every known region before they are used.
+	select_table(program->dynamic_info->rela_table, os_rela_table,
+	             program->dynamic_info->rela_table_total_size);
+	select_table(program->dynamic_info->jmprela_table, os_jmprela_table,
+	             program->dynamic_info->jmprela_table_size);
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table_total_size % sizeof(Elf64_Rela) != 0 ||
 	                     program->dynamic_info->jmprela_table_size % sizeof(Elf64_Rela) != 0);
 	const auto rela_count = program->dynamic_info->rela_table_total_size / sizeof(Elf64_Rela);
@@ -1897,7 +2228,11 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 
 	uint64_t so_name = 0;
 	GetDynValue(elf, &so_name, DT_SONAME);
-	program->dynamic_info->so_name = program->dynamic_info->str_table + so_name;
+	program->dynamic_info->so_name =
+	    program->dynamic_info->str_table != nullptr &&
+	            so_name < program->dynamic_info->str_table_size
+	        ? program->dynamic_info->str_table + so_name
+	        : nullptr;
 
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_NEEDED_MODULE) &&
 	                     elf->HasDynValue(DT_OS_NEEDED_MODULE_1));
@@ -1907,22 +2242,27 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	                     elf->HasDynValue(DT_OS_IMPORT_LIB_1));
 	EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_EXPORT_LIB) &&
 	                     elf->HasDynValue(DT_OS_EXPORT_LIB_1));
-	GetDynModules(elf, &program->dynamic_info->import_modules, program->dynamic_info->str_table,
-	              DT_OS_NEEDED_MODULE);
-	GetDynModules(elf, &program->dynamic_info->import_modules, program->dynamic_info->str_table,
-	              DT_OS_NEEDED_MODULE_1);
-	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,
-	              DT_OS_MODULE_INFO);
-	GetDynModules(elf, &program->dynamic_info->export_modules, program->dynamic_info->str_table,
-	              DT_OS_MODULE_INFO_1);
+	const auto str_table_size = program->dynamic_info->str_table_size;
+	GetDynModules(elf, &program->dynamic_info->import_modules,
+	              program->dynamic_info->str_table, str_table_size, DT_OS_NEEDED_MODULE);
+	GetDynModules(elf, &program->dynamic_info->import_modules,
+	              program->dynamic_info->str_table, str_table_size, DT_OS_NEEDED_MODULE_1);
+	GetDynModules(elf, &program->dynamic_info->export_modules,
+	              program->dynamic_info->str_table, str_table_size, DT_OS_MODULE_INFO);
+	GetDynModules(elf, &program->dynamic_info->export_modules,
+	              program->dynamic_info->str_table, str_table_size, DT_OS_MODULE_INFO_1);
 	GetDynLibs(elf, &program->dynamic_info->import_libs, program->dynamic_info->str_table,
-	           DT_OS_IMPORT_LIB);
+	           str_table_size, DT_OS_IMPORT_LIB);
 	GetDynLibs(elf, &program->dynamic_info->import_libs, program->dynamic_info->str_table,
-	           DT_OS_IMPORT_LIB_1);
+	           str_table_size, DT_OS_IMPORT_LIB_1);
 	GetDynLibs(elf, &program->dynamic_info->export_libs, program->dynamic_info->str_table,
-	           DT_OS_EXPORT_LIB);
+	           str_table_size, DT_OS_EXPORT_LIB);
 	GetDynLibs(elf, &program->dynamic_info->export_libs, program->dynamic_info->str_table,
-	           DT_OS_EXPORT_LIB_1);
+	           str_table_size, DT_OS_EXPORT_LIB_1);
+
+	// The symbol table feeds CreateSymbolDatabase; bound it to a known region too.
+	select_table(program->dynamic_info->symbol_table, os_symbol_table,
+	             program->dynamic_info->symbol_table_total_size);
 }
 
 void RuntimeLinker::Relocate(Program* program) {
@@ -1940,9 +2280,15 @@ void RuntimeLinker::Relocate(Program* program) {
 	           Common::PathToString(program->file_name).c_str());
 
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->symbol_table_entry_size != sizeof(Elf64_Sym));
-	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table_entry_size != sizeof(Elf64_Rela));
-	EXIT_NOT_IMPLEMENTED(program->dynamic_info->jmprela_table == nullptr);
-	EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table == nullptr);
+	// The ordinary relocation table is optional: a shared object may carry only
+	// PLT relocations.
+	if (program->dynamic_info->rela_table_total_size != 0) {
+		EXIT_NOT_IMPLEMENTED(
+		    program->dynamic_info->rela_table_entry_size != sizeof(Elf64_Rela));
+		EXIT_NOT_IMPLEMENTED(program->dynamic_info->rela_table == nullptr);
+	}
+	EXIT_NOT_IMPLEMENTED(program->dynamic_info->jmprela_table == nullptr &&
+	                     program->dynamic_info->jmprela_table_size != 0);
 	EXIT_NOT_IMPLEMENTED(program->dynamic_info->symbol_table == nullptr);
 
 	const auto rela_count = static_cast<uint32_t>(
@@ -2013,12 +2359,32 @@ void RuntimeLinker::CreateSymbolDatabase(Program* program) {
 			return;
 		}
 
-		for (auto* sym = program->dynamic_info->symbol_table;
-		     reinterpret_cast<uint8_t*>(sym) <
-		     reinterpret_cast<uint8_t*>(program->dynamic_info->symbol_table) +
-		         program->dynamic_info->symbol_table_total_size;
-		     sym++) {
-			std::string id   = std::string(program->dynamic_info->str_table + sym->st_name);
+		// DT_SYMENT is attacker-controlled: only a sane stride may be used, anything
+		// else falls back to the ELF64 symbol size.
+		const auto field_entry = program->dynamic_info->symbol_table_entry_size;
+		const auto entry_size  = field_entry >= sizeof(Elf64_Sym) && field_entry <= 4096
+		                             ? field_entry
+		                             : sizeof(Elf64_Sym);
+		const auto* table_end = reinterpret_cast<const uint8_t*>(
+		    program->dynamic_info->symbol_table) +
+		                        program->dynamic_info->symbol_table_total_size;
+		for (auto* ptr = reinterpret_cast<uint8_t*>(program->dynamic_info->symbol_table);
+		     ptr + sizeof(Elf64_Sym) <= table_end; ptr += entry_size) {
+			auto* sym = reinterpret_cast<Elf64_Sym*>(ptr);
+			if (sym->st_name >= program->dynamic_info->str_table_size) {
+				continue;
+			}
+			// st_name may point at the last byte of the table; require a terminator
+			// inside the table before constructing the string.
+			const auto* name_begin = program->dynamic_info->str_table + sym->st_name;
+			const auto* name_end   = program->dynamic_info->str_table +
+			                          program->dynamic_info->str_table_size;
+			const auto* name_nul = static_cast<const char*>(
+			    std::memchr(name_begin, '\0', static_cast<size_t>(name_end - name_begin)));
+			if (name_nul == nullptr) {
+				continue;
+			}
+			std::string id   = std::string(name_begin, name_nul);
 			auto        bind = sym->GetBind();
 			auto        type = sym->GetType();
 			auto        ids  = Common::Split(id, '#');
@@ -2042,6 +2408,24 @@ void RuntimeLinker::CreateSymbolDatabase(Program* program) {
 					}
 					symbols->Add(sr, (is_export ? sym->st_value + program->base_vaddr : 0));
 				}
+			} else if (is_export && sym->st_shndx != SHN_UNDEF && !id.empty() &&
+			           id.find('#') == std::string::npos &&
+			           (bind == STB_GLOBAL || bind == STB_WEAK) &&
+			           (type == STT_FUNC || type == STT_OBJECT || type == STT_NOTYPE)) {
+				// Standard ELF exports use bare symbol names without library/module
+				// qualifiers; register them under empty qualifiers so Resolve() can
+				// match self-references and cross-module references by name.
+				SymbolResolve sr {};
+				sr.name = id;
+				switch (type) {
+					case STT_NOTYPE: sr.type = SymbolType::NoType; break;
+					case STT_FUNC: sr.type = SymbolType::Func; break;
+					case STT_OBJECT: sr.type = SymbolType::Object; break;
+					default: sr.type = SymbolType::Unknown; break;
+				}
+				// SHN_ABS values are absolute and must not be rebased.
+				symbols->Add(sr, sym->st_shndx == SHN_ABS ? sym->st_value
+				                                    : sym->st_value + program->base_vaddr);
 			}
 		}
 	};

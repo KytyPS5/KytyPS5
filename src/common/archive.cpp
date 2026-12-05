@@ -22,22 +22,6 @@
 
 namespace Common {
 
-// Backends expose immutable metadata and offset-based reads. Cursor management, path routing,
-// reader lifetime and the host-stack worker are shared by every archive format.
-class ArchiveReader {
-public:
-	struct Entry {
-		uint64_t id;
-		uint64_t size;
-		bool     is_file;
-	};
-
-	virtual ~ArchiveReader()                                                       = default;
-	virtual std::optional<Entry>        Find(std::string_view member)              = 0;
-	virtual std::vector<File::DirEntry> List(std::string_view member)              = 0;
-	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
-};
-
 namespace {
 
 class ZArchiveReaderBackend final: public ArchiveReader {
@@ -82,17 +66,23 @@ private:
 	std::unique_ptr<ZArchiveReader> m_reader;
 };
 
-std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
+std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path, std::string* error) {
 	auto reader = std::unique_ptr<ZArchiveReader>(ZArchiveReader::OpenFromFile(path));
-	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
+	if (reader == nullptr) {
+		if (error != nullptr) {
+			*error = "cannot open ZArchive";
+		}
+		return nullptr;
+	}
+	return std::make_shared<ZArchiveReaderBackend>(std::move(reader));
 }
 
 struct ArchiveFormat {
 	std::string_view extension;
-	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&);
+	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&, std::string* error);
 };
 
-constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}};
+constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}, {".pkg", OpenPkgArchive}};
 using NativeView                  = std::basic_string_view<std::filesystem::path::value_type>;
 
 const ArchiveFormat* FindFormat(NativeView path) {
@@ -322,15 +312,19 @@ std::filesystem::path GetArchiveHostPath(const std::filesystem::path& path) {
 	                                  : std::filesystem::path(path.native().substr(0, marker));
 }
 
-std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
+std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path,
+                                           std::string*             error) {
+	if (error != nullptr) {
+		error->clear();
+	}
 	const auto  archive = IsArchivePath(path) ? GetArchiveHostPath(path) : path;
 	const auto* format  = FindFormat(archive.native());
 	if (format == nullptr) {
 		return {};
 	}
-	std::error_code error;
-	auto            key = std::filesystem::absolute(archive, error);
-	if (error) {
+	std::error_code ec;
+	auto            key = std::filesystem::absolute(archive, ec);
+	if (ec) {
 		return {};
 	}
 	{
@@ -342,7 +336,7 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 		}
 	}
 	// Do not hold the cache mutex while opening an unrelated archive from disk.
-	auto reader = format->open(archive);
+	auto reader = format->open(archive, error);
 	if (reader == nullptr) {
 		return {};
 	}

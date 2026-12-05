@@ -329,6 +329,54 @@ const char* Elf64::GetSectionName(int index) const {
 	return m_str_table.get() + name_offset;
 }
 
+std::vector<uint64_t> Elf64::GetFunctionSymbolAddresses() {
+	std::vector<uint64_t> addresses;
+
+	if (m_f == nullptr || m_f->IsInvalid() || m_ehdr == nullptr || m_shdr == nullptr) {
+		return addresses;
+	}
+
+	for (Elf64_Half i = 0; i < m_ehdr->e_shnum; i++) {
+		const auto& shdr = m_shdr[i];
+		if (shdr.sh_type != SHT_SYMTAB || shdr.sh_entsize != sizeof(Elf64_Sym) ||
+		    shdr.sh_size < shdr.sh_entsize || shdr.sh_size > UINT32_MAX ||
+		    shdr.sh_offset > m_f->Size() || shdr.sh_size > m_f->Size() - shdr.sh_offset) {
+			continue;
+		}
+
+		const auto symbol_count = static_cast<uint32_t>(shdr.sh_size / shdr.sh_entsize);
+		// Stream the table in bounded chunks: a valid large symtab must not require
+		// a full temporary copy, and the file-size check above already guarantees
+		// the reads below stay inside the file.
+		constexpr uint32_t kChunkSymbols = 8192;
+		std::vector<Elf64_Sym> chunk(kChunkSymbols);
+		uint64_t              offset = shdr.sh_offset;
+		for (uint32_t done = 0; done < symbol_count;) {
+			const auto count = std::min(kChunkSymbols, symbol_count - done);
+			m_f->Seek(offset);
+			uint32_t got = 0;
+			m_f->Read(chunk.data(), static_cast<uint32_t>(count * sizeof(Elf64_Sym)),
+			          &got);
+			if (got != count * sizeof(Elf64_Sym)) {
+				break;
+			}
+			for (uint32_t j = 0; j < count; j++) {
+				const auto& sym = chunk[j];
+				// Only section-defined symbols are function boundaries: SHN_ABS
+				// st_value is absolute and must not be treated as an offset.
+				if (sym.GetType() == STT_FUNC && sym.st_shndx != SHN_UNDEF &&
+				    sym.st_shndx < SHN_LORESERVE && sym.st_value != 0) {
+					addresses.push_back(sym.st_value);
+				}
+			}
+			done += count;
+			offset += count * sizeof(Elf64_Sym);
+		}
+	}
+
+	return addresses;
+}
+
 void Elf64::Clear() {
 	if (m_f != nullptr) {
 		m_f->Close();
@@ -344,6 +392,7 @@ void Elf64::Clear() {
 	m_str_table_size = 0;
 	m_dynamic.reset();
 	m_dynamic_data.reset();
+	m_dynamic_data_size = 0;
 }
 
 void Elf64::DbgDump(const std::string& folder) {
@@ -501,8 +550,9 @@ bool Elf64::IsValid() const {
 		return false;
 	}
 
-	if (m_ehdr->e_type != ET_DYNEXEC && m_ehdr->e_type != ET_DYNAMIC) {
-		LOGF("ehdr->e_type (%04x) != ET_DYNEXEC && m_ehdr->e_type != ET_DYNAMIC\n", m_ehdr->e_type);
+	if (m_ehdr->e_type != ET_DYN && m_ehdr->e_type != ET_DYNEXEC &&
+	    m_ehdr->e_type != ET_DYNAMIC) {
+		LOGF("ehdr->e_type (%04x) is not ET_DYN, ET_DYNEXEC or ET_DYNAMIC\n", m_ehdr->e_type);
 		return false;
 	}
 
@@ -580,6 +630,7 @@ void Elf64::Open(const std::filesystem::path& file_name) {
 					break;
 				case PT_OS_DYNLIBDATA:
 					m_dynamic_data = LoadDynamic64(this, m_phdr[i].p_offset, m_phdr[i].p_filesz);
+					m_dynamic_data_size = m_phdr[i].p_filesz;
 					break;
 				default: break;
 			}

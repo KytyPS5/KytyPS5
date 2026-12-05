@@ -7,11 +7,32 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace Common {
 
-class ArchiveReader;
+// Backends expose immutable metadata and offset-based reads. Cursor management, path routing,
+// reader lifetime and the host-stack worker are shared by every archive format.
+class ArchiveReader {
+public:
+	struct Entry {
+		uint64_t id;
+		uint64_t size;
+		bool     is_file;
+	};
+
+	virtual ~ArchiveReader()                                                       = default;
+	virtual std::optional<Entry>        Find(std::string_view member)              = 0;
+	virtual std::vector<File::DirEntry> List(std::string_view member)              = 0;
+	virtual uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) = 0;
+};
+
+// Implemented by archivePkg.cpp for the SharpEmu-style .pkg container.
+[[nodiscard]] std::shared_ptr<ArchiveReader> OpenPkgArchive(const std::filesystem::path& path,
+                                                            std::string* error);
 
 class ArchiveFile {
 public:
@@ -43,8 +64,10 @@ private:
 [[nodiscard]] std::unique_ptr<ArchiveFile> OpenArchiveFile(const std::filesystem::path& path);
 
 // Retain this handle while a mount or metadata scan is active to reuse the index and block cache.
-// Accepts either a host archive filename or a virtual path inside the archive.
-[[nodiscard]] std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path);
+// Accepts either a host archive filename or a virtual path inside the archive. When the open
+// fails and error is non-null, it receives the reason (empty on success or unsupported format).
+[[nodiscard]] std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path,
+                                                         std::string* error = nullptr);
 
 // Packs a host directory into a new ZArchive outside it. progress gets 0 < done <= total and
 // returns false to cancel. A failed or cancelled pack removes the partial archive.

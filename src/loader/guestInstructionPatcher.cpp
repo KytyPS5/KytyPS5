@@ -126,6 +126,8 @@ enum class InstructionReplacement {
 	InsertQ,
 	ReadProcessorId,
 	CacheLineWriteBack,
+	CacheLineZero,
+	MonitorWait,
 	ReadTimeStampCounter
 };
 
@@ -143,6 +145,8 @@ InstructionPatchCounts& ReplacementCounts(GuestInstructionPatchResult& result,
 		case InstructionReplacement::ExtractQ: return result.extrq;
 		case InstructionReplacement::InsertQ: return result.insertq;
 		case InstructionReplacement::ReadProcessorId: return result.rdpid;
+		case InstructionReplacement::CacheLineZero: return result.clzero;
+		case InstructionReplacement::MonitorWait: return result.monitor_wait;
 		case InstructionReplacement::ReadTimeStampCounter: return result.rdtsc;
 		default: return result.clwb;
 	}
@@ -919,6 +923,25 @@ void GenerateExtractQ(const DecodedCodeInstruction& decoded, Xbyak::CodeGenerato
 	generator.lea(rsp, ptr[rsp + GuestRedZoneSize]);
 }
 
+// CLZERO zeroes the 64-byte line holding [RAX] with weakly ordered stores. The spills sit below any
+// line a red-zone address selects; BMI2 shifts and MOV keep RFLAGS.
+void GenerateCacheLineZero(Xbyak::CodeGenerator& generator) {
+	constexpr size_t LineSize = 64;
+	generator.lea(rsp, ptr[rsp - GuestRedZoneSize - LineSize]);
+	generator.push(rax);
+	generator.push(rcx);
+	generator.mov(ecx, 6);
+	generator.shrx(rax, rax, rcx);
+	generator.shlx(rax, rax, rcx);
+	generator.mov(ecx, 0);
+	for (size_t offset = 0; offset < LineSize; offset += sizeof(u64)) {
+		generator.movnti(ptr[rax + offset], rcx);
+	}
+	generator.pop(rcx);
+	generator.pop(rax);
+	generator.lea(rsp, ptr[rsp + GuestRedZoneSize + LineSize]);
+}
+
 void CollectAmdInstructions(const DecodedFunction&                   function,
                             std::map<uintptr_t, InstructionRewrite>& rewrite_sites,
                             GuestInstructionPatchResult&             result,
@@ -939,6 +962,15 @@ void CollectAmdInstructions(const DecodedFunction&                   function,
 			replacement = InstructionReplacement::ReadProcessorId;
 		} else if (!host_features.clwb && instruction.mnemonic == ZYDIS_MNEMONIC_CLWB) {
 			replacement = InstructionReplacement::CacheLineWriteBack;
+		} else if (!host_features.clzero && instruction.mnemonic == ZYDIS_MNEMONIC_CLZERO &&
+		           instruction.raw.prefix_count == 0) {
+			// Prefixed forms (address size, FS/GS) keep the trap path.
+			replacement = InstructionReplacement::CacheLineZero;
+		} else if (!host_features.monitorx &&
+		           (instruction.mnemonic == ZYDIS_MNEMONIC_MONITORX ||
+		            instruction.mnemonic == ZYDIS_MNEMONIC_MWAITX) &&
+		           instruction.raw.prefix_count == 0) {
+			replacement = InstructionReplacement::MonitorWait;
 		} else {
 			continue;
 		}
@@ -1017,6 +1049,14 @@ bool NeedsTrapRedZoneProtection(const DecodedCodeInstruction& decoded) {
 #endif
 }
 
+// MWAITX may return at any time and needs no armed monitor, so MONITORX becomes a NOP and MWAITX a
+// PAUSE, each in its own three bytes.
+void RewriteMonitorWait(u8* code, ZydisMnemonic mnemonic) {
+	constexpr std::array<u8, 3> Nop {0x0f, 0x1f, 0x00};
+	constexpr std::array<u8, 3> Pause {0xf3, 0x90, 0x90};
+	std::ranges::copy(mnemonic == ZYDIS_MNEMONIC_MWAITX ? Pause : Nop, code);
+}
+
 void TrapUnrelocatedInstructions(const PatchModule& module, const DecodedFunction& function,
                                  const std::map<uintptr_t, InstructionRewrite>& rewrite_sites,
                                  GuestInstructionPatchResult&                   result) {
@@ -1027,6 +1067,11 @@ void TrapUnrelocatedInstructions(const PatchModule& module, const DecodedFunctio
 			continue;
 		}
 		const auto& decoded = function.instructions.at(address);
+		if (rewrite.replacement == InstructionReplacement::MonitorWait) {
+			RewriteMonitorWait(reinterpret_cast<u8*>(address), decoded.instruction.mnemonic);
+			++result.monitor_wait.native;
+			continue;
+		}
 		if (NeedsTrapRedZoneProtection(decoded)) {
 			if (rewrite.replacement != InstructionReplacement::ReciprocalSquareRoot) {
 				// Leaving an unsupported instruction unchanged still traps with a live red zone.
@@ -1093,6 +1138,12 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 						GenerateExtractQ(*decoded, generator);
 					} else if (replacement == InstructionReplacement::ReadTimeStampCounter) {
 						GenerateReadTimeStampCounter(*decoded, tsc_multiplier, generator);
+					} else if (replacement == InstructionReplacement::CacheLineZero) {
+						GenerateCacheLineZero(generator);
+					} else if (replacement == InstructionReplacement::MonitorWait) {
+						if (decoded->instruction.mnemonic == ZYDIS_MNEMONIC_MWAITX) {
+							generator.pause();
+						}
 					} else {
 						// CLFLUSH writes back dirty data too; invalidation is a permitted stronger
 						// action.
@@ -1161,7 +1212,9 @@ void RelocateGuestInstructions(PatchModule* module, const DecodedFunction& funct
 	uintptr_t                                    covered_until {};
 	for (auto site_it = rewrite_sites.begin(); site_it != rewrite_sites.end(); ++site_it) {
 		const uintptr_t site = site_it->first;
-		if (site < covered_until) {
+		// MONITORX and MWAITX are rewritten in place unless another site's span covers them.
+		if (site < covered_until ||
+		    site_it->second.replacement == InstructionReplacement::MonitorWait) {
 			continue;
 		}
 
@@ -1527,8 +1580,11 @@ GuestInstructionHostFeatures GetGuestInstructionHostFeatures() {
 			Xbyak::util::Cpu::getCpuidEx(7, 0, leaf);
 			rdpid = (leaf[2] & (1u << 22)) != 0;
 		}
+		Xbyak::util::Cpu::getCpuid(0x80000001, leaf);
+		const bool monitorx = (leaf[2] & (1u << 29)) != 0;
 		return GuestInstructionHostFeatures {cpu.has(Xbyak::util::Cpu::tSSE4a), rdpid,
-		                                     cpu.has(Xbyak::util::Cpu::tCLWB)};
+		                                     cpu.has(Xbyak::util::Cpu::tCLWB),
+		                                     cpu.has(Xbyak::util::Cpu::tCLZERO), monitorx};
 	}();
 	return features;
 }

@@ -71,7 +71,7 @@ class Configuration: public QObject {
 
 public:
 	static constexpr int DEFAULT_CONSOLE_LANGUAGE = 1;
-	static constexpr int MAX_CONSOLE_LANGUAGE     = 29;
+	static constexpr int MAX_CONSOLE_LANGUAGE     = 30;
 
 	static constexpr int MIN_SCREEN_SIZE = 320;
 	static constexpr int MAX_SCREEN_SIZE = 16384;
@@ -86,6 +86,9 @@ public:
 
 	enum class PssrUpscaler { Linear, DLSS, FSR };
 	Q_ENUM(PssrUpscaler)
+
+	enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
+	Q_ENUM(AudioOutput)
 
 	enum class GameStatus { Unknown, InGame, Logo, DoesntBoot, MainMenu };
 	Q_ENUM(GameStatus)
@@ -102,8 +105,12 @@ public:
 	QStringList addcont;     /* User add-ons ("LABEL" or "LABEL=DIR"), saved by title ID. */
 	bool        custom_settings = false;
 	bool        pro_supported   = false; /* attribute3 bit 22 from sce_sys/param.json */
+	bool        vr_supported    = false; /* attribute3 bits 10/11 from sce_sys/param.json */
+	bool        activity_intent = false; /* launchActivity in sce_sys/param.json gameIntent */
 	GameStatus  game_status     = GameStatus::Unknown;
 	QString     game_comment;
+	// Activity to launch into for one run; not saved.
+	QString launch_activity;
 
 	// Controller preferences always come from the global configuration.
 	ControllerSettings controller;
@@ -112,6 +119,8 @@ public:
 	QString                user_name                   = "Kyty";
 	int                    user_id                     = Config::DEFAULT_USER_ID;
 	QString                audio_input_device;
+	AudioOutput            audio_output                = AudioOutput::TV;
+	bool                   audio_3d_enabled            = false;
 	PresentMode            present_mode                = PresentMode::Mailbox;
 	int                    gpu_index                   = -1;
 	bool                   fullscreen_enabled          = false;
@@ -126,6 +135,7 @@ public:
 	bool                   tessellation_enabled        = false;
 	bool                   occlusion_queries_enabled   = false;
 	bool                   relaxed_shader_float        = false;
+	bool                   native_rt                   = false;
 	bool                   shader_cache_enabled        = true;
 	bool                   trophy_enabled              = true;
 	int                    trophy_duration_seconds     = 6;
@@ -163,6 +173,8 @@ public:
 		user_name                   = other.user_name;
 		user_id                     = other.user_id;
 		audio_input_device          = other.audio_input_device;
+		audio_output                = other.audio_output;
+		audio_3d_enabled            = other.audio_3d_enabled;
 		present_mode                = other.present_mode;
 		gpu_index                   = other.gpu_index;
 		fullscreen_enabled          = other.fullscreen_enabled;
@@ -177,6 +189,7 @@ public:
 		tessellation_enabled        = other.tessellation_enabled;
 		occlusion_queries_enabled   = other.occlusion_queries_enabled;
 		relaxed_shader_float        = other.relaxed_shader_float;
+		native_rt                   = other.native_rt;
 		shader_cache_enabled        = other.shader_cache_enabled;
 		trophy_enabled              = other.trophy_enabled;
 		trophy_duration_seconds     = other.trophy_duration_seconds;
@@ -217,6 +230,8 @@ public:
 		game_path       = other.game_path;
 		custom_settings = other.custom_settings;
 		pro_supported   = other.pro_supported;
+		vr_supported    = other.vr_supported;
+		activity_intent = other.activity_intent;
 		game_status     = other.game_status;
 		game_comment    = other.game_comment;
 	}

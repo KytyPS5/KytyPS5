@@ -706,36 +706,65 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			text += "\n";
 		}
-		// A return address in the stack window names a caller, so dump the bytes just before it:
-		// the call site identifies the caller without needing the guest binary.
-		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
-			const auto* stack        = reinterpret_cast<const uint64_t*>(info->rsp);
-			constexpr uint64_t kCode = 64;
-			std::vector<std::pair<uint64_t, uint64_t>> callers;
-			for (int i = 0; i < 32 && callers.size() < 8; i++) {
-				const uint64_t value = stack[i];
-				if (value < 32 || value < info->exception_address - 0x100000 ||
-				    value >= info->exception_address + 0x100000) {
-					continue;
+		// The guest keeps frame pointers, so the chain names the callers even when the stack window
+		// does not reach them. A return address names the call site, so dump the bytes just before
+		// each one: that identifies the caller without needing the guest binary.
+		std::vector<uint64_t> callers;
+		{
+			uint64_t frame = info->rbp;
+			bool any       = false;
+			for (int depth = 0; depth < 16; depth++) {
+				if (frame == 0 || (frame & 7) != 0 || !IsReadableRange(frame, 16)) {
+					break;
 				}
-				const uint64_t start = value - 32;
-				const uint64_t end   = start + kCode;
-				bool covered         = false;
-				for (const auto& range : callers) {
-					covered = covered || (start >= range.first && end <= range.second);
+				const auto* words = reinterpret_cast<const uint64_t*>(frame);
+				if (!any) {
+					text += "frames:";
+					any = true;
 				}
-				if (covered || !IsReadableRange(start, kCode)) {
-					continue;
+				text += fmt::format("{}{:016x} (frame {:016x})",
+				                    (depth % 2 == 0) ? "\n " : " ", words[1], frame);
+				callers.push_back(words[1]);
+				if (words[0] <= frame) {
+					break;
 				}
-				callers.emplace_back(start, end);
-				text += fmt::format("caller (return {:016x}, code {:016x}):", value, start);
-				const auto* bytes = reinterpret_cast<const uint8_t*>(start);
-				for (uint64_t b = 0; b < kCode; b++) {
-					text += fmt::format("{}{:02x}", (b % 16 == 0) ? "\n " : " ",
-					                    static_cast<unsigned>(bytes[b]));
-				}
+				frame = words[0];
+			}
+			if (any) {
 				text += "\n";
 			}
+		}
+		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
+			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+			for (int i = 0; i < 32; i++) {
+				callers.push_back(stack[i]);
+			}
+		}
+		constexpr uint64_t kCode = 64;
+		std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
+		for (uint64_t value : callers) {
+			if (code_ranges.size() >= 8 || value < 32 ||
+			    value < info->exception_address - 0x100000 ||
+			    value >= info->exception_address + 0x100000) {
+				continue;
+			}
+			const uint64_t start = value - 32;
+			const uint64_t end   = start + kCode;
+			bool covered         = false;
+			for (const auto& range : code_ranges) {
+				covered = covered || (start >= range.first && end <= range.second);
+			}
+			if (covered || !IsReadableRange(start, kCode)) {
+				continue;
+			}
+			code_ranges.emplace_back(start, end);
+			text += fmt::format("caller (return {:016x}, code {:016x}):", value, start);
+			const auto* bytes = reinterpret_cast<const uint8_t*>(start);
+			for (uint64_t b = 0; b < kCode; b++) {
+				text += fmt::format("{}{:02x}", (b % 16 == 0) ? "\n " : " ",
+				                    static_cast<unsigned>(bytes[b]));
+			}
+			text += "\n";
 		}
 		// The faulting pointer often lands in a hole, so the container, its counts and the base
 		// of the array it walks are usually reachable through the other registers.

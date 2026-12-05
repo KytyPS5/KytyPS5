@@ -760,16 +760,18 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		constexpr uint64_t kCode = 64;
 		std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
 		for (uint64_t value : callers) {
-			if (code_ranges.size() >= 8 || value < 32 ||
+			if (code_ranges.size() >= 8 || value < kCode ||
 			    value < info->exception_address - 0x100000 ||
 			    value >= info->exception_address + 0x100000) {
 				continue;
 			}
-			const uint64_t start = value - 32;
-			const uint64_t end   = start + kCode;
+			// The bytes just before the return address hold the call and the instructions that
+			// set up its arguments, so dump the full kCode bytes ending at it.
+			const uint64_t start = value - kCode;
+			const uint64_t end   = value;
 			bool covered         = false;
 			for (const auto& range : code_ranges) {
-				covered = covered || (start >= range.first && end <= range.second);
+				covered = covered || (start < range.second && end > range.first);
 			}
 			if (covered || !IsReadableRange(start, kCode)) {
 				continue;

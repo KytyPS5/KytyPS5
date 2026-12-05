@@ -34,6 +34,7 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -661,7 +662,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 	}
 	// Report whatever guest context can be read safely before terminating: which guest thread
-	// faulted, the register file, the faulting code bytes and the top of its stack.
+	// faulted, the register file, the faulting code bytes, the top of its stack and a window at
+	// each register that points into guest memory. The report also goes to the log, so a log
+	// copied out of a report keeps the context.
 	{
 		char thread_name[64] = "(host thread)";
 		if (auto self = Libs::LibKernel::PthreadSelfOrNull(); self != nullptr) {
@@ -669,32 +672,152 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				std::snprintf(thread_name, sizeof(thread_name), "(unnamed guest thread)");
 			}
 		}
-		std::printf("--- Guest fault context ---\n");
-		std::printf("thread: %s\n", thread_name);
-		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
-		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
-		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
-		            "r12=%016" PRIx64 " r13=%016" PRIx64 " r14=%016" PRIx64 " r15=%016" PRIx64 "\n",
-		            info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
-		            info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
-		            info->r14, info->r15);
+		const uint64_t registers[16] = {
+		    info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi,
+		    info->rbp, info->rsp, info->r8,  info->r9,  info->r10, info->r11,
+		    info->r12, info->r13, info->r14, info->r15};
+		const char* const register_names[16] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi",
+		                                        "rbp", "rsp", "r8",  "r9",  "r10", "r11",
+		                                        "r12", "r13", "r14", "r15"};
+		std::string text = "--- Guest fault context ---\n";
+		text += fmt::format("thread: {}\n", thread_name);
+		text += fmt::format(
+		    "rax={:016x} rbx={:016x} rcx={:016x} rdx={:016x}\n"
+		    "rsi={:016x} rdi={:016x} rbp={:016x} rsp={:016x}\n"
+		    "r8 ={:016x} r9 ={:016x} r10={:016x} r11={:016x}\n"
+		    "r12={:016x} r13={:016x} r14={:016x} r15={:016x}\n",
+		    registers[0], registers[1], registers[2], registers[3], registers[4], registers[5],
+		    registers[6], registers[7], registers[8], registers[9], registers[10], registers[11],
+		    registers[12], registers[13], registers[14], registers[15]);
+		// Emit the thread name and the registers before reading guest memory: the dumps below can
+		// fault if another thread unmaps a range that IsReadableRange just checked, and then the
+		// context that is already known would be lost.
+		Log::WriteToConsoleAndLog(text);
+		text.clear();
 		if (IsReadableRange(info->exception_address - 48, 96)) {
 			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
-			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
+			text += "code (pc-48 .. pc+48, fault at byte 48):";
 			for (int i = 0; i < 96; i++) {
-				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
+				text += fmt::format("{}{:02x}", (i % 16 == 0) ? "\n " : " ",
+				                    static_cast<unsigned>(code[i]));
 			}
-			std::printf("\n");
+			text += "\n";
+		}
+		// The faulting instruction is usually deep in its function, so also dump the bytes before
+		// it: the prologue shows how the loop's registers (the base and the count) were loaded.
+		constexpr uint64_t kPrologue = 0x300;
+		if (IsReadableRange(info->exception_address - kPrologue, kPrologue + 64)) {
+			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - kPrologue);
+			text += "prologue (pc-0x300 .. pc+0x40):";
+			for (uint64_t i = 0; i < kPrologue + 64; i++) {
+				text += fmt::format("{}{:02x}", (i % 16 == 0) ? "\n " : " ",
+				                    static_cast<unsigned>(code[i]));
+			}
+			text += "\n";
 		}
 		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
 			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
-			std::printf("stack:");
+			text += "stack:";
 			for (int i = 0; i < 32; i++) {
-				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
+				text += fmt::format("{} {:016x}", (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
-			std::printf("\n");
+			text += "\n";
 		}
-		std::fflush(stdout);
+		// The guest keeps frame pointers, so the chain names the callers even when the stack window
+		// does not reach them. A return address names the call site, so dump the bytes just before
+		// each one: that identifies the caller without needing the guest binary.
+		std::vector<uint64_t> callers;
+		{
+			uint64_t frame = info->rbp;
+			bool any       = false;
+			for (int depth = 0; depth < 16; depth++) {
+				if (frame == 0 || (frame & 7) != 0 || !IsReadableRange(frame, 16)) {
+					break;
+				}
+				const auto* words = reinterpret_cast<const uint64_t*>(frame);
+				if (!any) {
+					text += "frames:";
+					any = true;
+				}
+				text += fmt::format("{}{:016x} (frame {:016x})",
+				                    (depth % 2 == 0) ? "\n " : " ", words[1], frame);
+				callers.push_back(words[1]);
+				if (words[0] <= frame) {
+					break;
+				}
+				frame = words[0];
+			}
+			if (any) {
+				text += "\n";
+			}
+		}
+		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
+			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+			for (int i = 0; i < 32; i++) {
+				callers.push_back(stack[i]);
+			}
+		}
+		constexpr uint64_t kCode = 64;
+		std::vector<std::pair<uint64_t, uint64_t>> code_ranges;
+		for (uint64_t value : callers) {
+			if (code_ranges.size() >= 8 || value < kCode ||
+			    value < info->exception_address - 0x100000 ||
+			    value >= info->exception_address + 0x100000) {
+				continue;
+			}
+			// The bytes just before the return address hold the call and the instructions that
+			// set up its arguments, so dump the full kCode bytes ending at it.
+			const uint64_t start = value - kCode;
+			const uint64_t end   = value;
+			bool covered         = false;
+			for (const auto& range : code_ranges) {
+				covered = covered || (start < range.second && end > range.first);
+			}
+			if (covered || !IsReadableRange(start, kCode)) {
+				continue;
+			}
+			code_ranges.emplace_back(start, end);
+			text += fmt::format("caller (return {:016x}, code {:016x}):", value, start);
+			const auto* bytes = reinterpret_cast<const uint8_t*>(start);
+			for (uint64_t b = 0; b < kCode; b++) {
+				text += fmt::format("{}{:02x}", (b % 16 == 0) ? "\n " : " ",
+				                    static_cast<unsigned>(bytes[b]));
+			}
+			text += "\n";
+		}
+		// The faulting pointer often lands in a hole, so the container, its counts and the base
+		// of the array it walks are usually reachable through the other registers.
+		constexpr uint64_t kRegisterWindow = 0x100;
+		std::vector<std::pair<uint64_t, uint64_t>> dumped;
+		for (size_t r = 0; r < 16; r++) {
+			if (r == 7) {
+				continue; // rsp is already dumped as the stack
+			}
+			const uint64_t value = registers[r];
+			if (value < 0x10000) {
+				continue;
+			}
+			const uint64_t start = value & ~uint64_t {0xf};
+			const uint64_t end   = start + kRegisterWindow;
+			bool covered         = false;
+			for (const auto& range : dumped) {
+				covered = covered || (start >= range.first && end <= range.second);
+			}
+			if (covered || !IsReadableRange(start, kRegisterWindow)) {
+				continue;
+			}
+			dumped.emplace_back(start, end);
+			text += fmt::format("mem {} ({:016x}):", register_names[r], start);
+			const auto* bytes = reinterpret_cast<const uint8_t*>(start);
+			for (uint64_t i = 0; i < kRegisterWindow; i++) {
+				text += fmt::format("{}{:02x}", (i % 16 == 0) ? "\n " : " ",
+				                    static_cast<unsigned>(bytes[i]));
+			}
+			text += "\n";
+		}
+		if (!text.empty()) {
+			Log::WriteToConsoleAndLog(text);
+		}
 	}
 	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
 	     " access=%u address=0x%016" PRIx64 "\n",

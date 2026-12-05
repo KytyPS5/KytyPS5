@@ -3120,6 +3120,74 @@ void TestDeferredSamplerSetup() {
 	      "sampler did not play after deferred stream setup");
 }
 
+// This War of Mine clears a sampler with a zero waveform type and leaves the rest of the format
+// uninitialized; those bytes must not reject the setup or leak into the voice.
+void TestDeferredSamplerSetupIgnoresUninitializedFormat() {
+	Fixture f(48000);
+	struct Setup {
+		Ngs2VoiceParamHeader header {40, 0, 0x10000000};
+		Ngs2WaveformFormat   format;
+		uint32_t             flags = 0, reserved = 0;
+	} setup;
+	setup.format = {0, 0, 203026416, 0xbc653adf, 217248423, 3169728434};
+	Check(Ngs2VoiceControl(reinterpret_cast<uintptr_t>(&f.voice), &setup.header) == OK,
+	      "a deferred setup with uninitialized fields was rejected");
+	Check(f.voice.state == Ngs2VoicePlayState::Empty && f.voice.channels == 0 &&
+	          f.voice.sample_rate == 0 && f.voice.waveform_type == 0 &&
+	          f.voice.decoder == nullptr,
+	      "a deferred setup leaked uninitialized format fields");
+	setup.format = {0x12, 1, 48000};
+	Check(Ngs2VoiceControl(reinterpret_cast<uintptr_t>(&f.voice), &setup.header) == OK,
+	      "sampler setup after a deferred uninitialized format failed");
+	const int16_t pcm = 8192;
+	f.Queue(&pcm, 1, 0);
+	f.voice.SetEvent(1);
+	f.Render(4);
+	Check(f.voice.samples[3] == 0.25f,
+	      "sampler did not play after a deferred uninitialized format");
+}
+
+// A zero waveform type defers the setup; any other format must name a rate and channel count and
+// cannot ask for gapless frame trimming yet.
+void TestSamplerSetupGuard() {
+	const Ngs2WaveformFormat deferred {};
+	Check(Ngs2SamplerSetupIsDeferred(deferred) && !Ngs2SamplerSetupIsRejected(deferred),
+	      "an all-zero format was not deferred");
+
+	const Ngs2WaveformFormat pcm {0x12, 2, 48000};
+	Check(!Ngs2SamplerSetupIsDeferred(pcm) && !Ngs2SamplerSetupIsRejected(pcm),
+	      "a complete PCM format was rejected");
+
+	const Ngs2WaveformFormat configured {0x12, 2, 48000, 0x1234};
+	Check(!Ngs2SamplerSetupIsDeferred(configured) && !Ngs2SamplerSetupIsRejected(configured),
+	      "a configured format was treated as deferred");
+
+	const Ngs2WaveformFormat uninitialized {0, 0, 203026416, 0xbc653adf, 217248423,
+	                                        3169728434};
+	Check(Ngs2SamplerSetupIsDeferred(uninitialized) && !Ngs2SamplerSetupIsRejected(uninitialized),
+	      "a zero waveform type with uninitialized fields was not deferred");
+
+	const Ngs2WaveformFormat type_zero {0, 2, 48000};
+	Check(Ngs2SamplerSetupIsDeferred(type_zero) && !Ngs2SamplerSetupIsRejected(type_zero),
+	      "a zero waveform type with a channel count was not deferred");
+
+	struct Rejected {
+		Ngs2WaveformFormat format;
+		const char*        message;
+	};
+	const Rejected rejected[] = {
+	    {{0x12, 2, 48000, 0, 1, 0}, "a non-zero frame offset did not hit the guard"},
+	    {{0x12, 2, 48000, 0, 0, 1}, "a non-zero frame margin did not hit the guard"},
+	    {{0x12, 2, 0, 0}, "a zero sample rate did not hit the guard"},
+	    {{0x12, 0, 48000, 0}, "a zero channel count did not hit the guard"},
+	    {{0x40, 1, 24000, 0xfe4005f0, 0, 1}, "an ATRAC9 frame margin did not hit the guard"},
+	};
+	for (const auto& c: rejected) {
+		Check(!Ngs2SamplerSetupIsDeferred(c.format) && Ngs2SamplerSetupIsRejected(c.format),
+		      c.message);
+	}
+}
+
 void TestClearReopensClosedList() {
 	Fixture       f(48000);
 	const int16_t first = 8192, second = -16384;
@@ -4358,6 +4426,8 @@ int main() {
 	TestResamplerStarvation();
 	TestSamplerReuseResetsRouting();
 	TestDeferredSamplerSetup();
+	TestDeferredSamplerSetupIgnoresUninitializedFormat();
+	TestSamplerSetupGuard();
 	TestLoopCallbacksAndExit(Ngs2RackType::Sampler);
 	TestLoopCallbacksAndExit(Ngs2RackType::CustomSampler);
 	TestAtrac9Looping();

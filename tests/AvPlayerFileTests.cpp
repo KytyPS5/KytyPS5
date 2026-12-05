@@ -250,6 +250,118 @@ void CheckStateEvents() {
 	Libs::LibKernel::g_thread_create_fails = false;
 	Check(AvPlayerClose(silent) == 0, "close the player without events");
 }
+
+void CheckManualStartAndPause() {
+	VideoMemory                memory;
+	EventLog                   log;
+	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	auto* player = create_player(allocator, {}, {&log, RecordEvent}, false, 6);
+	Check(add_source(player, "/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "add manual source");
+	Check(memory.allocations == 0, "a manual source allocates no buffer before start");
+	{
+		std::lock_guard lock(log.mutex);
+		log.add_source_returned = true;
+		log.condition.notify_all();
+	}
+	Check(AvPlayerStart(player) == 0, "start the manual video source");
+	std::unique_lock     lock(log.mutex);
+	std::vector<int32_t> expected {AVPLAYER_EVENT_STATE_READY, AVPLAYER_EVENT_STATE_PLAY};
+	Check(log.condition.wait_for(lock, std::chrono::seconds(5),
+	                             [&] { return log.ids.size() == expected.size(); }),
+	      "deliver PLAY when an explicit start succeeds");
+	lock.unlock();
+	Check(AvPlayerPause(player) == 0, "pause the playing video");
+	lock.lock();
+	expected.push_back(AVPLAYER_EVENT_STATE_PAUSE);
+	Check(log.condition.wait_for(lock, std::chrono::seconds(5),
+	                             [&] { return log.ids.size() == expected.size(); }),
+	      "deliver PAUSE when the video pauses");
+	Check(log.ids == expected, "an explicit start and pause keep their ids");
+	lock.unlock();
+	Check(AvPlayerClose(player) == 0, "close the manual player");
+}
+
+void CheckFailedAutoStartEvents() {
+	VideoMemory                memory;
+	EventLog                   log;
+	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	auto* player = create_player(allocator, {}, {&log, RecordEvent}, true, 6);
+	Libs::LibKernel::g_thread_create_fails = true;
+	const auto rc = add_source(player, "/app0/movie.m4v", AvPlayerSourceFileMp4);
+	Libs::LibKernel::g_thread_create_fails = false;
+	Check(rc != 0, "report a failed auto-start");
+	{
+		std::lock_guard lock(log.mutex);
+		log.add_source_returned = true;
+		log.condition.notify_all();
+	}
+	const std::vector<int32_t> expected {AVPLAYER_EVENT_STATE_READY};
+	std::unique_lock          lock(log.mutex);
+	Check(log.condition.wait_for(lock, std::chrono::seconds(5),
+	                             [&] { return !log.ids.empty(); }),
+	      "deliver READY for the failed auto-start");
+	Check(!log.condition.wait_for(lock, std::chrono::milliseconds(200),
+	                              [&] { return log.ids.size() > expected.size(); }),
+	      "a failed auto-start delivers no PLAY");
+	Check(log.ids == expected, "a failed auto-start delivers only READY");
+	lock.unlock();
+	Check(AvPlayerClose(player) == 0, "close the failed-start player");
+}
+
+void CheckAudioStopEvent(const std::filesystem::path& root) {
+	const std::vector<uint8_t> samples(4096);
+	std::vector<uint8_t>       wave(44 + samples.size(), 0);
+	std::memcpy(wave.data(), "RIFF", 4);
+	const auto riff_size = static_cast<uint32_t>(wave.size() - 8);
+	std::memcpy(wave.data() + 4, &riff_size, 4);
+	std::memcpy(wave.data() + 8, "WAVEfmt ", 8);
+	const uint32_t fmt_size    = 16;
+	const uint32_t format      = 1;
+	const uint32_t channels    = 1;
+	const uint32_t sample_rate = 44100;
+	const uint32_t bits        = 16;
+	const uint32_t block_align = channels * bits / 8;
+	const uint32_t byte_rate   = sample_rate * block_align;
+	std::memcpy(wave.data() + 16, &fmt_size, 4);
+	std::memcpy(wave.data() + 20, &format, 2);
+	std::memcpy(wave.data() + 22, &channels, 2);
+	std::memcpy(wave.data() + 24, &sample_rate, 4);
+	std::memcpy(wave.data() + 28, &byte_rate, 4);
+	std::memcpy(wave.data() + 32, &block_align, 2);
+	std::memcpy(wave.data() + 34, &bits, 2);
+	std::memcpy(wave.data() + 36, "data", 4);
+	const auto data_size = static_cast<uint32_t>(samples.size());
+	std::memcpy(wave.data() + 40, &data_size, 4);
+	std::memcpy(wave.data() + 44, samples.data(), samples.size());
+	{
+		Common::File output;
+		Check(output.Create(root / "audio.m4v"), "create audio fixture");
+		output.Write(wave.data(), static_cast<uint32_t>(wave.size()));
+	}
+	VideoMemory                memory;
+	EventLog                   log;
+	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	auto* player = create_player(allocator, {}, {&log, RecordEvent}, true, 6);
+	Check(add_source(player, "/app0/audio.m4v", AvPlayerSourceFileMp4) == 0, "add audio source");
+	Check(AvPlayerSetLooping(player, 1) == 0, "loop the audio source");
+	std::unique_lock     lock(log.mutex);
+	std::vector<int32_t> expected {AVPLAYER_EVENT_STATE_READY, AVPLAYER_EVENT_STATE_PLAY};
+	log.add_source_returned = true;
+	log.condition.notify_all();
+	Check(log.condition.wait_for(lock, std::chrono::seconds(5),
+	                             [&] { return log.ids.size() == expected.size(); }),
+	      "deliver the audio state events");
+	lock.unlock();
+	Check(AvPlayerStop(player) == 0, "stop the audio source");
+	lock.lock();
+	expected.push_back(AVPLAYER_EVENT_STATE_STOP);
+	Check(log.condition.wait_for(lock, std::chrono::seconds(5),
+	                             [&] { return log.ids.size() == expected.size(); }),
+	      "deliver STOP for an audio source");
+	Check(log.ids == expected, "an audio stop keeps its event order");
+	lock.unlock();
+	Check(AvPlayerClose(player) == 0, "close the audio player");
+}
 }
 
 int main() {
@@ -298,6 +410,9 @@ int main() {
 	content_root = root;
 	CheckVideoReadAhead(root);
 	CheckStateEvents();
+	CheckManualStartAndPause();
+	CheckFailedAutoStartEvents();
+	CheckAudioStopEvent(root);
 	std::error_code error;
 	std::filesystem::remove_all(root, error);
 	Check(!error, "release all archive handles");

@@ -344,27 +344,57 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	return args;
 }
 
-// Quotes a command-line argument for copy/paste into a shell. Arguments made
-// only of safe characters stay bare; anything else is wrapped in double
-// quotes with embedded quotes doubled.
+#if defined(_WIN32)
+// Quotes a command-line argument for cmd.exe. Arguments made only of safe
+// characters stay bare; anything else is wrapped in double quotes. Backslashes
+// before a quote or the end of the argument are doubled for the UCRT.
 static QString QuoteCommandArg(const QString& arg) {
 	static const QRegularExpression safe(QStringLiteral("^[A-Za-z0-9_.,:/\\\\=+\\-]+$"));
 	if (safe.match(arg).hasMatch()) {
 		return arg;
 	}
-	QString quoted = arg;
-	quoted.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+	static const QRegularExpression quote_or_end(QStringLiteral(R"((\\*)("|\z))"));
+	QString                     quoted = arg;
+	quoted.replace(quote_or_end, QStringLiteral(R"(\1\1\2\2)"));
 	return QLatin1Char('"') + quoted + QLatin1Char('"');
 }
+#else
+// Quotes a command-line argument for POSIX shells. Arguments made only of
+// safe characters stay bare; anything else is wrapped in single quotes with
+// embedded single quotes escaped.
+static QString QuoteCommandArg(const QString& arg) {
+	static const QRegularExpression safe(QStringLiteral("^[A-Za-z0-9_.,:/=+\\-]+$"));
+	if (safe.match(arg).hasMatch()) {
+		return arg;
+	}
+	QString quoted = arg;
+	quoted.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+	return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+}
+#endif
 
 static QString CreateLaunchCommand(const QString& interpreter, const QStringList& args) {
-	QStringList all {interpreter};
-	all += args;
-	QStringList quoted;
-	for (const auto& arg: all) {
-		quoted << QuoteCommandArg(arg);
+#if defined(_WIN32)
+	const QString working_directory =
+	    QDir::toNativeSeparators(QFileInfo(interpreter).absolutePath());
+	const QString executable = QDir::toNativeSeparators(interpreter);
+
+	QStringList command {QStringLiteral("cd"), QStringLiteral("/d"),
+	                     QuoteCommandArg(working_directory), QStringLiteral("&&"),
+	                     QuoteCommandArg(executable),};
+	for (const auto& arg: args) {
+		command << QuoteCommandArg(arg);
 	}
-	return quoted.join(QLatin1Char(' '));
+	return command.join(QLatin1Char(' '));
+#else
+	QStringList command {QStringLiteral("cd"),
+	                     QuoteCommandArg(QFileInfo(interpreter).absolutePath()),
+	                     QStringLiteral("&&"), QuoteCommandArg(interpreter),};
+	for (const auto& arg: args) {
+		command << QuoteCommandArg(arg);
+	}
+	return command.join(QLatin1Char(' '));
+#endif
 }
 
 #ifdef __linux__

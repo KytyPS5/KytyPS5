@@ -1286,6 +1286,9 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 	    item != nullptr && TrophyViewerDialog::HasTrophyData(&item->GetInfo());
 
 	QAction* action_run = menu.addAction(tr("Run"), this, SIGNAL(Run()));
+	QAction* action_copy_command = menu.addAction(tr("Copy launch command"));
+	connect(action_copy_command, &QAction::triggered, this,
+	        &ConfigurationListWidget::CopyLaunchCommand);
 	if (item != nullptr && item->GetInfo().activity_intent) {
 		auto* action_activity = menu.addAction(
 		    tr("Launch activity..."), this, [this, base = item->GetInfo().basedir]() {
@@ -1377,6 +1380,7 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		action_delete->setDisabled(item->IsRunning() || !item->GetInfo().custom_settings);
 	} else {
 		action_run->setDisabled(true);
+		action_copy_command->setDisabled(true);
 		action_open_folder->setDisabled(true);
 		action_view_trophies->setDisabled(true);
 		action_compress->setDisabled(true);

@@ -11,12 +11,14 @@
 
 #include <QApplication>
 #include <QByteArray>
+#include <QClipboard>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QLabel>
 #include <QMessageBox>
 #include <QObject>
@@ -72,6 +74,7 @@ public:
 	void Update();
 	void FindInterpreter();
 	void Run(const QString& activity);
+	void CopyLaunchCommand();
 
 	[[nodiscard]] const QString& GetInterpreter() const { return m_interpreter; }
 
@@ -152,6 +155,8 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 		        }
 	        });
 	connect(m_ui->widget, &ConfigurationListWidget::Run, this, &MainDialogPrivate::Run);
+	connect(m_ui->widget, &ConfigurationListWidget::CopyLaunchCommand, this,
+	        &MainDialogPrivate::CopyLaunchCommand);
 	connect(m_ui->check_updates_link, &QLabel::linkActivated, this,
 	        [this](const QString&) { m_update_checker->Check(true); });
 	connect(m_update_checker, &UpdateChecker::CheckingChanged, m_ui->check_updates_link,
@@ -337,6 +342,29 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	}
 
 	return args;
+}
+
+// Quotes a command-line argument for copy/paste into a shell. Arguments made
+// only of safe characters stay bare; anything else is wrapped in double
+// quotes with embedded quotes doubled.
+static QString QuoteCommandArg(const QString& arg) {
+	static const QRegularExpression safe(QStringLiteral("^[A-Za-z0-9_.,:/\\\\=+\\-]+$"));
+	if (safe.match(arg).hasMatch()) {
+		return arg;
+	}
+	QString quoted = arg;
+	quoted.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+	return QLatin1Char('"') + quoted + QLatin1Char('"');
+}
+
+static QString CreateLaunchCommand(const QString& interpreter, const QStringList& args) {
+	QStringList all {interpreter};
+	all += args;
+	QStringList quoted;
+	for (const auto& arg: all) {
+		quoted << QuoteCommandArg(arg);
+	}
+	return quoted.join(QLatin1Char(' '));
 }
 
 #ifdef __linux__
@@ -550,6 +578,22 @@ void MainDialogPrivate::Run(const QString& activity) {
 	m_main_dialog->RunInterpreter(process, *info, g_close_terminal);
 
 	Update();
+}
+
+void MainDialogPrivate::CopyLaunchCommand() {
+	QPointer<ConfigurationItem> item = m_ui->widget->GetSelectedItem();
+	if (item == nullptr) {
+		return;
+	}
+
+	auto info = m_ui->widget->CreateConfiguration(*item);
+	auto args = CreateEmulatorArgs(*info);
+	if (args.isEmpty()) {
+		QMessageBox::critical(m_main_dialog, tr("Error"), tr("Invalid emulator configuration"));
+		return;
+	}
+
+	QGuiApplication::clipboard()->setText(CreateLaunchCommand(m_interpreter, args));
 }
 
 void MainDialogPrivate::Update() {

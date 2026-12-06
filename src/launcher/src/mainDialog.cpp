@@ -11,12 +11,14 @@
 
 #include <QApplication>
 #include <QByteArray>
+#include <QClipboard>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QLabel>
 #include <QMessageBox>
 #include <QObject>
@@ -72,6 +74,7 @@ public:
 	void Update();
 	void FindInterpreter();
 	void Run(const QString& activity);
+	void CopyLaunchCommand();
 
 	[[nodiscard]] const QString& GetInterpreter() const { return m_interpreter; }
 
@@ -152,6 +155,8 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 		        }
 	        });
 	connect(m_ui->widget, &ConfigurationListWidget::Run, this, &MainDialogPrivate::Run);
+	connect(m_ui->widget, &ConfigurationListWidget::CopyLaunchCommand, this,
+	        &MainDialogPrivate::CopyLaunchCommand);
 	connect(m_ui->check_updates_link, &QLabel::linkActivated, this,
 	        [this](const QString&) { m_update_checker->Check(true); });
 	connect(m_update_checker, &UpdateChecker::CheckingChanged, m_ui->check_updates_link,
@@ -337,6 +342,59 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	}
 
 	return args;
+}
+
+#if defined(_WIN32)
+// Quotes a command-line argument for cmd.exe. Arguments made only of safe
+// characters stay bare; anything else is wrapped in double quotes. Backslashes
+// before a quote or the end of the argument are doubled for the UCRT.
+static QString QuoteCommandArg(const QString& arg) {
+	static const QRegularExpression safe(QStringLiteral("^[A-Za-z0-9_.,:/\\\\=+\\-]+$"));
+	if (safe.match(arg).hasMatch()) {
+		return arg;
+	}
+	static const QRegularExpression quote_or_end(QStringLiteral(R"((\\*)("|\z))"));
+	QString                     quoted = arg;
+	quoted.replace(quote_or_end, QStringLiteral(R"(\1\1\2\2)"));
+	return QLatin1Char('"') + quoted + QLatin1Char('"');
+}
+#else
+// Quotes a command-line argument for POSIX shells. Arguments made only of
+// safe characters stay bare; anything else is wrapped in single quotes with
+// embedded single quotes escaped.
+static QString QuoteCommandArg(const QString& arg) {
+	static const QRegularExpression safe(QStringLiteral("^[A-Za-z0-9_.,:/=+\\-]+$"));
+	if (safe.match(arg).hasMatch()) {
+		return arg;
+	}
+	QString quoted = arg;
+	quoted.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+	return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+}
+#endif
+
+static QString CreateLaunchCommand(const QString& interpreter, const QStringList& args) {
+#if defined(_WIN32)
+	const QString working_directory =
+	    QDir::toNativeSeparators(QFileInfo(interpreter).absolutePath());
+	const QString executable = QDir::toNativeSeparators(interpreter);
+
+	QStringList command {QStringLiteral("cd"), QStringLiteral("/d"),
+	                     QuoteCommandArg(working_directory), QStringLiteral("&&"),
+	                     QuoteCommandArg(executable),};
+	for (const auto& arg: args) {
+		command << QuoteCommandArg(arg);
+	}
+	return command.join(QLatin1Char(' '));
+#else
+	QStringList command {QStringLiteral("cd"),
+	                     QuoteCommandArg(QFileInfo(interpreter).absolutePath()),
+	                     QStringLiteral("&&"), QuoteCommandArg(interpreter),};
+	for (const auto& arg: args) {
+		command << QuoteCommandArg(arg);
+	}
+	return command.join(QLatin1Char(' '));
+#endif
 }
 
 #ifdef __linux__
@@ -550,6 +608,22 @@ void MainDialogPrivate::Run(const QString& activity) {
 	m_main_dialog->RunInterpreter(process, *info, g_close_terminal);
 
 	Update();
+}
+
+void MainDialogPrivate::CopyLaunchCommand() {
+	QPointer<ConfigurationItem> item = m_ui->widget->GetSelectedItem();
+	if (item == nullptr) {
+		return;
+	}
+
+	auto info = m_ui->widget->CreateConfiguration(*item);
+	auto args = CreateEmulatorArgs(*info);
+	if (args.isEmpty()) {
+		QMessageBox::critical(m_main_dialog, tr("Error"), tr("Invalid emulator configuration"));
+		return;
+	}
+
+	QGuiApplication::clipboard()->setText(CreateLaunchCommand(m_interpreter, args));
 }
 
 void MainDialogPrivate::Update() {

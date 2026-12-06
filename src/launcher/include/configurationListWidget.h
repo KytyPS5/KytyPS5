@@ -26,6 +26,7 @@ class ConfigurationListWidget: public QWidget {
 public:
 	explicit ConfigurationListWidget(QWidget* parent = nullptr);
 	~ConfigurationListWidget() override;
+	KYTY_CLASS_NO_COPY(ConfigurationListWidget);
 
 	void SetRunEnabled(bool flag) { m_run_enabled = flag; }
 	void SetRuntimeDirectory(const QString& directory) { m_runtime_directory = directory; }
@@ -51,6 +52,7 @@ signals:
 	void Run(const QString& activity = {});
 	void Select();
 	void PreviewControllerColor(const QString& color);
+	void CopyLaunchCommand();
 
 protected:
 	void changeEvent(QEvent* event) override;

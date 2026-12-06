@@ -54,6 +54,8 @@ public:
 		}
 	}
 
+	void SetVisitedThrough(uint32_t index) { visited_through = index; }
+
 	void Write(uint32_t tag, Block* block, Value value) { Def(block, tag) = value; }
 
 	Value Read(uint32_t tag, Block* block) {
@@ -160,7 +162,7 @@ private:
 
 	bool PredecessorsVisitedFirst(const Block* block, std::span<Block* const> predecessors) const {
 		const auto own = order_index.find(block);
-		if (own == order_index.end()) {
+		if (own == order_index.end() || own->second > visited_through) {
 			return false;
 		}
 		return std::ranges::all_of(predecessors, [&](const Block* predecessor) {
@@ -213,7 +215,8 @@ private:
 	std::vector<Block*>                                             chain;
 	std::vector<Value>                                              join_values;
 	std::unordered_map<const Block*, uint32_t>                      order_index;
-	uint32_t                                                        join_depth = 0;
+	uint32_t                                                        join_depth      = 0;
+	uint32_t                                                        visited_through = 0;
 };
 
 // Returns whether the instruction was a register read, which is replaced and removed.
@@ -295,12 +298,15 @@ BlockList ReversePostOrder(const BlockList& blocks) {
 void RewriteToSsa(const BlockList& blocks) {
 	const auto order = ReversePostOrder(blocks);
 	Pass       pass(order);
-	for (auto* block: order) {
+	for (uint32_t index = 0; index < order.size(); index++) {
+		auto* block = order[index];
+		pass.SetVisitedThrough(index);
 		for (auto inst = block->begin(); inst != block->end();) {
 			inst = VisitInstruction(pass, block, *inst) ? block->Instructions().erase(inst)
 			                                            : std::next(inst);
 		}
 	}
+	pass.SetVisitedThrough(UINT32_MAX);
 	pass.EvaluatePendingPhis();
 	pass.ResolveTrivialPhis();
 }

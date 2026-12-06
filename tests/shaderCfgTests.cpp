@@ -9240,6 +9240,159 @@ void TestSsaRewriteRemovesRegisterReads() {
         "SSA read after a loop header kept its read or a trivial Phi");
 }
 
+void TestSsaRewriteResolvesJoinReads() {
+  using namespace ShaderRecompiler::IR;
+  constexpr ScalarReg s0{0};
+  constexpr size_t DeepDiamonds = 80;
+
+  const auto add_blocks = [](Program &program, size_t count) {
+    std::vector<Block *> blocks;
+    for (size_t index = 0; index < count; index++) {
+      blocks.push_back(
+          program.block_storage.emplace_back(std::make_unique<Block>())
+              .get());
+      program.blocks.push_back(blocks.back());
+    }
+    return blocks;
+  };
+  const auto use = [&](Block *block) {
+    const auto value = IREmitter(block).GetScalarReg(s0);
+    return &block->AppendNewInst(ValueOpcode::ReferenceU32, {value});
+  };
+  const auto phi_count = [](const Program &program) {
+    size_t count = 0;
+    for (const auto *block : program.blocks) {
+      for (const auto &inst : *block) {
+        count += inst.GetOpcode() == ValueOpcode::Phi ? 1u : 0u;
+      }
+    }
+    return count;
+  };
+  const auto is_phi = [](Value value, const Block *first, Value first_value,
+                         const Block *second, Value second_value) {
+    const auto *phi = value.TryInstruction();
+    return phi != nullptr && phi->GetOpcode() == ValueOpcode::Phi &&
+           phi->NumArgs() == 2u && phi->PhiBlock(0) == first &&
+           phi->Arg(0) == first_value && phi->PhiBlock(1) == second &&
+           phi->Arg(1) == second_value;
+  };
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 4);
+    const auto [entry, left, right, join] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3]};
+    entry->AddBranch(left);
+    entry->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(7u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(7u) && phi_count(program) == 0u,
+          "SSA join of one value kept a Phi");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 7);
+    const auto [entry, header, left, right, join, latch, tail] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3],
+                   blocks[4], blocks[5], blocks[6]};
+    entry->AddBranch(header);
+    header->AddBranch(left);
+    header->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    join->AddBranch(latch);
+    latch->AddBranch(header);
+    latch->AddBranch(tail);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(right).SetScalarReg(s0, U32(Value(3u)));
+    const auto *join_use = use(join);
+    const auto *tail_use = use(tail);
+    RewriteToSsa(program.blocks);
+    const auto join_phi = join_use->Arg(0);
+    const auto *join_inst = join_phi.TryInstruction();
+    Check(join_inst != nullptr && join_inst->GetOpcode() == ValueOpcode::Phi &&
+              join_inst->NumArgs() == 2u && join_inst->PhiBlock(0) == left &&
+              join_inst->PhiBlock(1) == right &&
+              join_inst->Arg(1) == Value(3u),
+          "SSA join inside a loop lost a predecessor value");
+    const auto header_phi = join_inst->Arg(0);
+    Check(is_phi(header_phi, entry, Value(1u), latch, join_phi),
+          "SSA loop header Phi lost its entry or back-edge value");
+    Check(tail_use->Arg(0) == join_phi && phi_count(program) == 2u,
+          "SSA loop exit missed the join value");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 7);
+    const auto [entry, header, body, exit, left, right, join] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3],
+                   blocks[4], blocks[5], blocks[6]};
+    entry->AddBranch(header);
+    header->AddBranch(body);
+    header->AddBranch(exit);
+    body->AddBranch(header);
+    exit->AddBranch(left);
+    exit->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(right).SetScalarReg(s0, U32(Value(1u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(1u) && phi_count(program) == 0u &&
+              join->Instructions().size() == 1u,
+          "SSA join Phi over a loop-invariant header value stayed");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 3);
+    const auto [entry, join, dead] =
+        std::array{blocks[0], blocks[1], blocks[2]};
+    entry->AddBranch(join);
+    dead->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(7u)));
+    IREmitter(dead).SetScalarReg(s0, U32(Value(9u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(is_phi(join_use->Arg(0), entry, Value(7u), dead, Value(9u)),
+          "SSA join with an unreachable predecessor lost its value");
+  }
+
+  Program program;
+  const auto blocks = add_blocks(program, 2 + 3 * DeepDiamonds);
+  auto *split = blocks.front();
+  for (size_t index = 0; index < DeepDiamonds; index++) {
+    auto *left = blocks[1 + 3 * index];
+    auto *right = blocks[2 + 3 * index];
+    auto *join = blocks[3 + 3 * index];
+    split->AddBranch(left);
+    split->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    split = join;
+  }
+  split->AddBranch(blocks.back());
+  IREmitter(blocks.front()).SetScalarReg(s0, U32(Value(5u)));
+  IREmitter(blocks[2]).SetScalarReg(s0, U32(Value(6u)));
+  const auto *last_use = use(blocks.back());
+  RewriteToSsa(program.blocks);
+  auto *first_join = blocks[3]->Instructions().begin()->GetOpcode() ==
+                                   ValueOpcode::Phi
+                               ? &*blocks[3]->Instructions().begin()
+                               : nullptr;
+  Check(first_join != nullptr &&
+            is_phi(Value(first_join), blocks[1], Value(5u), blocks[2],
+                   Value(6u)) &&
+            last_use->Arg(0) == Value(first_join) && phi_count(program) == 1u,
+        "SSA read through deep joins lost the first join's Phi");
+}
+
 void TestValuePhiValidation() {
   using namespace ShaderRecompiler::IR;
 
@@ -13821,6 +13974,7 @@ int main() {
   TestEmitterValidatesFinalProgram();
 #endif
   TestSsaRewriteRemovesRegisterReads();
+  TestSsaRewriteResolvesJoinReads();
   TestValuePhiValidation();
   TestLaneMaskProjection();
   TestLateConstantPropagation();

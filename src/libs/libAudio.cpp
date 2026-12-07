@@ -87,6 +87,13 @@ static int32_t KYTY_SYSV_ABI AudioPropagationSourceCreate(
 }
 
 static int32_t KYTY_SYSV_ABI
+AudioPropagationSourceDestroy(AudioPropagationHandle /*source_handle*/) {
+	PRINT_NAME();
+
+	return 0;
+}
+
+static int32_t KYTY_SYSV_ABI
 AudioPropagationSourceSetAttributes(AudioPropagationHandle /*source_handle*/,
                                     const void* /*attributes*/, uint32_t /*num_attributes*/) {
 	PRINT_NAME();
@@ -157,6 +164,7 @@ LIB_DEFINE(InitAudio_1_AudioPropagation) {
 	LIB_FUNC("aNEqtSHdUSo", LibAudioPropagation::AudioPropagationSystemCreate);
 	LIB_FUNC("8bI5h8req30", LibAudioPropagation::AudioPropagationRoomCreate);
 	LIB_FUNC("d84otraxt2s", LibAudioPropagation::AudioPropagationSourceCreate);
+	LIB_FUNC("wkseM3LWPuc", LibAudioPropagation::AudioPropagationSourceDestroy);
 	LIB_FUNC("-wsUTr31yeg", LibAudioPropagation::AudioPropagationSourceSetAttributes);
 	LIB_FUNC("eEeKqFeNI3o", LibAudioPropagation::AudioPropagationSourceGetAudioPath);
 	LIB_FUNC("tKSmk2JsMAA", LibAudioPropagation::AudioPropagationSourceSetAudioPath);
@@ -254,325 +262,6 @@ LIB_DEFINE(InitAudio_1_VoiceQoS) {
 }
 
 } // namespace LibVoiceQoS
-
-namespace LibVoice {
-
-LIB_NAME("Voice", "Voice");
-
-struct VoiceInitParam {
-	int32_t  app_type;
-	uint64_t on_event;
-	void*    user_data;
-	uint8_t  reserved[32 - sizeof(int32_t) - sizeof(uint64_t) - sizeof(void*)];
-};
-
-struct VoicePortParam {
-	int32_t  port_type;
-	uint16_t threshold;
-	uint16_t mute;
-	float    volume;
-	union {
-		struct {
-			int32_t bitrate;
-		} voice;
-		struct {
-			uint32_t buffer_size;
-			int32_t  data_type;
-			int32_t  sample_rate;
-		} pcmaudio;
-		struct {
-			int32_t user_id;
-			int32_t type;
-			int32_t index;
-		} device;
-	};
-};
-
-struct VoicePortInfo {
-	int32_t   port_type;
-	int32_t   state;
-	uint32_t* edge;
-	uint32_t  byte_count;
-	uint32_t  frame_size;
-	uint16_t  edge_count;
-	uint16_t  reserved;
-};
-
-struct VoiceStartParam {
-	void*    container;
-	uint32_t mem_size;
-	uint8_t  reserved[32 - sizeof(void*) - sizeof(uint32_t)];
-};
-
-struct VoicePort {
-	bool     used       = false;
-	int32_t  port_type  = -1;
-	uint32_t bitrate    = 48000;
-	uint32_t frame_size = 1;
-	uint32_t byte_count = 0;
-	uint16_t edge_count = 0;
-	float    volume     = 1.0f;
-};
-
-static std::array<VoicePort, 256> g_voice_ports;
-static uint32_t                   g_next_voice_port_id = 1;
-static bool                       g_voice_started      = false;
-
-static uint32_t alloc_voice_port(const VoicePortParam* param) {
-	for (uint32_t i = 0; i < static_cast<uint32_t>(g_voice_ports.size()) - 1; i++) {
-		const auto id = g_next_voice_port_id;
-		g_next_voice_port_id++;
-		if (g_next_voice_port_id == 0xff) {
-			g_next_voice_port_id = 1;
-		}
-
-		if (!g_voice_ports[id].used) {
-			auto& port      = g_voice_ports[id];
-			port            = {};
-			port.used       = true;
-			port.port_type  = (param != nullptr ? param->port_type : -1);
-			port.bitrate    = 48000;
-			port.frame_size = 1;
-			port.byte_count = 0;
-			port.edge_count = 0;
-			port.volume     = (param != nullptr && param->volume > 0.0f ? param->volume : 1.0f);
-
-			if (param != nullptr && param->port_type == 2 && param->voice.bitrate > 0) {
-				port.bitrate = static_cast<uint32_t>(param->voice.bitrate);
-			}
-
-			return id;
-		}
-	}
-
-	return 0xff;
-}
-
-static VoicePort* get_voice_port(uint32_t port_id) {
-	if (port_id >= g_voice_ports.size() || port_id == 0xff || !g_voice_ports[port_id].used) {
-		return nullptr;
-	}
-
-	return &g_voice_ports[port_id];
-}
-
-int KYTY_SYSV_ABI VoiceInit(VoiceInitParam* /*param*/, int32_t /*version*/) {
-	PRINT_NAME();
-	g_voice_started = false;
-	for (auto& port: g_voice_ports) {
-		port = {};
-	}
-	g_next_voice_port_id = 1;
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceSetThreadsParams(void* /*params*/) {
-	PRINT_NAME();
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceCreatePort(uint32_t* port_id, const VoicePortParam* param) {
-	PRINT_NAME();
-
-	if (port_id == nullptr) {
-		return -2142369787;
-	}
-
-	const auto id = alloc_voice_port(param);
-	if (id == 0xff) {
-		return -2142369784;
-	}
-
-	*port_id = id;
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceConnectIPortToOPort(uint32_t input_port_id, uint32_t output_port_id) {
-	PRINT_NAME();
-
-	auto* input_port  = get_voice_port(input_port_id);
-	auto* output_port = get_voice_port(output_port_id);
-
-	if (input_port != nullptr) {
-		input_port->edge_count = 1;
-	}
-	if (output_port != nullptr) {
-		output_port->edge_count = 1;
-	}
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceDisconnectIPortFromOPort(uint32_t input_port_id, uint32_t output_port_id) {
-	PRINT_NAME();
-
-	auto* input_port  = get_voice_port(input_port_id);
-	auto* output_port = get_voice_port(output_port_id);
-
-	if (input_port != nullptr) {
-		input_port->edge_count = 0;
-	}
-	if (output_port != nullptr) {
-		output_port->edge_count = 0;
-	}
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceDeletePort(uint32_t port_id) {
-	PRINT_NAME();
-
-	if (auto* port = get_voice_port(port_id); port != nullptr) {
-		*port = {};
-	}
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceEnd() {
-	PRINT_NAME();
-
-	g_voice_started = false;
-	for (auto& port: g_voice_ports) {
-		port = {};
-	}
-	g_next_voice_port_id = 1;
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceStart(const VoiceStartParam* /*param*/) {
-	PRINT_NAME();
-	g_voice_started = true;
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceStop() {
-	PRINT_NAME();
-	g_voice_started = false;
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceReadFromOPort(uint32_t /*output_port_id*/, void* data, uint32_t* size) {
-	PRINT_NAME();
-
-	if (size == nullptr) {
-		return -2142369787;
-	}
-
-	if (data != nullptr && *size != 0) {
-		std::memset(data, 0, *size);
-	}
-
-	*size = 0;
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceWriteToIPort(uint32_t /*input_port_id*/, const void* /*data*/,
-                                    uint32_t* size, int16_t /*frame_gaps*/) {
-	PRINT_NAME();
-
-	if (size == nullptr) {
-		return -2142369787;
-	}
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceGetPortInfo(uint32_t port_id, VoicePortInfo* info) {
-	PRINT_NAME();
-
-	if (info == nullptr) {
-		return -2142369787;
-	}
-
-	const auto* port = get_voice_port(port_id);
-
-	const auto edge = info->edge;
-	std::memset(info, 0, sizeof(*info));
-	info->edge       = edge;
-	info->port_type  = (port != nullptr ? port->port_type : -1);
-	info->state      = (g_voice_started ? 1 : 0);
-	info->byte_count = (port != nullptr ? port->byte_count : 0);
-	info->frame_size = (port != nullptr && port->frame_size != 0 ? port->frame_size : 1);
-	info->edge_count = (port != nullptr ? port->edge_count : 0);
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceGetPortAttr(uint32_t /*port_id*/, int32_t attr, void* value, int32_t size) {
-	PRINT_NAME();
-
-	if (value == nullptr || size <= 0) {
-		return -2142369787;
-	}
-
-	std::memset(value, 0, static_cast<size_t>(size));
-	if (attr == 1001 && size >= static_cast<int32_t>(sizeof(bool))) {
-		*static_cast<bool*>(value) = true;
-	} else if (attr == 1003 && size >= static_cast<int32_t>(sizeof(uint16_t))) {
-		*static_cast<uint16_t*>(value) = 0;
-	}
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceGetBitRate(uint32_t port_id, uint32_t* bitrate) {
-	PRINT_NAME();
-
-	if (bitrate == nullptr) {
-		return -2142369787;
-	}
-
-	const auto* port = get_voice_port(port_id);
-	*bitrate         = (port != nullptr && port->bitrate != 0 ? port->bitrate : 48000);
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceSetVolume(uint32_t port_id, float volume) {
-	PRINT_NAME();
-
-	if (auto* port = get_voice_port(port_id); port != nullptr) {
-		port->volume = volume;
-	}
-
-	return 0;
-}
-
-int KYTY_SYSV_ABI VoiceGetVolume(uint32_t port_id, float* volume) {
-	PRINT_NAME();
-
-	if (volume == nullptr) {
-		return -2142369787;
-	}
-
-	const auto* port = get_voice_port(port_id);
-	*volume          = (port != nullptr ? port->volume : 1.0f);
-
-	return 0;
-}
-
-LIB_DEFINE(InitAudio_1_Voice) {
-	LIB_FUNC("9TrhuGzberQ", VoiceInit);
-	LIB_FUNC("clyKUyi3RYU", VoiceSetThreadsParams);
-	LIB_FUNC("nXpje5yNpaE", VoiceCreatePort);
-	LIB_FUNC("oV9GAdJ23Gw", VoiceConnectIPortToOPort);
-	LIB_FUNC("ajVj3QG2um4", VoiceDisconnectIPortFromOPort);
-	LIB_FUNC("b7kJI+nx2hg", VoiceDeletePort);
-	LIB_FUNC("Oo0S5PH7FIQ", VoiceEnd);
-	LIB_FUNC("54phPH2LZls", VoiceStart);
-	LIB_FUNC("Ao2YNSA7-Qo", VoiceStop);
-	LIB_FUNC("cQ6DGsQEjV4", VoiceReadFromOPort);
-	LIB_FUNC("YeJl6yDlhW0", VoiceWriteToIPort);
-	LIB_FUNC("CrLqDwWLoXM", VoiceGetPortInfo);
-	LIB_FUNC("elcxZTEfHZM", VoiceGetPortAttr);
-	LIB_FUNC("cJLufzou6bc", VoiceGetBitRate);
-	LIB_FUNC("QBFoAIjJoXQ", VoiceSetVolume);
-	LIB_FUNC("jjkCjneOYSs", VoiceGetVolume);
-}
-
-} // namespace LibVoice
 
 namespace LibVoiceChat {
 
@@ -1195,6 +884,12 @@ namespace Audio3d = Audio::Audio3d;
 LIB_DEFINE(InitAudio_1_Audio3d) {
 	LIB_FUNC("UmCvjSmuZIw", Audio3d::Audio3dInitialize);
 	LIB_FUNC("Im+jOoa5WAI", Audio3d::Audio3dGetDefaultOpenParameters);
+	LIB_FUNC("jO2tec4dJ2M", Audio3d::Audio3dObjectReserve);
+	LIB_FUNC("V1FBFpNIAzk", Audio3d::Audio3dObjectSetAttribute);
+	LIB_FUNC("4uyHN9q4ZeU", Audio3d::Audio3dObjectSetAttributes);
+	LIB_FUNC("1HXxo-+1qCw", Audio3d::Audio3dObjectUnreserve);
+	LIB_FUNC("OyVqOeVNtSk", Audio3d::Audio3dPortClose);
+	LIB_FUNC("9ZA23Ia46Po", Audio3d::Audio3dPortGetAttributesSupported);
 	LIB_FUNC("XeDDK0xJWQA", Audio3d::Audio3dPortOpen);
 	LIB_FUNC("Yq9bfUQ0uJg", Audio3d::Audio3dPortSetAttribute);
 	LIB_FUNC("YaaDbDwKpFM", Audio3d::Audio3dPortGetQueueLevel);
@@ -1251,7 +946,6 @@ LIB_DEFINE(InitAudio_1) {
 	LibAudioOut2::InitAudio_1_AudioOut2(s);
 	LibAudioIn::InitAudio_1_AudioIn(s);
 	LibVoiceQoS::InitAudio_1_VoiceQoS(s);
-	LibVoice::InitAudio_1_Voice(s);
 	LibVoiceChat::InitAudio_1_VoiceChat(s);
 	LibAjm::InitAudio_1_Ajm(s);
 	LibAcm::InitAudio_1_Acm(s);

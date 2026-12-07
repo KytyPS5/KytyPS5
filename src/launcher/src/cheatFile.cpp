@@ -54,6 +54,54 @@ QString ValidateDocument(const QJsonDocument& document) {
 	return {};
 }
 
+QString ValidateMods(const QJsonArray& mods, bool reject_unsupported_addressing) {
+	if (mods.isEmpty()) {
+		return Tr("The cheat file contains no cheats.");
+	}
+	static const QRegularExpression offset_pattern(
+	    QStringLiteral("\\A(?:0[xX])?[0-9a-fA-F]{1,16}\\z"));
+	static const QRegularExpression bytes_pattern(QStringLiteral("\\A(?:[0-9a-fA-F]{2})+\\z"));
+	for (const auto& value: mods) {
+		const auto mod    = value.toObject();
+		const auto memory = mod.value(QStringLiteral("memory"));
+		if (reject_unsupported_addressing && mod.contains(QStringLiteral("module_name"))) {
+			return Tr("This JSON uses module-specific cheats, which are not supported yet.");
+		}
+		if (!memory.isArray() || memory.toArray().isEmpty()) {
+			return Tr("Unsupported memory entries in cheat \"%1\".")
+			    .arg(mod.value(QStringLiteral("name")).toString());
+		}
+		for (const auto& entry: memory.toArray()) {
+			const auto write    = entry.toObject();
+			const auto offset   = write.value(QStringLiteral("offset")).toString();
+			const auto off      = write.value(QStringLiteral("off")).toString();
+			const auto on       = write.value(QStringLiteral("on")).toString();
+			const auto absolute = write.value(QStringLiteral("absolute"));
+			const auto expected = write.value(QStringLiteral("expected"));
+			if (reject_unsupported_addressing &&
+			    ((!absolute.isUndefined() && (!absolute.isBool() || absolute.toBool())) ||
+			     (!expected.isUndefined() &&
+			      (!expected.isString() ||
+			       expected.toString().compare(off, Qt::CaseInsensitive) != 0)) ||
+			     write.contains(QStringLiteral("section")) ||
+			     write.contains(QStringLiteral("sectionName")) ||
+			     write.contains(QStringLiteral("sectionProtection")) ||
+			     write.contains(QStringLiteral("logicalOffset")) ||
+			     write.contains(QStringLiteral("sectionOffset")))) {
+				return Tr(
+				    "This cheat file uses memory addressing features that are not supported yet.");
+			}
+			if (!entry.isObject() || !offset_pattern.match(offset).hasMatch() ||
+			    !bytes_pattern.match(off).hasMatch() || !bytes_pattern.match(on).hasMatch() ||
+			    off.size() != on.size()) {
+				return Tr("Unsupported memory entries in cheat \"%1\".")
+				    .arg(mod.value(QStringLiteral("name")).toString());
+			}
+		}
+	}
+	return {};
+}
+
 // MC4 is base64 of AES-256-CBC with a fixed key and IV. The XML reader stops at the root end tag,
 // before the padding.
 void Decrypt(QByteArray* data) {
@@ -164,54 +212,11 @@ QString ValidateImport(const QJsonDocument& document, const QString& title_id,
 	                          doc_process.toString().compare(process, Qt::CaseInsensitive) != 0)) {
 		return Tr("The cheat file does not match this game's executable (%1).").arg(process);
 	}
-	static const QRegularExpression offset_pattern(
-	    QStringLiteral("\\A(?:0[xX])?[0-9a-fA-F]{1,16}\\z"));
-	static const QRegularExpression bytes_pattern(QStringLiteral("\\A(?:[0-9a-fA-F]{2})+\\z"));
-	const auto                      mods = root.value(QStringLiteral("mods")).toArray();
-	if (mods.isEmpty()) {
-		return Tr("The cheat file contains no cheats.");
-	}
+	const auto mods = root.value(QStringLiteral("mods")).toArray();
 	if (root.contains(QStringLiteral("master"))) {
 		return Tr("This JSON uses master codes, which are not supported yet.");
 	}
-	for (const auto& value: mods) {
-		const auto mod    = value.toObject();
-		const auto memory = mod.value(QStringLiteral("memory"));
-		if (mod.contains(QStringLiteral("module_name"))) {
-			return Tr("This JSON uses module-specific cheats, which are not supported yet.");
-		}
-		if (!memory.isArray() || memory.toArray().isEmpty()) {
-			return Tr("Unsupported memory entries in cheat \"%1\".")
-			    .arg(mod.value(QStringLiteral("name")).toString());
-		}
-		for (const auto& entry: memory.toArray()) {
-			const auto write    = entry.toObject();
-			const auto offset   = write.value(QStringLiteral("offset")).toString();
-			const auto off      = write.value(QStringLiteral("off")).toString();
-			const auto on       = write.value(QStringLiteral("on")).toString();
-			const auto absolute = write.value(QStringLiteral("absolute"));
-			const auto expected = write.value(QStringLiteral("expected"));
-			if ((!absolute.isUndefined() && (!absolute.isBool() || absolute.toBool())) ||
-			    (!expected.isUndefined() &&
-			     (!expected.isString() ||
-			      expected.toString().compare(off, Qt::CaseInsensitive) != 0)) ||
-			    write.contains(QStringLiteral("section")) ||
-			    write.contains(QStringLiteral("sectionName")) ||
-			    write.contains(QStringLiteral("sectionProtection")) ||
-			    write.contains(QStringLiteral("logicalOffset")) ||
-			    write.contains(QStringLiteral("sectionOffset"))) {
-				return Tr(
-				    "This cheat file uses memory addressing features that are not supported yet.");
-			}
-			if (!entry.isObject() || !offset_pattern.match(offset).hasMatch() ||
-			    !bytes_pattern.match(off).hasMatch() || !bytes_pattern.match(on).hasMatch() ||
-			    off.size() != on.size()) {
-				return Tr("Unsupported memory entries in cheat \"%1\".")
-				    .arg(mod.value(QStringLiteral("name")).toString());
-			}
-		}
-	}
-	return {};
+	return ValidateMods(mods, true);
 }
 
 QJsonDocument WithSelection(const QJsonDocument& document, const QList<bool>& enabled) {
@@ -355,6 +360,14 @@ QString ValidateJsonSyntax(const QByteArray& data, QJsonDocument* document, int*
 		*document = parsed;
 	}
 	return {};
+}
+
+QString ValidatePatchContent(const QJsonDocument& document) {
+	const auto doc_error = ValidateDocument(document);
+	if (!doc_error.isEmpty()) {
+		return doc_error;
+	}
+	return ValidateMods(document.object().value(QStringLiteral("mods")).toArray(), false);
 }
 
 QJsonDocument MergePatchMods(const QJsonDocument& existing, const QJsonDocument& incoming) {

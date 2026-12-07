@@ -148,6 +148,16 @@ TEST(LauncherCheatTests, MergePatchModsAppendsNewAndUpdatesMatchingByName) {
 	EXPECT_EQ(mods[2].toObject().value("name").toString(), "Inf Coins");
 }
 
+TEST(LauncherCheatTests, ValidatePatchContentRejectsUnfinishedTemplateAndAcceptsValidPatch) {
+	const auto template_json =
+	    Cheats::CreateTemplateJson("Game", "PPSA00001", "01.000.000", "eboot.bin");
+	QJsonDocument template_doc;
+	ASSERT_EQ(Cheats::ValidateJsonSyntax(template_json.toUtf8(), &template_doc), "");
+	EXPECT_NE(Cheats::ValidatePatchContent(template_doc), "");
+
+	EXPECT_EQ(Cheats::ValidatePatchContent(Plan("01.000.000", {Mod("Inf HP")})), "");
+}
+
 int main(int argc, char** argv) {
 	testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();

@@ -26,6 +26,7 @@
 #include <QStringList>
 #include <QSyntaxHighlighter>
 #include <QTabWidget>
+#include <QTemporaryFile>
 #include <QTextBlock>
 #include <QTreeWidget>
 #include <QUrl>
@@ -588,7 +589,11 @@ void PatchesDialog::OpenLocalPatchInEditor(QListWidgetItem* item) {
 
 	const auto mod_name = item->text();
 	if (!mod_name.isEmpty()) {
-		if (!m_editor->find(QStringLiteral("\"%1\"").arg(mod_name))) {
+		const auto serialized =
+		    QString::fromUtf8(QJsonDocument(QJsonArray {mod_name}).toJson(QJsonDocument::Compact));
+		const auto search_term =
+		    serialized.size() >= 2 ? serialized.mid(1, serialized.size() - 2) : QString {};
+		if (search_term.isEmpty() || !m_editor->find(search_term)) {
 			m_editor->moveCursor(QTextCursor::Start);
 		}
 	}
@@ -598,7 +603,8 @@ void PatchesDialog::OpenLocalPatchInEditor(QListWidgetItem* item) {
 void PatchesDialog::OpenInExternalEditor() {
 	QJsonDocument document;
 	QString       id = m_title_id;
-	if (Cheats::ValidateJsonSyntax(m_editor->toPlainText().toUtf8(), &document).isEmpty()) {
+	const auto    editor_bytes = m_editor->toPlainText().toUtf8();
+	if (Cheats::ValidateJsonSyntax(editor_bytes, &document).isEmpty()) {
 		const auto doc_id =
 		    document.object().value(QStringLiteral("id")).toString().trimmed().toUpper();
 		if (!doc_id.isEmpty()) {
@@ -618,15 +624,15 @@ void PatchesDialog::OpenInExternalEditor() {
 	                      : QDir(QCoreApplication::applicationDirPath())
 	                            .filePath(QStringLiteral("_Patches/%1.json").arg(id));
 
+	QString target_path = path;
 	if (!QFile::exists(path)) {
 		if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
 			QMessageBox::warning(this, tr("Open in External Editor"),
 			                     tr("Could not create the local patches directory."));
 			return;
 		}
-		const auto text = m_editor->toPlainText().toUtf8();
-		QSaveFile  output(path);
-		if (!output.open(QIODevice::WriteOnly) || output.write(text) != text.size() ||
+		QSaveFile output(path);
+		if (!output.open(QIODevice::WriteOnly) || output.write(editor_bytes) != editor_bytes.size() ||
 		    !output.commit()) {
 			QMessageBox::warning(
 			    this, tr("Open in External Editor"),
@@ -636,19 +642,69 @@ void PatchesDialog::OpenInExternalEditor() {
 		if (id.compare(m_title_id, Qt::CaseInsensitive) == 0) {
 			Load();
 		}
+	} else if (m_editor->document()->isModified()) {
+		QFile disk_file(path);
+		const bool differs_from_disk =
+		    !disk_file.open(QIODevice::ReadOnly) || disk_file.readAll() != editor_bytes;
+		if (differs_from_disk) {
+			QMessageBox box(
+			    QMessageBox::Question, tr("Open in External Editor"),
+			    tr("The editor has unsaved changes and a patch file already exists at:\n%1\n\n"
+			       "How would you like to open it?")
+			        .arg(QDir::toNativeSeparators(path)),
+			    QMessageBox::Cancel, this);
+			auto* temp_btn =
+			    box.addButton(tr("Open Temporary Copy"), QMessageBox::AcceptRole);
+			auto* save_btn = box.addButton(tr("Save and Open"), QMessageBox::DestructiveRole);
+			auto* disk_btn = box.addButton(tr("Open Existing File"), QMessageBox::ActionRole);
+			box.setDefaultButton(temp_btn);
+			box.exec();
+
+			if (box.clickedButton() == save_btn) {
+				QSaveFile output(path);
+				if (!output.open(QIODevice::WriteOnly) ||
+				    output.write(editor_bytes) != editor_bytes.size() || !output.commit()) {
+					QMessageBox::warning(
+					    this, tr("Open in External Editor"),
+					    tr("Could not save patch file:\n%1").arg(output.errorString()));
+					return;
+				}
+				m_editor->document()->setModified(false);
+				if (id.compare(m_title_id, Qt::CaseInsensitive) == 0) {
+					Load();
+				}
+			} else if (box.clickedButton() == temp_btn) {
+				QTemporaryFile temp(
+				    QDir::temp().filePath(QStringLiteral("kyty_%1_XXXXXX.json").arg(id)));
+				temp.setAutoRemove(false);
+				if (!temp.open() || temp.write(editor_bytes) != editor_bytes.size()) {
+					QMessageBox::warning(
+					    this, tr("Open in External Editor"),
+					    tr("Could not create temporary patch file:\n%1").arg(temp.errorString()));
+					return;
+				}
+				target_path = temp.fileName();
+				temp.close();
+			} else if (box.clickedButton() != disk_btn) {
+				return;
+			}
+		}
 	}
 
-	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(target_path))) {
 		QMessageBox::warning(
 		    this, tr("Open in External Editor"),
 		    tr("Could not open %1 with the system default editor.")
-		        .arg(QDir::toNativeSeparators(path)));
+		        .arg(QDir::toNativeSeparators(target_path)));
 		return;
 	}
 	m_editor_status->setStyleSheet({});
 	m_editor_status->setText(
-	    tr("Opened %1 in external editor. Use Reload in Local after saving external changes.")
-	        .arg(QDir::toNativeSeparators(path)));
+	    target_path == path
+	        ? tr("Opened %1 in external editor. Use Reload in Local after saving external changes.")
+	              .arg(QDir::toNativeSeparators(target_path))
+	        : tr("Opened temporary copy %1 in external editor.")
+	              .arg(QDir::toNativeSeparators(target_path)));
 }
 
 void PatchesDialog::ResetPatchEditor() {
@@ -695,6 +751,16 @@ void PatchesDialog::SavePatchEditor() {
 		m_editor->setFocus();
 		return;
 	}
+	const auto content_error = Cheats::ValidatePatchContent(document);
+	if (!content_error.isEmpty()) {
+		m_editor_status->setStyleSheet(QStringLiteral("color: #d99b26;"));
+		m_editor_status->setText(content_error);
+		QMessageBox::warning(
+		    this, tr("Create Patch"),
+		    tr("Cannot save incomplete or invalid patch:\n%1").arg(content_error));
+		m_editor->setFocus();
+		return;
+	}
 
 	auto id = document.object().value(QStringLiteral("id")).toString().trimmed().toUpper();
 	if (id.isEmpty()) {
@@ -717,10 +783,15 @@ void PatchesDialog::SavePatchEditor() {
 	QByteArray output_data = text;
 	if (QFile::exists(path)) {
 		QFile         existing_file(path);
+		QByteArray    existing_bytes;
 		QJsonDocument existing_doc;
-		const bool    can_merge = existing_file.open(QIODevice::ReadOnly) &&
-		                       Cheats::ValidateJsonSyntax(existing_file.readAll(), &existing_doc)
-		                           .isEmpty();
+		bool          can_merge = false;
+		if (existing_file.open(QIODevice::ReadOnly)) {
+			existing_bytes = existing_file.readAll();
+			can_merge      = existing_file.error() == QFile::NoError &&
+			            Cheats::ValidateJsonSyntax(existing_bytes, &existing_doc).isEmpty();
+			existing_file.close();
+		}
 
 		QMessageBox box(
 		    QMessageBox::Question, tr("Create Patch"),
@@ -737,6 +808,15 @@ void PatchesDialog::SavePatchEditor() {
 		box.exec();
 
 		if (merge_btn != nullptr && box.clickedButton() == merge_btn) {
+			QFile check_file(path);
+			if (!check_file.open(QIODevice::ReadOnly) || check_file.error() != QFile::NoError ||
+			    check_file.readAll() != existing_bytes) {
+				QMessageBox::warning(
+				    this, tr("Create Patch"),
+				    tr("The patch file changed on disk while this dialog was open. Please reload "
+				       "before merging."));
+				return;
+			}
 			output_data = Cheats::MergePatchMods(existing_doc, document).toJson(QJsonDocument::Indented);
 		} else if (box.clickedButton() != replace_btn) {
 			return;

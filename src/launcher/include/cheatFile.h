@@ -32,6 +32,7 @@ namespace Cheats {
 [[nodiscard]] QString ValidateJsonSyntax(const QByteArray& data,
                                          QJsonDocument*    document   = nullptr,
                                          int*              error_line = nullptr);
+[[nodiscard]] QString ValidatePatchContent(const QJsonDocument& document);
 [[nodiscard]] QJsonDocument MergePatchMods(const QJsonDocument& existing,
                                            const QJsonDocument& incoming);
 

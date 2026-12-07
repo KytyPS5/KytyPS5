@@ -9381,6 +9381,23 @@ void TestSsaRewriteResolvesJoinReads() {
           "SSA read in unreachable code took a join before its predecessors were visited");
   }
 
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 5);
+    const auto [entry, left, right, join, root] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3], blocks[4]};
+    root->AddBranch(left);
+    root->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(root).SetScalarReg(s0, U32(Value(7u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(7u) && phi_count(program) == 0u,
+          "SSA join in unreachable code read its predecessors before their write");
+  }
+
   Program program;
   const auto blocks = add_blocks(program, 2 + 3 * DeepDiamonds);
   auto *split = blocks.front();

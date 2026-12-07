@@ -48,13 +48,11 @@ Value Zero(Type type) {
 
 class Pass {
 public:
-	explicit Pass(const BlockList& order) {
-		for (uint32_t index = 0; index < order.size(); index++) {
-			order_index[order[index]] = index;
+	explicit Pass(std::span<Block* const> reachable) {
+		for (uint32_t index = 0; index < reachable.size(); index++) {
+			order_index[reachable[index]] = index;
 		}
 	}
-
-	void SetVisitedThrough(uint32_t index) { visited_through = index; }
 
 	void Write(uint32_t tag, Block* block, Value value) { Def(block, tag) = value; }
 
@@ -162,7 +160,7 @@ private:
 
 	bool PredecessorsVisitedFirst(const Block* block, std::span<Block* const> predecessors) const {
 		const auto own = order_index.find(block);
-		if (own == order_index.end() || own->second > visited_through) {
+		if (own == order_index.end()) {
 			return false;
 		}
 		return std::ranges::all_of(predecessors, [&](const Block* predecessor) {
@@ -215,8 +213,7 @@ private:
 	std::vector<Block*>                                             chain;
 	std::vector<Value>                                              join_values;
 	std::unordered_map<const Block*, uint32_t>                      order_index;
-	uint32_t                                                        join_depth      = 0;
-	uint32_t                                                        visited_through = 0;
+	uint32_t                                                        join_depth = 0;
 };
 
 // Returns whether the instruction was a register read, which is replaced and removed.
@@ -268,7 +265,7 @@ bool VisitInstruction(Pass& pass, Block* block, Inst& inst) {
 
 // A read must reach the definitions of its dominators, so blocks are visited in reverse
 // post-order from the entry.
-BlockList ReversePostOrder(const BlockList& blocks) {
+std::pair<BlockList, size_t> ReversePostOrder(const BlockList& blocks) {
 	BlockList                              order;
 	std::unordered_set<Block*>             visited {blocks.front()};
 	std::vector<std::pair<Block*, size_t>> stack {{blocks.front(), 0}};
@@ -284,29 +281,27 @@ BlockList ReversePostOrder(const BlockList& blocks) {
 		stack.pop_back();
 	}
 	std::ranges::reverse(order);
+	const size_t reachable = order.size();
 	// Unreachable blocks still hold register reads.
 	for (auto* block: blocks) {
 		if (!visited.contains(block)) {
 			order.push_back(block);
 		}
 	}
-	return order;
+	return {std::move(order), reachable};
 }
 
 } // namespace
 
 void RewriteToSsa(const BlockList& blocks) {
-	const auto order = ReversePostOrder(blocks);
-	Pass       pass(order);
-	for (uint32_t index = 0; index < order.size(); index++) {
-		auto* block = order[index];
-		pass.SetVisitedThrough(index);
+	const auto [order, reachable] = ReversePostOrder(blocks);
+	Pass pass(std::span(order).first(reachable));
+	for (auto* block: order) {
 		for (auto inst = block->begin(); inst != block->end();) {
 			inst = VisitInstruction(pass, block, *inst) ? block->Instructions().erase(inst)
 			                                            : std::next(inst);
 		}
 	}
-	pass.SetVisitedThrough(UINT32_MAX);
 	pass.EvaluatePendingPhis();
 	pass.ResolveTrivialPhis();
 }

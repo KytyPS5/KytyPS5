@@ -29,6 +29,7 @@
         &mapped, size, 0x3, 0x10, physical, 0x10000) == 0 &&
             mapped == reinterpret_cast<void *>(base), "upscaling mapping failed");
     std::memset(mapped, 0, size);
+    u32 boundary_released = 0;
     RenderContext context(m_runtime_context);
     context.InitializeGpu(nullptr);
     LibKernel::Memory::InstallGpuResources(&context);
@@ -80,6 +81,8 @@
         std::vector<u32> packet(reserved_words, 0xdeadbeef);
         packet[0] = KYTY_PM4(reserved_words, Pm4::IT_NOP, Pm4::R_PSSR);
         std::memcpy(packet.data() + 1, &request, sizeof(request));
+        const u32 expected_released = boundary_released + 1;
+        scheduler.DeferRelease([&boundary_released] { ++boundary_released; });
         u32 sentinel = 0;
         const auto address = reinterpret_cast<uint64_t>(&sentinel);
         packet.insert(packet.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0,
@@ -88,6 +91,12 @@
         Require(name, "packet and suffix", processor.Process(execution, packet) ==
             Pm4ProcessResult::Complete && sentinel == 33,
             "upscaling packet did not consume its reserved payload before the suffix");
+        const auto recorded_tick = scheduler.CurrentTick();
+        scheduler.Flush();
+        scheduler.Wait(recorded_tick);
+        scheduler.StartOperation();
+        Require(name, "upscale operation boundary", boundary_released == expected_released,
+            "a release held before the upscaling packet ran later than its recording buffer");
         const auto binding = resolve(output);
         return ReadCachedTexel(name, context, binding.image_id, {},
             {output.Width5() + 1u, output.Height5() + 1u, 1},

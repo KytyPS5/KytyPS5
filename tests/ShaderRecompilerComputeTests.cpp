@@ -2851,6 +2851,19 @@ public:
     Require("SchedulerTimeline", "release after the restarted tick", released == 4,
             "a release did not run exactly once after the restarted command buffer completed");
 
+    const auto attributed_tick = scheduler.CurrentTick();
+    uint32_t attributed = 0;
+    scheduler.DeferOperation([&scheduler] { scheduler.Flush(); });
+    scheduler.Flush();
+    scheduler.Wait(attributed_tick);
+    scheduler.DeferRelease([&attributed] { ++attributed; });
+    scheduler.StartOperation();
+    scheduler.Wait(attributed_tick + 1);
+    scheduler.StartOperation();
+    Require("SchedulerTimeline", "release attributed to the recording tick",
+            attributed == 1,
+            "a release issued before the operation boundary was stamped with a later tick");
+
     vk::SemaphoreTypeCreateInfo timeline_type{};
     timeline_type.sType = vk::StructureType::eSemaphoreTypeCreateInfo;
     timeline_type.semaphoreType = vk::SemaphoreType::eTimeline;
@@ -2909,7 +2922,12 @@ public:
         std::ranges::find(blocked_handles, scheduler.Current().Handle()) !=
             blocked_handles.end(),
         "completed command buffers were not reused after timeline progress");
+    CheckTextureReleaseBoundary();
+    uint32_t shutdown_released = 0;
+    scheduler.DeferRelease([&shutdown_released] { ++shutdown_released; });
     scheduler.Shutdown();
+    Require("SchedulerTimeline", "shutdown release", shutdown_released == 1,
+            "shutdown did not run a release it still held");
 
     CommandScheduler draining(Renderer(), m_runtime_context);
     HW::Context drain_registers{};
@@ -2947,6 +2965,56 @@ public:
             reentrant == 2 && concurrent_completed.load(),
             "shutdown lost reentrant or concurrent deferred work");
     std::printf("[host]    %-32s ok\n", "SchedulerTimeline");
+  }
+
+  void CheckTextureReleaseBoundary() {
+    constexpr const char *name = "TextureReleaseBoundary";
+    constexpr uintptr_t base = 0x0000000209000000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uintptr_t image_offset = 0x10000;
+    constexpr uint64_t image_size = 0x4000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &physical) == 0,
+            "texture release allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x33, 0x10, physical,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture release mapping failed");
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.MapMemory(base, allocation_size);
+    auto &cache = context.GetTextureCache();
+    const auto desc = MakeLinearDesc(
+        base + image_offset, image_size, vk::Format::eR8G8B8A8Unorm,
+        Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+        {64, 64, 1}, 1, 4, 1);
+    const auto image = TextureCacheTestAccess::InsertImage(cache, desc.info);
+    const auto recorded_tick = scheduler.CurrentTick();
+    TextureCacheTestAccess::DeleteImage(cache, image);
+    Require(name, "recorded", TextureCacheTestAccess::Owner(cache, image) != nullptr,
+            "deleting a recorded image freed its slot before the operation boundary");
+    scheduler.Flush();
+    scheduler.Wait(recorded_tick);
+    scheduler.StartOperation();
+    Require(name, "sealed", TextureCacheTestAccess::Owner(cache, image) != nullptr,
+            "a released texture slot was not held until the operation boundary");
+    scheduler.Flush();
+    scheduler.Wait(recorded_tick + 1);
+    scheduler.StartOperation();
+    Require(name, "released", TextureCacheTestAccess::Owner(cache, image) == nullptr,
+            "a sealed texture release did not erase its slot");
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckGpuMappedRangeLifecycle() {

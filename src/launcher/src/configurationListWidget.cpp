@@ -313,12 +313,11 @@ QString CpuDescription() {
 }
 
 QString KytyVersion() {
-	const auto version  = QString::fromLatin1(KYTY_VERSION);
-	const auto describe = QString::fromLatin1(KYTY_GIT_VERSION);
+	const auto describe = QString::fromLatin1(KYTY_GIT_VERSION).trimmed();
 	if (describe.isEmpty() || describe == QLatin1String("unknown")) {
-		return version;
+		return QString::fromLatin1(KYTY_VERSION);
 	}
-	return version + QStringLiteral(" (%1)").arg(describe);
+	return describe;
 }
 
 QString CompatibilityStatusText(Configuration::GameStatus status) {

@@ -9,11 +9,14 @@
 #include <QString>
 
 class Configuration;
+class JsonCodeEditor;
 class QLabel;
 class QListWidget;
+class QListWidgetItem;
 class QPushButton;
 class QTabWidget;
 class QTreeWidget;
+class QWidget;
 
 class PatchesDialog final: public QDialog {
 public:
@@ -26,7 +29,13 @@ private:
 	void LoadRemote();
 	void PreviewRemote();
 	void ImportRemote();
+	void OpenLocalPatchInEditor(QListWidgetItem* item);
+	void OpenInExternalEditor();
+	void ResetPatchEditor();
+	void ValidatePatchEditor();
+	void SavePatchEditor();
 
+	QString                   m_game_name;
 	QString                   m_title_id;
 	QString                   m_version;
 	QString                   m_process;
@@ -46,6 +55,9 @@ private:
 	QListWidget*              m_patches        = nullptr;
 	QLabel*                   m_status         = nullptr;
 	QPushButton*              m_apply          = nullptr;
+	QWidget*                  m_create_tab     = nullptr;
+	JsonCodeEditor*           m_editor         = nullptr;
+	QLabel*                   m_editor_status  = nullptr;
 };
 
 #endif // PATCHES_DIALOG_H

@@ -3,24 +3,248 @@
 #include "cheatFile.h"
 #include "configuration.h"
 
+#include <QCoreApplication>
+#include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QSplitter>
 #include <QStringList>
+#include <QSyntaxHighlighter>
 #include <QTabWidget>
+#include <QTextBlock>
 #include <QTreeWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <utility>
+
+class JsonHighlighter final: public QSyntaxHighlighter {
+public:
+	explicit JsonHighlighter(QTextDocument* parent, bool dark_theme);
+
+protected:
+	void highlightBlock(const QString& text) override;
+
+private:
+	QTextCharFormat m_key_format;
+	QTextCharFormat m_string_format;
+	QTextCharFormat m_number_format;
+	QTextCharFormat m_keyword_format;
+	QTextCharFormat m_brace_format;
+};
+
+JsonHighlighter::JsonHighlighter(QTextDocument* parent, bool dark_theme)
+    : QSyntaxHighlighter(parent) {
+	if (dark_theme) {
+		m_key_format.setForeground(QColor(197, 134, 192));     // purple
+		m_string_format.setForeground(QColor(206, 145, 120));  // brown/terracotta
+		m_number_format.setForeground(QColor(181, 206, 168));  // soft green-blue
+		m_keyword_format.setForeground(QColor(78, 201, 176));  // green/teal
+		m_brace_format.setForeground(QColor(212, 212, 212));
+	} else {
+		m_key_format.setForeground(QColor(136, 19, 145));      // purple (Notepad++ style)
+		m_string_format.setForeground(QColor(145, 72, 24));    // brown (Notepad++ style)
+		m_number_format.setForeground(QColor(0, 102, 204));    // blue
+		m_keyword_format.setForeground(QColor(0, 136, 96));    // green/teal
+		m_brace_format.setForeground(QColor(60, 60, 60));
+	}
+	m_keyword_format.setFontWeight(QFont::Bold);
+	m_brace_format.setFontWeight(QFont::Bold);
+}
+
+void JsonHighlighter::highlightBlock(const QString& text) {
+	static const QRegularExpression keyword_re(QStringLiteral("\\b(?:true|false|null)\\b"));
+	static const QRegularExpression number_re(
+	    QStringLiteral("(?<![\\w\"])-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b"));
+	static const QRegularExpression brace_re(QStringLiteral("[\\{\\}\\[\\]]"));
+
+	auto it = keyword_re.globalMatch(text);
+	while (it.hasNext()) {
+		const auto m = it.next();
+		setFormat(m.capturedStart(), m.capturedLength(), m_keyword_format);
+	}
+
+	it = number_re.globalMatch(text);
+	while (it.hasNext()) {
+		const auto m = it.next();
+		setFormat(m.capturedStart(), m.capturedLength(), m_number_format);
+	}
+
+	it = brace_re.globalMatch(text);
+	while (it.hasNext()) {
+		const auto m = it.next();
+		setFormat(m.capturedStart(), m.capturedLength(), m_brace_format);
+	}
+
+	// Highlight JSON strings last so keywords/numbers inside quotes keep string/key color.
+	static const QRegularExpression string_re(QStringLiteral("\"(?:\\\\.|[^\"\\\\])*\""));
+	it = string_re.globalMatch(text);
+	while (it.hasNext()) {
+		const auto m     = it.next();
+		const int  start = static_cast<int>(m.capturedStart());
+		const int  len   = static_cast<int>(m.capturedLength());
+		int        after = start + len;
+		while (after < text.size() && text.at(after).isSpace()) {
+			++after;
+		}
+		const bool is_key = (after < text.size() && text.at(after) == QLatin1Char(':'));
+		setFormat(start, len, is_key ? m_key_format : m_string_format);
+	}
+}
+
+class JsonCodeEditor final: public QPlainTextEdit {
+public:
+	explicit JsonCodeEditor(QWidget* parent = nullptr);
+
+	void SetErrorLine(int line);
+	int  LineNumberAreaWidth() const;
+	void LineNumberAreaPaintEvent(QPaintEvent* event);
+
+protected:
+	void resizeEvent(QResizeEvent* event) override;
+
+private:
+	class LineNumberArea final: public QWidget {
+	public:
+		explicit LineNumberArea(JsonCodeEditor* editor) : QWidget(editor), m_editor(editor) {}
+		QSize sizeHint() const override {
+			return {m_editor->LineNumberAreaWidth(), 0};
+		}
+
+	protected:
+		void paintEvent(QPaintEvent* event) override {
+			m_editor->LineNumberAreaPaintEvent(event);
+		}
+
+	private:
+		JsonCodeEditor* m_editor;
+	};
+
+	void UpdateLineNumberAreaWidth(int new_block_count);
+	void UpdateLineNumberArea(const QRect& rect, int dy);
+	void UpdateExtraSelections();
+
+	LineNumberArea* m_line_number_area = nullptr;
+	int             m_error_line       = 0;
+};
+
+JsonCodeEditor::JsonCodeEditor(QWidget* parent)
+    : QPlainTextEdit(parent), m_line_number_area(new LineNumberArea(this)) {
+	setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+	setLineWrapMode(QPlainTextEdit::NoWrap);
+	setTabStopDistance(QFontMetricsF(font()).horizontalAdvance(QLatin1Char(' ')) * 2);
+	const bool dark_theme = palette().color(QPalette::Base).lightness() < 128;
+	new JsonHighlighter(document(), dark_theme);
+
+	connect(this, &QPlainTextEdit::blockCountChanged, this,
+	        &JsonCodeEditor::UpdateLineNumberAreaWidth);
+	connect(this, &QPlainTextEdit::updateRequest, this, &JsonCodeEditor::UpdateLineNumberArea);
+	UpdateLineNumberAreaWidth(0);
+}
+
+void JsonCodeEditor::SetErrorLine(int line) {
+	m_error_line = line;
+	UpdateExtraSelections();
+	m_line_number_area->update();
+}
+
+int JsonCodeEditor::LineNumberAreaWidth() const {
+	int digits = 1;
+	int max    = qMax(1, blockCount());
+	while (max >= 10) {
+		max /= 10;
+		++digits;
+	}
+	return 12 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * digits;
+}
+
+void JsonCodeEditor::UpdateLineNumberAreaWidth(int /*new_block_count*/) {
+	setViewportMargins(LineNumberAreaWidth(), 0, 0, 0);
+}
+
+void JsonCodeEditor::UpdateLineNumberArea(const QRect& rect, int dy) {
+	if (dy != 0) {
+		m_line_number_area->scroll(0, dy);
+	} else {
+		m_line_number_area->update(0, rect.y(), m_line_number_area->width(), rect.height());
+	}
+	if (rect.contains(viewport()->rect())) {
+		UpdateLineNumberAreaWidth(0);
+	}
+}
+
+void JsonCodeEditor::resizeEvent(QResizeEvent* event) {
+	QPlainTextEdit::resizeEvent(event);
+	const QRect cr = contentsRect();
+	m_line_number_area->setGeometry(
+	    QRect(cr.left(), cr.top(), LineNumberAreaWidth(), cr.height()));
+}
+
+void JsonCodeEditor::LineNumberAreaPaintEvent(QPaintEvent* event) {
+	QPainter painter(m_line_number_area);
+	QColor   gutter_bg = palette().color(QPalette::Base);
+	gutter_bg          = gutter_bg.lightness() < 128 ? gutter_bg.lighter(115) : gutter_bg.darker(106);
+	painter.fillRect(event->rect(), gutter_bg);
+
+	QColor normal_fg = palette().color(QPalette::Text);
+	normal_fg.setAlpha(130);
+	const QColor error_fg(224, 82, 82);
+
+	QTextBlock block        = firstVisibleBlock();
+	int        block_number = block.blockNumber();
+	int        top    = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+	int        bottom = top + qRound(blockBoundingRect(block).height());
+
+	while (block.isValid() && top <= event->rect().bottom()) {
+		if (block.isVisible() && bottom >= event->rect().top()) {
+			const int line_number = block_number + 1;
+			const bool is_error   = (line_number == m_error_line);
+			painter.setPen(is_error ? error_fg : normal_fg);
+			auto f = font();
+			f.setBold(is_error);
+			painter.setFont(f);
+			painter.drawText(0, top, m_line_number_area->width() - 6, fontMetrics().height(),
+			                 Qt::AlignRight | Qt::AlignVCenter, QString::number(line_number));
+		}
+		block        = block.next();
+		top          = bottom;
+		bottom       = top + qRound(blockBoundingRect(block).height());
+		++block_number;
+	}
+}
+
+void JsonCodeEditor::UpdateExtraSelections() {
+	QList<QTextEdit::ExtraSelection> selections;
+	if (m_error_line > 0) {
+		const QTextBlock block = document()->findBlockByNumber(m_error_line - 1);
+		if (block.isValid()) {
+			QTextEdit::ExtraSelection selection;
+			selection.format.setBackground(QColor(217, 83, 79, 55));
+			selection.format.setForeground(QColor(255, 110, 110));
+			selection.format.setProperty(QTextFormat::FullWidthSelection, true);
+			selection.cursor = QTextCursor(block);
+			selection.cursor.clearSelection();
+			selections.append(selection);
+		}
+	}
+	setExtraSelections(selections);
+}
 
 namespace {
 
@@ -47,7 +271,8 @@ QLabel* StatusLabel(QWidget* parent) {
 } // namespace
 
 PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
-    : QDialog(parent), m_title_id(game.title_id.trimmed().toUpper()), m_version(game.gameVersion),
+    : QDialog(parent), m_game_name(game.name), m_title_id(game.title_id.trimmed().toUpper()),
+      m_version(game.gameVersion),
       m_process(QFileInfo(game.elf.isEmpty() ? QStringLiteral("eboot.bin") : game.elf).fileName()) {
 	setAttribute(Qt::WA_DeleteOnClose);
 	setWindowTitle(tr("Cheats and patches (experimental) - %1").arg(game.name));
@@ -119,6 +344,31 @@ PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
 	};
 	connect(enable_all, &QPushButton::clicked, this, [set_all] { set_all(Qt::Checked); });
 	connect(disable_all, &QPushButton::clicked, this, [set_all] { set_all(Qt::Unchecked); });
+	connect(m_patches, &QListWidget::itemDoubleClicked, this,
+	        &PatchesDialog::OpenLocalPatchInEditor);
+
+	m_create_tab              = new QWidget(m_tabs);
+	auto* create_patch_layout = new QVBoxLayout(m_create_tab);
+	m_tabs->addTab(m_create_tab, tr("Create Patch"));
+	auto* editor_hint = StatusLabel(m_create_tab);
+	editor_hint->setText(
+	    tr("Edit the patch JSON below. Syntax and basic structure are checked as you type."));
+	create_patch_layout->addWidget(editor_hint);
+	m_editor = new JsonCodeEditor(m_create_tab);
+	create_patch_layout->addWidget(m_editor, 1);
+	m_editor_status = StatusLabel(m_create_tab);
+	create_patch_layout->addWidget(m_editor_status);
+	auto* create_buttons = new QDialogButtonBox(m_create_tab);
+	auto* open_external =
+	    create_buttons->addButton(tr("Open in External Editor"), QDialogButtonBox::ActionRole);
+	auto* reset_patch = create_buttons->addButton(tr("Reset"), QDialogButtonBox::ActionRole);
+	auto* save_patch  = create_buttons->addButton(tr("Save"), QDialogButtonBox::ActionRole);
+	create_patch_layout->addWidget(create_buttons);
+	connect(m_editor, &QPlainTextEdit::textChanged, this, &PatchesDialog::ValidatePatchEditor);
+	connect(open_external, &QPushButton::clicked, this, &PatchesDialog::OpenInExternalEditor);
+	connect(reset_patch, &QPushButton::clicked, this, &PatchesDialog::ResetPatchEditor);
+	connect(save_patch, &QPushButton::clicked, this, &PatchesDialog::SavePatchEditor);
+
 	auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
 	layout->addWidget(buttons);
 	connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::close);
@@ -194,6 +444,7 @@ PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
 	    });
 	Load();
 	LoadRemote();
+	ResetPatchEditor();
 }
 
 void PatchesDialog::Load() {
@@ -322,4 +573,192 @@ void PatchesDialog::ImportRemote() {
 	    tr("Imported %1 cheat(s). Select cheats and apply your selection for the next game launch.")
 	        .arg(m_remote_document.object().value(QStringLiteral("mods")).toArray().size()));
 	m_tabs->setCurrentIndex(1);
+}
+
+void PatchesDialog::OpenLocalPatchInEditor(QListWidgetItem* item) {
+	if (item == nullptr || !m_local_document.isObject()) {
+		return;
+	}
+	const auto json_text =
+	    m_local_data.trimmed().isEmpty()
+	        ? QString::fromUtf8(m_local_document.toJson(QJsonDocument::Indented))
+	        : QString::fromUtf8(m_local_data);
+	m_editor->setPlainText(json_text);
+	m_tabs->setCurrentWidget(m_create_tab);
+
+	const auto mod_name = item->text();
+	if (!mod_name.isEmpty()) {
+		if (!m_editor->find(QStringLiteral("\"%1\"").arg(mod_name))) {
+			m_editor->moveCursor(QTextCursor::Start);
+		}
+	}
+	m_editor->setFocus();
+}
+
+void PatchesDialog::OpenInExternalEditor() {
+	QJsonDocument document;
+	QString       id = m_title_id;
+	if (Cheats::ValidateJsonSyntax(m_editor->toPlainText().toUtf8(), &document).isEmpty()) {
+		const auto doc_id =
+		    document.object().value(QStringLiteral("id")).toString().trimmed().toUpper();
+		if (!doc_id.isEmpty()) {
+			id = doc_id;
+		}
+	}
+	static const QRegularExpression safe_id_pattern(QStringLiteral("\\A[A-Za-z0-9._-]+\\z"));
+	if (id.isEmpty() || id == QStringLiteral(".") || id == QStringLiteral("..") ||
+	    !safe_id_pattern.match(id).hasMatch()) {
+		QMessageBox::warning(this, tr("Open in External Editor"),
+		                     tr("Invalid game ID \"%1\" for the output filename.").arg(id));
+		return;
+	}
+
+	const auto path = Cheats::IsSupportedTitleId(id)
+	                      ? Cheats::PlanPath(id)
+	                      : QDir(QCoreApplication::applicationDirPath())
+	                            .filePath(QStringLiteral("_Patches/%1.json").arg(id));
+
+	if (!QFile::exists(path)) {
+		if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+			QMessageBox::warning(this, tr("Open in External Editor"),
+			                     tr("Could not create the local patches directory."));
+			return;
+		}
+		const auto text = m_editor->toPlainText().toUtf8();
+		QSaveFile  output(path);
+		if (!output.open(QIODevice::WriteOnly) || output.write(text) != text.size() ||
+		    !output.commit()) {
+			QMessageBox::warning(
+			    this, tr("Open in External Editor"),
+			    tr("Could not create patch file:\n%1").arg(output.errorString()));
+			return;
+		}
+		if (id.compare(m_title_id, Qt::CaseInsensitive) == 0) {
+			Load();
+		}
+	}
+
+	if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+		QMessageBox::warning(
+		    this, tr("Open in External Editor"),
+		    tr("Could not open %1 with the system default editor.")
+		        .arg(QDir::toNativeSeparators(path)));
+		return;
+	}
+	m_editor_status->setStyleSheet({});
+	m_editor_status->setText(
+	    tr("Opened %1 in external editor. Use Reload in Local after saving external changes.")
+	        .arg(QDir::toNativeSeparators(path)));
+}
+
+void PatchesDialog::ResetPatchEditor() {
+	m_editor->setPlainText(
+	    Cheats::CreateTemplateJson(m_game_name, m_title_id, m_version, m_process));
+}
+
+void PatchesDialog::ValidatePatchEditor() {
+	QJsonDocument document;
+	int           error_line = 0;
+	const auto    error =
+	    Cheats::ValidateJsonSyntax(m_editor->toPlainText().toUtf8(), &document, &error_line);
+	m_editor->SetErrorLine(error_line);
+	if (!error.isEmpty()) {
+		m_editor_status->setStyleSheet(QStringLiteral("color: #d9534f;"));
+		m_editor_status->setText(error);
+		return;
+	}
+
+	const auto root = document.object();
+	if (root.value(QStringLiteral("id")).toString().trimmed().isEmpty()) {
+		m_editor_status->setStyleSheet(QStringLiteral("color: #d99b26;"));
+		m_editor_status->setText(tr("Valid JSON, but the \"id\" field is empty."));
+		return;
+	}
+	const auto mods = root.value(QStringLiteral("mods"));
+	if (!mods.isArray() || mods.toArray().isEmpty()) {
+		m_editor_status->setStyleSheet(QStringLiteral("color: #d99b26;"));
+		m_editor_status->setText(tr("Valid JSON (note: \"mods\" array is missing or empty)."));
+		return;
+	}
+	m_editor_status->setStyleSheet({});
+	m_editor_status->setText(tr("Valid JSON."));
+}
+
+void PatchesDialog::SavePatchEditor() {
+	const auto    text = m_editor->toPlainText().toUtf8();
+	QJsonDocument document;
+	const auto    error = Cheats::ValidateJsonSyntax(text, &document);
+	if (!error.isEmpty()) {
+		ValidatePatchEditor();
+		QMessageBox::warning(this, tr("Create Patch"),
+		                     tr("Cannot save invalid JSON:\n%1").arg(error));
+		m_editor->setFocus();
+		return;
+	}
+
+	auto id = document.object().value(QStringLiteral("id")).toString().trimmed().toUpper();
+	if (id.isEmpty()) {
+		id = m_title_id;
+	}
+	static const QRegularExpression safe_id_pattern(QStringLiteral("\\A[A-Za-z0-9._-]+\\z"));
+	if (id.isEmpty() || id == QStringLiteral(".") || id == QStringLiteral("..") ||
+	    !safe_id_pattern.match(id).hasMatch()) {
+		QMessageBox::warning(this, tr("Create Patch"),
+		                     tr("Invalid game ID \"%1\" for the output filename.").arg(id));
+		m_editor->setFocus();
+		return;
+	}
+
+	const auto path = Cheats::IsSupportedTitleId(id)
+	                      ? Cheats::PlanPath(id)
+	                      : QDir(QCoreApplication::applicationDirPath())
+	                            .filePath(QStringLiteral("_Patches/%1.json").arg(id));
+
+	QByteArray output_data = text;
+	if (QFile::exists(path)) {
+		QFile         existing_file(path);
+		QJsonDocument existing_doc;
+		const bool    can_merge = existing_file.open(QIODevice::ReadOnly) &&
+		                       Cheats::ValidateJsonSyntax(existing_file.readAll(), &existing_doc)
+		                           .isEmpty();
+
+		QMessageBox box(
+		    QMessageBox::Question, tr("Create Patch"),
+		    can_merge
+		        ? tr("A patch file already exists at:\n%1\n\nMerge mods into the existing file or "
+		             "replace it?")
+		              .arg(path)
+		        : tr("A patch file already exists at:\n%1\n\nOverwrite it?").arg(path),
+		    QMessageBox::Cancel, this);
+		auto* merge_btn =
+		    can_merge ? box.addButton(tr("Merge"), QMessageBox::AcceptRole) : nullptr;
+		auto* replace_btn = box.addButton(tr("Replace"), QMessageBox::DestructiveRole);
+		box.setDefaultButton(merge_btn != nullptr ? merge_btn : replace_btn);
+		box.exec();
+
+		if (merge_btn != nullptr && box.clickedButton() == merge_btn) {
+			output_data = Cheats::MergePatchMods(existing_doc, document).toJson(QJsonDocument::Indented);
+		} else if (box.clickedButton() != replace_btn) {
+			return;
+		}
+	}
+
+	if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+		QMessageBox::warning(this, tr("Create Patch"),
+		                     tr("Could not create the local patches directory."));
+		return;
+	}
+	QSaveFile output(path);
+	if (!output.open(QIODevice::WriteOnly) || output.write(output_data) != output_data.size() ||
+	    !output.commit()) {
+		QMessageBox::warning(this, tr("Create Patch"),
+		                     tr("Could not save patch file:\n%1").arg(output.errorString()));
+		return;
+	}
+
+	m_editor_status->setStyleSheet({});
+	m_editor_status->setText(tr("Saved to %1").arg(path));
+	if (id.compare(m_title_id, Qt::CaseInsensitive) == 0) {
+		Load();
+	}
 }

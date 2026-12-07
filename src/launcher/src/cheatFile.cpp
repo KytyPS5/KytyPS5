@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -22,6 +23,15 @@ namespace {
 
 QString Tr(const char* text) {
 	return QCoreApplication::translate("Cheats", text);
+}
+
+QString EscapeJsonString(const QString& value) {
+	const auto serialized = QJsonDocument(QJsonArray {value}).toJson(QJsonDocument::Compact);
+	// QJsonDocument serializes ["..."], so strip the outer brackets.
+	if (serialized.size() >= 2) {
+		return QString::fromUtf8(serialized.mid(1, serialized.size() - 2));
+	}
+	return QStringLiteral("\"\"");
 }
 
 QString ValidateDocument(const QJsonDocument& document) {
@@ -276,6 +286,139 @@ QString SaveDocument(const QString& path, const QJsonDocument& document,
 		return Tr("Could not save cheat file: %1").arg(output.errorString());
 	}
 	return {};
+}
+
+QString CreateTemplateJson(const QString& name, const QString& title_id, const QString& version,
+                           const QString& process) {
+	return QStringLiteral("{\n"
+	                      "  \"name\": %1,\n"
+	                      "  \"id\": %2,\n"
+	                      "  \"version\": %3,\n"
+	                      "  \"process\": %4,\n"
+	                      "  \"mods\": [\n"
+	                      "    {\n"
+	                      "      \"name\": \"\",\n"
+	                      "      \"description\": \"\",\n"
+	                      "      \"type\": \"checkbox\",\n"
+	                      "      \"memory\": [\n"
+	                      "        {\n"
+	                      "          \"offset\": \"\",\n"
+	                      "          \"on\": \"\",\n"
+	                      "          \"off\": \"\"\n"
+	                      "        }\n"
+	                      "      ]\n"
+	                      "    }\n"
+	                      "  ],\n"
+	                      "  \"credits\": [\n"
+	                      "    \"\"\n"
+	                      "  ]\n"
+	                      "}\n")
+	    .arg(EscapeJsonString(name), EscapeJsonString(title_id.trimmed().toUpper()),
+	         EscapeJsonString(version), EscapeJsonString(process));
+}
+
+QString ValidateJsonSyntax(const QByteArray& data, QJsonDocument* document, int* error_line) {
+	if (document != nullptr) {
+		*document = {};
+	}
+	if (error_line != nullptr) {
+		*error_line = 0;
+	}
+	if (data.trimmed().isEmpty()) {
+		return Tr("JSON is empty.");
+	}
+	QJsonParseError parse_error;
+	const auto      parsed = QJsonDocument::fromJson(data, &parse_error);
+	if (parse_error.error != QJsonParseError::NoError) {
+		const qsizetype offset =
+		    qBound(qsizetype {0}, static_cast<qsizetype>(parse_error.offset), data.size());
+		const auto      prefix  = data.left(offset);
+		const int       line    = static_cast<int>(prefix.count('\n')) + 1;
+		const qsizetype last_nl = prefix.lastIndexOf('\n');
+		const int       column =
+		    static_cast<int>(last_nl < 0 ? offset : (offset - last_nl - 1)) + 1;
+		if (error_line != nullptr) {
+			*error_line = line;
+		}
+		return Tr("JSON syntax error at line %1, column %2: %3")
+		    .arg(line)
+		    .arg(column)
+		    .arg(parse_error.errorString());
+	}
+	if (!parsed.isObject()) {
+		if (error_line != nullptr) {
+			*error_line = 1;
+		}
+		return Tr("Root JSON value must be an object.");
+	}
+	if (document != nullptr) {
+		*document = parsed;
+	}
+	return {};
+}
+
+QJsonDocument MergePatchMods(const QJsonDocument& existing, const QJsonDocument& incoming) {
+	if (!existing.isObject()) {
+		return incoming;
+	}
+	if (!incoming.isObject()) {
+		return existing;
+	}
+
+	auto                 root = existing.object();
+	auto                 mods = root.value(QStringLiteral("mods")).toArray();
+	QHash<QString, int>  name_to_index;
+	for (int i = 0; i < mods.size(); ++i) {
+		const auto mod_name = mods[i].toObject().value(QStringLiteral("name")).toString();
+		if (!mod_name.isEmpty() && !name_to_index.contains(mod_name)) {
+			name_to_index.insert(mod_name, i);
+		}
+	}
+
+	const auto incoming_obj = incoming.object();
+	for (const auto& value: incoming_obj.value(QStringLiteral("mods")).toArray()) {
+		if (!value.isObject()) {
+			continue;
+		}
+		auto       mod      = value.toObject();
+		const auto mod_name = mod.value(QStringLiteral("name")).toString();
+		if (!mod_name.isEmpty() && name_to_index.contains(mod_name)) {
+			const int  idx          = name_to_index.value(mod_name);
+			const auto existing_mod = mods[idx].toObject();
+			if (!mod.contains(QStringLiteral("enabled")) &&
+			    existing_mod.contains(QStringLiteral("enabled"))) {
+				mod.insert(QStringLiteral("enabled"),
+				           existing_mod.value(QStringLiteral("enabled")));
+			}
+			mods[idx] = mod;
+		} else {
+			if (!mod_name.isEmpty()) {
+				name_to_index.insert(mod_name, static_cast<int>(mods.size()));
+			}
+			mods.append(mod);
+		}
+	}
+	root.insert(QStringLiteral("mods"), mods);
+
+	auto          credits = root.value(QStringLiteral("credits")).toArray();
+	QSet<QString> existing_credits;
+	for (const auto& c: credits) {
+		if (c.isString()) {
+			existing_credits.insert(c.toString());
+		}
+	}
+	for (const auto& c: incoming_obj.value(QStringLiteral("credits")).toArray()) {
+		const auto credit = c.toString();
+		if (!credit.isEmpty() && !existing_credits.contains(credit)) {
+			existing_credits.insert(credit);
+			credits.append(credit);
+		}
+	}
+	if (!credits.isEmpty()) {
+		root.insert(QStringLiteral("credits"), credits);
+	}
+
+	return QJsonDocument(root);
 }
 
 } // namespace Cheats

@@ -3,6 +3,7 @@
 #include "additionalContentDialog.h"
 #include "cheatFile.h"
 #include "common/archive.h"
+#include "common/systemInfo.h"
 #include "common/trophies.h"
 #include "compatibilityDatabase.h"
 #include "configuration.h"
@@ -11,6 +12,7 @@
 #include "gameContent.h"
 #include "gameViews.h"
 #include "inputMappingDialog.h"
+#include "kytyGitVersion.h"
 #include "mainDialog.h"
 #include "patchesDialog.h"
 #include "trophyViewerDialog.h"
@@ -19,6 +21,7 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QCursor>
@@ -41,6 +44,7 @@
 #include <QListView>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QPainter>
 #include <QPalette>
 #include <QPointer>
@@ -55,11 +59,20 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStyle>
+#include <QSysInfo>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
+#include <QUrlQuery>
+#include <QVersionNumber>
 #include <QtConcurrentRun>
 #include <QtCore>
+
+#if QT_CONFIG(vulkan)
+#include <QVulkanFunctions>
+#include <QVulkanInstance>
+#include <vulkan/vulkan.h>
+#endif
 
 #ifdef __linux__
 #include <QDBusConnection>
@@ -67,9 +80,21 @@
 #include <QDBusPendingCallWatcher>
 #endif
 
+#if defined(_WIN32)
+#include <windows.h> // IWYU pragma: keep
+#include <winreg.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
+#include <iterator>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "ui_configuration_list_widget.h"
@@ -85,6 +110,556 @@ constexpr char CONF_ADDONS_DIR[]   = "addons_dir";
 constexpr char CONF_ADDCONT[]      = "AdditionalContent";
 constexpr char CONF_GLOBAL[]       = "GlobalConfiguration";
 constexpr char SAVE_DATA_DIR[]     = "_SaveData";
+
+namespace {
+
+struct ReportField {
+	const char* id;
+	QString     value;
+};
+
+struct RegistryGpuInfo {
+	QString driver_version;
+	quint64 vram_bytes = 0;
+};
+
+struct GpuReport {
+	QString description;
+	quint64 vram_bytes = 0;
+};
+
+struct HostReport {
+	QString os;
+	QString cpu;
+	QString gpu;
+	QString memory;
+};
+
+#if defined(_WIN32)
+QString RegistryString(HKEY root, const QString& path, const QString& value_name) {
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(root, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key) !=
+	    ERROR_SUCCESS) {
+		return {};
+	}
+
+	const auto name = reinterpret_cast<LPCWSTR>(value_name.utf16());
+	DWORD      type = 0;
+	DWORD      size = 0;
+	if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+	    (type != REG_SZ && type != REG_EXPAND_SZ) || size == 0) {
+		RegCloseKey(key);
+		return {};
+	}
+
+	const auto   characters = static_cast<size_t>(size) / sizeof(wchar_t);
+	std::wstring buffer(characters + 1, L'\0');
+	DWORD        actual = static_cast<DWORD>(characters * sizeof(wchar_t));
+	const auto   result = RegQueryValueExW(key, name, nullptr, nullptr,
+	                                       reinterpret_cast<LPBYTE>(buffer.data()), &actual);
+	RegCloseKey(key);
+	return result == ERROR_SUCCESS ? QString::fromStdWString(buffer.c_str()) : QString();
+}
+
+bool RegistryDWord(HKEY root, const QString& path, const QString& value_name, DWORD* result) {
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(root, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key) !=
+	    ERROR_SUCCESS) {
+		return false;
+	}
+
+	DWORD      type  = 0;
+	DWORD      size  = sizeof(DWORD);
+	DWORD      value = 0;
+	const auto ok =
+	    RegQueryValueExW(key, reinterpret_cast<LPCWSTR>(value_name.utf16()), nullptr, &type,
+	                     reinterpret_cast<LPBYTE>(&value), &size) == ERROR_SUCCESS &&
+	    type == REG_DWORD && size >= sizeof(DWORD);
+	RegCloseKey(key);
+	if (ok) {
+		*result = value;
+	}
+	return ok;
+}
+
+bool RegistryQWord(HKEY root, const QString& path, const QString& value_name, quint64* result) {
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(root, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key) !=
+	    ERROR_SUCCESS) {
+		return false;
+	}
+
+	DWORD      type  = 0;
+	DWORD      size  = sizeof(quint64);
+	quint64    value = 0;
+	const auto ok =
+	    RegQueryValueExW(key, reinterpret_cast<LPCWSTR>(value_name.utf16()), nullptr, &type,
+	                     reinterpret_cast<LPBYTE>(&value), &size) == ERROR_SUCCESS &&
+	    type == REG_QWORD && size >= sizeof(quint64);
+	RegCloseKey(key);
+	if (ok) {
+		*result = value;
+	}
+	return ok;
+}
+
+QStringList RegistrySubKeys(HKEY root, const QString& path) {
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(root, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key) !=
+	    ERROR_SUCCESS) {
+		return {};
+	}
+
+	QStringList keys;
+	DWORD       index = 0;
+	wchar_t     name[256];
+	while (true) {
+		DWORD size = static_cast<DWORD>(std::size(name));
+		if (RegEnumKeyExW(key, index++, name, &size, nullptr, nullptr, nullptr, nullptr) !=
+		    ERROR_SUCCESS) {
+			break;
+		}
+		keys.append(QString::fromWCharArray(name, size));
+	}
+	RegCloseKey(key);
+	return keys;
+}
+
+RegistryGpuInfo FindRegistryGpu(quint32 vendor_id, quint32 device_id) {
+	RegistryGpuInfo info;
+	const QString   base = QStringLiteral(
+	    "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}");
+	static const QRegularExpression id_pattern(
+	    QStringLiteral("VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})"));
+
+	for (const auto& subkey: RegistrySubKeys(HKEY_LOCAL_MACHINE, base)) {
+		if (subkey.size() != 4 ||
+		    !std::all_of(subkey.begin(), subkey.end(), [](QChar c) { return c.isDigit(); })) {
+			continue;
+		}
+
+		const auto path = base + QLatin1Char('\\') + subkey;
+		const auto matching =
+		    RegistryString(HKEY_LOCAL_MACHINE, path, QStringLiteral("MatchingDeviceId"));
+		const auto match = id_pattern.match(matching);
+		if (!match.hasMatch() || match.captured(1).toUInt(nullptr, 16) != vendor_id ||
+		    match.captured(2).toUInt(nullptr, 16) != device_id) {
+			continue;
+		}
+
+		info.driver_version =
+		    RegistryString(HKEY_LOCAL_MACHINE, path, QStringLiteral("DriverVersion"));
+		quint64 vram = 0;
+		if (RegistryQWord(HKEY_LOCAL_MACHINE, path,
+		                  QStringLiteral("HardwareInformation.qwMemorySize"), &vram)) {
+			info.vram_bytes = vram;
+		}
+		return info;
+	}
+
+	return info;
+}
+#endif
+
+quint64 SystemMemoryBytes() {
+#if defined(_WIN32)
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	return GlobalMemoryStatusEx(&status) ? status.ullTotalPhys : 0;
+#elif defined(__APPLE__)
+	uint64_t memory = 0;
+	size_t   size   = sizeof(memory);
+	return sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 ? memory : 0;
+#elif defined(__linux__)
+	struct sysinfo info {};
+	return sysinfo(&info) == 0 ? static_cast<quint64>(info.totalram) * info.mem_unit : 0;
+#else
+	return 0;
+#endif
+}
+
+QString OsDescription() {
+#if defined(_WIN32)
+	{
+		QStringList parts;
+		const auto  add = [&parts](const QString& value) {
+			if (!value.trimmed().isEmpty()) {
+				parts.append(value.trimmed());
+			}
+		};
+
+		const QString base = QStringLiteral("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+		auto product_name = RegistryString(HKEY_LOCAL_MACHINE, base, QStringLiteral("ProductName"));
+		QString    build = RegistryString(HKEY_LOCAL_MACHINE, base, QStringLiteral("CurrentBuild"));
+		if (build.toInt() >= 22000 && product_name.startsWith(QLatin1String("Windows 10"))) {
+			product_name.replace(0, 10, QStringLiteral("Windows 11"));
+		}
+		add(product_name);
+		add(RegistryString(HKEY_LOCAL_MACHINE, base, QStringLiteral("DisplayVersion")));
+
+		DWORD ubr = 0;
+		if (!build.isEmpty() &&
+		    RegistryDWord(HKEY_LOCAL_MACHINE, base, QStringLiteral("UBR"), &ubr)) {
+			build += QLatin1Char('.');
+			build += QString::number(ubr);
+		}
+		if (!build.isEmpty()) {
+			parts.append(QStringLiteral("build %1").arg(build));
+		}
+		if (!parts.isEmpty()) {
+			return parts.join(QLatin1Char(' '));
+		}
+	}
+#endif
+
+	QStringList parts;
+	const auto  add = [&parts](const QString& value) {
+		if (!value.trimmed().isEmpty()) {
+			parts.append(value.trimmed());
+		}
+	};
+	const auto pretty = QSysInfo::prettyProductName().trimmed();
+	add(pretty);
+	const auto product_version = QSysInfo::productVersion().trimmed();
+	if (!product_version.isEmpty() && !pretty.contains(product_version, Qt::CaseInsensitive)) {
+		add(product_version);
+	}
+	const auto kernel_version = QSysInfo::kernelVersion().trimmed();
+	if (!kernel_version.isEmpty()) {
+		add(QStringLiteral("kernel %1").arg(kernel_version));
+	}
+	return parts.join(QLatin1Char(' '));
+}
+
+QString CpuDescription() {
+	const auto name = Common::GetSystemInfo().ProcessorName;
+	const auto text =
+	    QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size())).simplified();
+	return text.isEmpty() ? QSysInfo::currentCpuArchitecture() : text;
+}
+
+QString KytyVersion() {
+	const auto describe = QString::fromLatin1(KYTY_GIT_VERSION).trimmed();
+	if (describe.isEmpty() || describe == QLatin1String("unknown")) {
+		return QString::fromLatin1(KYTY_VERSION);
+	}
+	return describe;
+}
+
+QString CompatibilityStatusText(Configuration::GameStatus status) {
+	switch (status) {
+		case Configuration::GameStatus::InGame: return QStringLiteral("In game");
+		case Configuration::GameStatus::Logo: return QStringLiteral("Logo");
+		case Configuration::GameStatus::DoesntBoot: return QStringLiteral("Doesn't boot");
+		case Configuration::GameStatus::MainMenu: return QStringLiteral("Main menu");
+		case Configuration::GameStatus::Unknown: break;
+	}
+	return {};
+}
+
+QString FormatMemory(quint64 bytes, const char* unit) {
+	if (bytes == 0) {
+		return QStringLiteral("Unknown %1").arg(QLatin1String(unit));
+	}
+
+	const double gib  = bytes / 1073741824.0;
+	QString      text = QString::number(gib, 'f', 1);
+	if (text.endsWith(QLatin1String(".0"))) {
+		text.chop(2);
+	}
+	return text + QStringLiteral(" GB ") + QLatin1String(unit);
+}
+
+QString MemoryDescription(quint64 ram_bytes, quint64 vram_bytes) {
+	return FormatMemory(ram_bytes, "RAM") + QStringLiteral(" / ") +
+	       FormatMemory(vram_bytes, "VRAM");
+}
+
+#if QT_CONFIG(vulkan)
+struct VulkanDeviceReport {
+	VkPhysicalDevice           handle = nullptr;
+	VkPhysicalDeviceProperties properties {};
+	QString                    driver_name;
+	QString                    driver_info;
+	quint64                    vram_bytes = 0;
+	bool                       eligible   = false;
+};
+
+bool IsVulkanDeviceEligible(QVulkanFunctions* functions, VkPhysicalDevice handle,
+                            const VkPhysicalDeviceProperties& properties) {
+	if (properties.apiVersion < VK_API_VERSION_1_3 ||
+	    properties.limits.maxSamplerAnisotropy < 16.0f) {
+		return false;
+	}
+
+	uint32_t queue_count = 0;
+	functions->vkGetPhysicalDeviceQueueFamilyProperties(handle, &queue_count, nullptr);
+	if (queue_count == 0) {
+		return false;
+	}
+	std::vector<VkQueueFamilyProperties> queues(queue_count);
+	functions->vkGetPhysicalDeviceQueueFamilyProperties(handle, &queue_count, queues.data());
+	const bool has_universal_queue = std::any_of(
+	    queues.begin(), queues.end(), [](const VkQueueFamilyProperties& q) {
+		    constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+		    return q.queueCount > 0 && (q.queueFlags & required) == required;
+	    });
+	if (!has_universal_queue) {
+		return false;
+	}
+
+	VkPhysicalDeviceImageViewMinLodFeaturesEXT min_lod {};
+	min_lod.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+
+	VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable {};
+	clip_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+	clip_enable.pNext = &min_lod;
+
+	VkPhysicalDeviceDepthClipControlFeaturesEXT clip_control {};
+	clip_control.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+	clip_control.pNext = &clip_enable;
+
+	VkPhysicalDeviceFeatures2 features2 {};
+	features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	features2.pNext = &clip_control;
+	functions->vkGetPhysicalDeviceFeatures2(handle, &features2);
+
+	if (min_lod.minLod != VK_TRUE || clip_control.depthClipControl != VK_TRUE) {
+		return false;
+	}
+#if !defined(__APPLE__)
+	if (clip_enable.depthClipEnable != VK_TRUE || features2.features.depthClamp != VK_TRUE) {
+		return false;
+	}
+#endif
+	return true;
+}
+
+std::vector<VulkanDeviceReport> VulkanDevices() {
+	std::vector<VulkanDeviceReport> devices;
+
+#if defined(__APPLE__)
+	if (!qEnvironmentVariableIsSet("QT_VULKAN_LIB")) {
+		const auto base    = QCoreApplication::applicationDirPath();
+		auto       library = base + QStringLiteral("/libMoltenVK.dylib");
+		if (!QFileInfo::exists(library)) {
+			library = base + QStringLiteral("/../Frameworks/libMoltenVK.dylib");
+		}
+		if (QFileInfo::exists(library)) {
+			qputenv("QT_VULKAN_LIB", library.toUtf8());
+		}
+	}
+#endif
+
+	QVulkanInstance instance;
+	instance.setApiVersion(QVersionNumber(1, 3, 0));
+#if !defined(__APPLE__) && QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+	instance.setFlags(QVulkanInstance::NoPortabilityDrivers);
+#endif
+	if (!instance.create()) {
+		return devices;
+	}
+
+	auto* functions = instance.functions();
+	if (functions == nullptr) {
+		return devices;
+	}
+
+	const auto vk_instance = instance.vkInstance();
+	uint32_t   count       = 0;
+	if (functions->vkEnumeratePhysicalDevices(vk_instance, &count, nullptr) != VK_SUCCESS ||
+	    count == 0) {
+		return devices;
+	}
+
+	std::vector<VkPhysicalDevice> handles(count);
+	if (functions->vkEnumeratePhysicalDevices(vk_instance, &count, handles.data()) != VK_SUCCESS) {
+		return devices;
+	}
+	handles.resize(count);
+
+	for (const auto handle: handles) {
+		VulkanDeviceReport device;
+		device.handle = handle;
+		functions->vkGetPhysicalDeviceProperties(handle, &device.properties);
+
+		if (device.properties.apiVersion >= VK_API_VERSION_1_2) {
+			VkPhysicalDeviceProperties2      properties2 {};
+			VkPhysicalDeviceDriverProperties driver_properties {};
+			properties2.sType       = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			properties2.pNext       = &driver_properties;
+			driver_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+			functions->vkGetPhysicalDeviceProperties2(handle, &properties2);
+			device.driver_name = QString::fromUtf8(driver_properties.driverName);
+			device.driver_info = QString::fromUtf8(driver_properties.driverInfo);
+		}
+		device.eligible = IsVulkanDeviceEligible(functions, handle, device.properties);
+
+		VkPhysicalDeviceMemoryProperties memory_properties {};
+		functions->vkGetPhysicalDeviceMemoryProperties(handle, &memory_properties);
+		for (uint32_t heap = 0; heap < memory_properties.memoryHeapCount; heap++) {
+			if (memory_properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+				device.vram_bytes += memory_properties.memoryHeaps[heap].size;
+			}
+		}
+		devices.push_back(device);
+	}
+
+	return devices;
+}
+
+const VulkanDeviceReport* SelectVulkanDevice(const std::vector<VulkanDeviceReport>& devices,
+                                             int                                    gpu_index) {
+	if (devices.empty()) {
+		return nullptr;
+	}
+	if (gpu_index >= 0 && gpu_index < static_cast<int>(devices.size())) {
+		return &devices[static_cast<size_t>(gpu_index)];
+	}
+
+	const VulkanDeviceReport* best = nullptr;
+	for (const auto& device: devices) {
+		if (!device.eligible) {
+			continue;
+		}
+		if (best == nullptr ||
+		    device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+			best = &device;
+		}
+	}
+	if (best != nullptr) {
+		return best;
+	}
+
+	int selected = -1;
+	for (size_t index = 0; index < devices.size(); index++) {
+		if (devices[index].properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+			selected = static_cast<int>(index);
+		}
+	}
+	return &devices[selected >= 0 ? static_cast<size_t>(selected) : 0];
+}
+#endif
+
+GpuReport GpuReportForIndex(int gpu_index) {
+#if QT_CONFIG(vulkan)
+	const auto  devices = VulkanDevices();
+	const auto* device  = SelectVulkanDevice(devices, gpu_index);
+	GpuReport   report;
+	if (device == nullptr) {
+		report.description = QStringLiteral("Unknown");
+		return report;
+	}
+
+	report.description = QString::fromUtf8(device->properties.deviceName).simplified();
+	if (report.description.isEmpty()) {
+		report.description = QStringLiteral("Unknown");
+	}
+
+	QString driver = device->driver_info;
+	if (driver.isEmpty()) {
+		driver = device->driver_name;
+	}
+	quint64 vram = device->vram_bytes;
+#if defined(_WIN32)
+	const auto registry = FindRegistryGpu(device->properties.vendorID, device->properties.deviceID);
+	if (driver.isEmpty()) {
+		driver = registry.driver_version;
+	}
+	if (registry.vram_bytes != 0) {
+		vram = registry.vram_bytes;
+	}
+#endif
+	if (!driver.isEmpty()) {
+		report.description += QStringLiteral(", driver %1").arg(driver);
+	}
+	report.vram_bytes = vram;
+	return report;
+#else
+	Q_UNUSED(gpu_index);
+	GpuReport report;
+	report.description = QStringLiteral("Unknown");
+	return report;
+#endif
+}
+
+HostReport GameStatusHostReport(int gpu_index) {
+	const auto gpu = GpuReportForIndex(gpu_index);
+
+	HostReport report;
+	report.os     = OsDescription();
+	report.cpu    = CpuDescription();
+	report.gpu    = gpu.description;
+	report.memory = MemoryDescription(SystemMemoryBytes(), gpu.vram_bytes);
+	return report;
+}
+
+std::vector<ReportField> GameStatusReportFields(const Configuration& info) {
+	std::vector<ReportField> fields;
+	const auto               add = [&fields](const char* id, const QString& value) {
+		if (!value.trimmed().isEmpty()) {
+			fields.push_back({id, value});
+		}
+	};
+
+	auto title = info.name.trimmed().isEmpty() ? info.title_id.trimmed() : info.name.trimmed();
+	if (title.isEmpty()) {
+		title = QStringLiteral("Unknown");
+	}
+	add("title", QStringLiteral("[GAME STATUS]: %1").arg(title));
+	add("game-title", title);
+	add("game-id",
+	    info.title_id.trimmed().isEmpty() ? QStringLiteral("Unknown") : info.title_id.trimmed());
+	add("kyty-version", KytyVersion());
+
+	const auto host = GameStatusHostReport(info.gpu_index);
+	add("os", host.os);
+	add("cpu", host.cpu);
+	add("gpu", host.gpu);
+	add("ram-vram", host.memory);
+	add("steps-to-reproduce", QStringLiteral("1. Open KytyPS5.\n2. Boot the game.\n3. "));
+	add("compatibility-status", CompatibilityStatusText(info.game_status));
+	return fields;
+}
+
+QUrl GameStatusReportUrl(const Configuration& info) {
+	QUrlQuery query;
+	query.addQueryItem(QStringLiteral("template"), QStringLiteral("kytyps5-game-emulation.yaml"));
+	for (const auto& field: GameStatusReportFields(info)) {
+		query.addQueryItem(QString::fromLatin1(field.id),
+		                   QString::fromLatin1(QUrl::toPercentEncoding(field.value)));
+	}
+	return QUrl(QStringLiteral("https://github.com/KytyPS5/KytyPS5/issues/new?") +
+	            query.toString(QUrl::FullyEncoded));
+}
+
+QString GameLogFile(const Configuration& info, const QString& runtime_directory) {
+	auto file = info.printf_output_file.trimmed();
+	if (file.isEmpty()) {
+		file = QStringLiteral("_kyty.txt");
+	}
+	if (QFileInfo(file).isAbsolute()) {
+		return QDir::cleanPath(file);
+	}
+	if (runtime_directory.isEmpty()) {
+		return {};
+	}
+	return QDir::cleanPath(QDir(runtime_directory).absoluteFilePath(file));
+}
+
+QString ReadLogTitleId(const QString& log_path) {
+	QFile file(log_path);
+	if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+		return {};
+	}
+	const auto header = QString::fromUtf8(file.read(4096));
+	static const QRegularExpression pattern(
+	    QStringLiteral("^Title ID:\\s*(\\S+)"), QRegularExpression::MultilineOption);
+	const auto match = pattern.match(header);
+	return match.hasMatch() ? match.captured(1).trimmed() : QString();
+}
+
+} // namespace
 
 static QString NormalizeGameDirectory(const QString& dir) {
 	const auto trimmed = dir.trimmed();
@@ -1216,6 +1791,52 @@ void ConfigurationListWidget::compress_game() {
 	    }));
 }
 
+void ConfigurationListWidget::report_game_status() {
+	auto* item = static_cast<ConfigurationItem*>(m_ui->cfgs_list->currentItem());
+	if (item == nullptr) {
+		return;
+	}
+
+	const auto config        = CreateConfiguration(*item);
+	const bool file_logging  = config->printf_direction == Configuration::LogDirection::File;
+	const auto log_path      = GameLogFile(*config, m_runtime_directory);
+	const bool log_found     = !log_path.isEmpty() && QFileInfo::exists(log_path);
+	const auto expected_id   = config->title_id.trimmed();
+	const auto log_title_id  = log_found ? ReadLogTitleId(log_path) : QString();
+	const bool log_mismatch  = !expected_id.isEmpty() && !log_title_id.isEmpty() &&
+	                          log_title_id.compare(expected_id, Qt::CaseInsensitive) != 0;
+	const bool copy_log = file_logging && log_found && !log_mismatch;
+	if (copy_log) {
+		auto* mime = new QMimeData;
+		mime->setUrls(QList<QUrl> {QUrl::fromLocalFile(log_path)});
+		QApplication::clipboard()->setMimeData(mime);
+	}
+
+	if (!QDesktopServices::openUrl(GameStatusReportUrl(*config))) {
+		QMessageBox::warning(this, tr("Report game status"),
+		                     tr("Could not open the issue form in the default browser."));
+		return;
+	}
+	if (!file_logging) {
+		QMessageBox::warning(
+		    this, tr("Report game status"),
+		    tr("File logging is disabled for this game, so no log file was copied to the "
+		       "clipboard.\nSet log output to File and re-run the game, or attach the log "
+		       "manually."));
+	} else if (!log_found) {
+		QMessageBox::warning(this, tr("Report game status"),
+		                     log_path.isEmpty()
+		                         ? tr("KytyPS5 log file not found.")
+		                         : tr("KytyPS5 log file not found:\n%1").arg(log_path));
+	} else if (log_mismatch) {
+		QMessageBox::warning(
+		    this, tr("Report game status"),
+		    tr("The log file belongs to another game (%1), so it was not copied to the "
+		       "clipboard.\nRe-run this game with file logging enabled to generate its log.")
+		        .arg(log_title_id));
+	}
+}
+
 void ConfigurationListWidget::filter_configurations(const QString& text) {
 	const auto query              = text.trimmed();
 	const bool has_query          = !query.isEmpty();
@@ -1351,6 +1972,8 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 	QAction* action_remove_save_data =
 	    menu.addAction(style()->standardIcon(QStyle::SP_DialogDiscardButton),
 	                   tr("Remove save data..."), this, SLOT(remove_save_data()));
+	QAction* action_report_status =
+	    menu.addAction(tr("Report game status"), this, SLOT(report_game_status()));
 	menu.addSeparator();
 	QAction* action_edit =
 	    menu.addAction(style()->standardIcon(QStyle::SP_FileIcon), tr("Edit game config..."),
@@ -1373,6 +1996,7 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		action_view_trophies->setDisabled(!has_trophy_data);
 		action_compress->setDisabled(item->IsRunning() || !QDir(base).exists());
 		action_remove_save_data->setDisabled(item->IsRunning() || save_data_dirs.isEmpty());
+		action_report_status->setDisabled(item->IsRunning());
 		action_edit->setDisabled(item->IsRunning());
 		action_delete->setDisabled(item->IsRunning() || !item->GetInfo().custom_settings);
 	} else {
@@ -1381,6 +2005,7 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		action_view_trophies->setDisabled(true);
 		action_compress->setDisabled(true);
 		action_remove_save_data->setDisabled(true);
+		action_report_status->setDisabled(true);
 		action_edit->setDisabled(true);
 		action_delete->setDisabled(true);
 	}

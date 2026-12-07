@@ -65,11 +65,14 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVersionNumber>
+#include <QtConcurrentRun>
+#include <QtCore>
+
+#if QT_CONFIG(vulkan)
 #include <QVulkanFunctions>
 #include <QVulkanInstance>
 #include <vulkan/vulkan.h>
-#include <QtConcurrentRun>
-#include <QtCore>
+#endif
 
 #ifdef __linux__
 #include <QDBusConnection>

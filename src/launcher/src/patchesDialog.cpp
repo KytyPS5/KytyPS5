@@ -624,67 +624,96 @@ void PatchesDialog::OpenInExternalEditor() {
 	                      : QDir(QCoreApplication::applicationDirPath())
 	                            .filePath(QStringLiteral("_Patches/%1.json").arg(id));
 
-	QString target_path = path;
-	if (!QFile::exists(path)) {
+	const bool is_valid_patch =
+	    Cheats::ValidateJsonSyntax(editor_bytes, &document).isEmpty() &&
+	    Cheats::ValidatePatchContent(document).isEmpty();
+
+	auto write_temp_file = [&]() -> QString {
+		QTemporaryFile temp(
+		    QDir::temp().filePath(QStringLiteral("kyty_%1_XXXXXX.json").arg(id)));
+		temp.setAutoRemove(false);
+		if (!temp.open() || temp.write(editor_bytes) != editor_bytes.size()) {
+			QMessageBox::warning(
+			    this, tr("Open in External Editor"),
+			    tr("Could not create temporary patch file:\n%1").arg(temp.errorString()));
+			return {};
+		}
+		const auto temp_path = temp.fileName();
+		temp.close();
+		return temp_path;
+	};
+
+	auto write_active_file = [&]() -> bool {
 		if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
 			QMessageBox::warning(this, tr("Open in External Editor"),
 			                     tr("Could not create the local patches directory."));
-			return;
+			return false;
 		}
 		QSaveFile output(path);
-		if (!output.open(QIODevice::WriteOnly) || output.write(editor_bytes) != editor_bytes.size() ||
-		    !output.commit()) {
-			QMessageBox::warning(
-			    this, tr("Open in External Editor"),
-			    tr("Could not create patch file:\n%1").arg(output.errorString()));
-			return;
+		if (!output.open(QIODevice::WriteOnly) ||
+		    output.write(editor_bytes) != editor_bytes.size() || !output.commit()) {
+			QMessageBox::warning(this, tr("Open in External Editor"),
+			                     tr("Could not save patch file:\n%1").arg(output.errorString()));
+			return false;
 		}
+		m_editor->document()->setModified(false);
 		if (id.compare(m_title_id, Qt::CaseInsensitive) == 0) {
 			Load();
 		}
+		return true;
+	};
+
+	QString target_path = path;
+	if (!QFile::exists(path)) {
+		if (is_valid_patch) {
+			if (!write_active_file()) {
+				return;
+			}
+		} else {
+			target_path = write_temp_file();
+			if (target_path.isEmpty()) {
+				return;
+			}
+		}
 	} else if (m_editor->document()->isModified()) {
-		QFile disk_file(path);
-		const bool differs_from_disk =
-		    !disk_file.open(QIODevice::ReadOnly) || disk_file.readAll() != editor_bytes;
+		bool differs_from_disk = true;
+		{
+			QFile disk_file(path);
+			if (disk_file.open(QIODevice::ReadOnly)) {
+				differs_from_disk = (disk_file.readAll() != editor_bytes);
+				disk_file.close();
+			}
+		}
 		if (differs_from_disk) {
 			QMessageBox box(
 			    QMessageBox::Question, tr("Open in External Editor"),
-			    tr("The editor has unsaved changes and a patch file already exists at:\n%1\n\n"
-			       "How would you like to open it?")
-			        .arg(QDir::toNativeSeparators(path)),
+			    is_valid_patch
+			        ? tr("The editor has unsaved changes and a patch file already exists at:\n%1\n\n"
+			             "How would you like to open it?")
+			              .arg(QDir::toNativeSeparators(path))
+			        : tr("The editor contains an incomplete or invalid patch draft, and a patch "
+			             "file already exists at:\n%1\n\nOpen a temporary copy of the draft or "
+			             "open the existing file?")
+			              .arg(QDir::toNativeSeparators(path)),
 			    QMessageBox::Cancel, this);
 			auto* temp_btn =
 			    box.addButton(tr("Open Temporary Copy"), QMessageBox::AcceptRole);
-			auto* save_btn = box.addButton(tr("Save and Open"), QMessageBox::DestructiveRole);
+			auto* save_btn =
+			    is_valid_patch ? box.addButton(tr("Save and Open"), QMessageBox::DestructiveRole)
+			                   : nullptr;
 			auto* disk_btn = box.addButton(tr("Open Existing File"), QMessageBox::ActionRole);
 			box.setDefaultButton(temp_btn);
 			box.exec();
 
-			if (box.clickedButton() == save_btn) {
-				QSaveFile output(path);
-				if (!output.open(QIODevice::WriteOnly) ||
-				    output.write(editor_bytes) != editor_bytes.size() || !output.commit()) {
-					QMessageBox::warning(
-					    this, tr("Open in External Editor"),
-					    tr("Could not save patch file:\n%1").arg(output.errorString()));
+			if (save_btn != nullptr && box.clickedButton() == save_btn) {
+				if (!write_active_file()) {
 					return;
-				}
-				m_editor->document()->setModified(false);
-				if (id.compare(m_title_id, Qt::CaseInsensitive) == 0) {
-					Load();
 				}
 			} else if (box.clickedButton() == temp_btn) {
-				QTemporaryFile temp(
-				    QDir::temp().filePath(QStringLiteral("kyty_%1_XXXXXX.json").arg(id)));
-				temp.setAutoRemove(false);
-				if (!temp.open() || temp.write(editor_bytes) != editor_bytes.size()) {
-					QMessageBox::warning(
-					    this, tr("Open in External Editor"),
-					    tr("Could not create temporary patch file:\n%1").arg(temp.errorString()));
+				target_path = write_temp_file();
+				if (target_path.isEmpty()) {
 					return;
 				}
-				target_path = temp.fileName();
-				temp.close();
 			} else if (box.clickedButton() != disk_btn) {
 				return;
 			}

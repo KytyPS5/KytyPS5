@@ -105,6 +105,59 @@ TEST(LauncherCheatTests, MergeKeepsTheOtherCheatsOfAValidLocalFile) {
 	          QStringList({"B=off", "D=off"}));
 }
 
+TEST(LauncherCheatTests, CreateTemplateJsonProducesValidPrefilledJson) {
+	const auto json = Cheats::CreateTemplateJson("Game \"Title\" \\ Test", "ppsa01474",
+	                                             "01.005.003", "eboot.bin");
+	QJsonDocument doc;
+	EXPECT_EQ(Cheats::ValidateJsonSyntax(json.toUtf8(), &doc), "");
+	const auto root = doc.object();
+	EXPECT_EQ(root.value("name").toString(), "Game \"Title\" \\ Test");
+	EXPECT_EQ(root.value("id").toString(), "PPSA01474");
+	EXPECT_EQ(root.value("version").toString(), "01.005.003");
+	EXPECT_EQ(root.value("process").toString(), "eboot.bin");
+	EXPECT_TRUE(root.value("mods").isArray());
+	EXPECT_EQ(root.value("mods").toArray().size(), 1);
+	EXPECT_TRUE(root.value("credits").isArray());
+}
+
+TEST(LauncherCheatTests, ValidateJsonSyntaxReportsErrorsWithLineAndColumn) {
+	EXPECT_EQ(Cheats::ValidateJsonSyntax("   \n  "), "JSON is empty.");
+	EXPECT_EQ(Cheats::ValidateJsonSyntax("[]"), "Root JSON value must be an object.");
+
+	const auto missing_comma = "{\n  \"name\": \"Test\"\n  \"id\": \"PPSA00001\"\n}";
+	int        error_line    = 0;
+	const auto err           = Cheats::ValidateJsonSyntax(missing_comma, nullptr, &error_line);
+	EXPECT_TRUE(err.contains("line 3"));
+	EXPECT_EQ(error_line, 3);
+}
+
+TEST(LauncherCheatTests, MergePatchModsAppendsNewAndUpdatesMatchingByName) {
+	const auto existing = Plan("01.000.000", {Mod("Inf Ammo"), Mod("Inf HP")});
+	auto       updated_hp = Mod("Inf HP");
+	updated_hp.remove("enabled");
+	updated_hp.insert("description", "God mode");
+	const auto incoming = Plan("01.000.000", {updated_hp, Mod("Inf Coins")});
+
+	const auto merged = Cheats::MergePatchMods(existing, incoming);
+	const auto mods   = merged.object().value("mods").toArray();
+	ASSERT_EQ(mods.size(), 3);
+	EXPECT_EQ(mods[0].toObject().value("name").toString(), "Inf Ammo");
+	EXPECT_EQ(mods[1].toObject().value("name").toString(), "Inf HP");
+	EXPECT_EQ(mods[1].toObject().value("description").toString(), "God mode");
+	EXPECT_TRUE(mods[1].toObject().value("enabled").toBool());
+	EXPECT_EQ(mods[2].toObject().value("name").toString(), "Inf Coins");
+}
+
+TEST(LauncherCheatTests, ValidatePatchContentRejectsUnfinishedTemplateAndAcceptsValidPatch) {
+	const auto template_json =
+	    Cheats::CreateTemplateJson("Game", "PPSA00001", "01.000.000", "eboot.bin");
+	QJsonDocument template_doc;
+	ASSERT_EQ(Cheats::ValidateJsonSyntax(template_json.toUtf8(), &template_doc), "");
+	EXPECT_NE(Cheats::ValidatePatchContent(template_doc), "");
+
+	EXPECT_EQ(Cheats::ValidatePatchContent(Plan("01.000.000", {Mod("Inf HP")})), "");
+}
+
 int main(int argc, char** argv) {
 	testing::InitGoogleTest(&argc, argv);
 	return RUN_ALL_TESTS();

@@ -27,6 +27,15 @@ namespace Cheats {
 [[nodiscard]] QString SaveDocument(const QString& path, const QJsonDocument& document,
                                    const QByteArray& expected_data);
 
+[[nodiscard]] QString CreateTemplateJson(const QString& name, const QString& title_id,
+                                         const QString& version, const QString& process);
+[[nodiscard]] QString ValidateJsonSyntax(const QByteArray& data,
+                                         QJsonDocument*    document   = nullptr,
+                                         int*              error_line = nullptr);
+[[nodiscard]] QString ValidatePatchContent(const QJsonDocument& document);
+[[nodiscard]] QJsonDocument MergePatchMods(const QJsonDocument& existing,
+                                           const QJsonDocument& incoming);
+
 } // namespace Cheats
 
 #endif // CHEAT_FILE_H

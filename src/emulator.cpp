@@ -77,15 +77,22 @@ static void MountOrCreateDir(const std::filesystem::path& dir, const std::string
 	LOGF("Mounted %s -> %s\n", point.c_str(), dir_text.c_str());
 }
 
-static void MountSandboxDirs() {
-	std::string title_id;
-	if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) {
-		title_id = "UNKNOWN";
-	}
+static bool IsValidTitleIdPathComponent(std::string_view id) {
+	return !id.empty() && id != "." && id != ".." &&
+	       id.find('/') == std::string_view::npos &&
+	       id.find('\\') == std::string_view::npos;
+}
+
+static void MountSandboxDirs(const std::string& resolved_title_id) {
+	const std::string title_id =
+	    IsValidTitleIdPathComponent(resolved_title_id) ? resolved_title_id : "UNKNOWN";
 
 	MountOrCreateDir("_DownloadData/" + title_id, "/download0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
+	// /devlog/app is the console's per-app writable log/data area (nullfs on
+	// user/devlog/app); some titles and patched libcs keep their file root there.
+	MountOrCreateDir("_DevlogData/" + title_id, "/devlog/app");
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
@@ -177,7 +184,7 @@ void Run(const RunOptions& options) {
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
 
-	MountSandboxDirs();
+	MountSandboxDirs(title_id);
 
 	Loader::AddContentLoad(options.addcont_dir, options.addcont, title_id);
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();

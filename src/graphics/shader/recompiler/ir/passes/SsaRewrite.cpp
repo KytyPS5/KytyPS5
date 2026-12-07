@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
 #include <algorithm>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -47,11 +48,17 @@ Value Zero(Type type) {
 
 class Pass {
 public:
+	explicit Pass(std::span<Block* const> reachable) {
+		for (uint32_t index = 0; index < reachable.size(); index++) {
+			order_index[reachable[index]] = index;
+		}
+	}
+
 	void Write(uint32_t tag, Block* block, Value value) { Def(block, tag) = value; }
 
 	Value Read(uint32_t tag, Block* block) {
-		chain.clear();
-		Value result;
+		const size_t chain_base = chain.size();
+		Value        result;
 		while (true) {
 			if (const auto& def = Def(block, tag); !def.IsEmpty()) {
 				result = def;
@@ -65,25 +72,31 @@ public:
 			}
 			if (predecessors.empty()) {
 				result = Zero(TypeOf(tag));
+			} else if (join_depth < MaxJoinDepth && PredecessorsVisitedFirst(block, predecessors)) {
+				result = ReadJoin(tag, block, predecessors);
 			} else {
 				// A join block's phi is the variable's definition there, which breaks cycles.
 				const auto phi = block->PrependNewInst(block->begin(), ValueOpcode::Phi);
 				phi->SetFlags(TypeOf(tag));
 				result = Value(&*phi);
-				pending_phis.push_back({phi, tag});
+				pending_phis.push_back({phi, tag, false});
 			}
 			Write(tag, block, result);
 			break;
 		}
-		for (auto* link: chain) {
-			Write(tag, link, result);
+		for (size_t link = chain_base; link < chain.size(); link++) {
+			Write(tag, chain[link], result);
 		}
+		chain.resize(chain_base);
 		return result;
 	}
 
 	void EvaluatePendingPhis() {
 		for (size_t index = 0; index < pending_phis.size(); index++) {
-			const auto [phi, tag] = pending_phis[index];
+			const auto [phi, tag, filled] = pending_phis[index];
+			if (filled) {
+				continue;
+			}
 			for (auto* predecessor: phi->Parent()->ImmPredecessors()) {
 				phi->AddPhiOperand(predecessor, Read(tag, predecessor));
 			}
@@ -140,7 +153,56 @@ private:
 	struct PendingPhi {
 		Block::iterator phi;
 		uint32_t        tag;
+		bool            filled;
 	};
+
+	static constexpr uint32_t MaxJoinDepth = 64;
+
+	bool PredecessorsVisitedFirst(const Block* block, std::span<Block* const> predecessors) const {
+		const auto own = order_index.find(block);
+		if (own == order_index.end()) {
+			return false;
+		}
+		return std::ranges::all_of(predecessors, [&](const Block* predecessor) {
+			const auto found = order_index.find(predecessor);
+			return found != order_index.end() && found->second < own->second;
+		});
+	}
+
+	Value ReadJoin(uint32_t tag, Block* block, std::span<Block* const> predecessors) {
+		const size_t base = join_values.size();
+		join_depth++;
+		for (auto* predecessor: predecessors) {
+			const auto value = Read(tag, predecessor);
+			join_values.push_back(value);
+		}
+		join_depth--;
+		Value same;
+		bool  trivial = true;
+		for (size_t index = base; index < join_values.size(); index++) {
+			const auto value = join_values[index].Resolve();
+			if (value == same) {
+				continue;
+			}
+			if (!same.IsEmpty()) {
+				trivial = false;
+				break;
+			}
+			same = value;
+		}
+		Value result = same;
+		if (!trivial) {
+			const auto phi = block->PrependNewInst(block->begin(), ValueOpcode::Phi);
+			phi->SetFlags(TypeOf(tag));
+			for (size_t index = 0; index < predecessors.size(); index++) {
+				phi->AddPhiOperand(predecessors[index], join_values[base + index]);
+			}
+			pending_phis.push_back({phi, tag, true});
+			result = Value(&*phi);
+		}
+		join_values.resize(base);
+		return result;
+	}
 
 	Value& Def(Block* block, uint32_t tag) {
 		return tag < Goto ? block->ssa_values[tag] : goto_variables[tag][block];
@@ -149,6 +211,9 @@ private:
 	std::unordered_map<uint32_t, std::unordered_map<Block*, Value>> goto_variables;
 	std::vector<PendingPhi>                                         pending_phis;
 	std::vector<Block*>                                             chain;
+	std::vector<Value>                                              join_values;
+	std::unordered_map<const Block*, uint32_t>                      order_index;
+	uint32_t                                                        join_depth = 0;
 };
 
 // Returns whether the instruction was a register read, which is replaced and removed.
@@ -200,7 +265,7 @@ bool VisitInstruction(Pass& pass, Block* block, Inst& inst) {
 
 // A read must reach the definitions of its dominators, so blocks are visited in reverse
 // post-order from the entry.
-BlockList ReversePostOrder(const BlockList& blocks) {
+std::pair<BlockList, size_t> ReversePostOrder(const BlockList& blocks) {
 	BlockList                              order;
 	std::unordered_set<Block*>             visited {blocks.front()};
 	std::vector<std::pair<Block*, size_t>> stack {{blocks.front(), 0}};
@@ -216,20 +281,23 @@ BlockList ReversePostOrder(const BlockList& blocks) {
 		stack.pop_back();
 	}
 	std::ranges::reverse(order);
+	const size_t reachable = order.size();
 	// Unreachable blocks still hold register reads.
 	for (auto* block: blocks) {
 		if (!visited.contains(block)) {
 			order.push_back(block);
 		}
 	}
-	return order;
+	return {std::move(order), reachable};
 }
 
 } // namespace
 
 void RewriteToSsa(const BlockList& blocks) {
-	Pass pass;
-	for (auto* block: ReversePostOrder(blocks)) {
+	const auto [order, reachable] = ReversePostOrder(blocks);
+	const size_t eager            = blocks.front()->ImmPredecessors().empty() ? reachable : 0;
+	Pass         pass(std::span(order).first(eager));
+	for (auto* block: order) {
 		for (auto inst = block->begin(); inst != block->end();) {
 			inst = VisitInstruction(pass, block, *inst) ? block->Instructions().erase(inst)
 			                                            : std::next(inst);

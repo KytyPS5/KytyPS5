@@ -1715,7 +1715,10 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 		return KERNEL_ERROR_ENOTDIR;
 	}
 
-	if (!g_mount_points->GetDirEntries(path).empty()) {
+	const auto dir_entries = g_mount_points->GetDirEntries(path);
+	if (std::ranges::any_of(dir_entries, [](const Common::File::DirEntry& entry) {
+		    return entry.name != "." && entry.name != "..";
+	    })) {
 		return KERNEL_ERROR_ENOTEMPTY;
 	}
 

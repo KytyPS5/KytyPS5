@@ -1,5 +1,6 @@
 #include "kernel/fileSystem.h"
 
+#include "common/amprPack.h"
 #include "common/archive.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -23,10 +24,13 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <shared_mutex>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::LibKernel::FileSystem {
@@ -47,6 +51,7 @@ public:
 		std::filesystem::path dir;
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
+		std::shared_ptr<Common::AmprPack>      ampr;
 		bool                                   read_only;
 	};
 
@@ -61,10 +66,13 @@ public:
 	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name,
 	                                                bool*            read_only = nullptr);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
+	[[nodiscard]] std::vector<Common::File::DirEntry> GetDirEntries(std::string_view mounted_name);
 
 private:
-	std::vector<MountPair> m_mount_pairs;
-	Common::Mutex          m_mutex;
+	void UmountLocked(const std::string& folder_or_point);
+
+	std::vector<MountPair>    m_mount_pairs;
+	mutable std::shared_mutex m_mutex;
 };
 
 struct File {
@@ -276,11 +284,11 @@ void FileDescriptors::CloseAll() {
 
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
                         bool read_only) {
-	Common::LockGuard lock(m_mutex);
+	std::unique_lock lock(m_mutex);
 
-	auto point_str  = Common::FixDirectorySlash(point);
+	auto point_str = Common::FixDirectorySlash(point);
 
-	Umount(point_str);
+	UmountLocked(point_str);
 
 	MountPair p;
 	p.dir   = folder;
@@ -288,12 +296,26 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	p.archive = Common::OpenArchive(folder);
 	p.read_only = read_only || Common::IsArchivePath(folder);
 
+	// AMPR-packed dumps keep loose files on disk and serve the rest from
+	// ampr_zstd.index + ampr_zstd-NNN.pak volumes beside them.
+	if (p.archive == nullptr && Common::File::IsDirectoryExisting(folder)) {
+		const auto index = folder / "ampr_zstd.index";
+		if (Common::File::IsFileExisting(index)) {
+			p.ampr = Common::AmprPack::Open(index);
+			if (p.ampr != nullptr) {
+				// Pin the shared ArchiveReader backend so archive-path opens reuse
+				// this pack instead of reparsing the index on every access.
+				p.archive = Common::OpenArchive(index);
+				LOGF("Mounted AMPR pack %s -> %s\n", Common::PathToString(index).c_str(),
+				     point.c_str());
+			}
+		}
+	}
+
 	m_mount_pairs.push_back(std::move(p));
 }
 
-void MountPoints::Umount(const std::string& folder_or_point) {
-	Common::LockGuard lock(m_mutex);
-
+void MountPoints::UmountLocked(const std::string& folder_or_point) {
 	auto folder_or_point_str = Common::FixDirectorySlash(folder_or_point);
 
 	const auto it = std::find_if(
@@ -306,6 +328,11 @@ void MountPoints::Umount(const std::string& folder_or_point) {
 	}
 }
 
+void MountPoints::Umount(const std::string& folder_or_point) {
+	std::unique_lock lock(m_mutex);
+	UmountLocked(folder_or_point);
+}
+
 // Guests join mount points and names with extra slashes (e.g. "/addcont0//file").
 static std::string NormalizeGuestPath(std::string_view mounted_name) {
 	std::string normalized = Common::FixFilenameSlash(mounted_name);
@@ -316,7 +343,7 @@ static std::string NormalizeGuestPath(std::string_view mounted_name) {
 }
 
 bool MountPoints::IsMountPoint(const std::string& point) {
-	Common::LockGuard lock(m_mutex);
+	std::shared_lock lock(m_mutex);
 
 	return std::ranges::any_of(m_mount_pairs,
 	                           [&point](const MountPair& p) { return p.point == point; });
@@ -374,7 +401,7 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 #endif
 
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only) {
-	Common::LockGuard lock(m_mutex);
+	std::shared_lock lock(m_mutex);
 
 	const std::string normalized = NormalizeGuestPath(mounted_name);
 
@@ -392,25 +419,88 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		while (rel_path.starts_with('/')) {
 			rel_path = Common::RemoveFirst(rel_path, 1);
 		}
+		while (rel_path.ends_with('/')) {
+			rel_path.pop_back();
+		}
 
 		const auto native_rel_path = Common::PathFromUtf8(rel_path);
 		if (Common::IsArchivePath(p.dir)) {
 			return p.dir / native_rel_path;
 		}
 
+		auto host_path = p.dir / native_rel_path;
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+		host_path = ResolvePathIgnoringCase(host_path);
+#endif
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
 			::printf("FileSystem: Windows-incompatible guest filename: %.*s\n",
 			         static_cast<int>(mounted_name.size()), mounted_name.data());
 		}
-		return p.dir / native_rel_path;
-#else
-		return ResolvePathIgnoringCase(p.dir / native_rel_path);
 #endif
+
+		// Loose files win; paths the packer removed resolve into the AMPR pack.
+		if (p.ampr != nullptr && !Common::File::GetInfo(host_path).has_value() &&
+		    (p.ampr->Find(rel_path).has_value() || p.ampr->IsDir(rel_path))) {
+			return Common::MakeArchivePath(p.ampr->IndexPath(), native_rel_path);
+		}
+		return host_path;
 	}
 
 	// Unmounted guest paths must not fall through to the host filesystem.
 	return {};
+}
+
+std::vector<Common::File::DirEntry> MountPoints::GetDirEntries(std::string_view mounted_name) {
+	std::shared_lock lock(m_mutex);
+
+	const std::string normalized = NormalizeGuestPath(mounted_name);
+	const auto        mounted_path = Common::FixDirectorySlash(normalized);
+	const auto        it = std::find_if(
+	    m_mount_pairs.begin(), m_mount_pairs.end(),
+	    [&mounted_path](const MountPair& p) { return mounted_path.starts_with(p.point); });
+	if (it == m_mount_pairs.end()) {
+		return {};
+	}
+	const auto& p = *it;
+
+	auto rel_path = Common::RemoveFirst(normalized, p.point.size());
+	while (rel_path.starts_with('/')) {
+		rel_path = Common::RemoveFirst(rel_path, 1);
+	}
+	while (rel_path.ends_with('/')) {
+		rel_path.pop_back();
+	}
+	const auto native_rel_path = Common::PathFromUtf8(rel_path);
+	if (Common::IsArchivePath(p.dir)) {
+		return Common::File::GetDirEntries(p.dir / native_rel_path);
+	}
+
+	auto host_path = p.dir / native_rel_path;
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	host_path = ResolvePathIgnoringCase(host_path);
+#endif
+	auto entries = Common::File::GetDirEntries(host_path);
+
+	// Merge the pack's children; loose entries win on name conflicts.
+	if (p.ampr != nullptr) {
+		auto pack_entries = p.ampr->List(rel_path);
+		if (!pack_entries.empty()) {
+			std::unordered_set<std::string_view> host_names;
+			host_names.reserve(entries.size());
+			for (const auto& entry: entries) {
+				host_names.insert(entry.name);
+			}
+			entries.reserve(entries.size() + pack_entries.size());
+			for (auto& entry: pack_entries) {
+				if (!host_names.contains(entry.name)) {
+					entries.push_back(std::move(entry));
+				}
+			}
+		}
+	}
+	return entries;
 }
 
 void Initialize() {
@@ -559,7 +649,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 
 		EXIT_NOT_IMPLEMENTED(rw_mode != Common::File::Mode::Read);
 
-		const auto entries = Common::File::GetDirEntries(file->real_name);
+		const auto entries = g_mount_points->GetDirEntries(file->name);
 		file->dirents      = PackDirents(entries);
 		file->dents_offset = 0;
 		file->directory    = true;

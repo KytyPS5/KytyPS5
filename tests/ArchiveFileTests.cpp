@@ -1,3 +1,4 @@
+#include "common/amprPack.h"
 #include "common/file.h"
 #include "common/archive.h"
 #include "common/stringUtils.h"
@@ -256,6 +257,217 @@ void CheckCancellation(const std::filesystem::path &path,
 
 } // namespace
 
+void CheckAmprPack(const std::filesystem::path &root) {
+  const auto dir = root / "ampr_pack_test";
+  std::filesystem::create_directories(dir);
+
+  auto wr16 = [](std::vector<uint8_t> &buf, size_t off, uint16_t v) {
+    buf[off + 0] = static_cast<uint8_t>(v & 0xFF);
+    buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+  };
+  auto wr32 = [](std::vector<uint8_t> &buf, size_t off, uint32_t v) {
+    for (size_t i = 0; i < 4; ++i) {
+      buf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    }
+  };
+  auto wr64 = [](std::vector<uint8_t> &buf, size_t off, uint64_t v) {
+    for (size_t i = 0; i < 8; ++i) {
+      buf[off + i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    }
+  };
+  auto crc32 = [](const uint8_t *data, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) {
+      crc ^= data[i];
+      for (int k = 0; k < 8; ++k) {
+        crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
+      }
+    }
+    return crc ^ 0xFFFFFFFFu;
+  };
+  auto fnv1a64 = [](std::string_view text) {
+    uint64_t h = 14695981039346656037ull;
+    for (char c : text) {
+      h ^= static_cast<uint8_t>(c);
+      h *= 1099511628211ull;
+    }
+    return h;
+  };
+  auto make_zstd_rle_frame = [](uint8_t byte_val, size_t len) {
+    // Valid RFC 8878 zstd frame with RLE blocks (exercises ZSTD_decompressDCtx).
+    std::vector<uint8_t> out;
+    out.reserve(32);
+    out.push_back(0x28);
+    out.push_back(0xB5);
+    out.push_back(0x2F);
+    out.push_back(0xFD);
+    out.push_back(0xA0); // Single_Segment_Flag=1, FCS=4 bytes
+    for (int i = 0; i < 4; ++i) {
+      out.push_back(static_cast<uint8_t>((len >> (i * 8)) & 0xFF));
+    }
+    size_t pos = 0;
+    while (pos < len) {
+      const size_t block = std::min<size_t>(128 * 1024, len - pos);
+      const bool last = (pos + block == len);
+      // Block_Type = 1 (RLE_Block) -> bits 1..2 = 01 -> value 2
+      const uint32_t hdr = (static_cast<uint32_t>(block) << 3) | 2u | (last ? 1u : 0u);
+      out.push_back(static_cast<uint8_t>(hdr & 0xFF));
+      out.push_back(static_cast<uint8_t>((hdr >> 8) & 0xFF));
+      out.push_back(static_cast<uint8_t>((hdr >> 16) & 0xFF));
+      out.push_back(byte_val);
+      pos += block;
+    }
+    return out;
+  };
+
+  constexpr size_t CHUNK_SZ = 256 * 1024;
+  // Build a 600 KiB file (3 chunks: chunk0 raw on vol0, chunk1 zstd-RLE on vol1, chunk2 zstd-RLE on vol0)
+  // plus a small file in a nested directory.
+  const size_t big_size = 600 * 1024;
+  std::vector<uint8_t> big_data(big_size);
+  for (size_t i = 0; i < CHUNK_SZ; ++i) {
+    big_data[i] = static_cast<uint8_t>((i * 131 + 17) & 0xFF);
+  }
+  std::fill(big_data.begin() + CHUNK_SZ, big_data.begin() + 2 * CHUNK_SZ, uint8_t{0x5A});
+  std::fill(big_data.begin() + 2 * CHUNK_SZ, big_data.end(), uint8_t{0xC3});
+  const std::string small_text = "ampr_small_payload";
+
+  std::vector<uint8_t> vol0;
+  std::vector<uint8_t> vol1;
+
+  auto encode_chunk = [&](uint32_t vol, uint32_t codec, const uint8_t *src, size_t logical_len) {
+    auto &vbuf = (vol == 0) ? vol0 : vol1;
+    const uint32_t offset = static_cast<uint32_t>(vbuf.size());
+    std::vector<uint8_t> encoded;
+    if (codec == 0) {
+      encoded.assign(src, src + logical_len);
+    } else {
+      encoded = make_zstd_rle_frame(src[0], logical_len);
+    }
+    vbuf.insert(vbuf.end(), encoded.begin(), encoded.end());
+    const uint64_t stored_m1 = static_cast<uint64_t>(encoded.size() - 1);
+    return (static_cast<uint64_t>(codec) << 62) | (stored_m1 << 44) |
+           (static_cast<uint64_t>(vol) << 32) | static_cast<uint64_t>(offset);
+  };
+
+  std::vector<uint64_t> chunks;
+  chunks.push_back(encode_chunk(0, 0, big_data.data(), CHUNK_SZ));
+  chunks.push_back(encode_chunk(1, 1, big_data.data() + CHUNK_SZ, CHUNK_SZ));
+  chunks.push_back(encode_chunk(0, 1, big_data.data() + 2 * CHUNK_SZ, big_size - 2 * CHUNK_SZ));
+  chunks.push_back(encode_chunk(1, 0, reinterpret_cast<const uint8_t *>(small_text.data()),
+                                small_text.size()));
+
+  WriteHostFile(dir / "ampr_zstd-000.pak", vol0.data(), vol0.size());
+  WriteHostFile(dir / "ampr_zstd-001.pak", vol1.data(), vol1.size());
+
+  struct FileMeta {
+    std::string path;
+    uint64_t hash;
+    uint64_t size;
+    uint32_t first_chunk;
+    uint32_t path_off;
+  };
+  std::vector<FileMeta> files = {
+      {"assets/big.bin", fnv1a64("assets/big.bin"), big_size, 0, 0},
+      {"assets/sub/small.txt", fnv1a64("assets/sub/small.txt"), small_text.size(), 3, 0},
+  };
+  std::sort(files.begin(), files.end(),
+            [](const FileMeta &a, const FileMeta &b) { return a.hash < b.hash; });
+  std::vector<uint8_t> strings;
+  for (auto &f : files) {
+    f.path_off = static_cast<uint32_t>(strings.size());
+    strings.insert(strings.end(), f.path.begin(), f.path.end());
+  }
+
+  const uint64_t files_off = 128;
+  const uint64_t chunks_off = files_off + files.size() * 32;
+  const uint64_t volumes_off = chunks_off + chunks.size() * 8;
+  const uint64_t strings_off = volumes_off + 2 * 8;
+  const uint64_t total_size = strings_off + strings.size();
+  std::vector<uint8_t> idx(total_size, 0);
+  std::memcpy(idx.data(), "AMPRZPK1", 8);
+  wr32(idx, 8, 1);
+  wr32(idx, 12, 128);
+  idx[16] = 18;
+  wr32(idx, 20, 2);
+  wr64(idx, 40, files.size());
+  wr64(idx, 48, chunks.size());
+  wr64(idx, 56, files_off);
+  wr64(idx, 64, chunks_off);
+  wr64(idx, 72, volumes_off);
+  wr64(idx, 80, strings_off);
+  wr64(idx, 88, strings.size());
+
+  for (size_t i = 0; i < files.size(); ++i) {
+    const size_t off = files_off + i * 32;
+    wr64(idx, off, files[i].hash);
+    wr64(idx, off + 8, files[i].size);
+    wr32(idx, off + 16, files[i].first_chunk);
+    wr32(idx, off + 20, files[i].path_off);
+    wr16(idx, off + 24, static_cast<uint16_t>(files[i].path.size()));
+  }
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    wr64(idx, chunks_off + i * 8, chunks[i]);
+  }
+  wr64(idx, volumes_off, vol0.size());
+  wr64(idx, volumes_off + 8, vol1.size());
+  std::memcpy(idx.data() + strings_off, strings.data(), strings.size());
+
+  const uint32_t body_crc = crc32(idx.data() + 128, total_size - 128);
+  const uint32_t hdr_crc = crc32(idx.data(), 128);
+  wr32(idx, 112, body_crc);
+  wr32(idx, 116, hdr_crc);
+
+  const auto index_path = dir / "ampr_zstd.index";
+  WriteHostFile(index_path, idx.data(), idx.size());
+
+  auto pack = Common::AmprPack::Open(index_path);
+  Check(pack != nullptr, "open valid ampr_zstd.index");
+  Check(Common::AmprPack::Open(index_path) == pack, "AmprPack::Open reuses cached instance");
+  Check(pack->IsDir("assets") && pack->IsDir("assets/sub") && !pack->IsDir("assets/big.bin"),
+        "ampr pack directory detection");
+  const auto sub_entries = pack->List("assets/sub");
+  Check(sub_entries.size() == 1 && sub_entries[0].name == "small.txt" && sub_entries[0].is_file,
+        "ampr pack directory listing");
+
+  // Small sequential reads across chunk boundaries (exercises LRU cache hits).
+  const auto big_archive_path = Common::MakeArchivePath(index_path, "assets/big.bin");
+  Common::File f(big_archive_path, Common::File::Mode::Read);
+  Check(!f.IsInvalid() && f.Size() == big_size, "open ampr pack member via Common::File");
+  std::vector<uint8_t> readback(big_size);
+  for (size_t pos = 0; pos < big_size;) {
+    const uint32_t step = static_cast<uint32_t>(std::min<size_t>(4096, big_size - pos));
+    uint32_t got = 0;
+    f.Read(readback.data() + pos, step, &got);
+    Check(got == step, "ampr sequential small read returned exact byte count");
+    pos += got;
+  }
+  Check(std::memcmp(readback.data(), big_data.data(), big_size) == 0,
+        "ampr sequential small reads match payload");
+
+  // Multi-threaded concurrent reads across chunks and volumes.
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 8; ++t) {
+    workers.emplace_back([&, t] {
+      Common::File tf(big_archive_path, Common::File::Mode::Read);
+      Check(!tf.IsInvalid(), "worker open ampr member");
+      std::vector<uint8_t> slice(65536);
+      for (int iter = 0; iter < 16; ++iter) {
+        const size_t off = ((t * 7 + iter * 13) * 16384) % (big_size - slice.size());
+        Check(tf.Seek(off), "worker seek");
+        uint32_t got = 0;
+        tf.Read(slice.data(), static_cast<uint32_t>(slice.size()), &got);
+        Check(got == slice.size(), "worker read exact size");
+        Check(std::memcmp(slice.data(), big_data.data() + off, slice.size()) == 0,
+              "worker read matches payload");
+      }
+    });
+  }
+  for (auto &w : workers) {
+    w.join();
+  }
+}
+
 int main() {
   TempDirectory temporary;
   const auto archive_path =
@@ -466,6 +678,7 @@ int main() {
         "reopening after the final reader closes sees replacement contents");
 
   CheckPackArchive(temporary.Path(), payload);
+  CheckAmprPack(temporary.Path());
 
   std::printf("ArchiveFileTests: all cases passed\n");
   return 0;

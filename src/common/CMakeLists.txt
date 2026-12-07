@@ -41,8 +41,11 @@ target_link_libraries(common
 		kyty_git_version
 		spdlog::spdlog
 		ZArchive::zarchive
+		libzstd_static
 		nlohmann_json::nlohmann_json
 )
+# amprPack.cpp decodes AMPRZDT1 chunks with the zstd one-shot API.
+target_include_directories(common PRIVATE "${CMAKE_BINARY_DIR}/_deps/zstd-src/lib")
 if(APPLE)
 	# hostStats.cpp reads GPU utilization from the IOAccelerator registry entries.
 	target_link_libraries(common PRIVATE "-framework CoreFoundation" "-framework IOKit")

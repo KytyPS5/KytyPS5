@@ -86,6 +86,9 @@ static void MountSandboxDirs() {
 	MountOrCreateDir("_DownloadData/" + title_id, "/download0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
+	// /devlog/app is the console's per-app writable log/data area (nullfs on
+	// user/devlog/app); some titles and patched libcs keep their file root there.
+	MountOrCreateDir("_DevlogData/" + title_id, "/devlog/app");
 }
 
 static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,

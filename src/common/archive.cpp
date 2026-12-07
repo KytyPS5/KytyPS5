@@ -1,3 +1,4 @@
+#include "common/amprPack.h"
 #include "common/archive.h"
 
 #include "common/stringUtils.h"
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -87,15 +89,65 @@ std::shared_ptr<ArchiveReader> OpenZArchive(const std::filesystem::path& path) {
 	return reader ? std::make_shared<ZArchiveReaderBackend>(std::move(reader)) : nullptr;
 }
 
+class AmprPackBackend final: public ArchiveReader {
+public:
+	explicit AmprPackBackend(std::shared_ptr<AmprPack> pack): m_pack(std::move(pack)) {}
+
+	std::optional<Entry> Find(std::string_view member) override {
+		if (auto entry = m_pack->Find(member); entry.has_value()) {
+			return Entry {entry->id, entry->size, entry->is_file};
+		}
+		if (m_pack->IsDir(member)) {
+			return Entry {0, 0, false};
+		}
+		return {};
+	}
+
+	std::vector<File::DirEntry> List(std::string_view member) override {
+		return m_pack->List(member);
+	}
+
+	uint64_t Read(uint64_t id, uint64_t offset, uint32_t size, void* data) override {
+		return m_pack->Read(id, offset, size, data);
+	}
+
+private:
+	std::shared_ptr<AmprPack> m_pack;
+};
+
+std::shared_ptr<ArchiveReader> OpenAmprZstdPack(const std::filesystem::path& path) {
+	if (auto pack = AmprPack::Open(path); pack != nullptr) {
+		return std::make_shared<AmprPackBackend>(std::move(pack));
+	}
+	return {};
+}
+
 struct ArchiveFormat {
 	std::string_view extension;
 	std::shared_ptr<ArchiveReader> (*open)(const std::filesystem::path&);
 };
 
 constexpr ArchiveFormat Formats[] = {{".zar", OpenZArchive}};
-using NativeView                  = std::basic_string_view<std::filesystem::path::value_type>;
+const ArchiveFormat AmprZstdFormat {"", OpenAmprZstdPack};
+
+using NativeView = std::basic_string_view<std::filesystem::path::value_type>;
+
+// AMPR zstd packs are identified by their index filename, not by extension.
+bool IsAmprIndexName(NativeView path) {
+	constexpr std::filesystem::path::value_type seps[] = {'/', '\\', '\0'};
+	const auto pos  = path.find_last_of(seps);
+	const auto name = pos == NativeView::npos ? path : path.substr(pos + 1);
+	return name.size() == std::string_view("ampr_zstd.index").size() &&
+	       std::equal(name.begin(), name.end(), std::string_view("ampr_zstd.index").begin(),
+	                  [](auto a, char b) {
+			                  return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+	                  });
+}
 
 const ArchiveFormat* FindFormat(NativeView path) {
+	if (IsAmprIndexName(path)) {
+		return &AmprZstdFormat;
+	}
 	for (const auto& format: Formats) {
 		if (path.size() < format.extension.size()) {
 			continue;
@@ -161,12 +213,13 @@ std::optional<ParsedPath> ParsePath(const std::filesystem::path& path) {
 	return parsed;
 }
 
-std::mutex                                                              g_readers_mutex;
+std::shared_mutex                                                       g_readers_mutex;
 std::unordered_map<std::filesystem::path, std::weak_ptr<ArchiveReader>> g_readers;
 
 // Guest stacks can be only 64 KiB. Decompress on an ordinary host stack, then copy into guest
-// memory on the caller so GPU-tracked writes use its fault handler. A single worker bounds host
-// threads and avoids duplicating the archive's own block cache. Requests live on waiting callers.
+// memory on the caller so GPU-tracked writes use its fault handler. A small bounded worker pool
+// avoids head-of-line blocking across guest threads while keeping host threads bounded.
+// Requests live on waiting callers.
 class ArchiveIoThread {
 public:
 	static ArchiveIoThread& Instance() {
@@ -206,7 +259,10 @@ private:
 	};
 
 	ArchiveIoThread() {
-		std::thread([this] { Loop(); }).detach();
+		constexpr size_t worker_count = 4;
+		for (size_t i = 0; i < worker_count; ++i) {
+			std::thread([this] { Loop(); }).detach();
+		}
 	}
 
 	void Loop() {
@@ -334,7 +390,7 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 		return {};
 	}
 	{
-		std::lock_guard lock(g_readers_mutex);
+		std::shared_lock lock(g_readers_mutex);
 		if (auto it = g_readers.find(key); it != g_readers.end()) {
 			if (auto reader = it->second.lock()) {
 				return reader;
@@ -346,7 +402,7 @@ std::shared_ptr<ArchiveReader> OpenArchive(const std::filesystem::path& path) {
 	if (reader == nullptr) {
 		return {};
 	}
-	std::lock_guard lock(g_readers_mutex);
+	std::unique_lock lock(g_readers_mutex);
 	std::erase_if(g_readers, [](const auto& entry) { return entry.second.expired(); });
 	auto& cached = g_readers[key];
 	if (auto existing = cached.lock()) {

@@ -6115,6 +6115,12 @@ constexpr size_t   FiberTestLargestContext  = 6144;
 constexpr uint64_t FiberTestYieldValue      = 0x2162;
 constexpr uint32_t FiberTestBuildVersion    = 0x0a000000;
 constexpr uint8_t  FiberTestCanary          = 0xa5;
+constexpr size_t   FiberTestStructBytes     = 248;
+constexpr size_t   FiberTestStateOffset     = 4;
+constexpr uint32_t FiberTestStateTerminated = 3;
+constexpr uint32_t FiberTestStateReturning  = 5;
+constexpr int32_t  FiberTestClaimPending    = 0x7fffffff;
+constexpr uint32_t FiberTestClaimSettleMs   = 100;
 
 struct alignas(FiberTestStackAlignment) FiberTestBacking {
 	std::array<uint8_t, FiberTestGuardSize + FiberTestLargestContext + FiberTestGuardSize> bytes;
@@ -6190,6 +6196,29 @@ static_assert(offsetof(FiberHostCall, resumed_limit) == 56);
 	             "popq %r12\n\t"
 	             "popq %rbx\n\t"
 	             "retq\n");
+}
+
+struct FiberExitState {
+	void*             fiber    = nullptr;
+	std::atomic<bool> returned {false};
+};
+
+std::atomic<int32_t> g_fiber_thread_dtors_calls {0};
+
+void KYTY_SYSV_ABI FiberThreadDtors() {
+	g_fiber_thread_dtors_calls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void KYTY_SYSV_ABI FiberExitEntry(uint64_t initial, uint64_t /*arg*/) {
+	auto& state = *reinterpret_cast<FiberExitState*>(initial);
+	Libs::LibKernel::PthreadExit(&state);
+}
+
+void* KYTY_SYSV_ABI FiberExitThreadEntry(void* arg) {
+	auto& state = *static_cast<FiberExitState*>(arg);
+	Libs::Fiber::FiberRun(reinterpret_cast<Libs::Fiber::FiberObject*>(state.fiber), 0, nullptr);
+	state.returned.store(true, std::memory_order_release);
+	return nullptr;
 }
 
 void TestFiberHostStack() {
@@ -6274,7 +6303,75 @@ void TestFiberHostStack() {
 		CheckOk(test, initialize(), "reinitialize terminated fiber");
 		yield();
 		CheckOk(test, Libs::Fiber::FiberFinalize(fiber), "finalize suspended fiber");
+		Check(test, Libs::Fiber::FiberFinalize(fiber) == FiberErrorState,
+		      "finalize did not terminate the fiber");
 		check_released(data.call_rsp);
+	}
+	{
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> clean {};
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> reused {};
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestLargestContext> context {};
+		reused.fill(FiberTestCanary);
+		const auto initialize = [&](std::array<uint8_t, FiberTestObjectSize>& object) {
+			return Libs::Fiber::FiberInitialize(
+			    reinterpret_cast<Libs::Fiber::FiberObject*>(object.data()), "reused",
+			    FiberHostCallEntry, reinterpret_cast<uint64_t>(&context), context.data(),
+			    context.size(), nullptr, FiberTestBuildVersion);
+		};
+		CheckOk(test, initialize(clean), "initialize from cleared storage");
+		CheckOk(test, initialize(reused), "initialize from reused storage");
+		Check(test,
+		      std::equal(clean.begin(), clean.begin() + FiberTestStructBytes, reused.begin()),
+		      "initialize left part of the reused storage unwritten");
+	}
+	{
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> object {};
+		auto*      fiber       = reinterpret_cast<Libs::Fiber::FiberObject*>(object.data());
+		const auto store_state = [&](uint32_t value) {
+			auto* state = reinterpret_cast<uint32_t*>(object.data() + FiberTestStateOffset);
+			std::atomic_ref<uint32_t>(*state).store(value, std::memory_order_release);
+		};
+		const auto initialize = [&] {
+			return Libs::Fiber::FiberInitialize(fiber, "returning", FiberHostCallEntry, 0, nullptr,
+			                                    0, nullptr, FiberTestBuildVersion);
+		};
+		CheckOk(test, initialize(), "initialize fiber");
+		store_state(FiberTestStateReturning);
+		std::atomic<int32_t> claim_result {FiberTestClaimPending};
+		std::thread claimer([&] { claim_result.store(initialize(), std::memory_order_release); });
+		std::this_thread::sleep_for(std::chrono::milliseconds(FiberTestClaimSettleMs));
+		Check(test, claim_result.load() == FiberTestClaimPending,
+		      "initialize claimed a returning fiber before it terminated");
+		store_state(FiberTestStateTerminated);
+		claimer.join();
+		CheckOk(test, claim_result.load(), "initialize did not resume a terminated fiber");
+	}
+	{
+		Libs::LibKernel::Initialize();
+		Libs::LibKernel::PthreadInitSelfForMainThread();
+		Libs::LibKernel::KernelSetThreadDtors(FiberThreadDtors);
+		g_fiber_thread_dtors_calls.store(0, std::memory_order_relaxed);
+		auto backing = std::make_unique<FiberTestBacking>();
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> object {};
+		FiberExitState state {};
+		state.fiber = object.data();
+		CheckOk(test,
+		        Libs::Fiber::FiberInitialize(
+		            reinterpret_cast<Libs::Fiber::FiberObject*>(object.data()), "thread-exit",
+		            FiberExitEntry, reinterpret_cast<uint64_t>(&state),
+		            backing->bytes.data() + FiberTestGuardSize, FiberTestSmallestContext, nullptr,
+		            FiberTestBuildVersion),
+		        "initialize exiting fiber");
+		Libs::LibKernel::Pthread thread = nullptr;
+		CheckOk(test,
+		        Libs::LibKernel::PthreadCreate(&thread, nullptr, FiberExitThreadEntry, &state,
+		                                       "FiberExit"),
+		        "create exiting thread");
+		CheckOk(test, Libs::LibKernel::PthreadJoin(thread, nullptr), "join exiting thread");
+		Check(test, g_fiber_thread_dtors_calls.load(std::memory_order_relaxed) == 1,
+		      "thread destructors did not run exactly once");
+		Check(test, !state.returned.load(std::memory_order_acquire),
+		      "fiber thread exit returned to the guest entry");
 	}
 }
 

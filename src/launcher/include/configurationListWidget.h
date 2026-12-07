@@ -69,6 +69,7 @@ protected slots:
 	void open_game_folder();
 	void remove_save_data();
 	void compress_game();
+	void report_game_status();
 	void filter_configurations(const QString& text);
 
 private:

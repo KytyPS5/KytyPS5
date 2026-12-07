@@ -6203,10 +6203,25 @@ struct FiberExitState {
 	std::atomic<bool> returned {false};
 };
 
-std::atomic<int32_t> g_fiber_thread_dtors_calls {0};
+std::atomic<int32_t>                    g_fiber_thread_dtors_calls {0};
+std::atomic<int32_t>                    g_fiber_exit_switch {FiberTestClaimPending};
+std::atomic<int32_t>                    g_fiber_exit_yield {FiberTestClaimPending};
+std::atomic<Libs::Fiber::FiberObject*> g_fiber_exit_switch_target {nullptr};
+
+void KYTY_SYSV_ABI FiberIdleEntry(uint64_t, uint64_t) {}
 
 void KYTY_SYSV_ABI FiberThreadDtors() {
 	g_fiber_thread_dtors_calls.fetch_add(1, std::memory_order_relaxed);
+	if (auto* target = g_fiber_exit_switch_target.load(std::memory_order_relaxed); target != nullptr) {
+		const auto switched = Libs::Fiber::FiberSwitch(target, 0, nullptr);
+		if (switched != FiberErrorPermission) {
+			g_fiber_exit_switch.store(switched, std::memory_order_relaxed);
+		}
+	}
+	const auto yield = Libs::Fiber::FiberReturnToThread(0, nullptr);
+	if (yield != FiberErrorPermission) {
+		g_fiber_exit_yield.store(yield, std::memory_order_relaxed);
+	}
 }
 
 void KYTY_SYSV_ABI FiberExitEntry(uint64_t initial, uint64_t /*arg*/) {
@@ -6338,7 +6353,14 @@ void TestFiberHostStack() {
 		CheckOk(test, initialize(), "initialize fiber");
 		store_state(FiberTestStateReturning);
 		std::atomic<int32_t> claim_result {FiberTestClaimPending};
-		std::thread claimer([&] { claim_result.store(initialize(), std::memory_order_release); });
+		std::atomic<bool>    claimer_started {false};
+		std::thread          claimer([&] {
+			claimer_started.store(true, std::memory_order_release);
+			claim_result.store(initialize(), std::memory_order_release);
+		});
+		while (!claimer_started.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(FiberTestClaimSettleMs));
 		Check(test, claim_result.load() == FiberTestClaimPending,
 		      "initialize claimed a returning fiber before it terminated");
@@ -6351,6 +6373,17 @@ void TestFiberHostStack() {
 		Libs::LibKernel::PthreadInitSelfForMainThread();
 		Libs::LibKernel::KernelSetThreadDtors(FiberThreadDtors);
 		g_fiber_thread_dtors_calls.store(0, std::memory_order_relaxed);
+		g_fiber_exit_switch.store(FiberTestClaimPending, std::memory_order_relaxed);
+		g_fiber_exit_yield.store(FiberTestClaimPending, std::memory_order_relaxed);
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> target {};
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestLargestContext> target_context {};
+		auto* target_fiber = reinterpret_cast<Libs::Fiber::FiberObject*>(target.data());
+		CheckOk(test,
+		        Libs::Fiber::FiberInitialize(target_fiber, "exit-target", FiberIdleEntry, 0,
+		                                     target_context.data(), target_context.size(), nullptr,
+		                                     FiberTestBuildVersion),
+		        "initialize switch target");
+		g_fiber_exit_switch_target.store(target_fiber, std::memory_order_relaxed);
 		auto backing = std::make_unique<FiberTestBacking>();
 		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> object {};
 		FiberExitState state {};
@@ -6368,8 +6401,13 @@ void TestFiberHostStack() {
 		                                       "FiberExit"),
 		        "create exiting thread");
 		CheckOk(test, Libs::LibKernel::PthreadJoin(thread, nullptr), "join exiting thread");
+		g_fiber_exit_switch_target.store(nullptr, std::memory_order_relaxed);
 		Check(test, g_fiber_thread_dtors_calls.load(std::memory_order_relaxed) == 1,
 		      "thread destructors did not run exactly once");
+		Check(test, g_fiber_exit_switch.load(std::memory_order_relaxed) == FiberErrorState,
+		      "a thread-exit destructor switched out of the exiting fiber");
+		Check(test, g_fiber_exit_yield.load(std::memory_order_relaxed) == FiberErrorState,
+		      "a thread-exit destructor yielded out of the exiting fiber");
 		Check(test, !state.returned.load(std::memory_order_acquire),
 		      "fiber thread exit returned to the guest entry");
 	}
@@ -6482,23 +6520,25 @@ struct FiberFpSwitch {
 	int32_t                   errors = 0;
 };
 
-[[noreturn]] void KYTY_SYSV_ABI FiberFpFirstEntry(uint64_t initial, uint64_t /*arg*/) {
+void KYTY_SYSV_ABI FiberFpFirstEntry(uint64_t initial, uint64_t /*arg*/) {
 	auto& data = *reinterpret_cast<FiberFpSwitch*>(initial);
 	WriteFiberFp(FiberTestFirstFp);
 	data.errors |= Libs::Fiber::FiberSwitch(data.second, 0, nullptr);
 	data.first_resumed = ReadFiberFp();
-	for (;;) {
-		data.errors |= Libs::Fiber::FiberReturnToThread(0, nullptr);
+	int32_t result     = OK;
+	while ((result = Libs::Fiber::FiberReturnToThread(0, nullptr)) == OK) {
 	}
+	data.errors |= result;
 }
 
-[[noreturn]] void KYTY_SYSV_ABI FiberFpSecondEntry(uint64_t initial, uint64_t /*arg*/) {
+void KYTY_SYSV_ABI FiberFpSecondEntry(uint64_t initial, uint64_t /*arg*/) {
 	auto& data        = *reinterpret_cast<FiberFpSwitch*>(initial);
 	data.second_entry = ReadFiberFp();
 	WriteFiberFp(FiberTestSecondFp);
-	for (;;) {
-		data.errors |= Libs::Fiber::FiberSwitch(data.first, 0, nullptr);
+	int32_t result = OK;
+	while ((result = Libs::Fiber::FiberSwitch(data.first, 0, nullptr)) == OK) {
 	}
+	data.errors |= result;
 }
 
 void TestFiberOwnStackFp() {

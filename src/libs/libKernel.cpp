@@ -2428,6 +2428,7 @@ struct FiberThreadContext {
 	FiberCpuContext cpu_context;
 	bool            entry_returned;
 	bool            exit_thread;
+	bool            exiting;
 	void*           exit_value;
 };
 
@@ -2843,6 +2844,9 @@ int32_t KYTY_SYSV_ABI FiberSwitch(FiberObject* fiber, uint64_t arg_on_run,
 	if (context == nullptr) {
 		return FIBER_ERROR_PERMISSION;
 	}
+	if (context->exiting) {
+		return FIBER_ERROR_STATE;
+	}
 
 	if (!FiberCompareExchangeState(fiber, FIBER_STATE_IDLE, FIBER_STATE_RUNNING)) {
 		return FIBER_ERROR_STATE;
@@ -2893,6 +2897,9 @@ int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t arg_on_return, uint64_t* arg_
 	if (context == nullptr) {
 		return FIBER_ERROR_PERMISSION;
 	}
+	if (context->exiting) {
+		return FIBER_ERROR_STATE;
+	}
 
 	auto* fiber          = context->current_fiber;
 	fiber->arg_on_return = arg_on_return;
@@ -2915,6 +2922,7 @@ int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t arg_on_return, uint64_t* arg_
 void FiberExitThread(void* value, void (*run_destructors)()) {
 	auto* context = FiberGetThreadContext();
 	if (context != nullptr) {
+		context->exiting = true;
 		run_destructors();
 		auto* fiber = context->current_fiber;
 		FiberSetContextValid(fiber, false);

@@ -2399,6 +2399,7 @@ struct FiberObject {
 	uint32_t        magic_end;
 	uint64_t        stack_address;
 	uint64_t        stack_size;
+	FiberObject*    self;
 };
 
 static_assert(sizeof(FiberObject) <= 256);
@@ -2697,7 +2698,7 @@ int32_t KYTY_SYSV_ABI FiberInitialize(FiberObject* fiber, const char* name, Fibe
 		return FIBER_ERROR_INVALID;
 	}
 
-	if (FiberIsValid(fiber)) {
+	if (FiberIsValid(fiber) && fiber->self == fiber) {
 		if (!FiberClaimForReclaim(fiber, true)) {
 			return FIBER_ERROR_STATE;
 		}
@@ -2706,6 +2707,7 @@ int32_t KYTY_SYSV_ABI FiberInitialize(FiberObject* fiber, const char* name, Fibe
 		std::memset(fiber, 0, sizeof(*fiber));
 		fiber->magic_start = FIBER_MAGIC_START;
 		fiber->magic_end   = FIBER_MAGIC_END;
+		fiber->self        = fiber;
 		FiberStoreState(fiber, FIBER_STATE_RECLAIMING);
 	}
 	std::strncpy(fiber->name, name, FIBER_MAX_NAME_LENGTH);

@@ -6122,6 +6122,7 @@ constexpr uint32_t FiberTestStateTerminated = 3;
 constexpr uint32_t FiberTestStateReturning  = 5;
 constexpr int32_t  FiberTestClaimPending    = 0x7fffffff;
 constexpr uint32_t FiberTestClaimSettleMs   = 100;
+constexpr uint32_t FiberTestFinalizeWaitMs  = 2000;
 
 struct alignas(FiberTestStackAlignment) FiberTestBacking {
 	std::array<uint8_t, FiberTestGuardSize + FiberTestLargestContext + FiberTestGuardSize> bytes;
@@ -6398,6 +6399,34 @@ void TestFiberHostStack() {
 		store_state(FiberTestStateTerminated);
 		claimer.join();
 		CheckOk(test, claim_result.load(), "initialize did not resume a terminated fiber");
+	}
+	{
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> object {};
+		alignas(FiberTestStackAlignment) std::array<uint8_t, FiberTestObjectSize> copied {};
+		CheckOk(test,
+		        Libs::Fiber::FiberInitialize(
+		            reinterpret_cast<Libs::Fiber::FiberObject*>(object.data()), "returning-copy",
+		            FiberHostCallEntry, 0, nullptr, 0, nullptr, FiberTestBuildVersion),
+		        "initialize the original fiber");
+		copied     = object;
+		auto* state = reinterpret_cast<uint32_t*>(copied.data() + FiberTestStateOffset);
+		std::atomic_ref<uint32_t>(*state).store(FiberTestStateReturning, std::memory_order_release);
+		std::atomic<int32_t> finalize_result {FiberTestClaimPending};
+		std::thread          finalizer([&] {
+			finalize_result.store(
+			    Libs::Fiber::FiberFinalize(reinterpret_cast<Libs::Fiber::FiberObject*>(copied.data())),
+			    std::memory_order_release);
+		});
+		const auto deadline =
+		    std::chrono::steady_clock::now() + std::chrono::milliseconds(FiberTestFinalizeWaitMs);
+		while (finalize_result.load(std::memory_order_acquire) == FiberTestClaimPending &&
+		       std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::yield();
+		}
+		Check(test, finalize_result.load(std::memory_order_acquire) == FiberErrorState,
+		      "finalizing a returning copy waited for a state only the original leaves");
+		std::atomic_ref<uint32_t>(*state).store(FiberTestStateTerminated, std::memory_order_release);
+		finalizer.join();
 	}
 	{
 		Libs::LibKernel::Initialize();

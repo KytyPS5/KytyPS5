@@ -2499,7 +2499,7 @@ static bool FiberCompareExchangeState(FiberObject* fiber, uint32_t expected, uin
 static bool FiberClaimForReclaim(FiberObject* fiber, bool allow_terminated) {
 	for (;;) {
 		const auto state = FiberLoadState(fiber);
-		if (state == FIBER_STATE_RETURNING) {
+		if (state == FIBER_STATE_RETURNING && fiber->self == fiber) {
 #if defined(__x86_64__) || defined(_M_X64)
 			asm volatile("pause");
 #endif

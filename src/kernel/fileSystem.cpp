@@ -342,7 +342,24 @@ static std::string NormalizeGuestPath(std::string_view mounted_name) {
 	return normalized;
 }
 
-static bool NormalizeRelativeGuestPath(std::string_view rel, std::string* out) {
+static bool IsMountDirComponent(const MountPoints::MountPair& p, std::string_view rel_dir) {
+	const auto native_rel = Common::PathFromUtf8(rel_dir);
+	if (Common::IsArchivePath(p.dir)) {
+		const auto info = Common::GetArchiveInfo(p.dir / native_rel);
+		return info.has_value() && !info->is_file;
+	}
+	auto host_path = p.dir / native_rel;
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	host_path = ResolvePathIgnoringCase(host_path);
+#endif
+	if (const auto info = Common::File::GetInfo(host_path); info.has_value()) {
+		return !info->is_file;
+	}
+	return p.ampr != nullptr && p.ampr->IsDir(rel_dir);
+}
+
+static bool NormalizeRelativeGuestPath(const MountPoints::MountPair& p, std::string_view rel,
+                                       std::string* out) {
 	out->clear();
 	while (!rel.empty()) {
 		const auto separator = rel.find('/');
@@ -352,7 +369,7 @@ static bool NormalizeRelativeGuestPath(std::string_view rel, std::string* out) {
 			continue;
 		}
 		if (component == "..") {
-			if (out->empty()) {
+			if (out->empty() || !IsMountDirComponent(p, *out)) {
 				return false;
 			}
 			const auto prev_slash = out->rfind('/');
@@ -441,9 +458,11 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			*read_only = p.read_only;
 		}
 		auto raw_rel = Common::RemoveFirst(normalized, p.point.size());
-		const bool had_trailing_slash = !raw_rel.empty() && raw_rel.back() == '/';
+		// Normalization drops a terminal ".", so keep its directory requirement here.
+		const bool had_trailing_slash =
+		    !raw_rel.empty() && (raw_rel.back() == '/' || raw_rel.ends_with("/.") || raw_rel == ".");
 		std::string rel_path;
-		if (!NormalizeRelativeGuestPath(raw_rel, &rel_path)) {
+		if (!NormalizeRelativeGuestPath(p, raw_rel, &rel_path)) {
 			return {};
 		}
 
@@ -460,6 +479,14 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 		host_path = ResolvePathIgnoringCase(host_path);
 #endif
+
+		// A directory-required guest path must not resolve to a regular file.
+		if (had_trailing_slash && !rel_path.empty()) {
+			const auto host_info = Common::File::GetInfo(host_path);
+			if (host_info.has_value() && host_info->is_file) {
+				return {};
+			}
+		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
@@ -499,7 +526,7 @@ std::vector<Common::File::DirEntry> MountPoints::GetDirEntries(std::string_view 
 	const auto& p = *it;
 
 	std::string rel_path;
-	if (!NormalizeRelativeGuestPath(Common::RemoveFirst(normalized, p.point.size()), &rel_path)) {
+	if (!NormalizeRelativeGuestPath(p, Common::RemoveFirst(normalized, p.point.size()), &rel_path)) {
 		return {};
 	}
 	const auto native_rel_path = Common::PathFromUtf8(rel_path);

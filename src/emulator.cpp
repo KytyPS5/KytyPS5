@@ -77,8 +77,15 @@ static void MountOrCreateDir(const std::filesystem::path& dir, const std::string
 	LOGF("Mounted %s -> %s\n", point.c_str(), dir_text.c_str());
 }
 
+static bool IsValidTitleIdPathComponent(std::string_view id) {
+	return !id.empty() && id != "." && id != ".." &&
+	       id.find('/') == std::string_view::npos &&
+	       id.find('\\') == std::string_view::npos;
+}
+
 static void MountSandboxDirs(const std::string& resolved_title_id) {
-	const std::string title_id = resolved_title_id.empty() ? "UNKNOWN" : resolved_title_id;
+	const std::string title_id =
+	    IsValidTitleIdPathComponent(resolved_title_id) ? resolved_title_id : "UNKNOWN";
 
 	MountOrCreateDir("_DownloadData/" + title_id, "/download0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp0");

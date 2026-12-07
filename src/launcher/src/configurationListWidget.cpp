@@ -67,6 +67,7 @@
 #include <QVersionNumber>
 #include <QVulkanFunctions>
 #include <QVulkanInstance>
+#include <vulkan/vulkan.h>
 #include <QtConcurrentRun>
 #include <QtCore>
 
@@ -155,6 +156,27 @@ QString RegistryString(HKEY root, const QString& path, const QString& value_name
 	                                       reinterpret_cast<LPBYTE>(buffer.data()), &actual);
 	RegCloseKey(key);
 	return result == ERROR_SUCCESS ? QString::fromStdWString(buffer.c_str()) : QString();
+}
+
+bool RegistryDWord(HKEY root, const QString& path, const QString& value_name, DWORD* result) {
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(root, reinterpret_cast<LPCWSTR>(path.utf16()), 0, KEY_READ, &key) !=
+	    ERROR_SUCCESS) {
+		return false;
+	}
+
+	DWORD      type  = 0;
+	DWORD      size  = sizeof(DWORD);
+	DWORD      value = 0;
+	const auto ok =
+	    RegQueryValueExW(key, reinterpret_cast<LPCWSTR>(value_name.utf16()), nullptr, &type,
+	                     reinterpret_cast<LPBYTE>(&value), &size) == ERROR_SUCCESS &&
+	    type == REG_DWORD && size >= sizeof(DWORD);
+	RegCloseKey(key);
+	if (ok) {
+		*result = value;
+	}
+	return ok;
 }
 
 bool RegistryQWord(HKEY root, const QString& path, const QString& value_name, quint64* result) {
@@ -272,10 +294,11 @@ QString OsDescription() {
 		add(product_name);
 		add(RegistryString(HKEY_LOCAL_MACHINE, base, QStringLiteral("DisplayVersion")));
 
-		const auto ubr   = RegistryString(HKEY_LOCAL_MACHINE, base, QStringLiteral("UBR"));
-		if (!build.isEmpty() && !ubr.isEmpty()) {
+		DWORD ubr = 0;
+		if (!build.isEmpty() &&
+		    RegistryDWord(HKEY_LOCAL_MACHINE, base, QStringLiteral("UBR"), &ubr)) {
 			build += QLatin1Char('.');
-			build += ubr;
+			build += QString::number(ubr);
 		}
 		if (!build.isEmpty()) {
 			parts.append(QStringLiteral("build %1").arg(build));
@@ -356,7 +379,58 @@ struct VulkanDeviceReport {
 	QString                    driver_name;
 	QString                    driver_info;
 	quint64                    vram_bytes = 0;
+	bool                       eligible   = false;
 };
+
+bool IsVulkanDeviceEligible(QVulkanFunctions* functions, VkPhysicalDevice handle,
+                            const VkPhysicalDeviceProperties& properties) {
+	if (properties.apiVersion < VK_API_VERSION_1_3 ||
+	    properties.limits.maxSamplerAnisotropy < 16.0f) {
+		return false;
+	}
+
+	uint32_t queue_count = 0;
+	functions->vkGetPhysicalDeviceQueueFamilyProperties(handle, &queue_count, nullptr);
+	if (queue_count == 0) {
+		return false;
+	}
+	std::vector<VkQueueFamilyProperties> queues(queue_count);
+	functions->vkGetPhysicalDeviceQueueFamilyProperties(handle, &queue_count, queues.data());
+	const bool has_universal_queue = std::any_of(
+	    queues.begin(), queues.end(), [](const VkQueueFamilyProperties& q) {
+		    constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+		    return q.queueCount > 0 && (q.queueFlags & required) == required;
+	    });
+	if (!has_universal_queue) {
+		return false;
+	}
+
+	VkPhysicalDeviceImageViewMinLodFeaturesEXT min_lod {};
+	min_lod.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_VIEW_MIN_LOD_FEATURES_EXT;
+
+	VkPhysicalDeviceDepthClipEnableFeaturesEXT clip_enable {};
+	clip_enable.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
+	clip_enable.pNext = &min_lod;
+
+	VkPhysicalDeviceDepthClipControlFeaturesEXT clip_control {};
+	clip_control.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT;
+	clip_control.pNext = &clip_enable;
+
+	VkPhysicalDeviceFeatures2 features2 {};
+	features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+	features2.pNext = &clip_control;
+	functions->vkGetPhysicalDeviceFeatures2(handle, &features2);
+
+	if (min_lod.minLod != VK_TRUE || clip_control.depthClipControl != VK_TRUE) {
+		return false;
+	}
+#if !defined(__APPLE__)
+	if (clip_enable.depthClipEnable != VK_TRUE || features2.features.depthClamp != VK_TRUE) {
+		return false;
+	}
+#endif
+	return true;
+}
 
 std::vector<VulkanDeviceReport> VulkanDevices() {
 	std::vector<VulkanDeviceReport> devices;
@@ -416,6 +490,7 @@ std::vector<VulkanDeviceReport> VulkanDevices() {
 			device.driver_name = QString::fromUtf8(driver_properties.driverName);
 			device.driver_info = QString::fromUtf8(driver_properties.driverInfo);
 		}
+		device.eligible = IsVulkanDeviceEligible(functions, handle, device.properties);
 
 		VkPhysicalDeviceMemoryProperties memory_properties {};
 		functions->vkGetPhysicalDeviceMemoryProperties(handle, &memory_properties);
@@ -437,6 +512,20 @@ const VulkanDeviceReport* SelectVulkanDevice(const std::vector<VulkanDeviceRepor
 	}
 	if (gpu_index >= 0 && gpu_index < static_cast<int>(devices.size())) {
 		return &devices[static_cast<size_t>(gpu_index)];
+	}
+
+	const VulkanDeviceReport* best = nullptr;
+	for (const auto& device: devices) {
+		if (!device.eligible) {
+			continue;
+		}
+		if (best == nullptr ||
+		    device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+			best = &device;
+		}
+	}
+	if (best != nullptr) {
+		return best;
 	}
 
 	int selected = -1;
@@ -534,7 +623,8 @@ QUrl GameStatusReportUrl(const Configuration& info) {
 	QUrlQuery query;
 	query.addQueryItem(QStringLiteral("template"), QStringLiteral("kytyps5-game-emulation.yaml"));
 	for (const auto& field: GameStatusReportFields(info)) {
-		query.addQueryItem(QString::fromLatin1(field.id), field.value);
+		query.addQueryItem(QString::fromLatin1(field.id),
+		                   QString::fromLatin1(QUrl::toPercentEncoding(field.value)));
 	}
 	return QUrl(QStringLiteral("https://github.com/KytyPS5/KytyPS5/issues/new?") +
 	            query.toString(QUrl::FullyEncoded));
@@ -552,6 +642,18 @@ QString GameLogFile(const Configuration& info, const QString& runtime_directory)
 		return {};
 	}
 	return QDir::cleanPath(QDir(runtime_directory).absoluteFilePath(file));
+}
+
+QString ReadLogTitleId(const QString& log_path) {
+	QFile file(log_path);
+	if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+		return {};
+	}
+	const auto header = QString::fromUtf8(file.read(4096));
+	static const QRegularExpression pattern(
+	    QStringLiteral("^Title ID:\\s*(\\S+)"), QRegularExpression::MultilineOption);
+	const auto match = pattern.match(header);
+	return match.hasMatch() ? match.captured(1).trimmed() : QString();
 }
 
 } // namespace
@@ -1692,10 +1794,16 @@ void ConfigurationListWidget::report_game_status() {
 		return;
 	}
 
-	const auto config    = CreateConfiguration(*item);
-	const auto log_path  = GameLogFile(*config, m_runtime_directory);
-	const bool log_found = !log_path.isEmpty() && QFileInfo::exists(log_path);
-	if (log_found) {
+	const auto config        = CreateConfiguration(*item);
+	const bool file_logging  = config->printf_direction == Configuration::LogDirection::File;
+	const auto log_path      = GameLogFile(*config, m_runtime_directory);
+	const bool log_found     = !log_path.isEmpty() && QFileInfo::exists(log_path);
+	const auto expected_id   = config->title_id.trimmed();
+	const auto log_title_id  = log_found ? ReadLogTitleId(log_path) : QString();
+	const bool log_mismatch  = !expected_id.isEmpty() && !log_title_id.isEmpty() &&
+	                          log_title_id.compare(expected_id, Qt::CaseInsensitive) != 0;
+	const bool copy_log = file_logging && log_found && !log_mismatch;
+	if (copy_log) {
 		auto* mime = new QMimeData;
 		mime->setUrls(QList<QUrl> {QUrl::fromLocalFile(log_path)});
 		QApplication::clipboard()->setMimeData(mime);
@@ -1706,11 +1814,23 @@ void ConfigurationListWidget::report_game_status() {
 		                     tr("Could not open the issue form in the default browser."));
 		return;
 	}
-	if (!log_found) {
+	if (!file_logging) {
+		QMessageBox::warning(
+		    this, tr("Report game status"),
+		    tr("File logging is disabled for this game, so no log file was copied to the "
+		       "clipboard.\nSet log output to File and re-run the game, or attach the log "
+		       "manually."));
+	} else if (!log_found) {
 		QMessageBox::warning(this, tr("Report game status"),
 		                     log_path.isEmpty()
 		                         ? tr("KytyPS5 log file not found.")
 		                         : tr("KytyPS5 log file not found:\n%1").arg(log_path));
+	} else if (log_mismatch) {
+		QMessageBox::warning(
+		    this, tr("Report game status"),
+		    tr("The log file belongs to another game (%1), so it was not copied to the "
+		       "clipboard.\nRe-run this game with file logging enabled to generate its log.")
+		        .arg(log_title_id));
 	}
 }
 

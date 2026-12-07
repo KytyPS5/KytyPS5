@@ -6187,34 +6187,75 @@ void TestGuestTlsGetAddrUsesPerThreadBlocks() {
 
 int RunTrinityTests();
 
-[[noreturn]] void ReportFaultTo(const char* log_path) {
+constexpr size_t   FaultCodeFaultOffset = 48;
+constexpr size_t   FaultCodeMarkOffset  = 8;
+constexpr uint8_t  FaultCodeMark        = 0x5a;
+constexpr size_t   FaultStackMarkOffset = 4;
+constexpr uint64_t FaultStackHead       = 0x1122334455667788ull;
+constexpr uint64_t FaultStackMark       = 0x5566778899001122ull;
+
+void LoadFaultReportLogging(const char* log_path) {
 	static Common::Subsystems subsystems;
+	Common::InitializeThreads();
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::ConfigOptions options;
 	options.printf_direction   = Config::LogDirection::File;
 	options.printf_output_file = std::filesystem::path(log_path);
 	Config::Load(options);
 	subsystems.Initialize<Log::Lifecycle>();
+}
+
+[[noreturn]] void ReportFaultTo(const char* log_path) {
+	LoadFaultReportLogging(log_path);
+	Libs::LibKernel::PthreadInitSelfForMainThread();
 	static std::array<uint8_t, 96>       code {};
 	static std::array<uint64_t, 32>      stack {};
 	Common::HostException::ExceptionInfo info {};
-	code[48]               = 0xc3;
-	stack[0]               = 0x1122334455667788ull;
+	code[FaultCodeMarkOffset]   = FaultCodeMark;
+	code[FaultCodeFaultOffset]  = 0xc3;
+	stack[0]                    = FaultStackHead;
+	stack[FaultStackMarkOffset] = FaultStackMark;
 	info.type              = Common::HostException::ExceptionType::AccessViolation;
-	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + 48;
+	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + FaultCodeFaultOffset;
 	info.rsp               = reinterpret_cast<uint64_t>(stack.data());
 	info.rax               = 0x0123456789abcdefull;
+	info.rbx               = 0x1111222233334444ull;
+	info.rcx               = 0x5555666677778888ull;
 	Loader::ReportUnhandledHostException(info);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+constexpr size_t FaultStackPageSize   = 0x1000;
+constexpr size_t FaultStackGuardBytes = 32;
+
+[[noreturn]] void ReportFaultNearGuardPageTo(const char* log_path) {
+	LoadFaultReportLogging(log_path);
+	Common::HostException::ExceptionInfo info {};
+	auto* const readable = static_cast<uint8_t*>(
+	    VirtualAlloc(nullptr, FaultStackPageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	Check("FaultReportStackGuard", readable != nullptr, "VirtualAlloc failed");
+	DWORD old_protection = 0;
+	Check("FaultReportStackGuard",
+	      VirtualProtect(readable + FaultStackPageSize, FaultStackPageSize, PAGE_NOACCESS,
+	                     &old_protection) != FALSE,
+	      "VirtualProtect failed");
+	const auto stack_end   = reinterpret_cast<uint64_t>(readable) + FaultStackPageSize;
+	info.type              = Common::HostException::ExceptionType::AccessViolation;
+	info.exception_address = reinterpret_cast<uint64_t>(readable);
+	info.rsp               = stack_end - FaultStackGuardBytes;
+	Loader::ReportUnhandledHostException(info);
+}
+#endif
+
 constexpr std::chrono::milliseconds FaultReportChildTimeout {30000};
 
-int RunFaultReportChild(const char* test, const std::filesystem::path& log_path) {
+int RunFaultReportChild(const char* test, const char* mode,
+                        const std::filesystem::path& log_path) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	char self[MAX_PATH] {};
 	Check(test, GetModuleFileNameA(nullptr, self, MAX_PATH) != 0, "GetModuleFileName failed");
 	std::string command =
-	    std::string("\"") + self + "\" --fault-report \"" + log_path.string() + "\"";
+	    std::string("\"") + self + "\" " + mode + " \"" + log_path.string() + "\"";
 	STARTUPINFOA        startup {sizeof(startup)};
 	PROCESS_INFORMATION process {};
 	Check(test,
@@ -6252,7 +6293,7 @@ int RunFaultReportChild(const char* test, const std::filesystem::path& log_path)
 		const int null_fd = ::open("/dev/null", O_WRONLY);
 		::dup2(null_fd, STDOUT_FILENO);
 		::dup2(null_fd, STDERR_FILENO);
-		::execl(self_path, self_path, "--fault-report", log_path.c_str(), nullptr);
+		::execl(self_path, self_path, mode, log_path.c_str(), nullptr);
 		std::_Exit(0x7e);
 	}
 	const auto deadline = std::chrono::steady_clock::now() + FaultReportChildTimeout;
@@ -6273,12 +6314,7 @@ int RunFaultReportChild(const char* test, const std::filesystem::path& log_path)
 #endif
 }
 
-void TestFaultReportReachesTheLogFile() {
-	const char* test      = "FaultReportReachesTheLogFile";
-	const auto  stamp     = std::chrono::steady_clock::now().time_since_epoch().count();
-	const auto  log_path  = std::filesystem::temp_directory_path() /
-	                       ("kyty_fault_report_" + std::to_string(stamp) + ".txt");
-	const int   exit_code = RunFaultReportChild(test, log_path);
+std::string ReadFaultReportLog(const std::filesystem::path& log_path) {
 	std::string text;
 	{
 		Common::File log(log_path, Common::File::Mode::Read);
@@ -6289,16 +6325,49 @@ void TestFaultReportReachesTheLogFile() {
 	}
 	std::error_code ec;
 	std::filesystem::remove(log_path, ec);
+	return text;
+}
+
+std::filesystem::path FaultReportLogPath(const char* prefix) {
+	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+	return std::filesystem::temp_directory_path() /
+	       (std::string(prefix) + std::to_string(stamp) + ".txt");
+}
+
+void TestFaultReportReachesTheLogFile() {
+	const char* test      = "FaultReportReachesTheLogFile";
+	const auto  log_path  = FaultReportLogPath("kyty_fault_report_");
+	const int   exit_code = RunFaultReportChild(test, "--fault-report", log_path);
+	const auto  text      = ReadFaultReportLog(log_path);
 	Check(test, exit_code == 321 || exit_code == (321 & 0xff),
 	      "the fault report did not end in EXIT");
 	Check(test, text.find("Unhandled host exception") != std::string::npos,
 	      "the fault report is missing from the log file");
 	Check(test,
-	      text.find("--- Guest fault context ---\nthread: (host thread)\nrax=0123456789abcdef") !=
-	              std::string::npos &&
-	          text.find("\n c3 00 00") != std::string::npos &&
-	          text.find("stack:\n  1122334455667788 0000000000000000") != std::string::npos,
-	      "the guest fault context is missing from the log file");
+	      text.find("--- Guest fault context ---\nthread: MainThread\nrax=0123456789abcdef") !=
+	          std::string::npos,
+	      "the fault report does not name the guest thread or the faulting rax");
+	Check(test, text.find("rbx=1111222233334444 rcx=5555666677778888") != std::string::npos,
+	      "the fault report swapped the rbx and rcx registers");
+	Check(test, text.find("\n 00 00 00 00 00 00 00 00 5a 00") != std::string::npos,
+	      "the code dump is not grouped in 16-byte lines");
+	Check(test,
+	      text.find("stack:\n  1122334455667788 0000000000000000 0000000000000000 0000000000000000\n"
+	                "  5566778899001122") != std::string::npos,
+	      "the stack dump is not grouped in 4-word lines");
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const auto guarded_log  = FaultReportLogPath("kyty_fault_stack_");
+	const int  guarded_code = RunFaultReportChild(test, "--fault-report-guarded", guarded_log);
+	const auto guarded_text = ReadFaultReportLog(guarded_log);
+	Check(test, guarded_code == 321 || guarded_code == (321 & 0xff),
+	      "the guarded fault report did not end in EXIT");
+	Check(test, guarded_text.find("--- Guest fault context ---") != std::string::npos,
+	      "the guarded fault report is missing from the log file");
+	Check(test, guarded_text.find("thread: (host thread)") != std::string::npos,
+	      "the fault report without a guest thread does not say so");
+	Check(test, guarded_text.find("stack:") == std::string::npos,
+	      "the stack dump read past the readable range it probed");
+#endif
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -6309,6 +6378,11 @@ int main(int argc, char** argv) {
 	if (argc == 3 && std::strcmp(argv[1], "--fault-report") == 0) {
 		ReportFaultTo(argv[2]);
 	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (argc == 3 && std::strcmp(argv[1], "--fault-report-guarded") == 0) {
+		ReportFaultNearGuardPageTo(argv[2]);
+	}
+#endif
 	InitSubsystems();
 	if (argc == 2 && std::strcmp(argv[1], "--memory-bottlenecks-only") == 0) {
 		RunTest(TestFlexibleZeroingTracksBackingLifetime);

@@ -72,11 +72,39 @@ uint64_t Fnv1a64(std::string_view text) {
 	return h;
 }
 
+constexpr char AsciiToLower(char c) noexcept {
+	return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+uint64_t Fnv1a64Icase(std::string_view text) noexcept {
+	uint64_t h = 14695981039346656037ull;
+	for (const char c: text) {
+		h ^= static_cast<uint8_t>(AsciiToLower(c));
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
 // Lexicographic byte comparison of a pack path and a member path.
 int ComparePath(std::string_view pack_path, std::string_view member) {
 	const size_t n = std::min(pack_path.size(), member.size());
 	if (const int cmp = std::memcmp(pack_path.data(), member.data(), n); cmp != 0) {
 		return cmp;
+	}
+	if (pack_path.size() != member.size()) {
+		return pack_path.size() < member.size() ? -1 : 1;
+	}
+	return 0;
+}
+
+int ComparePathIcase(std::string_view pack_path, std::string_view member) noexcept {
+	const size_t n = std::min(pack_path.size(), member.size());
+	for (size_t i = 0; i < n; i++) {
+		const unsigned char a = static_cast<unsigned char>(AsciiToLower(pack_path[i]));
+		const unsigned char b = static_cast<unsigned char>(AsciiToLower(member[i]));
+		if (a != b) {
+			return a < b ? -1 : 1;
+		}
 	}
 	if (pack_path.size() != member.size()) {
 		return pack_path.size() < member.size() ? -1 : 1;
@@ -260,6 +288,31 @@ std::string_view AmprPack::FilePath(const FileRec& rec) const {
 	        rec.path_len};
 }
 
+size_t AmprPack::IcaseHash::operator()(std::string_view sv) const noexcept {
+	return static_cast<size_t>(Fnv1a64Icase(sv));
+}
+
+bool AmprPack::IcaseEqual::operator()(std::string_view a, std::string_view b) const noexcept {
+	return a.size() == b.size() && ComparePathIcase(a, b) == 0;
+}
+
+void AmprPack::EnsureIcaseFiles() const {
+	std::call_once(m_icase_once, [this] {
+		m_icase_files.reserve(m_files.size());
+		for (size_t i = 0; i < m_files.size(); i++) {
+			m_icase_files.emplace_back(Fnv1a64Icase(FilePath(m_files[i])), i);
+		}
+		std::sort(m_icase_files.begin(), m_icase_files.end(),
+		          [this](const auto& a, const auto& b) {
+			          if (a.first != b.first) {
+				          return a.first < b.first;
+			          }
+			          return ComparePathIcase(FilePath(m_files[a.second]),
+			                                  FilePath(m_files[b.second])) < 0;
+		          });
+	});
+}
+
 std::optional<AmprPack::Entry> AmprPack::Find(std::string_view member) const {
 	if (member.empty() || member.size() > 0xFFFF) {
 		return std::nullopt;
@@ -281,6 +334,28 @@ std::optional<AmprPack::Entry> AmprPack::Find(std::string_view member) const {
 		const auto& rec = m_files[lo];
 		if (rec.path_hash == hash && ComparePath(FilePath(rec), member) == 0) {
 			return Entry {lo, rec.size, true};
+		}
+	}
+
+	// Case-insensitive fallback for titles that query paths with differing case.
+	EnsureIcaseFiles();
+	const uint64_t icase_hash = Fnv1a64Icase(member);
+	lo                        = 0;
+	hi                        = m_icase_files.size();
+	while (lo < hi) {
+		const size_t mid        = lo + (hi - lo) / 2;
+		const auto&  [h, idx]   = m_icase_files[mid];
+		if (h < icase_hash ||
+		    (h == icase_hash && ComparePathIcase(FilePath(m_files[idx]), member) < 0)) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	if (lo < m_icase_files.size()) {
+		const auto& [h, idx] = m_icase_files[lo];
+		if (h == icase_hash && ComparePathIcase(FilePath(m_files[idx]), member) == 0) {
+			return Entry {idx, m_files[idx].size, true};
 		}
 	}
 	return std::nullopt;
@@ -307,6 +382,7 @@ void AmprPack::BuildDirMap() const {
 		dirs[parent][name]            = true;
 	}
 	m_dir_map.reserve(dirs.size());
+	m_icase_dir_map.reserve(dirs.size());
 	for (auto& [dir, entries]: dirs) {
 		auto& out = m_dir_map[dir];
 		out.reserve(entries.size());
@@ -315,6 +391,7 @@ void AmprPack::BuildDirMap() const {
 		}
 		std::sort(out.begin(), out.end(),
 		          [](const File::DirEntry& a, const File::DirEntry& b) { return a.name < b.name; });
+		m_icase_dir_map.try_emplace(dir, &out);
 	}
 }
 
@@ -324,8 +401,11 @@ void AmprPack::EnsureDirMap() const {
 
 const std::vector<File::DirEntry>* AmprPack::FindDir(std::string_view member) const {
 	EnsureDirMap();
-	const auto it = m_dir_map.find(member);
-	return it == m_dir_map.end() ? nullptr : &it->second;
+	if (const auto it = m_dir_map.find(member); it != m_dir_map.end()) {
+		return &it->second;
+	}
+	const auto it = m_icase_dir_map.find(member);
+	return it == m_icase_dir_map.end() ? nullptr : it->second;
 }
 
 bool AmprPack::IsDir(std::string_view member) const {

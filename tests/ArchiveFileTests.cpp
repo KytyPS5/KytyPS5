@@ -426,7 +426,9 @@ void CheckAmprPack(const std::filesystem::path &root) {
   Check(Common::AmprPack::Open(index_path) == pack, "AmprPack::Open reuses cached instance");
   Check(pack->IsDir("assets") && pack->IsDir("assets/sub") && !pack->IsDir("assets/big.bin"),
         "ampr pack directory detection");
-  const auto sub_entries = pack->List("assets/sub");
+  Check(pack->IsDir("Assets/Sub") && pack->Find("ASSETS/SUB/SMALL.TXT").has_value(),
+        "ampr pack case-insensitive fallback");
+  const auto sub_entries = pack->List("Assets/Sub");
   Check(sub_entries.size() == 1 && sub_entries[0].name == "small.txt" && sub_entries[0].is_file,
         "ampr pack directory listing");
 

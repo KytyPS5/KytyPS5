@@ -67,8 +67,16 @@ private:
 
 	explicit AmprPack() = default;
 
+	struct IcaseHash {
+		size_t operator()(std::string_view sv) const noexcept;
+	};
+	struct IcaseEqual {
+		bool operator()(std::string_view a, std::string_view b) const noexcept;
+	};
+
 	void                                             EnsureDirMap() const;
 	void                                             BuildDirMap() const;
+	void                                             EnsureIcaseFiles() const;
 	[[nodiscard]] std::string_view                   FilePath(const FileRec& rec) const;
 	[[nodiscard]] const std::vector<File::DirEntry>* FindDir(std::string_view member) const;
 	// Decodes chunk `chunk_index` (index into the flat chunk table) into `out`,
@@ -88,6 +96,10 @@ private:
 	uint64_t                                         m_strings_off = 0;
 	mutable std::once_flag                           m_dir_once;
 	mutable std::unordered_map<std::string_view, std::vector<File::DirEntry>> m_dir_map;
+	mutable std::unordered_map<std::string_view, const std::vector<File::DirEntry>*,
+	                           IcaseHash, IcaseEqual>                         m_icase_dir_map;
+	mutable std::once_flag                                                    m_icase_once;
+	mutable std::vector<std::pair<uint64_t, size_t>>                          m_icase_files;
 	std::vector<std::unique_ptr<std::mutex>>         m_volume_mutexes;
 	std::vector<std::unique_ptr<File>>               m_volume_files;
 

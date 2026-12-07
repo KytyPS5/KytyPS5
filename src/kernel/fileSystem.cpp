@@ -1715,6 +1715,10 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 		return KERNEL_ERROR_ENOTDIR;
 	}
 
+	if (!g_mount_points->GetDirEntries(path).empty()) {
+		return KERNEL_ERROR_ENOTEMPTY;
+	}
+
 	std::error_code error;
 	if (!std::filesystem::remove(real_name, error)) {
 		return error == std::errc::directory_not_empty ? KERNEL_ERROR_ENOTEMPTY : KERNEL_ERROR_EIO;

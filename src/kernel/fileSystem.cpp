@@ -342,6 +342,10 @@ static std::string NormalizeGuestPath(std::string_view mounted_name) {
 	return normalized;
 }
 
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+static std::filesystem::path ResolvePathIgnoringCase(const std::filesystem::path& path);
+#endif
+
 static bool IsMountDirComponent(const MountPoints::MountPair& p, std::string_view rel_dir) {
 	const auto native_rel = Common::PathFromUtf8(rel_dir);
 	if (Common::IsArchivePath(p.dir)) {

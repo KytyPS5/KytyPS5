@@ -33,6 +33,8 @@ public:
 
 	[[nodiscard]] std::optional<Entry>         Find(std::string_view member) const;
 	[[nodiscard]] bool                         IsDir(std::string_view member) const;
+	// Resolves `member` with exact-case priority: exact file -> exact dir -> icase file -> icase dir.
+	[[nodiscard]] std::optional<Entry>         Resolve(std::string_view member) const;
 	[[nodiscard]] std::vector<File::DirEntry>  List(std::string_view member) const;
 	[[nodiscard]] const std::filesystem::path& IndexPath() const { return m_index; }
 
@@ -78,6 +80,9 @@ private:
 	void                                             BuildDirMap() const;
 	void                                             EnsureIcaseFiles() const;
 	[[nodiscard]] std::string_view                   FilePath(const FileRec& rec) const;
+	[[nodiscard]] std::optional<Entry>               FindExact(std::string_view member) const;
+	[[nodiscard]] std::optional<Entry>               FindIcase(std::string_view member) const;
+	[[nodiscard]] const std::vector<File::DirEntry>* FindDirExact(std::string_view member) const;
 	[[nodiscard]] const std::vector<File::DirEntry>* FindDir(std::string_view member) const;
 	// Decodes chunk `chunk_index` (index into the flat chunk table) into `out`,
 	// which must hold at least `logical_size` bytes. Returns false on error.

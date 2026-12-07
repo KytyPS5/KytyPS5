@@ -94,11 +94,8 @@ public:
 	explicit AmprPackBackend(std::shared_ptr<AmprPack> pack): m_pack(std::move(pack)) {}
 
 	std::optional<Entry> Find(std::string_view member) override {
-		if (auto entry = m_pack->Find(member); entry.has_value()) {
+		if (auto entry = m_pack->Resolve(member); entry.has_value()) {
 			return Entry {entry->id, entry->size, entry->is_file};
-		}
-		if (m_pack->IsDir(member)) {
-			return Entry {0, 0, false};
 		}
 		return {};
 	}

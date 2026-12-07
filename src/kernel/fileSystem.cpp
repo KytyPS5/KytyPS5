@@ -342,6 +342,31 @@ static std::string NormalizeGuestPath(std::string_view mounted_name) {
 	return normalized;
 }
 
+static bool NormalizeRelativeGuestPath(std::string_view rel, std::string* out) {
+	out->clear();
+	while (!rel.empty()) {
+		const auto separator = rel.find('/');
+		const auto component = rel.substr(0, separator);
+		rel.remove_prefix(separator == std::string_view::npos ? rel.size() : separator + 1);
+		if (component.empty() || component == ".") {
+			continue;
+		}
+		if (component == "..") {
+			if (out->empty()) {
+				return false;
+			}
+			const auto prev_slash = out->rfind('/');
+			out->resize(prev_slash == std::string::npos ? 0 : prev_slash);
+		} else {
+			if (!out->empty()) {
+				*out += '/';
+			}
+			*out += component;
+		}
+	}
+	return true;
+}
+
 bool MountPoints::IsMountPoint(const std::string& point) {
 	std::shared_lock lock(m_mutex);
 
@@ -415,12 +440,11 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		if (read_only != nullptr) {
 			*read_only = p.read_only;
 		}
-		auto rel_path = Common::RemoveFirst(normalized, p.point.size());
-		while (rel_path.starts_with('/')) {
-			rel_path = Common::RemoveFirst(rel_path, 1);
-		}
-		while (rel_path.ends_with('/')) {
-			rel_path.pop_back();
+		auto raw_rel = Common::RemoveFirst(normalized, p.point.size());
+		const bool had_trailing_slash = !raw_rel.empty() && raw_rel.back() == '/';
+		std::string rel_path;
+		if (!NormalizeRelativeGuestPath(raw_rel, &rel_path)) {
+			return {};
 		}
 
 		const auto native_rel_path = Common::PathFromUtf8(rel_path);
@@ -429,6 +453,10 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 
 		auto host_path = p.dir / native_rel_path;
+		if (had_trailing_slash && !rel_path.empty()) {
+			// Preserve trailing separator so loose regular files are not matched as directories.
+			host_path /= "";
+		}
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 		host_path = ResolvePathIgnoringCase(host_path);
 #endif
@@ -441,9 +469,14 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 #endif
 
 		// Loose files win; paths the packer removed resolve into the AMPR pack.
-		if (p.ampr != nullptr && !Common::File::GetInfo(host_path).has_value() &&
-		    (p.ampr->Find(rel_path).has_value() || p.ampr->IsDir(rel_path))) {
-			return Common::MakeArchivePath(p.ampr->IndexPath(), native_rel_path);
+		if (p.ampr != nullptr && !Common::File::GetInfo(host_path).has_value()) {
+			const auto entry = p.ampr->Resolve(rel_path);
+			if (entry.has_value() && (!had_trailing_slash || rel_path.empty() || !entry->is_file)) {
+				if (read_only != nullptr) {
+					*read_only = true;
+				}
+				return Common::MakeArchivePath(p.ampr->IndexPath(), native_rel_path);
+			}
 		}
 		return host_path;
 	}
@@ -465,12 +498,9 @@ std::vector<Common::File::DirEntry> MountPoints::GetDirEntries(std::string_view 
 	}
 	const auto& p = *it;
 
-	auto rel_path = Common::RemoveFirst(normalized, p.point.size());
-	while (rel_path.starts_with('/')) {
-		rel_path = Common::RemoveFirst(rel_path, 1);
-	}
-	while (rel_path.ends_with('/')) {
-		rel_path.pop_back();
+	std::string rel_path;
+	if (!NormalizeRelativeGuestPath(Common::RemoveFirst(normalized, p.point.size()), &rel_path)) {
+		return {};
 	}
 	const auto native_rel_path = Common::PathFromUtf8(rel_path);
 	if (Common::IsArchivePath(p.dir)) {
@@ -487,12 +517,12 @@ std::vector<Common::File::DirEntry> MountPoints::GetDirEntries(std::string_view 
 	if (p.ampr != nullptr) {
 		auto pack_entries = p.ampr->List(rel_path);
 		if (!pack_entries.empty()) {
+			entries.reserve(entries.size() + pack_entries.size());
 			std::unordered_set<std::string_view> host_names;
 			host_names.reserve(entries.size());
 			for (const auto& entry: entries) {
 				host_names.insert(entry.name);
 			}
-			entries.reserve(entries.size() + pack_entries.size());
 			for (auto& entry: pack_entries) {
 				if (!host_names.contains(entry.name)) {
 					entries.push_back(std::move(entry));

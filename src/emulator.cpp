@@ -77,11 +77,8 @@ static void MountOrCreateDir(const std::filesystem::path& dir, const std::string
 	LOGF("Mounted %s -> %s\n", point.c_str(), dir_text.c_str());
 }
 
-static void MountSandboxDirs() {
-	std::string title_id;
-	if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title_id) || title_id.empty()) {
-		title_id = "UNKNOWN";
-	}
+static void MountSandboxDirs(const std::string& resolved_title_id) {
+	const std::string title_id = resolved_title_id.empty() ? "UNKNOWN" : resolved_title_id;
 
 	MountOrCreateDir("_DownloadData/" + title_id, "/download0");
 	MountOrCreateDir("_TempData/" + title_id, "/temp0");
@@ -180,7 +177,7 @@ void Run(const RunOptions& options) {
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
 	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
 
-	MountSandboxDirs();
+	MountSandboxDirs(title_id);
 
 	Loader::AddContentLoad(options.addcont_dir, options.addcont, title_id);
 	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();

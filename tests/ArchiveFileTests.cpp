@@ -356,6 +356,10 @@ void CheckAmprPack(const std::filesystem::path &root) {
   chunks.push_back(encode_chunk(0, 1, big_data.data() + 2 * CHUNK_SZ, big_size - 2 * CHUNK_SZ));
   chunks.push_back(encode_chunk(1, 0, reinterpret_cast<const uint8_t *>(small_text.data()),
                                 small_text.size()));
+  chunks.push_back(encode_chunk(1, 0, reinterpret_cast<const uint8_t *>(small_text.data()),
+                                small_text.size()));
+  chunks.push_back(encode_chunk(1, 0, reinterpret_cast<const uint8_t *>(small_text.data()),
+                                small_text.size()));
 
   WriteHostFile(dir / "ampr_zstd-000.pak", vol0.data(), vol0.size());
   WriteHostFile(dir / "ampr_zstd-001.pak", vol1.data(), vol1.size());
@@ -370,6 +374,8 @@ void CheckAmprPack(const std::filesystem::path &root) {
   std::vector<FileMeta> files = {
       {"assets/big.bin", fnv1a64("assets/big.bin"), big_size, 0, 0},
       {"assets/sub/small.txt", fnv1a64("assets/sub/small.txt"), small_text.size(), 3, 0},
+      {"Foo", fnv1a64("Foo"), small_text.size(), 4, 0},
+      {"foo/bar", fnv1a64("foo/bar"), small_text.size(), 5, 0},
   };
   std::sort(files.begin(), files.end(),
             [](const FileMeta &a, const FileMeta &b) { return a.hash < b.hash; });
@@ -428,6 +434,12 @@ void CheckAmprPack(const std::filesystem::path &root) {
         "ampr pack directory detection");
   Check(pack->IsDir("Assets/Sub") && pack->Find("ASSETS/SUB/SMALL.TXT").has_value(),
         "ampr pack case-insensitive fallback");
+  const auto foo_dir_info = Common::GetArchiveInfo(Common::MakeArchivePath(index_path, "foo"));
+  Check(foo_dir_info.has_value() && !foo_dir_info->is_file,
+        "exact-case directory takes priority over case-insensitive file");
+  const auto foo_file_info = Common::GetArchiveInfo(Common::MakeArchivePath(index_path, "Foo"));
+  Check(foo_file_info.has_value() && foo_file_info->is_file,
+        "exact-case file resolves as file");
   const auto sub_entries = pack->List("Assets/Sub");
   Check(sub_entries.size() == 1 && sub_entries[0].name == "small.txt" && sub_entries[0].is_file,
         "ampr pack directory listing");

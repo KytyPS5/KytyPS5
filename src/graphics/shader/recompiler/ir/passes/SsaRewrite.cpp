@@ -295,7 +295,8 @@ std::pair<BlockList, size_t> ReversePostOrder(const BlockList& blocks) {
 
 void RewriteToSsa(const BlockList& blocks) {
 	const auto [order, reachable] = ReversePostOrder(blocks);
-	Pass pass(std::span(order).first(reachable));
+	const size_t eager            = blocks.front()->ImmPredecessors().empty() ? reachable : 0;
+	Pass         pass(std::span(order).first(eager));
 	for (auto* block: order) {
 		for (auto inst = block->begin(); inst != block->end();) {
 			inst = VisitInstruction(pass, block, *inst) ? block->Instructions().erase(inst)

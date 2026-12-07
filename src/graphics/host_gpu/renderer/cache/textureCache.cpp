@@ -38,6 +38,7 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+constexpr uint64_t RetiredPressureShare     = 4;
 
 // Hashes at most one tracker page of guest backing.
 [[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
@@ -285,7 +286,12 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
+		const auto size = image.AccountedSize();
+		m_retired_memory.fetch_add(size, std::memory_order_relaxed);
+		m_scheduler.DeferOperation([this, id, size] {
+			m_retired_memory.fetch_sub(size, std::memory_order_relaxed);
+			m_slot_images.erase(id);
+		});
 	} else {
 		m_slot_images.erase(id);
 	}
@@ -2134,6 +2140,13 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 			continue;
 		}
 		FreeImage(id);
+	}
+}
+
+void TextureCache::ReleaseRetiredImages() {
+	if (m_retired_memory.load(std::memory_order_relaxed) >
+	    m_pressure_gc_memory / RetiredPressureShare) {
+		m_scheduler.Finish();
 	}
 }
 

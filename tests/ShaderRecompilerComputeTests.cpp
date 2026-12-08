@@ -6501,6 +6501,104 @@ public:
       const auto prot_owner =
           BufferCacheTestAccess::PageOwner(cache, base + prot_owner_offset);
       LibKernel::Memory::InstallGpuResources(&resources);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      constexpr uint64_t chunk_read_chunk = 0x100000;
+      constexpr uint64_t chunk_read_offset = 0x4900000;
+      constexpr uint64_t chunk_read_span = 3 * chunk_read_chunk;
+      constexpr uint64_t chunk_read_recovered = 2 * chunk_read_chunk;
+      constexpr uint64_t chunk_read_fence_offset =
+          chunk_read_offset + chunk_read_recovered;
+      constexpr uint64_t cross_read_page = BufferCache::CACHING_PAGESIZE;
+      constexpr uint64_t cross_read_offset = 0x4c00000;
+      constexpr uint64_t cross_read_size = 2 * cross_read_page;
+      constexpr uint64_t cross_fence_offset = cross_read_offset + cross_read_page;
+      constexpr int cross_fence_protection = 0x1;
+      constexpr int cross_restore_protection = 0x3;
+      std::vector<uint8_t> chunk_read_bytes(chunk_read_span);
+      for (uint64_t index = 0; index < chunk_read_span; ++index) {
+        chunk_read_bytes[index] =
+            static_cast<uint8_t>((index * 37 + index / 251) & 0xffu);
+      }
+      std::memset(memory + chunk_read_offset, 0, chunk_read_span);
+      const std::filesystem::path chunk_read_path =
+          std::filesystem::temp_directory_path() /
+          fmt::format("kyty-chunkread-cache-{}.bin",
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+      Common::File chunk_read_file;
+      uint32_t chunk_read_wrote = 0;
+      uint32_t chunk_read = 0;
+      Require(name, "chunked-read fixture",
+              chunk_read_file.Create(chunk_read_path),
+              "the chunked protected-read fixture could not be created");
+      chunk_read_file.Write(chunk_read_bytes.data(),
+                            static_cast<uint32_t>(chunk_read_span),
+                            &chunk_read_wrote);
+      Require(name, "chunked-read fixture size",
+              chunk_read_wrote == chunk_read_span,
+              "the chunked protected-read fixture was not written");
+      Require(name, "chunked-read fence",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + chunk_read_fence_offset),
+                  BufferCache::CACHING_PAGESIZE, cross_fence_protection) == 0,
+              "the chunked protected-read fence was not applied");
+      chunk_read_file.Seek(0);
+      chunk_read_file.Read(memory + chunk_read_offset,
+                           static_cast<uint32_t>(chunk_read_span), &chunk_read);
+      chunk_read_file.Close();
+      std::filesystem::remove(chunk_read_path);
+      Require(name, "chunked-read recovery length",
+              chunk_read == chunk_read_recovered,
+              "the chunked read recovery crossed a non-writable guest range");
+      Require(name, "chunked-read recovery contents",
+              std::memcmp(memory + chunk_read_offset, chunk_read_bytes.data(),
+                          chunk_read_recovered) == 0,
+              "the chunked read recovery wrote a chunk at the wrong offset");
+      Require(name, "chunked-read fence restore",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + chunk_read_fence_offset),
+                  BufferCache::CACHING_PAGESIZE, cross_restore_protection) == 0,
+              "the chunked protected-read fence was not restored");
+      std::vector<uint8_t> cross_read_bytes(cross_read_size);
+      for (uint64_t index = 0; index < cross_read_size; ++index) {
+        cross_read_bytes[index] =
+            static_cast<uint8_t>((index * 29 + index / 199) & 0xffu);
+      }
+      std::memset(memory + cross_read_offset, 0, cross_read_size);
+      const std::filesystem::path cross_read_path =
+          std::filesystem::temp_directory_path() /
+          fmt::format("kyty-crossread-cache-{}.bin",
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+      Common::File cross_read_file;
+      uint32_t cross_read_wrote = 0;
+      uint32_t cross_read_done = 0;
+      Require(name, "crossing-read fixture",
+              cross_read_file.Create(cross_read_path),
+              "the crossing protected-read fixture could not be created");
+      cross_read_file.Write(cross_read_bytes.data(),
+                            static_cast<uint32_t>(cross_read_size),
+                            &cross_read_wrote);
+      Require(name, "crossing-read fixture size",
+              cross_read_wrote == cross_read_size,
+              "the crossing protected-read fixture was not written");
+      Require(name, "crossing-read fence",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + cross_fence_offset),
+                  cross_read_page, cross_fence_protection) == 0,
+              "the crossing protected-read fence was not applied");
+      cross_read_file.Seek(0);
+      cross_read_file.Read(memory + cross_read_offset,
+                           static_cast<uint32_t>(cross_read_size),
+                           &cross_read_done);
+      Require(name, "crossing-read stop", cross_read_done == 0,
+              "a read into a CPU-read-only range was recovered past it");
+      Require(name, "crossing-read fence restore",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + cross_fence_offset),
+                  cross_read_page, cross_restore_protection) == 0,
+              "the crossing protected-read fence was not restored");
+      cross_read_file.Close();
+      std::filesystem::remove(cross_read_path);
+#endif
 
       namespace FileSystem = LibKernel::FileSystem;
 

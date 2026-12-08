@@ -8,14 +8,29 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <thread>
 #include <vector>
 
+namespace {
+std::atomic<bool>     g_pending_signal_armed{false};
+std::function<void()> g_pending_signal_hook;
+} // namespace
+
 namespace Libs::LibKernel {
 Pthread PthreadSelfOrNull() { return nullptr; }
-bool PthreadHasAnyPendingSignal(Pthread) { return false; }
+bool PthreadHasAnyPendingSignal(Pthread) {
+  return g_pending_signal_armed.load(std::memory_order_acquire);
+}
 bool BlockGuestSignals() { return false; }
-void RestoreGuestSignals(bool) {}
+void RestoreGuestSignals(bool) {
+  if (!g_pending_signal_armed.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  if (g_pending_signal_hook) {
+    g_pending_signal_hook();
+  }
+}
 } // namespace Libs::LibKernel
 
 namespace {
@@ -276,6 +291,41 @@ void TestWakeZeroIsNoOp() {
   }
 }
 
+#if !(KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__))
+void TestPendingSignalRunsWithAddressMutexReleased() {
+  constexpr auto WAKER_BUDGET = std::chrono::milliseconds(500);
+  constexpr uint32_t TIMEOUT_MICROS = 2000000;
+  uint64_t word = 0;
+  uint32_t timeout = TIMEOUT_MICROS;
+  std::atomic<bool> woken{false};
+  std::atomic<bool> in_time{false};
+  std::thread waker;
+
+  g_pending_signal_hook = [&] {
+    waker = std::thread([&] {
+      Check(Wake(&word, 1) == OK, "a wake from a pending signal succeeds");
+      woken.store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + WAKER_BUDGET;
+    while (!woken.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    in_time.store(woken.load(std::memory_order_acquire), std::memory_order_release);
+  };
+  g_pending_signal_armed.store(true, std::memory_order_release);
+  const int result = Wait64(&word, 0, &timeout);
+  g_pending_signal_armed.store(false, std::memory_order_release);
+  g_pending_signal_hook = nullptr;
+  if (waker.joinable()) {
+    waker.join();
+  }
+  Check(result == OK, "a wait interrupted by a pending signal still succeeds");
+  Check(in_time.load(std::memory_order_acquire),
+        "pending signal work runs with the address mutex released");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -288,6 +338,9 @@ int main() {
   TestAddressesAreIsolated();
   TestCompareRegisterWakeRace();
   TestWakeZeroIsNoOp();
+#if !(KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__))
+  TestPendingSignalRunsWithAddressMutexReleased();
+#endif
   std::printf("SyncOnAddressTests: all passed\n");
   return 0;
 }

@@ -6184,6 +6184,7 @@ void TestGuestCodeRangeFollowsAllocation() {
 	constexpr const char* test               = "GuestCodeRangeFollowsAllocation";
 	constexpr uint64_t    module_step        = 0x10000000;
 	constexpr uint64_t    code_size          = 0x4000;
+	constexpr uint64_t    first_code_base    = 0x900000000;
 	constexpr uint64_t    past_eight_modules = 0x980000000;
 	constexpr int         max_modules        = 16;
 	uint64_t              earlier_module     = 0;
@@ -6197,6 +6198,8 @@ void TestGuestCodeRangeFollowsAllocation() {
 	Check(test, code != 0, "the guest code was not mapped");
 	Check(test, Loader::IsGuestCodeAddress(code) && Loader::IsGuestCodeAddress(code + code_size - 1),
 	      "code mapped past an occupied module address is not guest code");
+	Check(test, Loader::IsGuestCodeAddress(first_code_base),
+	      "the lowest guest code address is not guest code");
 }
 
 struct SignalTarget {
@@ -6430,6 +6433,41 @@ void TestRaisedSignalSkipsExitedTarget() {
 	});
 	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
 	Check(test, result == KERNEL_ERROR_ESRCH, "a raise to an exited thread did not fail with ESRCH");
+}
+
+void* KYTY_SYSV_ABI RunSignalTargetUntilStopped(void* arg) {
+	auto& target    = *static_cast<SignalTarget*>(arg);
+	target.id       = std::this_thread::get_id();
+	target.progress = 1;
+	while (!target.stop) {
+		std::this_thread::yield();
+	}
+	return nullptr;
+}
+
+void TestRaisedSignalRefusalKeepsOtherPending() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test    = "RaisedSignalRefusalKeepsOtherPending";
+	constexpr int         probe   = 0;
+	constexpr int         pending = 31;
+	static SignalTarget   target;
+	RaisedSignalSetup(test);
+	StartSignalTarget(test, target, RunSignalTargetUntilStopped);
+	Check(test, PthreadQueuePendingSignal(target.thread, pending), "queue a pending signal");
+	target.stop = true;
+
+	bool refused = false;
+	WaitUntil([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		refused = !PthreadQueuePendingSignal(target.thread, probe);
+		return refused;
+	});
+	const bool probe_pending = PthreadHasPendingSignal(target.thread, probe);
+	const bool pending_kept  = PthreadHasPendingSignal(target.thread, pending);
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test, refused, "a raise to an exited thread was not refused");
+	Check(test, !probe_pending, "a refused raise left its own signal pending");
+	Check(test, pending_kept, "a refused raise cleared another pending signal");
 }
 
 std::atomic<int> g_raised_without_self_result {0};
@@ -6798,6 +6836,7 @@ int main(int argc, char** argv) {
 	RunTest(TestRaisedSignalRunsOnlyOnItsTarget);
 	RunTest(TestRaisedSignalRunsOutsideMutexLock);
 	RunTest(TestRaisedSignalRunsOutsideStaticObjectRegistry);
+	RunTest(TestRaisedSignalRefusalKeepsOtherPending);
 
 	if (g_failed_tests != 0) {
 		std::printf("VirtualMemoryAllocationTests: %d case(s) failed\n", g_failed_tests);

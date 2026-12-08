@@ -63,6 +63,7 @@
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/eventQueue.h"
+#include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "libs/agc.h"
 #include "libs/dialog.h"
@@ -1202,6 +1203,7 @@ void EnsureConfigInitialized() {
     Config::Load(options);
     subsystems.Initialize<Log::Lifecycle>();
     subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+    subsystems.Initialize<Libs::LibKernel::FileSystem::Lifecycle>();
     ShaderInit();
     config_initialized = true;
   }
@@ -6467,6 +6469,222 @@ public:
       cache.ReadMemory(base + reacquire_disjoint_offset,
                        sizeof(reacquire_value));
 
+      constexpr uint64_t prot_owner_offset = 0x4800000;
+      constexpr uint64_t prot_owner_size = 2 * BufferCache::CACHING_PAGESIZE;
+      constexpr uint64_t prot_fault_offset =
+          prot_owner_offset + BufferCache::CACHING_PAGESIZE;
+      constexpr uint64_t prot_read_offset = prot_fault_offset - 12;
+      constexpr uint64_t prot_rel_read = prot_read_offset - prot_owner_offset;
+      constexpr uint32_t prot_fill_value = 0x5aa55aa5u;
+      const std::array<uint32_t, 3> prot_payload{0x31415926u, 0x2718281au,
+                                                 0x3b5d3b11u};
+      const std::filesystem::path prot_read_path =
+          std::filesystem::temp_directory_path() /
+          fmt::format(
+              "kyty-protread-cache-{}.bin",
+              std::chrono::steady_clock::now().time_since_epoch().count());
+      Common::File prot_read_file;
+      uint32_t prot_wrote = 0;
+      uint32_t prot_bytes = 0;
+      Require(name, "protected-read fixture",
+              prot_read_file.Create(prot_read_path),
+              "the protected-read fixture file could not be created");
+      prot_read_file.Write(prot_payload.data(), sizeof(prot_payload),
+                           &prot_wrote);
+      Require(name, "protected-read fixture size",
+              prot_wrote == sizeof(prot_payload),
+              "the protected-read fixture file was not written");
+      std::memset(memory + prot_owner_offset, 0, prot_owner_size);
+      MarkGpuWrite(base + prot_owner_offset, prot_owner_size);
+      cache.FillBuffer(base + prot_owner_offset, prot_owner_size,
+                       prot_fill_value, false);
+      const auto prot_owner =
+          BufferCacheTestAccess::PageOwner(cache, base + prot_owner_offset);
+      LibKernel::Memory::InstallGpuResources(&resources);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      constexpr uint64_t chunk_read_chunk = 0x100000;
+      constexpr uint64_t chunk_read_offset = 0x4900000;
+      constexpr uint64_t chunk_read_span = 3 * chunk_read_chunk;
+      constexpr uint64_t chunk_read_recovered = 2 * chunk_read_chunk;
+      constexpr uint64_t chunk_read_fence_offset =
+          chunk_read_offset + chunk_read_recovered;
+      constexpr uint64_t cross_read_page = BufferCache::CACHING_PAGESIZE;
+      constexpr uint64_t cross_read_offset = 0x4c00000;
+      constexpr uint64_t cross_read_size = 2 * cross_read_page;
+      constexpr uint64_t cross_fence_offset = cross_read_offset + cross_read_page;
+      constexpr int cross_fence_protection = 0x1;
+      constexpr int cross_restore_protection = 0x3;
+      std::vector<uint8_t> chunk_read_bytes(chunk_read_span);
+      for (uint64_t index = 0; index < chunk_read_span; ++index) {
+        chunk_read_bytes[index] =
+            static_cast<uint8_t>((index * 37 + index / 251) & 0xffu);
+      }
+      std::memset(memory + chunk_read_offset, 0, chunk_read_span);
+      const std::filesystem::path chunk_read_path =
+          std::filesystem::temp_directory_path() /
+          fmt::format("kyty-chunkread-cache-{}.bin",
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+      Common::File chunk_read_file;
+      uint32_t chunk_read_wrote = 0;
+      uint32_t chunk_read = 0;
+      Require(name, "chunked-read fixture",
+              chunk_read_file.Create(chunk_read_path),
+              "the chunked protected-read fixture could not be created");
+      chunk_read_file.Write(chunk_read_bytes.data(),
+                            static_cast<uint32_t>(chunk_read_span),
+                            &chunk_read_wrote);
+      Require(name, "chunked-read fixture size",
+              chunk_read_wrote == chunk_read_span,
+              "the chunked protected-read fixture was not written");
+      Require(name, "chunked-read fence",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + chunk_read_fence_offset),
+                  BufferCache::CACHING_PAGESIZE, cross_fence_protection) == 0,
+              "the chunked protected-read fence was not applied");
+      chunk_read_file.Seek(0);
+      chunk_read_file.Read(memory + chunk_read_offset,
+                           static_cast<uint32_t>(chunk_read_span), &chunk_read);
+      chunk_read_file.Close();
+      std::filesystem::remove(chunk_read_path);
+      Require(name, "chunked-read recovery length",
+              chunk_read == chunk_read_recovered,
+              "the chunked read recovery crossed a non-writable guest range");
+      Require(name, "chunked-read recovery contents",
+              std::memcmp(memory + chunk_read_offset, chunk_read_bytes.data(),
+                          chunk_read_recovered) == 0,
+              "the chunked read recovery wrote a chunk at the wrong offset");
+      Require(name, "chunked-read fence restore",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + chunk_read_fence_offset),
+                  BufferCache::CACHING_PAGESIZE, cross_restore_protection) == 0,
+              "the chunked protected-read fence was not restored");
+      std::vector<uint8_t> cross_read_bytes(cross_read_size);
+      for (uint64_t index = 0; index < cross_read_size; ++index) {
+        cross_read_bytes[index] =
+            static_cast<uint8_t>((index * 29 + index / 199) & 0xffu);
+      }
+      std::memset(memory + cross_read_offset, 0, cross_read_size);
+      const std::filesystem::path cross_read_path =
+          std::filesystem::temp_directory_path() /
+          fmt::format("kyty-crossread-cache-{}.bin",
+                      std::chrono::steady_clock::now().time_since_epoch().count());
+      Common::File cross_read_file;
+      uint32_t cross_read_wrote = 0;
+      uint32_t cross_read_done = 0;
+      Require(name, "crossing-read fixture",
+              cross_read_file.Create(cross_read_path),
+              "the crossing protected-read fixture could not be created");
+      cross_read_file.Write(cross_read_bytes.data(),
+                            static_cast<uint32_t>(cross_read_size),
+                            &cross_read_wrote);
+      Require(name, "crossing-read fixture size",
+              cross_read_wrote == cross_read_size,
+              "the crossing protected-read fixture was not written");
+      Require(name, "crossing-read fence",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + cross_fence_offset),
+                  cross_read_page, cross_fence_protection) == 0,
+              "the crossing protected-read fence was not applied");
+      cross_read_file.Seek(0);
+      cross_read_file.Read(memory + cross_read_offset,
+                           static_cast<uint32_t>(cross_read_size),
+                           &cross_read_done);
+      Require(name, "crossing-read stop", cross_read_done == 0,
+              "a read into a CPU-read-only range was recovered past it");
+      Require(name, "crossing-read fence restore",
+              LibKernel::Memory::KernelMprotect(
+                  reinterpret_cast<void *>(base + cross_fence_offset),
+                  cross_read_page, cross_restore_protection) == 0,
+              "the crossing protected-read fence was not restored");
+      cross_read_file.Close();
+      std::filesystem::remove(cross_read_path);
+#endif
+
+      namespace FileSystem = LibKernel::FileSystem;
+
+      constexpr uint64_t kernel_read_offset = prot_fault_offset - sizeof(uint32_t);
+      FileSystem::Mount(prot_read_path.parent_path(), "/protread");
+      const auto kernel_path = "/protread/" + prot_read_path.filename().string();
+      const int  kernel_fd   = FileSystem::KernelOpen(kernel_path.c_str(), 0, 0);
+      Require(name, "kernel-read open", kernel_fd >= 3, "open protected-read fixture");
+      for (const bool partial_gpu_range: {false, true}) {
+        std::memset(memory + kernel_read_offset, 0, sizeof(prot_payload));
+        if (partial_gpu_range) {
+          resources.UnmapMemory(base + prot_owner_offset, BufferCache::CACHING_PAGESIZE);
+        }
+        MarkGpuWrite(base + prot_fault_offset, BufferCache::CACHING_PAGESIZE);
+        cache.FillBuffer(base + prot_fault_offset, BufferCache::CACHING_PAGESIZE,
+                         prot_fill_value, false);
+        Require(name, "kernel-read setup",
+                resources.IsMapped(base + kernel_read_offset, sizeof(prot_payload)) ==
+                        !partial_gpu_range &&
+                    cache.IsRegionGpuModified(base + prot_fault_offset, 1) &&
+                    cache.HasGpuDirtyBytes(base + prot_fault_offset, 1) &&
+                    !cache.IsRegionCpuModified(base + prot_fault_offset, 1),
+                "kernel-read fixture is not GPU-written and watched");
+        const auto kernel_bytes = FileSystem::KernelPread(
+            kernel_fd, memory + kernel_read_offset, sizeof(prot_payload), 0);
+        Require(name, "kernel-read bytes",
+                kernel_bytes == sizeof(prot_payload) &&
+                    std::memcmp(memory + kernel_read_offset, prot_payload.data(),
+                                sizeof(prot_payload)) == 0,
+                "KernelPread lost protected guest bytes");
+        Require(
+            name, "kernel-read invalidation",
+            !cache.IsRegionGpuModified(base + kernel_read_offset, sizeof(prot_payload)) &&
+                !cache.HasGpuDirtyBytes(base + kernel_read_offset, sizeof(prot_payload)) &&
+                cache.IsRegionCpuModified(base + kernel_read_offset, 1) &&
+                cache.IsRegionCpuModified(base + prot_fault_offset, 1),
+            "KernelPread did not establish CPU ownership");
+        if (partial_gpu_range) {
+          resources.MapMemory(base + prot_owner_offset, BufferCache::CACHING_PAGESIZE);
+        }
+        const auto [kernel_buffer, kernel_buffer_offset] =
+            cache.ObtainBuffer(base + prot_owner_offset, prot_owner_size, false);
+        for (size_t word = 0; word < prot_payload.size(); ++word) {
+          Require(name, "kernel-read re-upload",
+                  ReadNativeValue(*kernel_buffer,
+                                  kernel_buffer_offset + kernel_read_offset -
+                                      prot_owner_offset + word * sizeof(uint32_t)) ==
+                      prot_payload[word],
+                  "the next Buffer lookup served stale KernelPread bytes");
+        }
+      }
+      Require(name, "kernel-read close", FileSystem::KernelClose(kernel_fd) == 0,
+              "close protected-read descriptor");
+      FileSystem::Umount("/protread");
+      std::memset(memory + prot_read_offset, 0, sizeof(prot_payload));
+      MarkGpuWrite(base + prot_owner_offset, prot_owner_size);
+      cache.FillBuffer(base + prot_owner_offset, prot_owner_size, prot_fill_value, false);
+      prot_read_file.Seek(0);
+      prot_read_file.Read(memory + prot_read_offset,
+                          sizeof(prot_payload) + sizeof(uint32_t), &prot_bytes);
+      Require(name, "protected-read bytes",
+              prot_bytes == sizeof(prot_payload) &&
+                  std::memcmp(memory + prot_read_offset, prot_payload.data(),
+                              sizeof(prot_payload)) == 0,
+              "the kernel file read did not recover from the watched page");
+      Require(name, "protected-read invalidation",
+              !cache.IsRegionGpuModified(base + prot_read_offset, 1) &&
+                  !cache.HasGpuDirtyBytes(base + prot_read_offset, 1) &&
+                  cache.IsRegionCpuModified(base + prot_read_offset, 1),
+              "recovery wrote the guest bytes without invalidating the Buffer");
+      const auto [prot_buffer, prot_buffer_offset] =
+          cache.ObtainBuffer(base + prot_owner_offset, prot_owner_size, false);
+      Require(
+          name, "protected-read re-upload",
+          prot_buffer == &cache.GetBuffer(prot_owner) &&
+              ReadNativeValue(*prot_buffer,
+                              prot_buffer_offset + prot_rel_read) ==
+                  prot_payload[0] &&
+              ReadNativeValue(*prot_buffer, prot_buffer_offset + prot_rel_read +
+                                                4) == prot_payload[1] &&
+              ReadNativeValue(*prot_buffer, prot_buffer_offset + prot_rel_read +
+                                                8) == prot_payload[2],
+          "the next Buffer lookup still served pre-read native bytes");
+      prot_read_file.Close();
+      std::filesystem::remove(prot_read_path);
+      LibKernel::Memory::InstallGpuResources(nullptr);
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }

@@ -1,8 +1,10 @@
 #include "loader/x64InstructionEmulator.h"
 
 #include "common/common.h"
+#include "common/logging/log.h"
 
 #include <Zydis/Zydis.h>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <emmintrin.h>
@@ -380,21 +382,21 @@ static bool ResolveShaNiMemoryAddress(const uint8_t* rip, const ShaNiInsn&    in
 	return true;
 }
 
-static bool ExecuteShaNiInsn(const ShaNiInsn& insn, const XmmWords& src2, const XmmWords& xmm0,
-                             XmmWords& dest) {
+static ZydisMnemonic ExecuteShaNiInsn(const ShaNiInsn& insn, const XmmWords& src2,
+                                      const XmmWords& xmm0, XmmWords& dest) {
 	if (insn.escape == 0x3a && insn.opcode == 0xcc) {
 		Sha1Rnds4(dest, src2, insn.imm8);
-		return true;
+		return ZYDIS_MNEMONIC_SHA1RNDS4;
 	}
 
+	// DecodeShaNiInsn accepts only opcodes 0xc8-0xcd.
 	switch (insn.opcode) {
-		case 0xc8: Sha1Nexte(dest, src2); return true;
-		case 0xc9: Sha1Msg1(dest, src2); return true;
-		case 0xca: Sha1Msg2(dest, src2); return true;
-		case 0xcb: Sha256Rnds2(dest, src2, xmm0); return true;
-		case 0xcc: Sha256Msg1(dest, src2); return true;
-		case 0xcd: Sha256Msg2(dest, src2); return true;
-		default: return false;
+		case 0xc8: Sha1Nexte(dest, src2); return ZYDIS_MNEMONIC_SHA1NEXTE;
+		case 0xc9: Sha1Msg1(dest, src2); return ZYDIS_MNEMONIC_SHA1MSG1;
+		case 0xca: Sha1Msg2(dest, src2); return ZYDIS_MNEMONIC_SHA1MSG2;
+		case 0xcb: Sha256Rnds2(dest, src2, xmm0); return ZYDIS_MNEMONIC_SHA256RNDS2;
+		case 0xcc: Sha256Msg1(dest, src2); return ZYDIS_MNEMONIC_SHA256MSG1;
+		default: Sha256Msg2(dest, src2); return ZYDIS_MNEMONIC_SHA256MSG2;
 	}
 }
 
@@ -531,6 +533,19 @@ struct Context {
 	}
 };
 
+// Names each trap-emulated instruction once, at its first guest address. Reading the flag before
+// the exchange keeps repeated traps from writing its cache line.
+static void LogFirstTrap(const Context& context, ZydisMnemonic mnemonic) {
+	static std::atomic_bool logged_traps[ZYDIS_MNEMONIC_MAX_VALUE + 1];
+	auto&                   logged = logged_traps[mnemonic];
+	if (!logged.load(std::memory_order_relaxed) &&
+	    !logged.exchange(true, std::memory_order_relaxed)) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("AMD CPU compatibility: trapping {} (first at 0x{:x})\n",
+			            ZydisMnemonicGetString(mnemonic), context.Rip()));
+	}
+}
+
 #if !defined(__APPLE__)
 
 static bool TryEmulateShaNi(Context& context) {
@@ -571,11 +586,9 @@ static bool TryEmulateShaNi(Context& context) {
 		std::memcpy(&src2, source, sizeof(src2));
 	}
 
-	if (!ExecuteShaNiInsn(insn, src2, xmm0_words, dest)) {
-		return false;
-	}
-
+	const auto mnemonic = ExecuteShaNiInsn(insn, src2, xmm0_words, dest);
 	std::memcpy(dest_xmm, &dest, sizeof(dest));
+	LogFirstTrap(context, mnemonic);
 	context.Advance(insn.length);
 	return true;
 }
@@ -644,6 +657,7 @@ static bool TryEmulateSse4a(Context& context) {
 		dest[0] = InsertBitField(dest[0], source[0], length, index);
 	}
 	std::memcpy(dest_xmm, dest, sizeof(dest));
+	LogFirstTrap(context, prefix == 0x66 ? ZYDIS_MNEMONIC_EXTRQ : ZYDIS_MNEMONIC_INSERTQ);
 	context.Advance(instruction_length);
 	return true;
 }
@@ -693,6 +707,19 @@ static bool TryEmulateCpuExtensions(Context& context) {
 		}
 		// RDPID and guest RDTSCP observe the same host TSC_AUX; only RDPID's destination changes.
 		context.Gpr(static_cast<uint8_t>(index)) = auxiliary;
+	} else if (instruction.mnemonic == ZYDIS_MNEMONIC_CLZERO) {
+		// Zydis exposes rAX as a register, so a segment base cannot be recovered from the operand.
+		for (unsigned i = 0; i < instruction.raw.prefix_count; ++i) {
+			const auto prefix = instruction.raw.prefixes[i].value;
+			if (prefix == 0x64 || prefix == 0x65) return false;
+		}
+		constexpr uintptr_t line_size = 64;
+		const auto rax = static_cast<uintptr_t>(context.Gpr(0));
+		const auto address = instruction.address_width == 32 ? static_cast<uint32_t>(rax) : rax;
+		auto* line = reinterpret_cast<__m128i*>(address & ~(line_size - 1));
+		for (size_t i = 0; i < line_size / sizeof(*line); ++i) {
+			_mm_stream_si128(line + i, _mm_setzero_si128());
+		}
 	} else if (instruction.mnemonic == ZYDIS_MNEMONIC_CLWB &&
 	           operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
 		ZydisRegisterContext registers {};
@@ -710,6 +737,7 @@ static bool TryEmulateCpuExtensions(Context& context) {
 	} else {
 		return false;
 	}
+	LogFirstTrap(context, instruction.mnemonic);
 	context.Advance(instruction.length);
 	return true;
 }
@@ -728,6 +756,7 @@ static bool TryEmulateMonitorxMwaitx(Context& context) {
 		::sched_yield();
 #endif
 	}
+	LogFirstTrap(context, rip[2] == 0xfb ? ZYDIS_MNEMONIC_MWAITX : ZYDIS_MNEMONIC_MONITORX);
 	context.Advance(3);
 	return true;
 }
@@ -795,6 +824,7 @@ static bool TryEmulateReciprocalSquareRoot(Context& context) {
 	_mm_setcsr(mxcsr);
 	std::memcpy(dest_xmm, &result, sizeof(result));
 	context.ClearUpperYmm(dest);
+	LogFirstTrap(context, ZYDIS_MNEMONIC_VRSQRTPS);
 	context.Advance(prefix_size + 2);
 	return true;
 }
@@ -822,9 +852,9 @@ bool TryEmulate(void* native_context) {
 	       TryEmulateCpuExtensions(context);
 }
 
-void SkipLoad(void* native_context, size_t length) {
+void CompleteLoad(void* native_context, size_t length, uint32_t value) {
 	Context context {static_cast<decltype(Context::native)>(native_context)};
-	context.Gpr(0) = 0;
+	context.Gpr(0) = value;
 	context.Advance(length);
 }
 

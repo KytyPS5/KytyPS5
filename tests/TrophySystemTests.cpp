@@ -83,6 +83,7 @@ void TestLocalization() {
       {"th-TH", "ได้รับถ้วยรางวัลแล้ว!"},
       {"vi-VN", "Đã nhận cúp!"},
       {"id-ID", "Trofi diperoleh!"},
+      {"uk-UA", "Trophy earned!"},
   };
   constexpr std::string_view key = "trophy.toast.earned";
   const auto japanese = Common::Localization::Get(0, key);
@@ -96,7 +97,7 @@ void TestLocalization() {
   }
   Check(japanese == translations[0].earned,
         "translation view survives other locale lookups");
-  for (const int invalid : {-1, 30, 1000}) {
+  for (const int invalid : {-1, 31, 1000}) {
     Check(Common::Localization::LocaleName(invalid) == "en-US" &&
               Common::Localization::Get(invalid, key) == "Trophy earned!",
           "invalid console language falls back to English");
@@ -281,6 +282,22 @@ void TestEventExtraction(const std::filesystem::path &directory) {
         "missing stat definitions cannot infer aggregation");
   Check(Trophies::LoadUdsRules(directory / "missing.ucp").empty(),
         "missing UDS package has no rules");
+}
+
+void TestActivityIds(const std::filesystem::path &directory) {
+  const auto path = directory / "uds00.ucp";
+  WritePackage(path, {{"enum_definition.json", R"({"enumArray":[
+			{"sourceId":"activity_pattern1","enumValueArray":[{"name":"story"},{"name":"bonus"}]},
+			{"sourceId":"difficulty","enumValueArray":[{"name":"hard"}]},
+			{"sourceId":"activity","enumValueArray":[{"name":"finale"},{"name":"story"},{"id":3}]},
+			{"sourceId":1,"enumValueArray":[{"name":"numeric"}]}
+		]})"}});
+  Check(Trophies::LoadActivityIds(path) ==
+            std::set<std::string>{"bonus", "finale", "story"},
+        "activity IDs come from activity enums only, without duplicates");
+  WritePackage(path, {{"stats_extraction.json", "{}"}});
+  Check(Trophies::LoadActivityIds(path).empty(),
+        "package without enum definitions has no activities");
 }
 
 void TestProgress(const std::filesystem::path &directory) {
@@ -656,6 +673,7 @@ int main() {
   TestLocalization();
   TempDirectory directory;
   TestEventExtraction(directory.Path());
+  TestActivityIds(directory.Path());
   TestProgress(directory.Path());
   TestUnlockPersistence(directory.Path());
   TestMaximumEventHle(directory.Path(), TestMaximumStats(directory.Path()));

@@ -313,8 +313,7 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 	switch (operand.kind) {
 		case Decoder::OperandKind::Sgpr: {
 			const auto reg = static_cast<IR::ScalarReg>(operand.reg);
-			ir.SetScalarReg(reg, value);
-			program.scalar_writes.push_back({current_pc, reg, value});
+			program.scalar_writes.push_back({current_pc, reg, &ir.SetScalarReg(reg, value)});
 			ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
 			if (IR::RegIndex(reg) > 0u) {
 				ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(IR::RegIndex(reg) - 1u),
@@ -500,8 +499,14 @@ IR::U64 Translator::ReadU64(const Decoder::Operand& operand) {
 	return IR::U64(ReadOperand(operand, IR::Type::U64));
 }
 
-IR::F32 Translator::ReadF16LaneAsF32(const Decoder::Operand& operand, bool high_lane) {
-	const auto bits     = Read16LaneBits(operand, high_lane);
+IR::F32 Translator::ReadF16LaneAsF32(const Decoder::Operand& operand, bool high_lane,
+                                     bool flush_denorms) {
+	auto bits = Read16LaneBits(operand, high_lane);
+	if (flush_denorms) {
+		const auto exponent = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x7c00u)));
+		const auto sign     = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x8000u)));
+		bits = ir.Select(ir.IEqual(exponent, IR::U32(IR::Value(0u))), sign, bits);
+	}
 	const auto half_u16 = IR::U16(ir.Emit(IR::ValueOpcode::ConvertU16U32, {bits}));
 	const auto half     = IR::F16(ir.Emit(IR::ValueOpcode::BitCastF16U16, {half_u16}));
 	return IR::F32(ir.Emit(IR::ValueOpcode::ConvertF32F16, {half}));
@@ -682,14 +687,13 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 				ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(IR::RegIndex(reg) - 1u),
 				                    IR::U1(IR::Value(false)));
 			}
-			ir.SetScalarReg(reg, mask[0]);
-			program.scalar_writes.push_back({current_pc, reg, mask[0]});
+			program.scalar_writes.push_back({current_pc, reg, &ir.SetScalarReg(reg, mask[0])});
 			// A wave32 VALU mask destination must not overwrite the neighboring SGPR.
 			if ((write_64 || program.wave_size == 64u) &&
 			    IR::RegIndex(reg) + 1u < IR::NumScalarRegs) {
 				const auto high = static_cast<IR::ScalarReg>(IR::RegIndex(reg) + 1u);
-				ir.SetScalarReg(high, mask[1]);
-				program.scalar_writes.push_back({current_pc, high, mask[1]});
+				program.scalar_writes.push_back(
+				    {current_pc, high, &ir.SetScalarReg(high, mask[1])});
 				ir.SetThreadBitScalarReg(high, IR::U1(IR::Value(false)));
 				ir.SetScalarMaskTag(high, IR::U1(IR::Value(false)));
 			}
@@ -774,21 +778,18 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 	const auto& term = source.terminator;
 	if (term.kind == CFG::TerminatorKind::IndirectBranch) {
 		if (term.indirect_selector_code != UINT32_MAX) {
-			info.indirect_target = ReadScalarCode(term.indirect_selector_code);
+			info.SetIndirectTarget(ReadScalarCode(term.indirect_selector_code));
 		} else if (term.indirect_pc_sgpr != UINT32_MAX) {
-			info.indirect_target = ir.GetScalarReg(static_cast<IR::ScalarReg>(term.indirect_pc_sgpr));
+			info.SetIndirectTarget(
+			    ir.GetScalarReg(static_cast<IR::ScalarReg>(term.indirect_pc_sgpr)));
 		} else {
 			EXIT("block %u has no indirect branch selector", source.id);
 		}
-		ir.Emit(IR::ValueOpcode::ReferenceU32, {info.indirect_target});
 		return;
 	}
 	if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
-		const auto condition = term.expression != UINT32_MAX
-		                           ? expression(expression, term.expression)
-		                           : native_condition(term.condition);
-		info.condition = condition;
-		ir.Emit(IR::ValueOpcode::Reference, {condition});
+		info.SetCondition(term.expression != UINT32_MAX ? expression(expression, term.expression)
+		                                                : native_condition(term.condition));
 	}
 }
 
@@ -1002,20 +1003,25 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	result.shader_hash         = options.shader_hash;
 	result.user_data_base      = options.user_data_base;
 	result.user_data_count     = options.user_data_count;
+	uint8_t float_mode;
 	switch (options.stage) {
 		case ShaderType::Vertex:
 		case ShaderType::Local:
 		case ShaderType::TessellationControl:
 		case ShaderType::TessellationEvaluation:
+			float_mode            = options.input_info.vertex->float_mode;
 			result.scratch_dwords = options.input_info.vertex->scratch_size_dwords;
 			break;
 		case ShaderType::Mesh:
+			float_mode            = options.input_info.vertex->float_mode;
 			result.scratch_dwords = options.input_info.vertex->mesh.scratch_size_dwords;
 			break;
 		case ShaderType::Pixel:
+			float_mode            = options.input_info.pixel->float_mode;
 			result.scratch_dwords = options.input_info.pixel->scratch_size_dwords;
 			break;
 		case ShaderType::Compute:
+			float_mode            = options.input_info.compute->float_mode;
 			result.scratch_dwords = options.input_info.compute->scratch_size_dwords;
 			break;
 		default:
@@ -1287,10 +1293,18 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				if (mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriFan)) {
 					first = u32(0);
 					input_vertex = entry_ir.Select(entry_ir.IEqual(local, u32(0)), u32(0), input_vertex);
-				} else if (mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip)) {
-					const auto parity = entry_ir.BitwiseAnd(entry_ir.IAdd(primitive_chunk, local), u32(1));
-					first = entry_ir.IAdd(first, parity);
-					second = entry_ir.ISub(second, parity);
+				}
+				const bool strip = mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip);
+				if (strip || mesh.input_primitive_id) {
+					const auto primitive_id = entry_ir.IAdd(primitive_chunk, local);
+					if (strip) {
+						const auto parity = entry_ir.BitwiseAnd(primitive_id, u32(1));
+						first = entry_ir.IAdd(first, parity);
+						second = entry_ir.ISub(second, parity);
+					}
+					if (mesh.input_primitive_id) {
+						entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2), primitive_id);
+					}
 				}
 				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(0),
 				                      entry_ir.BitwiseOr(entry_ir.ShiftLeftLogical(first, u32(2)),
@@ -1302,16 +1316,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				const auto index_low    = draw(3);
 				const auto byte_offset  = entry_ir.IAdd(entry_ir.BitwiseAnd(index_low, u32(3)),
 				                                           entry_ir.IMul(input_vertex, index_bytes));
-				const auto index_resource = entry_ir.Emit(
-				    IR::ValueOpcode::GetAddressResource,
-				    {entry_ir.BitwiseAnd(index_low, u32(~3u)), draw(4)});
-				const auto memory_index = static_cast<uint32_t>(result.memory_info.size());
-				result.memory_info.push_back({.kind = IR::ResourceKind::Global});
+				// Indexed draws pass the device address of their indices.
 				const auto packed_index = entry_ir.Emit(
-				    IR::ValueOpcode::LoadAddressU32,
-				    {index_resource, entry_ir.BitwiseAnd(byte_offset, u32(~3u)), u32(0),
-				     entry_ir.LogicalAnd(indexed, entry_ir.ULessThan(local, vertices))},
-				    IR::MemoryFlags {.index = memory_index});
+				    IR::ValueOpcode::LoadDeviceAddressU32,
+				    {entry_ir.BitwiseAnd(index_low, u32(~3u)), draw(4),
+				     entry_ir.BitwiseAnd(byte_offset, u32(~3u)),
+				     entry_ir.LogicalAnd(indexed, entry_ir.ULessThan(local, vertices))});
 				const auto index = IR::U32(entry_ir.Emit(
 				    IR::ValueOpcode::BitFieldUExtract,
 				    {packed_index, entry_ir.IMul(entry_ir.BitwiseAnd(byte_offset, u32(3)), u32(8)),
@@ -1346,7 +1356,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    entry_ir.ShiftLeftLogical(builtin(IR::StageInputKind::InvocationId),
 			                              IR::U32(IR::Value(8u))));
 		} else if (options.stage == ShaderType::TessellationEvaluation) {
-			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), IR::U32(IR::Value(64u)));
+			// GS_TG_INFO and the merged wave info both count one full wave of vertices.
+			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(2),
+			                      IR::U32(IR::Value(options.wave_size << 12u)));
+			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3),
+			                      IR::U32(IR::Value(options.wave_size)));
 			entry_ir.SetScalarReg(
 			    static_cast<IR::ScalarReg>(4),
 			    IR::U32(entry_ir.Emit(IR::ValueOpcode::TessellationBase, {IR::Value(0u)})));
@@ -1428,12 +1442,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                            IR::StageInputKind::BaseInstance));
 		}
 	}
-	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
-	                              (options.input_info.compute->float_mode & 0x10u) == 0;
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
-		Translator translator(result, block, vector_limit, lane_spills, flush_f32_inputs,
-		    options.stage == ShaderType::Compute && !options.input_info.compute->async_compute);
+		Translator translator(result, block, vector_limit, lane_spills, float_mode);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

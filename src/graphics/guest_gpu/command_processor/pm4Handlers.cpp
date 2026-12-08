@@ -437,6 +437,11 @@ KYTY_CP_OP_PARSER(CpOpAcquireMem) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0055800 && cmd_id != 0xc0065800);
+	// GCR_CNTL GL2_WB (bit 15) over the whole GL2 (GL2_RANGE, bits 11-12, zero) makes GPU writes
+	// visible to the CPU.
+	if (cmd_id == 0xc0065800 && (buffer[6] & 0x9800u) == 0x8000u) {
+		cp.WriteBackImages();
+	}
 	return KYTY_PM4_LEN(cmd_id) - 1;
 }
 
@@ -500,16 +505,6 @@ KYTY_CP_OP_PARSER(CpOpGetLodStats) {
 	}
 
 	return 4;
-}
-
-KYTY_CP_OP_PARSER(CpOpDispatchReset) {
-	KYTY_PROFILER_FUNCTION();
-
-	EXIT_NOT_IMPLEMENTED(cmd_id != 0xC0001024);
-
-	cp.Reset();
-
-	return 1;
 }
 
 KYTY_CP_OP_PARSER(CpOpPfpSyncMe) {
@@ -759,9 +754,23 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	    buffer[1] & 0xffffu, buffer[2] & 0xffffu,
 	    indexed && (buffer[2] & (1u << 28u)) != 0 ? buffer[1] >> 16u : Pm4::SH_NOP, Pm4::SH_NOP};
 
-	cp.DrawIndirect(data_offset, registers, draw_initiator, indexed);
+	// Following packets with the same other words, each drawing the record after the previous one,
+	// draw the records of a multi-draw without a draw index.
+	constexpr uint32_t packet_dw = 5;
+	const uint32_t     record_size =
+	    indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand);
+	uint32_t count = 1;
+	for (uint32_t at = 4; at + packet_dw < dw; at += packet_dw, count++) {
+		const auto* next = buffer + at;
+		if (next[0] != cmd_id || next[1] != uint64_t {next[-4]} + record_size ||
+		    next[2] != buffer[1] || next[3] != buffer[2] || next[4] != buffer[3]) {
+			break;
+		}
+	}
+	cp.DrawIndirectMulti(data_offset, count, nullptr, record_size, registers, draw_initiator,
+	                     indexed);
 
-	return 4;
+	return 4 + packet_dw * (count - 1);
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
@@ -868,16 +877,6 @@ KYTY_CP_OP_PARSER(CpOpEventWrite) {
 	return packet_size_dw - 1u;
 }
 
-KYTY_CP_OP_PARSER(CpOpFlip) {
-	KYTY_PROFILER_FUNCTION();
-
-	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc004105c);
-
-	cp.Flip(static_cast<int>(buffer[0]), static_cast<int>(buffer[1]), static_cast<int>(buffer[2]),
-	        static_cast<int64_t>(buffer[3] | (static_cast<uint64_t>(buffer[4]) << 32u)));
-	return 5;
-}
-
 KYTY_CP_OP_PARSER(CpOpPssr) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -954,8 +953,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectBuffer) {
 
 	const uint32_t control = buffer[2];
 
-	auto* indirect_buffer =
-	    reinterpret_cast<const uint32_t*>(buffer[0] | (static_cast<uint64_t>(buffer[1]) << 32u));
+	// The two low bits of the target DWORD are not address bits.
+	auto* indirect_buffer = reinterpret_cast<const uint32_t*>(
+	    (buffer[0] & ~0x3u) | (static_cast<uint64_t>(buffer[1]) << 32u));
 	const uint32_t indirect_num_dw = control & 0xfffffu;
 
 	if (indirect_num_dw == 0) {
@@ -1194,11 +1194,13 @@ KYTY_CP_OP_PARSER(CpOpReleaseMem) {
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0064900);
 
 	// The event type, cache actions and destination cache only order GPU work, which the renderer's
-	// resource barriers already order.
+	// resource barriers already order. A GL2 writeback (GCR_CNTL bit 9) also makes shader writes
+	// visible to the CPU.
 	cp.ReleaseMem(
 	    (buffer[1] >> 29u) & 0x7u, (buffer[1] >> 24u) & 0x7u,
 	    reinterpret_cast<void*>((buffer[2] & ~0x3u) | (static_cast<uint64_t>(buffer[3]) << 32u)),
-	    buffer[4] | (static_cast<uint64_t>(buffer[5]) << 32u), buffer[6] & 0x07ffffffu);
+	    buffer[4] | (static_cast<uint64_t>(buffer[5]) << 32u), buffer[6] & 0x07ffffffu,
+	    (buffer[0] & (1u << 21u)) != 0);
 
 	return 7;
 }
@@ -1268,10 +1270,52 @@ KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
 	return s + 1;
 }
 
+// A flip block: the tag (flip mode, signed 5-bit buffer index) and bus, the flip argument
+// written to USERDATA_3, then a RELEASE_MEM with a GL2 writeback whose interrupt carries the port.
+static uint32_t CpFlip(CommandProcessor& cp, uint32_t user_data_r, const uint32_t* block,
+                       uint32_t remaining_dw) {
+	EXIT_NOT_IMPLEMENTED(remaining_dw < Pm4::FLIP_PACKET_DW ||
+	                     block[3] != KYTY_PM4(6, Pm4::IT_WRITE_DATA, user_data_r) ||
+	                     block[9] != KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0u));
+
+	const auto tag = block[1];
+	cp.WriteBackImages();
+	cp.Flip(static_cast<int>(block[16]), static_cast<int32_t>(tag << 24u) >> 27,
+	        static_cast<int>((tag >> 8u) & 0xfu),
+	        static_cast<int64_t>(block[7] | (static_cast<uint64_t>(block[8]) << 32u)));
+	return Pm4::FLIP_PACKET_DW - 1u;
+}
+
+// A wait for a displayed buffer polls its label; a blank or black buffer has a NOP instead.
+static uint32_t CpWaitFlipDone(CommandProcessor& cp, const uint32_t* block, uint32_t remaining_dw) {
+	EXIT_NOT_IMPLEMENTED(remaining_dw < Pm4::WAIT_FLIP_DONE_PACKET_DW);
+
+	if (block[2] == KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0u)) {
+		cp.WaitFlipDone(
+		    reinterpret_cast<const uint64_t*>(block[4] | (static_cast<uint64_t>(block[5]) << 32u)));
+	}
+	return Pm4::WAIT_FLIP_DONE_PACKET_DW - 1u;
+}
+
 KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	KYTY_PROFILER_FUNCTION();
 
-	if (Gen5::AgcIsInternalDataPacket(cmd_id, buffer)) {
+	const bool user_data = (buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2);
+	// Tagged driver operations have R = 1 in a DCB and R = 0 on a compute queue; internal packets,
+	// among them a DCB semaphore's R = 0 begin tag, are skipped on any queue.
+	if (user_data && (KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue())) {
+		switch (buffer[1] & 0xff000000u) {
+			case Pm4::USERDATA_TAG_FLIP: return CpFlip(cp, KYTY_PM4_R(cmd_id), buffer, dw);
+			case Pm4::USERDATA_TAG_WAIT_FLIP_DONE: return CpWaitFlipDone(cp, buffer, dw);
+			case Pm4::USERDATA_TAG_WORKLOAD_ACTIVE: return Pm4::WORKLOAD_ACTIVE_PACKET_DW - 1u;
+			case Pm4::USERDATA_TAG_WORKLOAD_COMPLETE: return Pm4::WORKLOAD_COMPLETE_PACKET_DW - 1u;
+			case Pm4::USERDATA_TAG_RESET_QUEUE:
+				cp.ResetQueue(buffer[1]);
+				return KYTY_PM4_LEN(cmd_id) - 1u;
+			default: break;
+		}
+	}
+	if (user_data && Agc::AgcIsInternalDataPacket(cmd_id, buffer)) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
@@ -1287,19 +1331,6 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	}
 
 	return SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
-}
-
-KYTY_CP_OP_PARSER(CpOpWaitFlipDone) {
-	KYTY_PROFILER_FUNCTION();
-
-	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0051018);
-
-	auto video_out_handle     = buffer[0];
-	auto display_buffer_index = buffer[1];
-
-	cp.WaitFlipDone(video_out_handle, display_buffer_index);
-
-	return 6;
 }
 
 template <typename T>
@@ -1366,10 +1397,8 @@ KYTY_CP_OP_PARSER(CpOpWriteData) {
 
 	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
 
-	auto  write_control = buffer[0];
-	auto* dst = reinterpret_cast<uint32_t*>(buffer[1] | (static_cast<uint64_t>(buffer[2]) << 32u));
-
-	cp.WriteData(dst, buffer + 3, dw_num - 2, write_control);
+	cp.WriteData(buffer[1] | (static_cast<uint64_t>(buffer[2]) << 32u), buffer + 3, dw_num - 2,
+	             buffer[0]);
 
 	return 1 + dw_num;
 }
@@ -1765,7 +1794,6 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::VGT_HOS_MAX_TESS_LEVEL,
 	                             Pm4::VGT_HOS_MIN_TESS_LEVEL,
 	                             Pm4::VGT_ESGS_RING_ITEMSIZE,
-	                             Pm4::VGT_PRIMITIVEID_EN,
 	                             Pm4::VGT_REUSE_OFF,
 	                             Pm4::VGT_TESS_DISTRIBUTION,
 	                             Pm4::VGT_PRIMITIVEID_RESET,
@@ -1802,6 +1830,7 @@ static constexpr auto MakeContextIndirectTable() {
 		cp.GetCtx().SetGsOutPrimType(value);
 	};
 	table[Pm4::VGT_TF_PARAM]          = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetTfParam(value); };
+	table[Pm4::VGT_PRIMITIVEID_EN] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetPrimitiveIdEnable(value & 1u); };
 	table[Pm4::VGT_DRAW_PAYLOAD_CNTL] = [](KYTY_HW_REG_ARGS) {
 		cp.GetCtx().SetDrawPayloadControl(value);
 	};
@@ -1842,6 +1871,8 @@ static constexpr auto MakeContextIndirectTable() {
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, EXEC_ON_NOOP) != 0;
 		db_shader_control.alpha_to_mask_disable =
 		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, ALPHA_TO_MASK_DISABLE) != 0;
+		db_shader_control.depth_before_shader =
+		    KYTY_PM4_GET(value, DB_SHADER_CONTROL, DEPTH_BEFORE_SHADER) != 0;
 		cp.GetCtx().SetDepthShaderControl(db_shader_control);
 	};
 

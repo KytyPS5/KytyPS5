@@ -33,10 +33,13 @@ TEST(Trinity, ModeQueriesPacketsAndMemoryAgree) {
 	Loader::SymbolDatabase symbols;
 	Libs::InitLibKernel_1(&symbols);
 	const auto* query = symbols.FindByNid("tU5e3f9gSiU", Loader::SymbolType::Func);
+	const auto* hardware = symbols.FindByNid("yu17wG8L5FI", Loader::SymbolType::Func);
 	const auto* operation = symbols.FindByNid("NH6xARDOVv8", Loader::SymbolType::Func);
 	ASSERT_NE(query, nullptr);
+	ASSERT_NE(hardware, nullptr);
 	ASSERT_NE(operation, nullptr);
 	const auto is_trinity = reinterpret_cast<int(KYTY_SYSV_ABI*)()>(query->vaddr);
+	const auto is_pro_hardware = reinterpret_cast<int(KYTY_SYSV_ABI*)()>(hardware->vaddr);
 	const auto operation_mode = reinterpret_cast<int(KYTY_SYSV_ABI*)(int*, int*)>(operation->vaddr);
 
 	struct CommandBuffer {
@@ -66,18 +69,19 @@ TEST(Trinity, ModeQueriesPacketsAndMemoryAgree) {
 		std::filesystem::remove(path);
 		EXPECT_EQ(Loader::SystemContentIsTrinityMode(), test.expected);
 		EXPECT_EQ(is_trinity(), test.expected ? 1 : 0);
+		EXPECT_EQ(is_pro_hardware(), test.enabled ? 1 : 0);
 		int mode = -1, submode = -1;
 		EXPECT_EQ(operation_mode(&mode, &submode), 0);
 		EXPECT_EQ(mode, test.expected ? 3 : 2);
 		EXPECT_EQ(submode, 0);
 		uint8_t graphics_mode = 0xff;
-		Libs::Graphics::Gen5::AgcGetIsTrinityMode(&graphics_mode);
+		Libs::Graphics::Agc::AgcGetIsTrinityMode(&graphics_mode);
 		EXPECT_EQ(graphics_mode, test.expected ? 1 : 0);
 		std::array<uint32_t, 5> packet {};
 		CommandBuffer buffer {packet.data(), packet.data() + packet.size(), packet.data(),
 		                      packet.data() + packet.size(), nullptr, nullptr, 0};
-		Libs::Graphics::Gen5::AgcDcbSetUcRegistersIndirect(
-		    reinterpret_cast<Libs::Graphics::Gen5::CommandBuffer*>(&buffer), nullptr, 0);
+		Libs::Graphics::Agc::AgcDcbSetUcRegistersIndirect(
+		    reinterpret_cast<Libs::Graphics::Agc::CommandBuffer*>(&buffer), nullptr, 0);
 		EXPECT_EQ(packet[0], KYTY_PM4(5, Pm4::IT_SET_UCONFIG_REG_INDIRECT,
 		                              test.expected ? 1 : 0));
 		const auto console = testing::internal::GetCapturedStdout();

@@ -12960,12 +12960,14 @@ public:
                      0x0000000205200000ull);
     CheckArrayGrowth("RenderTargetArrayGrowth", Prospero::TileMode::kRenderTarget,
                      0x0000000205400000ull);
+    CheckArrayGrowth("DepthTiledArrayGrowth", Prospero::TileMode::kDepth,
+                     0x0000000205600000ull);
   }
 
   void CheckArrayGrowth(const char *name, Prospero::TileMode tile_mode, uintptr_t base) {
-    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_size = 0x200000;
     constexpr uint64_t allocation_alignment = 0x10000;
-    constexpr uint32_t extent = 64, levels = 2, cached_layers = 2, layers = 4;
+    constexpr uint32_t extent = 64, levels = 2, cached_layers = 7, layers = 10;
     constexpr uint32_t cleared = 0x12345678u;
     EnsureRuntimeContext();
     TileSurfaceLayout surface{};

@@ -466,6 +466,157 @@ void ReserveGuestHoleBlocker(uintptr_t start, size_t size) {
 }
 #endif
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+constexpr uint32_t GuestReserveMaxAttempts  = 16;
+constexpr uint32_t GuestReserveHoleBlocks   = GuestReserveMaxAttempts / 2;
+constexpr uint32_t GuestReserveResetHoles   = 2;
+constexpr size_t   GuestReserveMinimumHole  = 0x1000000;
+constexpr DWORD    GuestReserveChildTimeout = 300000;
+
+const char* g_reserve_log_path     = nullptr;
+uintptr_t   g_reserve_cap_start    = 0;
+uintptr_t   g_reserve_reset_start  = 0;
+uint32_t    g_reserve_reset_holes  = 0;
+uint32_t    g_reserve_reset_blocks = 0;
+
+size_t GuestReserveGranularity() {
+	SYSTEM_INFO info {};
+	GetSystemInfo(&info);
+	return info.dwAllocationGranularity;
+}
+
+size_t GuestReserveHoleRoom(uint32_t blocks) {
+	return GuestReserveMinimumHole + GuestReserveGranularity() * (blocks + 1);
+}
+
+void RecordGuestReserveAttempt(char marker) {
+	if (g_reserve_log_path == nullptr) {
+		return;
+	}
+	FILE* log = std::fopen(g_reserve_log_path, "ab");
+	if (log == nullptr) {
+		return;
+	}
+	std::fputc(marker, log);
+	std::fclose(log);
+}
+
+void BlockGuestReserveTail(uintptr_t start, size_t size) {
+	const size_t    granularity = GuestReserveGranularity();
+	const uintptr_t last_page   = (start + size - granularity) & ~(granularity - 1);
+	VirtualAlloc(reinterpret_cast<void*>(last_page), granularity, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+void ReserveCapBlocker(uintptr_t start, size_t size) {
+	if (g_reserve_cap_start == 0) {
+		if (size < GuestReserveHoleRoom(GuestReserveMaxAttempts)) {
+			Libs::LibKernel::Memory::TestBeforeNextGuestReserve(ReserveCapBlocker);
+			return;
+		}
+		g_reserve_cap_start = start;
+	}
+	if (start != g_reserve_cap_start) {
+		return;
+	}
+	RecordGuestReserveAttempt('a');
+	BlockGuestReserveTail(start, size);
+	Libs::LibKernel::Memory::TestBeforeNextGuestReserve(ReserveCapBlocker);
+}
+
+void ReserveResetBlocker(uintptr_t start, size_t size) {
+	if (start != g_reserve_reset_start) {
+		if (g_reserve_reset_holes == GuestReserveResetHoles) {
+			return;
+		}
+		if (size < GuestReserveHoleRoom(GuestReserveHoleBlocks)) {
+			Libs::LibKernel::Memory::TestBeforeNextGuestReserve(ReserveResetBlocker);
+			return;
+		}
+		g_reserve_reset_start  = start;
+		g_reserve_reset_holes++;
+		g_reserve_reset_blocks = 0;
+	}
+	if (g_reserve_reset_blocks == GuestReserveHoleBlocks) {
+		Libs::LibKernel::Memory::TestBeforeNextGuestReserve(ReserveResetBlocker);
+		return;
+	}
+	g_reserve_reset_blocks++;
+	RecordGuestReserveAttempt('a');
+	BlockGuestReserveTail(start, size);
+	Libs::LibKernel::Memory::TestBeforeNextGuestReserve(ReserveResetBlocker);
+}
+
+int RunGuestReserveCapChild(const char* log_path) {
+	using namespace Libs::LibKernel::Memory;
+	g_reserve_log_path = log_path;
+	Shutdown();
+	TestBeforeNextGuestReserve(ReserveCapBlocker);
+	Initialize();
+	TestBeforeNextGuestReserve(nullptr);
+	return 0;
+}
+
+int RunGuestReserveResetChild(const char* log_path) {
+	using namespace Libs::LibKernel::Memory;
+	g_reserve_log_path = log_path;
+	Shutdown();
+	TestBeforeNextGuestReserve(ReserveResetBlocker);
+	Initialize();
+	TestBeforeNextGuestReserve(nullptr);
+	RecordGuestReserveAttempt('d');
+	return 0;
+}
+
+std::string GuestReserveLogPath(const char* mode) {
+	return (std::filesystem::temp_directory_path() /
+	        ("kyty_guest_reserve_" + std::string(mode) + "_" +
+	         std::to_string(GetCurrentProcessId()) + ".log"))
+	    .string();
+}
+
+std::string ReadGuestReserveLog(const std::string& path) {
+	std::string content;
+	FILE*       log = std::fopen(path.c_str(), "rb");
+	if (log == nullptr) {
+		return content;
+	}
+	char   buffer[256];
+	size_t read = 0;
+	while ((read = std::fread(buffer, 1, sizeof(buffer), log)) != 0) {
+		content.append(buffer, read);
+	}
+	std::fclose(log);
+	return content;
+}
+
+std::string RunGuestReserveChild(const char* test, const char* mode) {
+	char path[MAX_PATH] {};
+	Check(test, GetModuleFileNameA(nullptr, path, MAX_PATH) != 0, "GetModuleFileName failed");
+	const std::string log_path = GuestReserveLogPath(mode);
+	std::error_code   ignored;
+	std::filesystem::remove(log_path, ignored);
+	const std::string command = std::string("\"") + path + "\" " + mode + " \"" + log_path + "\"";
+	std::vector<char> mutable_command(command.begin(), command.end());
+	mutable_command.push_back('\0');
+	STARTUPINFOA        startup {};
+	startup.cb          = sizeof(startup);
+	PROCESS_INFORMATION process {};
+	Check(test,
+	      CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, FALSE,
+	                     CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process) != 0,
+	      "CreateProcess failed");
+	if (WaitForSingleObject(process.hProcess, GuestReserveChildTimeout) != WAIT_OBJECT_0) {
+		TerminateProcess(process.hProcess, 1);
+		WaitForSingleObject(process.hProcess, GuestReserveChildTimeout);
+	}
+	CloseHandle(process.hThread);
+	CloseHandle(process.hProcess);
+	std::string content = ReadGuestReserveLog(log_path);
+	std::filesystem::remove(log_path, ignored);
+	return content;
+}
+#endif
+
 void TestGuestReservationRace() {
 	const char* test = "GuestReservationRace";
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -496,6 +647,30 @@ void TestGuestReservationRace() {
 	Check(test, intact && excluded, "guest reservation took ownership of the blocker");
 	Check(test, before && after, "guest reservation skipped a free fragment around the blocker");
 	Check(test, released, "failed to release guest reservation blocker");
+	std::printf("[host]    %-48s ok\n", test);
+#else
+	std::printf("[host]    %-48s skipped\n", test);
+#endif
+}
+
+void TestGuestReservationRetryLimits() {
+	const char* test = "GuestReservationRetryLimits";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const std::string cap   = RunGuestReserveChild(test, "--guest-reserve-cap");
+	const std::string reset = RunGuestReserveChild(test, "--guest-reserve-reset");
+	const auto        cap_attempts =
+	    static_cast<uint32_t>(std::count(cap.begin(), cap.end(), 'a'));
+	const auto        reset_attempts =
+	    static_cast<uint32_t>(std::count(reset.begin(), reset.end(), 'a'));
+	char buffer[192] = {};
+	std::snprintf(buffer, sizeof(buffer), "guest reserve stopped after %u attempts, expected %u",
+	              cap_attempts, GuestReserveMaxAttempts);
+	Check(test, cap_attempts == GuestReserveMaxAttempts, buffer);
+	std::snprintf(buffer, sizeof(buffer), "guest reserve blocked %u times in two holes, expected %u",
+	              reset_attempts, GuestReserveResetHoles * GuestReserveHoleBlocks);
+	Check(test, reset_attempts == GuestReserveResetHoles * GuestReserveHoleBlocks, buffer);
+	Check(test, reset.find('d') != std::string::npos,
+	      "guest reservation stopped retrying after a hole it already reserved");
 	std::printf("[host]    %-48s ok\n", test);
 #else
 	std::printf("[host]    %-48s skipped\n", test);
@@ -5805,6 +5980,14 @@ int main(int argc, char** argv) {
 		return RunTrinityTests();
 	}
 	InitSubsystems();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (argc == 3 && std::strcmp(argv[1], "--guest-reserve-cap") == 0) {
+		return RunGuestReserveCapChild(argv[2]);
+	}
+	if (argc == 3 && std::strcmp(argv[1], "--guest-reserve-reset") == 0) {
+		return RunGuestReserveResetChild(argv[2]);
+	}
+#endif
 	if (argc == 2 && std::strcmp(argv[1], "--memory-bottlenecks-only") == 0) {
 		RunTest(TestFlexibleZeroingTracksBackingLifetime);
 		RunTest(TestFlexibleMemoryReuseIsZeroFilled);
@@ -5896,6 +6079,7 @@ int main(int argc, char** argv) {
 	}
 
 	RunTest(TestGuestReservationRace);
+	RunTest(TestGuestReservationRetryLimits);
 	RunTest(TestFlexibleZeroingTracksBackingLifetime);
 #if defined(__x86_64__) || defined(_M_X64)
 	RunTest(TestSmallFiberStacksAndMigration);

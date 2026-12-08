@@ -561,6 +561,7 @@ int RunGuestReserveCapChild(const char* log_path) {
 	TestBeforeNextGuestReserve(ReserveCapBlocker);
 	Initialize();
 	TestBeforeNextGuestReserve(nullptr);
+	RecordGuestReserveAttempt('d');
 	return 0;
 }
 
@@ -674,6 +675,7 @@ void TestGuestReservationRetryLimits() {
 	std::snprintf(buffer, sizeof(buffer), "guest reserve stopped after %u attempts, expected %u",
 	              cap_attempts, GuestReserveMaxAttempts);
 	Check(test, cap_attempts == GuestReserveMaxAttempts, buffer);
+	Check(test, cap.find('d') == std::string::npos, "guest reserve went on after its retry cap");
 	std::snprintf(buffer, sizeof(buffer), "guest reserve blocked %u times in two holes, expected %u",
 	              reset_attempts, GuestReserveResetHoles * GuestReserveHoleBlocks);
 	Check(test, reset_attempts == GuestReserveResetHoles * GuestReserveHoleBlocks, buffer);

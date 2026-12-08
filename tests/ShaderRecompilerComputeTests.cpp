@@ -7674,18 +7674,21 @@ public:
       TextureCacheTestAccess::SetPressureLevel(
           texture_cache,
           retired_pressure_share * TextureCacheTestAccess::AccountedSize(texture_cache, replaced_id));
-      (void)find_array(at_level_layers);
+      const auto at_level_id = find_array(at_level_layers);
       start_operation();
       Require(name, "at the release level",
               TextureCacheTestAccess::SlotImages(texture_cache) == images + 1,
               "an operation waited for the GPU although the replaced images only reached the "
               "release level");
-      TextureCacheTestAccess::SetPressureLevel(texture_cache, release_always);
+      TextureCacheTestAccess::SetPressureLevel(
+          texture_cache,
+          retired_pressure_share * TextureCacheTestAccess::AccountedSize(texture_cache, at_level_id));
       (void)find_array(max_layers - 1);
       (void)RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(), {});
-      Require(name, "draw above the release level",
+      Require(name, "draw with replaced images summing above the release level",
               TextureCacheTestAccess::SlotImages(texture_cache) == images,
-              "a draw kept replaced images past the release level");
+              "a draw kept replaced images whose sizes together passed the release level");
+      TextureCacheTestAccess::SetPressureLevel(texture_cache, release_always);
       (void)find_array(max_layers);
       (void)RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(), {});
       Require(name, "auto draw above the release level",

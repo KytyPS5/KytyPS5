@@ -614,7 +614,8 @@ std::string RunGuestReserveChild(const char* test, const char* mode) {
 	      CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, FALSE,
 	                     CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process) != 0,
 	      "CreateProcess failed");
-	if (WaitForSingleObject(process.hProcess, GuestReserveChildTimeout) != WAIT_OBJECT_0) {
+	const DWORD finished = WaitForSingleObject(process.hProcess, GuestReserveChildTimeout);
+	if (finished != WAIT_OBJECT_0) {
 		TerminateProcess(process.hProcess, 1);
 		WaitForSingleObject(process.hProcess, GuestReserveChildTimeout);
 	}
@@ -622,6 +623,7 @@ std::string RunGuestReserveChild(const char* test, const char* mode) {
 	CloseHandle(process.hProcess);
 	std::string content = ReadGuestReserveLog(log_path);
 	std::filesystem::remove(log_path, ignored);
+	Check(test, finished == WAIT_OBJECT_0, "the guest reserve child did not finish in time");
 	return content;
 }
 #endif

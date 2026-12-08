@@ -485,6 +485,7 @@ constexpr uint32_t GuestReserveHoleBlocks   = GuestReserveMaxAttempts / 2;
 constexpr uint32_t GuestReserveResetHoles   = 2;
 constexpr size_t   GuestReserveMinimumHole  = 0x1000000;
 constexpr DWORD    GuestReserveChildTimeout = 300000;
+constexpr DWORD    GuestReserveExitCode     = 321;
 
 const char* g_reserve_log_path     = nullptr;
 uintptr_t   g_reserve_cap_start    = 0;
@@ -603,7 +604,7 @@ std::string ReadGuestReserveLog(const std::string& path) {
 	return content;
 }
 
-std::string RunGuestReserveChild(const char* test, const char* mode) {
+std::string RunGuestReserveChild(const char* test, const char* mode, DWORD* exit_code) {
 	char path[MAX_PATH] {};
 	Check(test, GetModuleFileNameA(nullptr, path, MAX_PATH) != 0, "GetModuleFileName failed");
 	const std::string log_path = GuestReserveLogPath(mode);
@@ -624,6 +625,7 @@ std::string RunGuestReserveChild(const char* test, const char* mode) {
 		TerminateProcess(process.hProcess, 1);
 		WaitForSingleObject(process.hProcess, GuestReserveChildTimeout);
 	}
+	GetExitCodeProcess(process.hProcess, exit_code);
 	CloseHandle(process.hThread);
 	CloseHandle(process.hProcess);
 	std::string content = ReadGuestReserveLog(log_path);
@@ -672,9 +674,11 @@ void TestGuestReservationRace() {
 void TestGuestReservationRetryLimits() {
 	const char* test = "GuestReservationRetryLimits";
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	DWORD cap_exit   = 0;
+	DWORD reset_exit = 0;
 	Libs::LibKernel::Memory::Shutdown();
-	const std::string cap   = RunGuestReserveChild(test, "--guest-reserve-cap");
-	const std::string reset = RunGuestReserveChild(test, "--guest-reserve-reset");
+	const std::string cap   = RunGuestReserveChild(test, "--guest-reserve-cap", &cap_exit);
+	const std::string reset = RunGuestReserveChild(test, "--guest-reserve-reset", &reset_exit);
 	Libs::LibKernel::Memory::Initialize();
 	const auto        cap_attempts =
 	    static_cast<uint32_t>(std::count(cap.begin(), cap.end(), 'a'));
@@ -690,6 +694,10 @@ void TestGuestReservationRetryLimits() {
 	Check(test, reset_attempts == GuestReserveResetHoles * GuestReserveHoleBlocks, buffer);
 	Check(test, reset.find('d') != std::string::npos,
 	      "guest reservation stopped retrying after a hole it already reserved");
+	std::snprintf(buffer, sizeof(buffer),
+	              "guest reserve children exited with %lu and %lu, expected %lu and 0", cap_exit,
+	              reset_exit, GuestReserveExitCode);
+	Check(test, cap_exit == GuestReserveExitCode && reset_exit == 0, buffer);
 	std::printf("[host]    %-48s ok\n", test);
 #else
 	std::printf("[host]    %-48s skipped\n", test);

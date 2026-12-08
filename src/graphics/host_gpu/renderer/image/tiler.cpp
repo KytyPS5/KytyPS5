@@ -81,7 +81,7 @@ TileManager::~TileManager() {
 TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
                                          uint64_t linear_capacity, const ImageInfo& info,
                                          uint32_t levels, uint64_t source_offset,
-                                         uint64_t target_offset) {
+                                         uint64_t target_offset, uint32_t first_slice) {
 	levels = levels != 0 ? levels : info.resources.levels;
 	EXIT_IF(levels == 0 || levels > MaxMipLevels || levels > info.resources.levels ||
 	        tiled_capacity == 0 || linear_capacity == 0);
@@ -117,6 +117,7 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 	const auto   linear = info.LinearLayout();
 	TilingParams params;
 	params.color_transform = static_cast<uint32_t>(transform);
+	params.first_slice     = first_slice;
 	for (uint32_t level = 0; level < levels; ++level) {
 		const auto& mip    = info.mip_layout[level];
 		const auto& staged = linear.mips[level];
@@ -314,7 +315,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
-                                        const ImageInfo& info) {
+                                        const ImageInfo& info, uint32_t first_slice) {
 	if (!info.IsTiled()) {
 		const Result source {tiled, tiled_offset, info.data.size};
 		return info.GetColorTransform() == ColorTransform::None
@@ -322,7 +323,8 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
-	const auto tiling  = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0);
+	const auto tiling =
+	    Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0, first_slice);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
 	return {scratch.buffer, 0, linear_capacity};

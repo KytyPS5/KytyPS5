@@ -926,6 +926,28 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	return {merged_id};
 }
 
+static uint32_t CopiedLayers(const Image& source, const Image& expanded) {
+	const auto& cached = source.info;
+	const auto& info   = expanded.info;
+	const auto  layers = cached.resources.layers;
+	if (source.depth_id || source.IsBufferModified() || info.IsDepth() ||
+	    cached.type != info.type || !cached.IsCompatible(info) ||
+	    source.backing.format != expanded.backing.format || cached.extent != info.extent ||
+	    cached.pitch != info.pitch || cached.tile_mode != info.tile_mode ||
+	    cached.resources.levels != info.resources.levels || layers >= info.resources.layers) {
+		return 0;
+	}
+	const auto kept = info.Layers(0, layers);
+	return kept && kept->data == cached.data &&
+	               kept->tiled_slice_stride == cached.tiled_slice_stride &&
+	               kept->first_tail_level == cached.first_tail_level &&
+	               std::equal(cached.mip_layout.begin(),
+	                          cached.mip_layout.begin() + cached.resources.levels,
+	                          kept->mip_layout.begin())
+	           ? layers
+	           : 0;
+}
+
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
 	const auto expanded_id = InsertImage(info);
@@ -933,7 +955,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
-	InitializeImage(expanded_id);
+	InitializeImage(expanded_id, CopiedLayers(source, m_slot_images[expanded_id]));
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
 		             static_cast<uint32_t>(view.layer));
@@ -959,7 +981,8 @@ bool TextureCache::CanDownload(const Image& image) const {
 	       info.LinearSize() != 0;
 }
 
-void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+void TextureCache::UploadImage(Image& image, const ImageInfo& range, uint32_t first_layer,
+                               Buffer& source, uint64_t source_offset) {
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto& info        = image.info;
 	const auto  binding     = image.depth_id ? BindingType::DepthTarget : UploadBinding(image);
@@ -969,14 +992,17 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
-		const auto copies = info.BufferCopies(linear.offset);
+		const auto linear = m_tiler.Detile(source.Handle(), source_offset, range, first_layer);
+		auto       copies = range.BufferCopies(linear.offset);
+		for (auto& copy: copies) {
+			copy.imageSubresource.baseArrayLayer += first_layer;
+		}
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		return;
 	}
 
-	if (destination.backing.samples != 1 || info.resources.layers == 0 ||
+	if (first_layer != 0 || destination.backing.samples != 1 || info.resources.layers == 0 ||
 	    info.data.size % info.resources.layers != 0 ||
 	    Prospero::NumBytesPerElement(info.guest_format) != info.bytes_per_block) {
 		EXIT("TextureCache: invalid depth upload\n");
@@ -1021,7 +1047,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 }
 
-void TextureCache::InitializeImage(ImageId id) {
+void TextureCache::InitializeImage(ImageId id, uint32_t first_layer) {
 	auto& image = m_slot_images[id];
 	TrackImage(id);
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
@@ -1033,12 +1059,17 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		const auto range =
+		    image.info.Layers(first_layer, image.info.resources.layers - first_layer);
+		if (!range) {
+			EXIT("TextureCache: image layers have no uniform guest slices\n");
+		}
 		const auto [source, source_offset] =
-		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+		    m_buffer_cache.ObtainBufferForImage(range->data.address, range->data.size);
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
-		UploadImage(image, *source, source_offset);
+		UploadImage(image, *range, first_layer, *source, source_offset);
 		image.ClearBufferModified();
 	}
 	image.RefreshComplete();

@@ -12955,6 +12955,130 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckTextureArrayGrowth() {
+    CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
+                     0x0000000205200000ull);
+    CheckArrayGrowth("RenderTargetArrayGrowth", Prospero::TileMode::kRenderTarget,
+                     0x0000000205400000ull);
+    CheckArrayGrowth("DepthTiledArrayGrowth", Prospero::TileMode::kDepth,
+                     0x0000000205600000ull);
+  }
+
+  void CheckArrayGrowth(const char *name, Prospero::TileMode tile_mode, uintptr_t base) {
+    constexpr uint64_t allocation_size = 0x200000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint32_t extent = 64, levels = 2, cached_layers = 7, layers = 10;
+    constexpr uint32_t cleared = 0x12345678u;
+    EnsureRuntimeContext();
+    TileSurfaceLayout surface{};
+    TileMipLayout mips[16];
+    Require(name, "array layout",
+            TileGetTiledTextureLayout({Prospero::BufferFormat::k32UInt,
+                                       tile_mode,
+                                       TileSurfaceDimension::Dim2D, extent, extent, 1,
+                                       levels, layers},
+                                      surface, mips) &&
+                surface.total_size == surface.block_slice_size * layers &&
+                2 * surface.total_size <= allocation_size,
+            "fixture slices do not fit the test allocation");
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "array-growth direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "array-growth fixed mapping failed");
+    auto *words = static_cast<uint32_t *>(mapped);
+    for (uint64_t word = 0; word < surface.total_size / sizeof(uint32_t); ++word) {
+      words[word] = static_cast<uint32_t>(
+          ((word * sizeof(uint32_t) / surface.block_slice_size + 1u) << 24u) | word);
+    }
+    std::memcpy(static_cast<uint8_t *>(mapped) + surface.total_size, mapped,
+                static_cast<size_t>(surface.total_size));
+
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &texture_cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+      const auto make_array = [&](uint64_t offset, uint32_t array_layers) {
+        auto desc = MakeLinearDesc(
+            base + offset, surface.block_slice_size * array_layers, vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {extent, extent, 1}, array_layers, sizeof(uint32_t), 1);
+        desc.info.tile_mode = tile_mode;
+        desc.info.resources.levels = levels;
+        desc.view_info.level_count = levels;
+        desc.info.UpdateSize();
+        return desc;
+      };
+      auto cached_desc = make_array(0, cached_layers);
+      const auto cached_id = texture_cache.FindImage(cached_desc);
+      (void)texture_cache.FindTexture(cached_id, cached_desc);
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = cleared;
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), cached_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, levels, 0, 1},
+                                         clear);
+      auto grown_desc = make_array(0, layers);
+      Common::DebugCounters::SetEnabled(true);
+      const auto uploaded_before =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+      const auto grown_id = texture_cache.FindImage(grown_desc);
+      (void)texture_cache.FindTexture(grown_id, grown_desc);
+      const auto uploaded =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) -
+          uploaded_before;
+      Common::DebugCounters::SetEnabled(false);
+      Require(name, "growing array uploads only its new layers",
+              grown_id && grown_id != cached_id &&
+                  uploaded == make_array(0, layers - cached_layers).info.LinearSize(),
+              "a grown array re-uploaded the layers its cached image already held");
+      auto reference_desc = make_array(surface.total_size, layers);
+      const auto reference_id = texture_cache.FindImage(reference_desc);
+      (void)texture_cache.FindTexture(reference_id, reference_desc);
+      for (uint32_t level = 0; level < levels; ++level) {
+        const vk::Extent3D mip{extent >> level, extent >> level, 1};
+        Require(name, "growing array keeps its cached layer",
+                ReadCachedTexel(name, context, grown_id, {}, mip, 0, level) ==
+                    std::vector<u32>(mip.width * mip.height, cleared),
+                "a grown array lost the GPU contents of its cached layer");
+        for (uint32_t layer = 1; layer < layers; ++layer) {
+          Require(name, "growing array matches a full upload",
+                  ReadCachedTexel(name, context, grown_id, {}, mip, layer, level) ==
+                      ReadCachedTexel(name, context, reference_id, {}, mip, layer, level),
+                  "a grown array layer differs from the same guest slice uploaded whole");
+        }
+      }
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "array-growth direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "array-growth direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckRenderExecutorColorVolumeDiscovery() {
     constexpr const char *name = "RenderExecutorColorVolumeDiscovery";
     constexpr uintptr_t base = 0x0000000203e00000ull;
@@ -59572,6 +59696,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--layered-image-only") == 0) {
     VulkanHarness vulkan;
+    vulkan.CheckTextureArrayGrowth();
     vulkan.CheckUnifiedImageViewCache();
     vulkan.CheckCubeFaceStorage();
     return 0;
@@ -59875,6 +60000,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultBufferScan();
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckLargeSparseImageUpload();
+  vulkan.CheckTextureArrayGrowth();
   vulkan.CheckUnifiedTextureCacheFlow();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();

@@ -284,6 +284,31 @@ ImageSubresource ImageInfo::SubresourceOf(const ImageInfo& container) const noex
 	return {};
 }
 
+std::optional<ImageInfo> ImageInfo::Layers(uint32_t first, uint32_t count) const {
+	const auto layers = resources.layers;
+	if (first == 0 && count == layers) {
+		return *this;
+	}
+	if (IsVolume() || count == 0 || first > layers || count > layers - first ||
+	    data.size % layers != 0) {
+		return {};
+	}
+	const auto slice = data.size / layers;
+	if ((IsTiled() ? tiled_slice_stride : LinearLayout().slice_stride) != slice) {
+		return {};
+	}
+	auto range             = *this;
+	range.resources.layers = count;
+	range.data             = {data.address + slice * first, slice * count};
+	for (uint32_t level = 0; level < resources.levels; ++level) {
+		if (mip_layout[level].size % layers != 0) {
+			return {};
+		}
+		range.mip_layout[level].size = mip_layout[level].size / layers * count;
+	}
+	return range;
+}
+
 uint64_t ImageInfo::LinearSize(uint32_t levels) const {
 	levels = levels == 0 ? resources.levels : levels;
 	EXIT_IF(levels == 0 || levels > resources.levels || levels > mip_layout.size());

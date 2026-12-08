@@ -161,6 +161,7 @@ struct ImageInfo {
 		       GetColorTransform() == other.GetColorTransform();
 	}
 	[[nodiscard]] ImageSubresource SubresourceOf(const ImageInfo& container) const noexcept;
+	[[nodiscard]] std::optional<ImageInfo> Layers(uint32_t first, uint32_t count) const;
 };
 
 struct ImageViewInfo {

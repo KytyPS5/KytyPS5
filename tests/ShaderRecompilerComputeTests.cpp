@@ -7592,7 +7592,9 @@ public:
     constexpr uint64_t allocation_size = 0x100000;
     constexpr uint64_t allocation_alignment = 0x10000;
     constexpr uint32_t extent = 64, levels = 2, first_layers = 2, at_level_layers = 5,
-                       max_layers = 7;
+                       max_layers = 8;
+    constexpr uintptr_t indirect_args =
+        base + allocation_size - sizeof(vk::DispatchIndirectCommand);
     constexpr uint64_t release_never = UINT64_MAX;
     constexpr uint64_t release_always = 0;
     constexpr uint64_t retired_pressure_share = 4;
@@ -7607,7 +7609,7 @@ public:
                                        levels, max_layers},
                                       surface, mips) &&
                 surface.total_size == surface.block_slice_size * max_layers &&
-                surface.total_size <= allocation_size,
+                base + surface.total_size <= indirect_args,
             "fixture slices do not fit the test allocation");
     int64_t direct_offset = -1;
     Require(name, "direct allocation",
@@ -7622,7 +7624,7 @@ public:
                 allocation_alignment) == 0 &&
                 mapped == reinterpret_cast<void *>(base),
             "retired-release fixed mapping failed");
-    std::memset(mapped, 0, static_cast<size_t>(surface.total_size));
+    std::memset(mapped, 0, static_cast<size_t>(allocation_size));
 
     {
       RenderContext context(m_runtime_context);
@@ -7683,17 +7685,22 @@ public:
       TextureCacheTestAccess::SetPressureLevel(
           texture_cache,
           retired_pressure_share * TextureCacheTestAccess::AccountedSize(texture_cache, at_level_id));
-      (void)find_array(max_layers - 1);
+      (void)find_array(max_layers - 2);
       (void)RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(), {});
       Require(name, "draw with replaced images summing above the release level",
               TextureCacheTestAccess::SlotImages(texture_cache) == images,
               "a draw kept replaced images whose sizes together passed the release level");
       TextureCacheTestAccess::SetPressureLevel(texture_cache, release_always);
-      (void)find_array(max_layers);
+      (void)find_array(max_layers - 1);
       (void)RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(), {});
       Require(name, "auto draw above the release level",
               TextureCacheTestAccess::SlotImages(texture_cache) == images,
               "an auto draw kept replaced images past the release level");
+      (void)find_array(max_layers);
+      executor.DispatchIndirect(scheduler.Current(), indirect_args, 0, false);
+      Require(name, "indirect dispatch above the release level",
+              TextureCacheTestAccess::SlotImages(texture_cache) == images,
+              "an indirect dispatch kept replaced images past the release level");
 
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();

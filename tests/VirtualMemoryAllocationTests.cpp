@@ -175,12 +175,7 @@ void CheckFailed(const char* test, int result, const char* action) {
 	}
 }
 
-void InitSubsystems() {
-	static bool initialized = false;
-	if (initialized) {
-		return;
-	}
-
+Common::Subsystems& InitLogSubsystems() {
 	static Common::Subsystems subsystems;
 	Common::InitializeThreads();
 	subsystems.Initialize<Config::Lifecycle>();
@@ -190,6 +185,16 @@ void InitSubsystems() {
 	Config::Load(options);
 
 	subsystems.Initialize<Log::Lifecycle>();
+	return subsystems;
+}
+
+void InitSubsystems() {
+	static bool initialized = false;
+	if (initialized) {
+		return;
+	}
+
+	auto& subsystems = InitLogSubsystems();
 
 	const auto param_json = std::filesystem::temp_directory_path() /
 	                        ("kyty_virtual_memory_" +
@@ -556,8 +561,8 @@ void ReserveResetBlocker(uintptr_t start, size_t size) {
 
 int RunGuestReserveCapChild(const char* log_path) {
 	using namespace Libs::LibKernel::Memory;
+	InitLogSubsystems();
 	g_reserve_log_path = log_path;
-	Shutdown();
 	TestBeforeNextGuestReserve(ReserveCapBlocker);
 	Initialize();
 	TestBeforeNextGuestReserve(nullptr);
@@ -567,8 +572,8 @@ int RunGuestReserveCapChild(const char* log_path) {
 
 int RunGuestReserveResetChild(const char* log_path) {
 	using namespace Libs::LibKernel::Memory;
+	InitLogSubsystems();
 	g_reserve_log_path = log_path;
-	Shutdown();
 	TestBeforeNextGuestReserve(ReserveResetBlocker);
 	Initialize();
 	TestBeforeNextGuestReserve(nullptr);
@@ -667,8 +672,10 @@ void TestGuestReservationRace() {
 void TestGuestReservationRetryLimits() {
 	const char* test = "GuestReservationRetryLimits";
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Libs::LibKernel::Memory::Shutdown();
 	const std::string cap   = RunGuestReserveChild(test, "--guest-reserve-cap");
 	const std::string reset = RunGuestReserveChild(test, "--guest-reserve-reset");
+	Libs::LibKernel::Memory::Initialize();
 	const auto        cap_attempts =
 	    static_cast<uint32_t>(std::count(cap.begin(), cap.end(), 'a'));
 	const auto        reset_attempts =
@@ -6582,7 +6589,6 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--trinity-only") == 0) {
 		return RunTrinityTests();
 	}
-	InitSubsystems();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (argc == 3 && std::strcmp(argv[1], "--guest-reserve-cap") == 0) {
 		return RunGuestReserveCapChild(argv[2]);
@@ -6591,6 +6597,7 @@ int main(int argc, char** argv) {
 		return RunGuestReserveResetChild(argv[2]);
 	}
 #endif
+	InitSubsystems();
 	if (argc == 2 && std::strcmp(argv[1], "--memory-bottlenecks-only") == 0) {
 		RunTest(TestFlexibleZeroingTracksBackingLifetime);
 		RunTest(TestFlexibleMemoryReuseIsZeroFilled);

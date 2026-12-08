@@ -294,6 +294,20 @@ void TestInvariantAndDivergentPhi() {
         "divergent phi was accepted");
 }
 
+// A Phi that is not loop-invariant is rejected before its arms are walked.
+void TestNonInvariantPhiSkipsArmWalk() {
+  Fixture fixture(3);
+  Value chain(0u);
+  for (uint32_t depth = 0; depth < 200000u; ++depth)
+    chain = fixture.Emit(ValueOpcode::IAdd32, {chain, Value(1u)});
+  auto &phi = fixture.BlockAt(2).AppendNewInst(ValueOpcode::Phi);
+  phi.SetFlags(Type::U32);
+  phi.AddPhiOperand(&fixture.BlockAt(0), chain);
+  phi.AddPhiOperand(&fixture.BlockAt(1), Value(9u));
+  Check(!ValidateRuntimeValue(fixture.program, Value(&phi), RuntimeValueType::Integer),
+        "non-invariant phi was accepted as a runtime integer");
+}
+
 void TestOperandMutationLifecycle() {
   Fixture fixture(6);
   const auto definition = fixture.Emit(ValueOpcode::IAdd32, {Value(0x55u), Value(0u)});
@@ -906,9 +920,8 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   const auto write =
       fixture.Emit(ValueOpcode::WriteLane, {undef, Value(42u), Value(5u)});
   const auto read = fixture.Emit(ValueOpcode::ReadLane, {write, Value(5u)});
-  entry_info.condition =
-      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)});
-  fixture.Emit(ValueOpcode::Reference, {entry_info.condition});
+  entry_info.SetCondition(
+      fixture.Emit(ValueOpcode::IEqual32, {read, Value(42u)}));
 
   Check(EliminateReadLane(fixture.program, 64).rewritten_reads == 1,
         "control-flow fixture did not eliminate its fixed-lane read");
@@ -916,7 +929,7 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
   RemoveIdentities(fixture.program);
   EliminateDeadCode(fixture.program.blocks);
 
-  Check(entry_info.condition == Value(true),
+  Check(entry_info.Condition() == Value(true),
         "folded branch condition did not survive identity removal");
   ValidateProgram(fixture.program);
 }
@@ -997,6 +1010,7 @@ int main() {
     TestSignedConversionDescriptorInputs();
     TestSignedMinDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
+    TestNonInvariantPhiSkipsArmWalk();
     TestConstantBufferBounds();
     TestReadLaneElimination();
     TestCompleteWaveReduction();

@@ -58,26 +58,31 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
+	// A whole-surface clear needs no XOR-swizzled tile addresses, and image and address writes
+	// reach memory other than metadata.
+	if (program.info.has_bitwise_xor || program.has_address_writes ||
+	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; })) {
+		return false;
+	}
 	auto& cache = buffer.GetContext().GetTextureCache();
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		// A metadata resource that is also read is not proven to be a full overwrite. Execute it
-		// conservatively instead of replacing the dispatch with a coarse full-surface clear.
-		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
+		const bool  meta       = cache.IsMeta(descriptor.Base48());
+		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
+		// fully overwritten, and writes to other memory must still happen.
+		if (resource.written != meta || (meta && resource.read)) {
 			return false;
 		}
 	}
 
-	if (!program.info.has_bitwise_xor) {
-		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-			const auto& resource = program.info.buffers[i];
-			if (resource.written) {
-				const auto descriptor =
-				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-				if (cache.ClearMeta(descriptor.Base48())) {
-					return true;
-				}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource = program.info.buffers[i];
+		if (resource.written) {
+			const auto descriptor =
+			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			if (cache.ClearMeta(descriptor.Base48())) {
+				return true;
 			}
 		}
 	}

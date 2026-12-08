@@ -744,7 +744,7 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		}
 		return true;
 	}
-	if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+	if (event.type == SDL_EVENT_GAMEPAD_REMOVED || event.type == SDL_EVENT_GAMEPAD_REMAPPED) {
 		if (g_input_active && g_input_controller) {
 			QueueInput({InputKind::ResetController, g_input_session, 0, 0.0f, 0.0f});
 		}

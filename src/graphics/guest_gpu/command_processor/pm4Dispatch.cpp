@@ -72,6 +72,7 @@ constexpr auto MakeOpcodeDispatchTable() {
 	table[Pm4::IT_RELEASE_MEM]               = CpOpReleaseMem;
 	table[Pm4::IT_MEM_SEMAPHORE]             = CpOpMemSemaphore;
 	table[Pm4::IT_REWIND]                    = CpOpRewind;
+	table[Pm4::IT_PRIME_UTCL2]               = CpOpNop;
 	table[Pm4::IT_SET_CONTEXT_REG]           = CpOpSetContextReg;
 	table[Pm4::IT_SET_SH_REG]                = CpOpSetShaderReg;
 	table[Pm4::IT_SET_UCONFIG_REG]           = CpOpSetUconfigReg;
@@ -96,7 +97,7 @@ constexpr auto MakeKeepsDrawWindowTable() {
 	      Pm4::IT_NUM_INSTANCES, Pm4::IT_DRAW_INDEX_AUTO, Pm4::IT_INDIRECT_BUFFER,
 	      Pm4::IT_SET_CONTEXT_REG, Pm4::IT_SET_SH_REG, Pm4::IT_SET_UCONFIG_REG,
 	      Pm4::IT_SET_UCONFIG_REG_INDEX, Pm4::IT_SET_CONTEXT_REG_INDIRECT,
-	      Pm4::IT_SET_SH_REG_INDIRECT, Pm4::IT_SET_UCONFIG_REG_INDIRECT}) {
+	      Pm4::IT_SET_SH_REG_INDIRECT, Pm4::IT_SET_UCONFIG_REG_INDIRECT, Pm4::IT_PRIME_UTCL2}) {
 		table[opcode] = true;
 	}
 

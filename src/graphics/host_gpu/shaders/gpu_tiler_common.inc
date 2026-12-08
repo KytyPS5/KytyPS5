@@ -27,6 +27,7 @@ struct Mip {
 layout(set = 0, binding = 2, std140) uniform TilingInfo {
 	uint num_texels;
 	uint color_transform;
+	uint first_slice;
 	Mip mips[16];
 } info;
 
@@ -73,7 +74,7 @@ void main() {
 
 	uvec3 extent = block_extent();
 	uvec3 block = p / extent;
-	uvec3 swizzle = p + uvec3(params.tail_x, params.tail_y, 0u);
+	uvec3 swizzle = p + uvec3(params.tail_x, params.tail_y, info.first_slice);
 
 	uint block_index = block.y * params.blocks_per_row + block.x;
 	uint tiled = block.z * params.tiled_slice_bytes + block_index * BLOCK_BYTES +

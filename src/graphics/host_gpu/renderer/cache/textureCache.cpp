@@ -992,7 +992,7 @@ void TextureCache::UploadImage(Image& image, const ImageInfo& range, uint32_t fi
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, range);
+		const auto linear = m_tiler.Detile(source.Handle(), source_offset, range, first_layer);
 		auto       copies = range.BufferCopies(linear.offset);
 		for (auto& copy: copies) {
 			copy.imageSubresource.baseArrayLayer += first_layer;

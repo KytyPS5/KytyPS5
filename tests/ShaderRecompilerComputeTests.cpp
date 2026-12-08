@@ -12956,8 +12956,13 @@ public:
   }
 
   void CheckTextureArrayGrowth() {
-    constexpr const char *name = "TextureArrayGrowth";
-    constexpr uintptr_t base = 0x0000000205200000ull;
+    CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
+                     0x0000000205200000ull);
+    CheckArrayGrowth("RenderTargetArrayGrowth", Prospero::TileMode::kRenderTarget,
+                     0x0000000205400000ull);
+  }
+
+  void CheckArrayGrowth(const char *name, Prospero::TileMode tile_mode, uintptr_t base) {
     constexpr uint64_t allocation_size = 0x100000;
     constexpr uint64_t allocation_alignment = 0x10000;
     constexpr uint32_t extent = 64, levels = 2, cached_layers = 2, layers = 4;
@@ -12967,7 +12972,7 @@ public:
     TileMipLayout mips[16];
     Require(name, "array layout",
             TileGetTiledTextureLayout({Prospero::BufferFormat::k32UInt,
-                                       Prospero::TileMode::kStandard64KB,
+                                       tile_mode,
                                        TileSurfaceDimension::Dim2D, extent, extent, 1,
                                        levels, layers},
                                       surface, mips) &&
@@ -13011,7 +13016,7 @@ public:
             base + offset, surface.block_slice_size * array_layers, vk::Format::eR32Uint,
             Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
             {extent, extent, 1}, array_layers, sizeof(uint32_t), 1);
-        desc.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        desc.info.tile_mode = tile_mode;
         desc.info.resources.levels = levels;
         desc.view_info.level_count = levels;
         desc.info.UpdateSize();

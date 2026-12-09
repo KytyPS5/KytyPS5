@@ -355,6 +355,11 @@ ctest --test-dir _Build/windows --output-on-failure
 
 Use `_Build/linux` instead of `_Build/windows` for a Linux build.
 
+### Unattended game runs
+
+[`docs/unattended-runs.md`](docs/unattended-runs.md) covers saving frames, scripted controller
+input, frame-rate logs, and `tools/run_game.py`, which runs a game for a set time and summarizes it.
+
 ### Visual Studio Code
 
 A ready-made Visual Studio Code setup is included in [`.vscode`](.vscode). It configures CMake

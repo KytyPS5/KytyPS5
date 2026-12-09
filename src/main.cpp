@@ -88,6 +88,8 @@ static void PrintUsage() {
 	    "  --frame-dump-folder <path>           Save the presented frame there as a BMP every\n"
 	    "                                       --frame-dump-interval seconds. Default: off.\n");
 	::printf("  --frame-dump-interval <seconds>      Seconds between frame dumps. Default: 15.\n");
+	::printf("  --frame-rate-log <seconds>           Log the game's frame rate every <seconds>; 0 "
+	         "is off.\n");
 	::printf("  --input-script <script>              Scripted controller input, "
 	         "\"<seconds>:<input>[*<count>],...\"\n"
 	         "                                       from the first frame, e.g. "
@@ -455,6 +457,11 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			if (!ParseUint32(value, options.config.frame_dump_interval) ||
 			    options.config.frame_dump_interval == 0) {
 				::printf("invalid frame dump interval: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--frame-rate-log") {
+			if (!ParseUint32(value, options.config.frame_rate_log_interval)) {
+				::printf("invalid frame rate log interval: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--input-script") {

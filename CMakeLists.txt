@@ -642,6 +642,10 @@ add_executable(scripted_input_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Scripted
 target_link_libraries(scripted_input_tests common fmt::fmt)
 target_include_directories(scripted_input_tests PRIVATE ${inc_headers})
 
+add_executable(frame_rate_log_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameRateLogTests.cpp")
+target_link_libraries(frame_rate_log_tests common fmt::fmt)
+target_include_directories(frame_rate_log_tests PRIVATE ${inc_headers})
+
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
 )
@@ -879,6 +883,7 @@ if(BUILD_TESTING)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
 	add_test(NAME scripted_input COMMAND $<TARGET_FILE:scripted_input_tests>)
+	add_test(NAME frame_rate_log COMMAND $<TARGET_FILE:frame_rate_log_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
@@ -1005,6 +1010,7 @@ if(BUILD_TESTING)
 		controller_settings_tests
 		host_input_tests
 		scripted_input_tests
+		frame_rate_log_tests
 		save_data_memory_tests
 		png_enc_tests
 		jpeg_dec_tests

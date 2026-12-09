@@ -209,6 +209,10 @@ const std::string& GetInputScript() {
 	return g_config->input_script;
 }
 
+uint32_t GetFrameRateLogInterval() {
+	return g_config->frame_rate_log_interval;
+}
+
 LogDirection GetPrintfDirection() {
 	return g_config->printf_direction;
 }

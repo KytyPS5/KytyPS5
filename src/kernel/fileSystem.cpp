@@ -1593,7 +1593,16 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 
 	auto real_name = g_mount_points->ResolvePath(mounted_path);
 
-	return Common::File::GetInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
+	const auto info = Common::File::GetInfo(real_name);
+	// PPSA02019 enumerates /download0/PlayerImages/ with a directory iterator whose FindFirst only
+	// opens the directory when this call returns nonzero for the trailing-slash path, and its
+	// caller ignores a failed FindFirst. Returning OK leaves the iterator handle uninitialised and
+	// the game crashes in FindNext. Unverified against hardware: a directory path with a trailing
+	// slash is reported as unreachable.
+	if (info && !info->is_file && mounted_path.size() > 1 && mounted_path.back() == '/') {
+		return KERNEL_ERROR_ENOENT;
+	}
+	return info ? OK : KERNEL_ERROR_ENOENT;
 }
 
 } // namespace Libs::LibKernel::FileSystem

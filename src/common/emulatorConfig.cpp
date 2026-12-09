@@ -197,6 +197,14 @@ bool GraphicsDebugDumpEnabled() {
 	return g_config->graphics_debug_dump_enabled;
 }
 
+std::filesystem::path GetFrameDumpFolder() {
+	return g_config->frame_dump_folder;
+}
+
+uint32_t GetFrameDumpInterval() {
+	return g_config->frame_dump_interval;
+}
+
 LogDirection GetPrintfDirection() {
 	return g_config->printf_direction;
 }

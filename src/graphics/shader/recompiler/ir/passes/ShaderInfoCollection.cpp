@@ -528,13 +528,18 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			break;
 		case ValueOpcode::Ballot: info.subgroup_ballot = true; break;
 		case ValueOpcode::LiveMask: info.subgroup_ballot = info.helper_invocation = true; break;
-		case ValueOpcode::SubgroupReduceU32: info.subgroup_arithmetic = true; break;
+		case ValueOpcode::SubgroupReduceU32:
+			info.subgroup_arithmetic = true;
+			// A wave32 reduction in a 64-lane host subgroup splits by lane (spirvEmitterFlow).
+			info.subgroup_local_invocation_id |= program.wave_size == 32u;
+			break;
 		case ValueOpcode::DppMoveU32:
 		case ValueOpcode::ReadFirstLane:
 		case ValueOpcode::ReadLane: {
 			info.subgroup_ballot  = true;
 			info.subgroup_shuffle = true;
-			if (inst.GetOpcode() == ValueOpcode::DppMoveU32) {
+			// Wave32 lane reads pick the caller's own 32-lane half of a 64-lane host subgroup.
+			if (inst.GetOpcode() == ValueOpcode::DppMoveU32 || program.wave_size == 32u) {
 				info.subgroup_local_invocation_id = true;
 			}
 			break;

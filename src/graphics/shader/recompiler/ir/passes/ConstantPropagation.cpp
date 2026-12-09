@@ -867,6 +867,19 @@ private:
 	}
 
 	static Value BallotPredicate(const Inst& inst) {
+		// A wave32 mask word: the ballot's first word for lanes 0-31 and its second for lanes
+		// 32-63 of a 64-lane host subgroup (Translator::WaveWord) projects like the first word.
+		if (inst.GetOpcode() == ValueOpcode::SelectU32) {
+			const auto* upper = Arg(inst, 1).TryInstruction();
+			const auto* lower = Arg(inst, 2).TryInstruction();
+			if (upper == nullptr || lower == nullptr ||
+			    upper->GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
+			    lower->GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
+			    !Immediate(Arg(*upper, 1), 1u) || Arg(*upper, 0) != Arg(*lower, 0)) {
+				return {};
+			}
+			return BallotPredicate(*lower);
+		}
 		if (inst.GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
 		    !Immediate(Arg(inst, 1), 0u)) return {};
 		const auto* source = Arg(inst, 0).TryInstruction();

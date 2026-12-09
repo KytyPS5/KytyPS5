@@ -843,8 +843,20 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, lane);
 }
 
+// A wave32 lane number names a lane of the caller's own wave, which in a 64-lane host subgroup
+// may be lanes 32-63.
+static uint32_t Wave32HostLane(EmitterState& state, uint32_t lane) {
+	if (state.program.wave_size != 32u || state.lane_count != 1) {
+		return lane;
+	}
+	const auto base = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state),
+	                                ConstantU32(state, 32));
+	return EmitBinaryU32(state, spv::OpBitwiseOr,
+	                     EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)), base);
+}
+
 uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
+	return ctx.Shuffle(inst, 0, Wave32HostLane(ctx.state, ctx.Arg(inst, 1)));
 }
 
 uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -868,18 +880,43 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.other_half != nullptr) {
 		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(reduce, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
-	                          value);
-	return result;
+	const auto reduce_value = [&](uint32_t operand) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(reduce, TypeU32(state), result,
+		                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
+		                          operand);
+		return result;
+	};
+	if (state.program.wave_size != 32u || state.lane_count != 1) {
+		return reduce_value(value);
+	}
+	// A wave32 shader in a 64-lane host subgroup reduces each 32-lane wave on its own: each half
+	// contributes the operation's identity to the other's reduction.
+	const auto identity = [&]() -> uint32_t {
+		switch (inst.Flags<Op>()) {
+			case Op::SMin32: return 0x7fffffffu;
+			case Op::SMax32: return 0x80000000u;
+			case Op::UMin32:
+			case Op::BitwiseAnd32: return 0xffffffffu;
+			default: return 0u;
+		}
+	}();
+	const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                          EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                        EmitSubgroupLocalInvocationId(state),
+	                                        ConstantU32(state, 32)),
+	                          ConstantU32(state, 0));
+	const auto low  = reduce_value(Select(state, TypeU32(state), upper, ConstantU32(state, identity), value));
+	const auto high = reduce_value(Select(state, TypeU32(state), upper, value, ConstantU32(state, identity)));
+	return Select(state, TypeU32(state), upper, high, low);
 }
 
 uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto hit   = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), hit,
-	                          EmitSubgroupLocalInvocationId(state), ctx.Arg(inst, 2));
+	                          EmitSubgroupLocalInvocationId(state),
+	                          Wave32HostLane(state, ctx.Arg(inst, 2)));
 	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, hit, ctx.Arg(inst, 1),
 	                                                ctx.Arg(inst, 0));
 }

@@ -113,9 +113,20 @@ Decoder::Operand Translator::PlainOperand(const Decoder::Operand& operand) {
 	return result;
 }
 
+// A wave32 shader may run in a 64-lane host subgroup (AMD vertex and pixel waves); lanes 32-63
+// form a second wave whose mask is the ballot's second word.
+IR::U32 Translator::WaveWord(const IR::Value& ballot) {
+	if (program.wave_size == 64u) {
+		return ir.CompositeExtract(ballot, 0);
+	}
+	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	return ir.Select(ir.UGreaterThan(lane, IR::U32(IR::Value(31u))),
+	                 ir.CompositeExtract(ballot, 1), ir.CompositeExtract(ballot, 0));
+}
+
 std::array<IR::U32, 2> Translator::BallotMask(IR::U1 value) {
 	const auto mask = ir.Emit(IR::ValueOpcode::Ballot, {value});
-	return {ir.CompositeExtract(mask, 0),
+	return {WaveWord(mask),
 	        program.wave_size == 64u ? ir.CompositeExtract(mask, 1) : IR::U32(IR::Value(0u))};
 }
 
@@ -1164,7 +1175,15 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		const auto initial_mask = options.stage == ShaderType::Pixel
 		                              ? entry_ir.Emit(IR::ValueOpcode::LiveMask)
 		                              : entry_ir.Emit(IR::ValueOpcode::Ballot, {initial_exec});
-		const auto initial_lo = entry_ir.CompositeExtract(initial_mask, 0);
+		// A wave32 shader's lanes 32-63 in a 64-lane host subgroup take the second ballot word.
+		const auto initial_lo =
+		    options.wave_size == 64u
+		        ? entry_ir.CompositeExtract(initial_mask, 0)
+		        : entry_ir.Select(entry_ir.UGreaterThan(
+		                              IR::U32(entry_ir.Emit(IR::ValueOpcode::LaneId)),
+		                              IR::U32(IR::Value(31u))),
+		                          entry_ir.CompositeExtract(initial_mask, 1),
+		                          entry_ir.CompositeExtract(initial_mask, 0));
 		const auto initial_hi = options.wave_size == 64u ? entry_ir.CompositeExtract(initial_mask, 1)
 		                                               : IR::U32(IR::Value(0u));
 		entry_ir.SetExecLo(initial_lo);

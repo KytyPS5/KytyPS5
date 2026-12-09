@@ -867,8 +867,7 @@ private:
 	}
 
 	static Value BallotPredicate(const Inst& inst) {
-		// A wave32 mask word: the ballot's first word for lanes 0-31 and its second for lanes
-		// 32-63 of a 64-lane host subgroup (Translator::WaveWord) projects like the first word.
+		// Translator::WaveWord's select between ballot words projects like word 0.
 		if (inst.GetOpcode() == ValueOpcode::SelectU32) {
 			const auto* upper = Arg(inst, 1).TryInstruction();
 			const auto* lower = Arg(inst, 2).TryInstruction();

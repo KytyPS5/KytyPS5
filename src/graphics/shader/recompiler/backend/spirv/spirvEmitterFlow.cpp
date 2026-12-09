@@ -843,8 +843,6 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, lane);
 }
 
-// A wave32 lane number names a lane of the caller's own wave, which in a 64-lane host subgroup
-// may be lanes 32-63.
 static uint32_t Wave32HostLane(EmitterState& state, uint32_t lane) {
 	if (state.program.wave_size != 32u || state.lane_count != 1) {
 		return lane;
@@ -890,8 +888,7 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (state.program.wave_size != 32u || state.lane_count != 1) {
 		return reduce_value(value);
 	}
-	// A wave32 shader in a 64-lane host subgroup reduces each 32-lane wave on its own: each half
-	// contributes the operation's identity to the other's reduction.
+	// Reduce each 32-lane half alone; the other half contributes the identity.
 	const auto identity = [&]() -> uint32_t {
 		switch (inst.Flags<Op>()) {
 			case Op::SMin32: return 0x7fffffffu;

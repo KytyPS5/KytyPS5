@@ -195,8 +195,6 @@ uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t active_ballot, u
 	const auto low = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, active_ballot, 0);
 	uint32_t mask = low;
-	// Host lane numbers of a wave32 shader in a 64-lane subgroup reach 63: lanes 32-63 are the
-	// ballot's second word.
 	const bool wide_host = state.program.wave_size == 32u && state.lane_count == 1;
 	if (state.program.wave_size == 64u || wide_host) {
 		const auto high     = state.builder.AllocateId();

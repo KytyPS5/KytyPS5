@@ -500,8 +500,6 @@ uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
 		return std::pair {bits, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, bits)};
 	};
 	if (state.program.wave_size == 32u && other_half == nullptr) {
-		// In a 64-lane host subgroup, lanes 32-63 are a second wave32 whose lanes are the
-		// ballot's second word; return a host lane in the caller's own wave.
 		const auto base  = EmitBinaryU32(state, spv::OpBitwiseAnd,
 		                                 EmitSubgroupLocalInvocationId(state), ConstantU32(state, 32));
 		const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state), base,

@@ -113,8 +113,7 @@ Decoder::Operand Translator::PlainOperand(const Decoder::Operand& operand) {
 	return result;
 }
 
-// A wave32 shader may run in a 64-lane host subgroup (AMD vertex and pixel waves); lanes 32-63
-// form a second wave whose mask is the ballot's second word.
+// On 64-lane host subgroups, lanes 32-63 run a second wave32.
 IR::U32 Translator::WaveWord(const IR::Value& ballot) {
 	if (program.wave_size == 64u) {
 		return ir.CompositeExtract(ballot, 0);
@@ -1175,7 +1174,6 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		const auto initial_mask = options.stage == ShaderType::Pixel
 		                              ? entry_ir.Emit(IR::ValueOpcode::LiveMask)
 		                              : entry_ir.Emit(IR::ValueOpcode::Ballot, {initial_exec});
-		// A wave32 shader's lanes 32-63 in a 64-lane host subgroup take the second ballot word.
 		const auto initial_lo =
 		    options.wave_size == 64u
 		        ? entry_ir.CompositeExtract(initial_mask, 0)

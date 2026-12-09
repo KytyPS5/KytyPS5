@@ -350,10 +350,6 @@ void Translator::V_MBCNT_U32_B32(const Decoder::Instruction& inst, bool low) {
 	const auto below = RightMask32(local);
 	const auto high_lane =
 	    IR::U1(ir.Emit(IR::ValueOpcode::UGreaterThanEqual32, {lane, IR::Value(32u)}));
-	// A wave32 shader in a 64-lane host subgroup runs as two waves: lanes 32-63 count within their
-	// own wave, and the high mask is empty. Treating them as wave64 lanes gave them a count of 32,
-	// which made NGG vertex shaders skip the export of half their vertices (Dead Space's missing
-	// text runs on 64-lane AMD vertex waves).
 	const auto thread_mask =
 	    program.wave_size == 32u
 	        ? (low ? below : IR::U32(IR::Value(0u)))

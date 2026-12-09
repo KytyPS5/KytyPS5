@@ -93,6 +93,7 @@ struct ConfigOptions {
 	bool                   graphics_debug_dump_enabled = false;
 	std::filesystem::path  frame_dump_folder               = {};
 	uint32_t               frame_dump_interval             = 15;
+	std::string            input_script                    = {};
 	LogDirection           printf_direction            = LogDirection::Silent;
 	std::filesystem::path  printf_output_file          = "_kyty.txt";
 	bool                   profiler_enabled            = false;
@@ -174,6 +175,7 @@ bool GraphicsDebugDumpEnabled();
 
 std::filesystem::path GetFrameDumpFolder();
 uint32_t              GetFrameDumpInterval();
+const std::string&    GetInputScript();
 
 LogDirection          GetPrintfDirection();
 std::filesystem::path GetPrintfOutputFile();

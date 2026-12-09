@@ -205,6 +205,10 @@ uint32_t GetFrameDumpInterval() {
 	return g_config->frame_dump_interval;
 }
 
+const std::string& GetInputScript() {
+	return g_config->input_script;
+}
+
 LogDirection GetPrintfDirection() {
 	return g_config->printf_direction;
 }

@@ -18,6 +18,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "graphics/presentation/window/scriptedInput.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
@@ -1184,6 +1185,7 @@ bool FlipQueue::Flip() {
 	}
 	if (due) {
 		Graphics::RenderDocOnGuestFlip(m_presenter.Renderer());
+		Graphics::ScriptedInputOnGuestFlip();
 		if (Config::GraphicsDebugDumpEnabled() &&
 		    Config::GetPrintfDirection() != Config::LogDirection::Silent) {
 			LOGF("Flip done: %d\n", requests[0].index);

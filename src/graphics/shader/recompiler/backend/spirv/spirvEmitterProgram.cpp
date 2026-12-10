@@ -499,6 +499,16 @@ uint32_t ValueEmitContext::FirstLane(uint32_t ballot) {
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, ballot, word);
 		return std::pair {bits, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, bits)};
 	};
+	if (state.program.wave_size == 32u && other_half == nullptr) {
+		const auto base  = EmitBinaryU32(state, spv::OpBitwiseAnd,
+		                                 EmitSubgroupLocalInvocationId(state), ConstantU32(state, 32));
+		const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state), base,
+		                          ConstantU32(state, 0));
+		const auto word  = Select(state, TypeU32(state), upper, first(1).first, first(0).first);
+		const auto lane  = EmitGlsl<GLSLstd450SMax, IR::Type::U32>(
+		    state, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, word), ConstantU32(state, 0));
+		return EmitBinaryU32(state, spv::OpBitwiseOr, lane, base);
+	}
 	const auto [low, low_first] = first(0);
 	if (state.program.wave_size == 32u) {
 		return EmitGlsl<GLSLstd450SMax, IR::Type::U32>(state, low_first, ConstantU32(state, 0));

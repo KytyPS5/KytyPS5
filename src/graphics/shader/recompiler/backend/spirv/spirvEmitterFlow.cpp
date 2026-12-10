@@ -819,6 +819,23 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
+	if (ctx.state.program.wave_size == 32u && ctx.state.lane_count == 1 &&
+	    !ctx.state.host_subgroup_32) {
+		auto&      state  = ctx.state;
+		const auto voted  = zero ? EmitLogicalNotBool(state, predicate) : predicate;
+		const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
+		    state, ConstantU32(state, spv::ScopeSubgroup), voted);
+		const auto upper  = Binary(state, spv::OpINotEqual, TypeBool(state),
+		                           EmitBinaryU32(state, spv::OpBitwiseAnd,
+		                                         EmitSubgroupLocalInvocationId(state),
+		                                         ConstantU32(state, 32)),
+		                           ConstantU32(state, 0));
+		const auto word   = Select(state, TypeU32(state), upper,
+		                           EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, ballot, 1u),
+		                           EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, ballot, 0u));
+		return Binary(state, zero ? spv::OpIEqual : spv::OpINotEqual, TypeBool(state), word,
+		              ConstantU32(state, 0));
+	}
 	const auto result = ctx.state.builder.AllocateId();
 	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 	                              TypeBool(ctx.state), result,
@@ -843,8 +860,18 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, lane);
 }
 
+static uint32_t Wave32HostLane(EmitterState& state, uint32_t lane) {
+	if (state.program.wave_size != 32u || state.lane_count != 1) {
+		return lane;
+	}
+	const auto base = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state),
+	                                ConstantU32(state, 32));
+	return EmitBinaryU32(state, spv::OpBitwiseOr,
+	                     EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31)), base);
+}
+
 uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
+	return ctx.Shuffle(inst, 0, Wave32HostLane(ctx.state, ctx.Arg(inst, 1)));
 }
 
 uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -868,18 +895,42 @@ uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.other_half != nullptr) {
 		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
-	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(reduce, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
-	                          value);
-	return result;
+	const auto reduce_value = [&](uint32_t operand) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(reduce, TypeU32(state), result,
+		                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
+		                          operand);
+		return result;
+	};
+	if (state.program.wave_size != 32u || state.lane_count != 1) {
+		return reduce_value(value);
+	}
+	// Reduce each 32-lane half alone; the other half contributes the identity.
+	const auto identity = [&]() -> uint32_t {
+		switch (inst.Flags<Op>()) {
+			case Op::SMin32: return 0x7fffffffu;
+			case Op::SMax32: return 0x80000000u;
+			case Op::UMin32:
+			case Op::BitwiseAnd32: return 0xffffffffu;
+			default: return 0u;
+		}
+	}();
+	const auto upper = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                          EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                        EmitSubgroupLocalInvocationId(state),
+	                                        ConstantU32(state, 32)),
+	                          ConstantU32(state, 0));
+	const auto low  = reduce_value(Select(state, TypeU32(state), upper, ConstantU32(state, identity), value));
+	const auto high = reduce_value(Select(state, TypeU32(state), upper, value, ConstantU32(state, identity)));
+	return Select(state, TypeU32(state), upper, high, low);
 }
 
 uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state = ctx.state;
 	const auto hit   = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), hit,
-	                          EmitSubgroupLocalInvocationId(state), ctx.Arg(inst, 2));
+	                          EmitSubgroupLocalInvocationId(state),
+	                          Wave32HostLane(state, ctx.Arg(inst, 2)));
 	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, hit, ctx.Arg(inst, 1),
 	                                                ctx.Arg(inst, 0));
 }

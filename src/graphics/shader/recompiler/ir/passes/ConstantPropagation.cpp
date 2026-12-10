@@ -867,6 +867,18 @@ private:
 	}
 
 	static Value BallotPredicate(const Inst& inst) {
+		// Translator::WaveWord's select between ballot words projects like word 0.
+		if (inst.GetOpcode() == ValueOpcode::SelectU32) {
+			const auto* upper = Arg(inst, 1).TryInstruction();
+			const auto* lower = Arg(inst, 2).TryInstruction();
+			if (upper == nullptr || lower == nullptr ||
+			    upper->GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
+			    lower->GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
+			    !Immediate(Arg(*upper, 1), 1u) || Arg(*upper, 0) != Arg(*lower, 0)) {
+				return {};
+			}
+			return BallotPredicate(*lower);
+		}
 		if (inst.GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
 		    !Immediate(Arg(inst, 1), 0u)) return {};
 		const auto* source = Arg(inst, 0).TryInstruction();

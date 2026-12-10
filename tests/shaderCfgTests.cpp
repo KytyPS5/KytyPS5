@@ -9090,9 +9090,26 @@ void TestTypedEntryStateIsMinimal() {
              extract->Arg(0).ResolveInstruction() == ballot &&
              extract->Arg(1).IsImmediate() && extract->Arg(1).U32() == word;
     };
+    const auto is_wave32_mask_word = [&](IR::Value value) {
+      const auto* select = value.ResolveInstruction();
+      if (select == nullptr || select->GetOpcode() != IR::ValueOpcode::SelectU32) {
+        return false;
+      }
+      const auto* upper = select->Arg(0).ResolveInstruction();
+      if (upper == nullptr) {
+        return false;
+      }
+      const auto* lane = upper->Arg(0).ResolveInstruction();
+      return upper->GetOpcode() == IR::ValueOpcode::UGreaterThan32 && lane != nullptr &&
+             lane->GetOpcode() == IR::ValueOpcode::LaneId &&
+             upper->Arg(1).IsImmediate() && upper->Arg(1).U32() == 31u &&
+             is_mask_word(select->Arg(1), 1u) && is_mask_word(select->Arg(2), 0u);
+    };
     Check(set_exec == 1u && set_exec_lo == 1u && set_exec_hi == 1u &&
               ballots == 1u && exec.IsImmediate() && exec.U1() &&
-              ballot->Arg(0) == exec && is_mask_word(exec_lo, 0u) &&
+              ballot->Arg(0) == exec &&
+              (wave_size == 64u ? is_mask_word(exec_lo, 0u)
+                               : is_wave32_mask_word(exec_lo)) &&
               (wave_size == 64u ? is_mask_word(exec_hi, 1u)
                                : exec_hi.IsImmediate() && exec_hi.U32() == 0u),
           "typed entry did not materialize the active invocation mask once");
@@ -13284,7 +13301,7 @@ void TestSpirvConditionVotes() {
   using namespace ShaderRecompiler;
   using K = CFG::BranchCondition;
   for (const auto [wave, host] : {std::pair{32u, 32u}, std::pair{64u, 64u},
-                                  std::pair{64u, 32u}}) {
+                                  std::pair{64u, 32u}, std::pair{32u, 64u}}) {
     const uint32_t shader[] = {EncodeSopp(0x01)};
     ShaderComputeInputInfo compute{};
     compute.wave_size = wave;
@@ -13313,15 +13330,56 @@ void TestSpirvConditionVotes() {
     IR::CollectShaderInfo(compiled.program, options.input_info);
     const auto binary = Spirv::EmitProgram(compiled.program, options.input_info);
     CheckSpirvBinaryValidates(binary);
-    Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
-              SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 3 &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 3 &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0,
-          "condition votes used ballots, duplicated halves, or lost their capability");
+    if (wave == 32u && host == 64u) {
+      std::unordered_map<uint32_t, size_t> defs;
+      for (size_t at = 5; at < binary.size(); at += binary[at] >> spv::WordCountShift) {
+        const auto op = binary[at] & spv::OpCodeMask;
+        if (op == spv::OpLoad || op == spv::OpBitwiseAnd || op == spv::OpINotEqual ||
+            op == spv::OpCompositeExtract || op == spv::OpGroupNonUniformBallot) {
+          defs[binary[at + 2]] = at;
+        }
+      }
+      const auto def_op = [&](uint32_t id) -> uint32_t {
+        const auto found = defs.find(id);
+        return found == defs.end() ? spv::OpNop : binary[found->second] & spv::OpCodeMask;
+      };
+      const auto word_of_ballot = [&](uint32_t id, uint32_t word) {
+        return def_op(id) == spv::OpCompositeExtract &&
+               def_op(binary[defs[id] + 3]) == spv::OpGroupNonUniformBallot &&
+               binary[defs[id] + 4] == word;
+      };
+      const auto upper_half = [&](uint32_t id) {
+        if (def_op(id) != spv::OpINotEqual) return false;
+        const auto masked = binary[defs[id] + 3];
+        return def_op(masked) == spv::OpBitwiseAnd && def_op(binary[defs[masked] + 3]) == spv::OpLoad;
+      };
+      uint32_t per_half = 0;
+      for (size_t at = 5; at < binary.size(); at += binary[at] >> spv::WordCountShift) {
+        if ((binary[at] & spv::OpCodeMask) == spv::OpSelect && upper_half(binary[at + 3]) &&
+            word_of_ballot(binary[at + 4], 1u) && word_of_ballot(binary[at + 5], 0u)) {
+          per_half++;
+        }
+      }
+      Check(compiled.program.info.subgroup_vote && compiled.program.info.subgroup_ballot &&
+                compiled.program.info.subgroup_local_invocation_id &&
+                SpirvHasDecorationValue(binary, spv::DecorationBuiltIn,
+                                        spv::BuiltInSubgroupLocalInvocationId) &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 0 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 0 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 6 &&
+                per_half == 6,
+            "wave32 condition votes on a 64-lane host did not ballot per 32-lane half");
+    } else {
+      Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
+                SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 3 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 3 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0,
+            "condition votes used ballots, duplicated halves, or lost their capability");
+    }
     Check(scalar.TryInstruction()->Definition(0) == predicate.TryInstruction()->Definition(0),
           "scalar instruction condition acquired a subgroup vote");
-    if (wave != host) {
+    if (wave == 64u && host == 32u) {
       Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 3 &&
                 SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 3 &&
                 std::ranges::all_of(conditions, [](const auto *inst) {

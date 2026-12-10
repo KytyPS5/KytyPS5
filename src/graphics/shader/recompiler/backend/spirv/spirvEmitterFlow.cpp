@@ -819,6 +819,22 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
+	if (ctx.state.program.wave_size == 32u && ctx.state.lane_count == 1) {
+		auto&      state  = ctx.state;
+		const auto voted  = zero ? EmitLogicalNotBool(state, predicate) : predicate;
+		const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
+		    state, ConstantU32(state, spv::ScopeSubgroup), voted);
+		const auto upper  = Binary(state, spv::OpINotEqual, TypeBool(state),
+		                           EmitBinaryU32(state, spv::OpBitwiseAnd,
+		                                         EmitSubgroupLocalInvocationId(state),
+		                                         ConstantU32(state, 32)),
+		                           ConstantU32(state, 0));
+		const auto word   = Select(state, TypeU32(state), upper,
+		                           EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, ballot, 1u),
+		                           EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, ballot, 0u));
+		return Binary(state, zero ? spv::OpIEqual : spv::OpINotEqual, TypeBool(state), word,
+		              ConstantU32(state, 0));
+	}
 	const auto result = ctx.state.builder.AllocateId();
 	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 	                              TypeBool(ctx.state), result,

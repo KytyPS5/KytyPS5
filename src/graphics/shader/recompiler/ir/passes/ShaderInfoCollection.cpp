@@ -523,8 +523,13 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		case ValueOpcode::RayQueryInitialize: info.ray_query = true; break;
 		case ValueOpcode::LoadDeviceAddressU32: info.uses_device_address = true; break;
 		case ValueOpcode::ConditionRef:
-			info.subgroup_vote |=
-			    inst.Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction;
+			if (inst.Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction) {
+				info.subgroup_vote = true;
+				if (program.wave_size == 32u) {
+					info.subgroup_ballot              = true;
+					info.subgroup_local_invocation_id = true;
+				}
+			}
 			break;
 		case ValueOpcode::Ballot: info.subgroup_ballot = true; break;
 		case ValueOpcode::LiveMask: info.subgroup_ballot = info.helper_invocation = true; break;

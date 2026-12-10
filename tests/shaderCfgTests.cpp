@@ -9090,9 +9090,26 @@ void TestTypedEntryStateIsMinimal() {
              extract->Arg(0).ResolveInstruction() == ballot &&
              extract->Arg(1).IsImmediate() && extract->Arg(1).U32() == word;
     };
+    const auto is_wave32_mask_word = [&](IR::Value value) {
+      const auto* select = value.ResolveInstruction();
+      if (select == nullptr || select->GetOpcode() != IR::ValueOpcode::SelectU32) {
+        return false;
+      }
+      const auto* upper = select->Arg(0).ResolveInstruction();
+      if (upper == nullptr) {
+        return false;
+      }
+      const auto* lane = upper->Arg(0).ResolveInstruction();
+      return upper->GetOpcode() == IR::ValueOpcode::UGreaterThan32 && lane != nullptr &&
+             lane->GetOpcode() == IR::ValueOpcode::LaneId &&
+             upper->Arg(1).IsImmediate() && upper->Arg(1).U32() == 31u &&
+             is_mask_word(select->Arg(1), 1u) && is_mask_word(select->Arg(2), 0u);
+    };
     Check(set_exec == 1u && set_exec_lo == 1u && set_exec_hi == 1u &&
               ballots == 1u && exec.IsImmediate() && exec.U1() &&
-              ballot->Arg(0) == exec && is_mask_word(exec_lo, 0u) &&
+              ballot->Arg(0) == exec &&
+              (wave_size == 64u ? is_mask_word(exec_lo, 0u)
+                               : is_wave32_mask_word(exec_lo)) &&
               (wave_size == 64u ? is_mask_word(exec_hi, 1u)
                                : exec_hi.IsImmediate() && exec_hi.U32() == 0u),
           "typed entry did not materialize the active invocation mask once");

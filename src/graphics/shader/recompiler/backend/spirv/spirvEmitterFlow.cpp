@@ -819,7 +819,8 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
-	if (ctx.state.program.wave_size == 32u && ctx.state.lane_count == 1) {
+	if (ctx.state.program.wave_size == 32u && ctx.state.lane_count == 1 &&
+	    !ctx.state.host_subgroup_32) {
 		auto&      state  = ctx.state;
 		const auto voted  = zero ? EmitLogicalNotBool(state, predicate) : predicate;
 		const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(

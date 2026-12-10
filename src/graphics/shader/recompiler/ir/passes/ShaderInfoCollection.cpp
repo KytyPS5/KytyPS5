@@ -525,7 +525,9 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		case ValueOpcode::ConditionRef:
 			if (inst.Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction) {
 				info.subgroup_vote = true;
-				if (program.wave_size == 32u) {
+				const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
+				if (program.wave_size == 32u &&
+				    (workgroup == nullptr || workgroup->host_subgroup_size != 32u)) {
 					info.subgroup_ballot              = true;
 					info.subgroup_local_invocation_id = true;
 				}

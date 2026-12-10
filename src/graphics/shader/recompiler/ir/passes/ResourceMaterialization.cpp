@@ -1633,8 +1633,12 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	plan.uniform_fill.element_count = Clone(plan.uniform_fill.element_count);
 	plan.capture_specialization_reads |=
 	    capture_indirect_reads || capture_control_reads || !plan.source_reads.empty();
-	if (capture_indirect_reads || !plan.source_reads.empty())
-		plan.resource_tracking_complete &= !program.has_address_writes;
+	if ((capture_indirect_reads || !plan.source_reads.empty()) && program.has_address_writes) {
+		// Captured reads are planned before the dispatch, but a global store can still change
+		// them. The plan cannot be completed until that store lands, so the pipeline skips this
+		// dispatch and retries instead of terminating emulation.
+		plan.resource_tracking_complete = false;
+	}
 	DerivePlanState(plan);
 	return plan;
 }
@@ -1643,7 +1647,12 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                           bool* retry) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete) {
+		// A table-linked call adds captured reads, so an incomplete plan can come from a global
+		// store into the table. Skip this dispatch; the next refresh re-reads it and re-links.
+		if (retry != nullptr && !program.call_table_reads.empty()) *retry = true;
+		return false;
+	}
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1762,16 +1771,17 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		const auto root = i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
 		const auto& resource = program.info.buffers[root];
 		if (!resource.written) continue;
-		if (validate_buffer_keys && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
-			return SpecializationFail("buffer write overlaps its descriptor selection");
 		// A linked call resolves its target from the function table. A store into that range
 		// would make the shader run the refresh-time link instead of the target it loaded, so
-		// reject the dispatch; the next dispatch refreshes the table and re-links.
+		// reject the dispatch; the next dispatch refreshes the table and re-links. The table is
+		// also part of "reads", so classify it before the non-retryable selection overlap.
 		if (!program.call_table_reads.empty() &&
 		    BufferWriteOverlaps(resource, snapshot.buffers[i], program.call_table_reads)) {
 			if (retry != nullptr) *retry = true;
 			return SpecializationFail("buffer write overlaps a captured call table");
 		}
+		if (validate_buffer_keys && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
+			return SpecializationFail("buffer write overlaps its descriptor selection");
 	}
 	snapshot.images.resize(program.info.images.size());
 	specialization.images.resize(program.info.images.size());

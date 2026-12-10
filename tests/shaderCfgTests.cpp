@@ -7634,8 +7634,11 @@ void TestMemoryFedScalarLeafCall() {
   Check(launch_source.unsupported_call_pc == 16u && launch_source.calls.empty(),
         "out-of-range launch register did not take the dispatch-skip fallback");
   const uint32_t multiple[] = {EncodeSop1(0x21, 14, 14), EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
-  ExpectFatal([&] { (void)PrepareShaderSource(multiple, options); },
-              "a native return pair was accepted as a later call target");
+  // The second call targets the first call's return PC, a native address the CPU cannot plan:
+  // the dispatch is skipped instead of terminating emulation.
+  const auto multiple_source = PrepareShaderSource(multiple, options);
+  Check(multiple_source.unsupported_call_pc == 4u && multiple_source.calls.empty(),
+        "a native return pair was accepted as a later call target");
 #endif
   // A lane read and a wave32 lane mask write one SGPR, so neither s13 writer defines s14.
   for (const auto& [wave_size, writer] : {std::pair{64u, 0x360u}, std::pair{32u, 0xc2u}}) {

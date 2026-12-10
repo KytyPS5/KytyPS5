@@ -1721,8 +1721,10 @@ std::vector<uint32_t> FindScalarDefinitions(const Decoder::Program& program, con
 		for (uint32_t i = point.second; i > block->inst_begin;) {
 			const auto& inst = program.instructions[--i];
 			if (inst.opcode == Opcode::S_SWAPPC_B64) {
-				EXIT_NOT_IMPLEMENTED(MayWriteScalarRegister(inst, code, wave_size));
 				crossed_calls.push_back(i);
+				// The call's return address is a native PC: it reaches this use as the local
+				// writer, but cannot be planned. The caller turns that into a skipped dispatch.
+				if (MayWriteScalarRegister(inst, code, wave_size)) { index = i; break; }
 				continue;
 			}
 			if (MayWriteScalarRegister(inst, code, wave_size)) { index = i; break; }

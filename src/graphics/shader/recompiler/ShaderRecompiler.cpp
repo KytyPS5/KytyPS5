@@ -25,6 +25,7 @@
 #include <fmt/format.h>
 #include <map>
 #include <span>
+#include <unordered_set>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -508,18 +509,32 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 
 namespace {
 
-// S_GETPC_B64 in the native caller yields shader base + pc, a real guest address (embedded
-// constant data). Only PCs inside linked leaves or call returns are synthetic.
-bool IsNativePcRead(const IR::Inst& base, uint32_t native_bytes) {
-	if (native_bytes == 0u) return false;
-	// Each use must be "base + immediate" with the immediate inside the native code: the
-	// translator emits exactly that for S_GETPC_B64 (pc + 4). Return addresses written by linked
-	// SWAPPCs and pcs inside appended bodies are beyond native_bytes.
+// S_GETPC_B64 in the native caller yields shader base + pc + 4, a real guest address (embedded
+// constant data). A linked S_SWAPPC_B64 lowers to the same shape for its return address, which
+// is a native PC, so the source instruction's pc tells the two apart: only offsets emitted by an
+// S_GETPC_B64 in this program may escape.
+// The emitter supplies zero for a shader base, so only host-side resource planning may consume
+// one: a value that reaches a store or an export would write the offset instead of the guest
+// address. Follow the uses through the address arithmetic up to a small depth.
+bool FeedsOnlyReads(const IR::Inst& value, uint32_t depth) {
+	if (depth > 16u) return false;
+	for (const auto& use: value.Uses()) {
+		const auto* user = use.user;
+		if (HasSideEffects(user->GetOpcode())) return false;
+		if (!FeedsOnlyReads(*user, depth + 1u)) return false;
+	}
+	return true;
+}
+
+bool IsNativePcRead(const IR::Inst& base, const std::unordered_set<uint32_t>& getpc_offsets) {
+	if (getpc_offsets.empty()) return false;
 	for (const auto& use: base.Uses()) {
 		const auto* user = use.user;
 		if (user->GetOpcode() != IR::ValueOpcode::IAdd64 || !user->Arg(1).IsImmediate() ||
-		    use.operand != 0u || user->Arg(1).U64() > native_bytes)
+		    use.operand != 0u || user->Arg(1).U64() > UINT32_MAX)
 			return false;
+		if (!getpc_offsets.contains(static_cast<uint32_t>(user->Arg(1).U64()))) return false;
+		if (!FeedsOnlyReads(*user, 0u)) return false;
 	}
 	return true;
 }
@@ -629,10 +644,15 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	simplify();
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
+		// S_GETPC_B64 is the one legitimate source of a guest address here.
+		std::unordered_set<uint32_t> getpc_offsets;
+		for (const auto& inst: decoded.instructions)
+			if (inst.opcode == Decoder::Opcode::S_GETPC_B64)
+				getpc_offsets.insert(inst.pc + 4u);
 		for (const auto* block: ir.blocks)
 			for (const auto& inst: *block)
 				EXIT_NOT_IMPLEMENTED(inst.GetOpcode() == IR::ValueOpcode::GetShaderBase &&
-				                     !IsNativePcRead(inst, decoded.native_bytes));
+				                     !IsNativePcRead(inst, getpc_offsets));
 	}
 	LowerTessellationMemory(ir, options);
 	std::string cfg_dump;

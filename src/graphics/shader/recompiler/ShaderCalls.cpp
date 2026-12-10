@@ -212,6 +212,11 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 				return Value(&block.AppendNewInst(ValueOpcode::UndefU32));
 			return IREmitter(&block).GetUserData(static_cast<ScalarReg>(code));
 		}
+		if (source.decoded.instructions[index].opcode == Decoder::Opcode::S_SWAPPC_B64) {
+			// A call's return address is a native PC, not a value the CPU can plan. Return an
+			// unplannable value so the call takes the dispatch-skip fallback.
+			return Value(&block.AppendNewInst(ValueOpcode::UndefU32));
+		}
 		auto [entry, inserted] = producers.try_emplace(index);
 		auto& producer = entry->second;
 		if (inserted) {

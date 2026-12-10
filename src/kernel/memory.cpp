@@ -806,6 +806,48 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
+	constexpr uint64_t PageSize = 0x4000;
+	const auto*        source   = static_cast<const uint8_t*>(data);
+	uint64_t           done     = 0;
+	while (done < size) {
+		const auto page = vaddr + done;
+		const auto part = std::min<uint64_t>(PageSize - (page & (PageSize - 1u)), size - done);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		MEMORY_BASIC_INFORMATION info {};
+		DWORD                    protect = 0;
+		if (VirtualQuery(reinterpret_cast<const void*>(page), &info, sizeof(info)) != 0 &&
+		    info.State == MEM_COMMIT) {
+			protect = info.Protect;
+		}
+		const bool writable =
+		    (protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
+		                PAGE_EXECUTE_WRITECOPY)) != 0 &&
+		    (protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+#else
+		const bool writable = true;
+		const DWORD protect = 0;
+#endif
+		if (writable) {
+			std::memcpy(reinterpret_cast<void*>(page), source + done, part);
+		} else {
+			// The backing alias holds the same bytes the view maps, so the guest observes the
+			// write whatever protection the view itself carries.
+			if (!TryWriteBacking(page, source + done, part)) {
+				LOGF("\tguest memory write: page 0x%016" PRIx64
+				     " is neither writable (protect = 0x%lx) nor backed\n",
+				     page, static_cast<unsigned long>(protect));
+				return false;
+			}
+			LOGF("\tguest memory write: page 0x%016" PRIx64
+			     " written through the backing (protect = 0x%lx)\n",
+			     page, static_cast<unsigned long>(protect));
+		}
+		done += part;
+	}
+	return true;
+}
+
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
 		if (!Graphics::GuestGpu::IsGpuThread()) {

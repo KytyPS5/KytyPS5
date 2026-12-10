@@ -659,6 +659,42 @@ int KYTY_SYSV_ABI KernelFcntl(int d, int command, int arg) {
 	}
 }
 
+// The guest hands read(2)/pread(2) a buffer inside its own address space. That buffer can land in
+// a view the host will not let ReadFile write: a guest mprotect, a GPU write-tracked page, or a
+// view the host splits at either boundary. ReadFile then fails with ERROR_INVALID_USER_BUFFER and
+// the syscall reports a short read of zero. Game loaders read that as EOF, deserialize an empty
+// record and fault on the null it leaves behind, so deposit those bytes page by page and write
+// through the backing store on the pages whose view refuses the write.
+static bool DepositGuestBytes(uint64_t address, const uint8_t* source, uint64_t size) {
+	return Memory::WriteGuestMemory(address, source, size);
+}
+
+static uint32_t ReadIntoGuestBuffer(File& file, void* buffer, uint64_t size, bool seek,
+                                    int64_t offset) {
+	constexpr uint64_t ChunkSize = 0x40000;
+	if (size == 0) {
+		return 0;
+	}
+	std::vector<uint8_t> staging(static_cast<size_t>(std::min<uint64_t>(ChunkSize, size)));
+	uint64_t             total = 0;
+	while (total < size) {
+		const auto chunk = static_cast<uint32_t>(std::min<uint64_t>(ChunkSize, size - total));
+		if (seek) {
+			file.f.Seek(static_cast<uint64_t>(offset) + total);
+		}
+		uint32_t got = 0;
+		file.f.Read(staging.data(), chunk, &got);
+		if (got == 0) {
+			break;
+		}
+		if (!DepositGuestBytes(reinterpret_cast<uint64_t>(buffer) + total, staging.data(), got)) {
+			break;
+		}
+		total += got;
+	}
+	return static_cast<uint32_t>(total);
+}
+
 int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	PRINT_NAME();
 
@@ -713,6 +749,10 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	                         std::min<uint64_t>(nbytes, remaining));
 	uint32_t bytes_read = 0;
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	if (bytes_read == 0 && nbytes != 0 && remaining != 0) {
+		bytes_read =
+		    ReadIntoGuestBuffer(*file, buf, std::min<uint64_t>(nbytes, remaining), false, 0);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 
 	file->mutex.Unlock();
@@ -722,7 +762,9 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 		return KERNEL_ERROR_EIO;
 	}
 
-	LOGF("\tRead %u bytes from: %s\n", bytes_read, Common::PathToString(file->real_name).c_str());
+	LOGF("\tRead %u of %" PRIu64 " bytes (pos = %" PRIu64 ") from: %s\n", bytes_read,
+	     static_cast<uint64_t>(nbytes), static_cast<uint64_t>(pos),
+	     Common::PathToString(file->real_name).c_str());
 
 	return bytes_read;
 }
@@ -841,6 +883,10 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	uint32_t bytes_read = 0;
 	file->f.Seek(offset);
 	file->f.Read(buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	if (bytes_read == 0 && nbytes != 0 && remaining != 0) {
+		bytes_read = ReadIntoGuestBuffer(*file, buf, std::min<uint64_t>(nbytes, remaining), true,
+		                                 offset);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 	file->f.Seek(pos);
 
@@ -1244,6 +1290,10 @@ int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
 
 	SetStatTimes(&stat, times);
 	*sb = stat;
+
+	// The guest derives read sizes from st_size, so log the value it will see.
+	LOGF("\tstat size = %" PRId64 " blocks = %" PRId64 " mode = %o\n", stat.st_size,
+	     stat.st_blocks, stat.st_mode);
 
 	return OK;
 }

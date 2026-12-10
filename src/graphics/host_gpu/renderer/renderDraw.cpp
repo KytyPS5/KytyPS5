@@ -48,6 +48,48 @@
 
 namespace Libs::Graphics {
 
+namespace {
+
+// A device-lost report names no draw, so keep the last ones ready for the fault path.
+constexpr size_t RECENT_DRAWS = 32;
+
+struct RecentDraw {
+	const char* name           = nullptr;
+	uint32_t    prim           = 0;
+	uint32_t    index_count    = 0;
+	uint32_t    instance_count = 0;
+	bool        indexed        = false;
+	bool        restart        = false;
+	bool        mesh           = false;
+};
+
+std::array<RecentDraw, RECENT_DRAWS> g_recent_draws {};
+std::atomic<size_t>                  g_recent_next {0};
+// The fault reporter snapshots the ring from another thread while a draw records into it.
+std::mutex g_recent_mutex;
+
+} // namespace
+
+void DumpRecentDraws() {
+	std::array<RecentDraw, RECENT_DRAWS> draws {};
+	size_t                               next = 0;
+	{
+		const std::lock_guard lock(g_recent_mutex);
+		draws = g_recent_draws;
+		next  = g_recent_next.load(std::memory_order_relaxed);
+	}
+	std::printf("recent draws (%zu of a %zu ring):\n", std::min(next, RECENT_DRAWS), RECENT_DRAWS);
+	for (size_t i = 0; i < RECENT_DRAWS; i++) {
+		const auto& draw = draws[(next + i) % RECENT_DRAWS];
+		if (draw.name == nullptr) {
+			continue;
+		}
+		std::printf("\t%s prim=%u indexed=%u restart=%u mesh=%u indices=%u instances=%u\n",
+		            draw.name, draw.prim, draw.indexed ? 1u : 0u, draw.restart ? 1u : 0u,
+		            draw.mesh ? 1u : 0u, draw.index_count, draw.instance_count);
+	}
+}
+
 std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 	                                           const ShaderVertexInputInfo& vs_input_info) {
 	auto     vertex_offset   = static_cast<int32_t>(index_offset);
@@ -1057,9 +1099,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
 		static std::atomic_bool restart_warned = false;
 		if (primitive_restart_enable && !restart_warned.exchange(true, std::memory_order_relaxed)) {
-			std::printf("Warning: primitive restart is not implemented for mesh shaders; "
-			            "continuing draw (primitive=%u indexed=%u)\n",
-			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed);
+			std::printf("Mesh draw with primitive restart: strips split at the restart index "
+			            "(primitive=%u indexed=%u indices=%u)\n",
+			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed,
+			            draw.index_count);
 		}
 		if (mesh.primitives_per_group == 0) {
 			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
@@ -1107,13 +1150,67 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
-	PreparedVertexBuffers vertex_bindings;
-	PreparedIndexBuffer   index_binding;
-	vk::DeviceAddress     mesh_indices = 0;
+	PreparedVertexBuffers                      vertex_bindings;
+	PreparedIndexBuffer                        index_binding;
+	vk::DeviceAddress                          mesh_indices = 0;
+	std::vector<std::pair<uint32_t, uint32_t>> mesh_runs;
 	if (!mesh_active) {
 		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 		index_binding = PrepareIndexBuffer(buffer, index_source);
 	} else if (draw.indexed) {
+		const auto element_size = index_source.guest_element_size;
+		const auto count        = static_cast<size_t>(draw.index_count);
+		const bool split_restart =
+		    primitive_restart_enable && !mesh_task && index_source.host_data == nullptr &&
+		    (element_size == 2 || element_size == 4) &&
+		    (ucfg.GetPrimType() == Prospero::PrimitiveType::kTriStrip ||
+		     ucfg.GetPrimType() == Prospero::PrimitiveType::kTriFan ||
+		     mesh.input_primitive ==
+		         static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip) ||
+		     mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriFan)) &&
+		    count * element_size <= index_source.size &&
+		    m_context.IsMapped(index_source.address, count * element_size);
+		if (split_restart) {
+			// The mesh shader assembles primitives from the guest indices itself, so a restart
+			// index reaches it as a vertex number: separate strips join and the level's cards
+			// become sheets across the whole screen. Replacing the marker only degenerates two of
+			// the three triangles around it and shifts the strip winding after it, so record one
+			// draw per separated run instead: the mesh path restarts the winding at every draw.
+			// Task draws keep the single stream, so nothing races their payload copy.
+			constexpr size_t                      SCAN_INDICES = 4096;
+			std::array<uint8_t, SCAN_INDICES * 4> scan {};
+			const auto restart = element_size == 2 ? uint32_t {0xFFFFu} : uint32_t {0xFFFFFFFFu};
+			uint32_t   run_first = 0;
+			for (size_t base = 0; base < count; base += SCAN_INDICES) {
+				const auto scanned = std::min<size_t>(SCAN_INDICES, count - base);
+				LibKernel::Memory::ReadGuestMemory(index_source.address + base * element_size,
+				                                   scan.data(), scanned * element_size);
+				for (size_t i = 0; i < scanned; ++i) {
+					const auto index =
+					    element_size == 2
+					        ? static_cast<uint32_t>(
+					              reinterpret_cast<const uint16_t*>(scan.data())[i])
+					        : reinterpret_cast<const uint32_t*>(scan.data())[i];
+					if (index != restart) {
+						continue;
+					}
+					const auto first = static_cast<uint32_t>(base + i);
+					if (first > run_first) {
+						mesh_runs.emplace_back(run_first, first - run_first);
+					}
+					run_first = first + 1u;
+				}
+			}
+			if (count > run_first) {
+				mesh_runs.emplace_back(run_first, static_cast<uint32_t>(count - run_first));
+			}
+			// A stream without a marker keeps the single draw it had; a trailing marker still
+			// needs the split, or it reaches the shader as a vertex number.
+			if (mesh_runs.size() == 1u && mesh_runs.front().first == 0u &&
+			    mesh_runs.front().second == count) {
+				mesh_runs.clear();
+			}
+		}
 		const auto [indices, offset] =
 		    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
 		mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
@@ -1160,18 +1257,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
-	if (mesh_active) {
-		std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {};
-		if (mesh_task) {
-			draw_data[0] = static_cast<uint32_t>(task_params);
-			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
-		} else {
-			draw_data = {draw.index_count,
-			             static_cast<uint32_t>(emit.vertex_offset),
-			             index_source.guest_element_size,
-			             static_cast<uint32_t>(mesh_indices),
-			             static_cast<uint32_t>(mesh_indices >> 32u)};
-		}
+	if (mesh_task) {
+		const std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data = {
+		    static_cast<uint32_t>(task_params), static_cast<uint32_t>(task_params >> 32u)};
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		                        sizeof(draw_data), draw_data.data());
+	} else if (mesh_active && mesh_runs.empty()) {
+		const std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data = {
+		    draw.index_count, static_cast<uint32_t>(emit.vertex_offset),
+		    index_source.guest_element_size, static_cast<uint32_t>(mesh_indices),
+		    static_cast<uint32_t>(mesh_indices >> 32u)};
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 		                        sizeof(draw_data), draw_data.data());
 	}
@@ -1213,8 +1308,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-	} else if (mesh_active) {
+	} else if (mesh_active && mesh_runs.empty()) {
 		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+	} else if (mesh_active) {
+		for (const auto& [first, run_count]: mesh_runs) {
+			const auto primitives = mesh.InputPrimitiveCount(run_count);
+			if (primitives == 0) {
+				continue;
+			}
+			const auto run_address =
+			    mesh_indices + static_cast<uint64_t>(first) * index_source.guest_element_size;
+			const std::array<uint32_t, PushData::MeshDrawDwordCount> run_data = {
+			    run_count, static_cast<uint32_t>(emit.vertex_offset),
+			    index_source.guest_element_size, static_cast<uint32_t>(run_address),
+			    static_cast<uint32_t>(run_address >> 32u)};
+			vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+			                        sizeof(run_data), run_data.data());
+			vk_buffer.drawMeshTasksEXT((primitives - 1u) / mesh.primitives_per_group + 1u,
+			                           draw.instance_count, 1);
+		}
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 	} else if (draw.indexed) {
@@ -1227,6 +1339,18 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	{
+		const std::lock_guard lock(g_recent_mutex);
+		const auto            recent =
+		    g_recent_next.fetch_add(1, std::memory_order_relaxed) % RECENT_DRAWS;
+		g_recent_draws[recent] = {draw.Name(),
+		                          static_cast<uint32_t>(ucfg.GetPrimType()),
+		                          draw.index_count,
+		                          draw.instance_count,
+		                          draw.indexed,
+		                          primitive_restart_enable,
+		                          mesh_active};
+	}
 
 	if (shader_write_stages) {
 		buffer.EndRendering();

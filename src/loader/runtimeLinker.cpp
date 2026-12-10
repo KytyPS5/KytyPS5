@@ -622,6 +622,31 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// Copies a diagnostic range with the kernel performing the access, so a guest thread that unmaps
+// the range after IsReadableRange reads it anyway cannot fault inside the reporter and keep the
+// report from reaching fflush and EXIT.
+static bool ProbeCopy(uint64_t addr, void* data, uint64_t size) {
+	if (addr == 0 || data == nullptr || size == 0 || UINT64_MAX - addr < size) {
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SIZE_T copied = 0;
+	return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), data,
+	                         static_cast<SIZE_T>(size), &copied) != 0 &&
+	       copied == size;
+#elif defined(__APPLE__)
+	mach_vm_size_t copied = 0;
+	return mach_vm_read_overwrite(mach_task_self(), addr, size,
+	                              reinterpret_cast<mach_vm_address_t>(data), &copied) ==
+	           KERN_SUCCESS &&
+	       copied == size;
+#else
+	iovec local {data, size};
+	iovec remote {reinterpret_cast<void*>(addr), size};
+	return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+#endif
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -693,6 +718,87 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				std::printf("%s %016" PRIx64, (i % 4 == 0) ? "\n " : "", stack[i]);
 			}
 			std::printf("\n");
+		}
+		// Registry lookups read [object + 0x24] as the entry count and [object + 0x1a0] as the
+		// entry array; when those disagree the guest indexes a NULL table. Dump the fields the
+		// lookup reads while the registers still mean something.
+		{
+			static constexpr const char* probe_names[] = {"rsi", "r12", "rdi", "rcx"};
+			const uint64_t               probes[]      = {info->rsi, info->r12, info->rdi,
+			                                              info->rcx};
+			constexpr size_t             probe_count   = sizeof(probes) / sizeof(probes[0]);
+			for (size_t index = 0; index < probe_count; index++) {
+				const uint64_t address = probes[index];
+				uint8_t        probed[0x1e8] {};
+				if (address < 0x10000 || !ProbeCopy(address, probed, sizeof(probed))) {
+					continue;
+				}
+				const auto field = [&probed](size_t offset) {
+					uint64_t value = 0;
+					std::memcpy(&value, probed + offset, sizeof(value));
+					return value;
+				};
+				std::printf("probe %s=0x%016" PRIx64 " count24=%u count34=%u array=0x%016" PRIx64
+				            " names=0x%016" PRIx64 "\n",
+				            probe_names[index], address, static_cast<uint16_t>(field(0x24)),
+				            static_cast<uint16_t>(field(0x34)), field(0x1a0), field(0x1e0));
+			}
+		}
+		// Guest code is rbp-linked, so the caller of the faulting function is still reachable
+		// here; without it the report only says where it died, not who asked. Stop at the first
+		// frame that is unreadable or does not move up the stack.
+		{
+			std::printf("frames:");
+			uint64_t frame = info->rbp;
+			for (int depth = 0; depth < 24; depth++) {
+				if (frame < 0x10000 || (frame & 7) != 0 || !IsReadableRange(frame, 16)) {
+					break;
+				}
+				uint64_t links[2] = {};
+				if (!ProbeCopy(frame, links, sizeof(links))) {
+					break;
+				}
+				const uint64_t saved_rbp      = links[0];
+				const uint64_t return_address = links[1];
+				std::printf("%s [%02d] rbp=%016" PRIx64 " ret=%016" PRIx64, (depth % 2 == 0) ? "\n " : "",
+				            depth, frame, return_address);
+				if (saved_rbp <= frame) {
+					break;
+				}
+				frame = saved_rbp;
+			}
+			std::printf("\n");
+		}
+		// The arguments that matter are usually strings: print what the register points at when
+		// it is mapped, so a NULL or a truncated name is visible without a second run.
+		{
+			static constexpr const char* arg_names[] = {"rdi", "rsi", "rdx", "r12", "r15", "rbx"};
+			const uint64_t               args[]      = {info->rdi, info->rsi, info->rdx,
+			                                            info->r12, info->r15, info->rbx};
+			constexpr size_t             arg_count   = sizeof(args) / sizeof(args[0]);
+			for (size_t index = 0; index < arg_count; index++) {
+				const uint64_t address = args[index];
+				if (address < 0x10000 || !IsReadableRange(address, 8)) {
+					continue;
+				}
+				char   shown[65] {};
+				size_t shown_len = 0;
+				// The long probe is only taken when the whole window is mapped, so a name that
+				// runs into an unmapped page cannot fault a second time inside the reporter.
+				const size_t limit = IsReadableRange(address, sizeof(shown)) ? sizeof(shown) - 1 : 8;
+				if (!ProbeCopy(address, shown, limit)) {
+					continue;
+				}
+				for (; shown_len < limit; shown_len++) {
+					const char value = shown[shown_len];
+					if (value < 0x20 || value > 0x7e) {
+						break;
+					}
+					shown[shown_len] = value;
+				}
+				shown[shown_len] = '\0';
+				std::printf("arg %s=0x%016" PRIx64 " \"%s\"\n", arg_names[index], address, shown);
+			}
 		}
 		std::fflush(stdout);
 	}

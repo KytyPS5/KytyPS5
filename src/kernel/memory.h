@@ -146,6 +146,12 @@ bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t siz
 // Stops at the first hole, or with span_holes at the end of the last committed range.
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+// Deposits host-side bytes into guest memory page by page, writing through the backing store on
+// pages whose host view refuses the write. Returns false only when a page is neither writable nor
+// backed, which leaves the caller to report the short transfer.
+// Copies into a guest view page by page, through the backing store when the view refuses the
+// write. Returns the bytes deposited: a page that is neither writable nor backed ends the copy.
+uint64_t               WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;

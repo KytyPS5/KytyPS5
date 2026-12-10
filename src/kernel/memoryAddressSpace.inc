@@ -528,7 +528,7 @@ public:
 			return false;
 		}
 		std::shared_lock state(g_memory_state_mutex);
-		if (OverlapsPrivateUnlocked(vaddr, size) || !m_backing->IsBacked(vaddr, size)) {
+		if (OverlapsPrivateUnlocked(vaddr, size)) {
 			return false;
 		}
 		m_backing->WriteBacking(vaddr, data, size);

@@ -1204,8 +1204,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			if (count > run_first) {
 				mesh_runs.emplace_back(run_first, static_cast<uint32_t>(count - run_first));
 			}
-			// A stream without a marker keeps the single draw it had.
-			if (mesh_runs.size() == 1u && mesh_runs.front().first == 0u) {
+			// A stream without a marker keeps the single draw it had; a trailing marker still
+			// needs the split, or it reaches the shader as a vertex number.
+			if (mesh_runs.size() == 1u && mesh_runs.front().first == 0u &&
+			    mesh_runs.front().second == count) {
 				mesh_runs.clear();
 			}
 		}

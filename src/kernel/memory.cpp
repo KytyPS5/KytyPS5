@@ -832,8 +832,10 @@ uint64_t WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
 			std::memcpy(reinterpret_cast<void*>(page), source + done, part);
 		} else {
 			// The backing alias holds the same bytes the view maps, so the guest observes the
-			// write whatever protection the view itself carries.
-			if (!TryWriteBacking(page, source + done, part)) {
+			// write whatever protection the view itself carries. The sparse writer skips backing
+			// gaps and still reports success, so a page that is not fully backed cannot take it.
+			if (!g_guest_address_space->IsBacked(page, part) ||
+			    !TryWriteBacking(page, source + done, part)) {
 				LOGF("\tguest memory write: page 0x%016" PRIx64
 				     " is neither writable (protect = 0x%lx) nor backed\n",
 				     page, static_cast<unsigned long>(protect));

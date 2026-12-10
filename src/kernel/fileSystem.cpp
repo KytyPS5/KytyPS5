@@ -665,10 +665,6 @@ int KYTY_SYSV_ABI KernelFcntl(int d, int command, int arg) {
 // the syscall reports a short read of zero. Game loaders read that as EOF, deserialize an empty
 // record and fault on the null it leaves behind, so deposit those bytes page by page and write
 // through the backing store on the pages whose view refuses the write.
-static uint64_t DepositGuestBytes(uint64_t address, const uint8_t* source, uint64_t size) {
-	return Memory::WriteGuestMemory(address, source, size);
-}
-
 // Reads the request through a staging buffer and deposits what the guest view accepts. A short
 // deposit rewinds the file to the first byte the guest did not get, so the next sequential read
 // starts there instead of after it.
@@ -691,8 +687,8 @@ static uint32_t ReadIntoGuestBuffer(File& file, void* buffer, uint64_t size, boo
 		if (got == 0) {
 			break;
 		}
-		const auto deposited =
-		    DepositGuestBytes(reinterpret_cast<uint64_t>(buffer) + total, staging.data(), got);
+		const auto deposited = Memory::WriteGuestMemory(
+		    reinterpret_cast<uint64_t>(buffer) + total, staging.data(), got);
 		total += deposited;
 		if (deposited != got) {
 			// The cursor sits past the bytes the guest did not receive.

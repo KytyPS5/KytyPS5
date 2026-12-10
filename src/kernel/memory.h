@@ -135,8 +135,6 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool req
 int MapPrtMemory(uint64_t vaddr, size_t size);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
-// Writes through the backing alias, and refuses ranges with backing gaps: the sparse writer
-// skips them and would report a successful write that moved no byte.
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);

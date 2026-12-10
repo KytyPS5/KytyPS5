@@ -48,6 +48,40 @@
 
 namespace Libs::Graphics {
 
+namespace {
+
+// A device-lost report names no draw, so keep the last ones ready for the fault path.
+constexpr size_t RECENT_DRAWS = 32;
+
+struct RecentDraw {
+	const char* name           = nullptr;
+	uint32_t    prim           = 0;
+	uint32_t    index_count    = 0;
+	uint32_t    instance_count = 0;
+	bool        indexed        = false;
+	bool        restart        = false;
+	bool        mesh           = false;
+};
+
+std::array<RecentDraw, RECENT_DRAWS> g_recent_draws {};
+std::atomic<size_t>                  g_recent_next {0};
+
+} // namespace
+
+void DumpRecentDraws() {
+	const auto next = g_recent_next.load(std::memory_order_acquire);
+	std::printf("recent draws (%zu of a %zu ring):\n", std::min(next, RECENT_DRAWS), RECENT_DRAWS);
+	for (size_t i = 0; i < RECENT_DRAWS; i++) {
+		const auto& draw = g_recent_draws[(next + i) % RECENT_DRAWS];
+		if (draw.name == nullptr) {
+			continue;
+		}
+		std::printf("\t%s prim=%u indexed=%u restart=%u mesh=%u indices=%u instances=%u\n",
+		            draw.name, draw.prim, draw.indexed ? 1u : 0u, draw.restart ? 1u : 0u,
+		            draw.mesh ? 1u : 0u, draw.index_count, draw.instance_count);
+	}
+}
+
 std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 	                                           const ShaderVertexInputInfo& vs_input_info) {
 	auto     vertex_offset   = static_cast<int32_t>(index_offset);
@@ -1057,9 +1091,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
 		static std::atomic_bool restart_warned = false;
 		if (primitive_restart_enable && !restart_warned.exchange(true, std::memory_order_relaxed)) {
-			std::printf("Warning: primitive restart is not implemented for mesh shaders; "
-			            "continuing draw (primitive=%u indexed=%u)\n",
-			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed);
+			std::printf("Mesh draw with primitive restart: strips split at the restart index "
+			            "(primitive=%u indexed=%u indices=%u)\n",
+			            static_cast<uint32_t>(ucfg.GetPrimType()), draw.indexed,
+			            draw.index_count);
 		}
 		if (mesh.primitives_per_group == 0) {
 			EXIT("unsupported mesh draw: primitive=%u indexed=%u restart=%u\n",
@@ -1110,13 +1145,52 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	PreparedVertexBuffers vertex_bindings;
 	PreparedIndexBuffer   index_binding;
 	vk::DeviceAddress     mesh_indices = 0;
+	std::vector<uint8_t>  patched_mesh_indices;
 	if (!mesh_active) {
 		AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 		index_binding = PrepareIndexBuffer(buffer, index_source);
 	} else if (draw.indexed) {
-		const auto [indices, offset] =
-		    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
-		mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
+		const auto element_size = index_source.guest_element_size;
+		const auto count        = static_cast<size_t>(draw.index_count);
+		const bool patch_restart =
+		    primitive_restart_enable && !mesh_task && index_source.host_data == nullptr &&
+		    (element_size == 2 || element_size == 4) &&
+		    count * element_size <= index_source.size &&
+		    m_context.IsMapped(index_source.address, count * element_size);
+		if (patch_restart) {
+			// The mesh shader assembles primitives from the guest indices itself, so a restart
+			// index reaches it as a vertex number: separate strips join and the level's cards
+			// become sheets across the whole screen. Replace each restart with the index before
+			// it, which yields a degenerate triangle and keeps the strips apart. Task draws are
+			// excluded, so the upload below never races the task payload copy.
+			patched_mesh_indices.resize(count * element_size);
+			LibKernel::Memory::ReadGuestMemory(index_source.address, patched_mesh_indices.data(),
+			                                   patched_mesh_indices.size());
+			const auto rewrite = [&](auto* indices, auto restart) {
+				using Index      = std::remove_pointer_t<decltype(indices)>;
+				bool    have_prev = false;
+				Index   previous  = 0;
+				for (size_t i = 0; i < count; ++i) {
+					if (indices[i] == restart) {
+						if (have_prev) {
+							indices[i] = previous;
+						}
+					} else {
+						previous  = indices[i];
+						have_prev = true;
+					}
+				}
+			};
+			if (element_size == 2) {
+				rewrite(reinterpret_cast<uint16_t*>(patched_mesh_indices.data()), uint16_t {0xFFFFu});
+			} else {
+				rewrite(reinterpret_cast<uint32_t*>(patched_mesh_indices.data()), uint32_t {0xFFFFFFFFu});
+			}
+		} else {
+			const auto [indices, offset] =
+			    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
+			mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
+		}
 	}
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	if (emit.indirect.address != 0) {
@@ -1130,6 +1204,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
+	if (!patched_mesh_indices.empty()) {
+		auto& stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+		mesh_indices = stream.BufferDeviceAddress() +
+		               stream.Copy(patched_mesh_indices.data(), patched_mesh_indices.size(), 4);
+	}
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1227,6 +1306,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	const auto recent = g_recent_next.fetch_add(1, std::memory_order_acq_rel) % RECENT_DRAWS;
+	g_recent_draws[recent] = {draw.Name(),
+	                          static_cast<uint32_t>(ucfg.GetPrimType()),
+	                          draw.index_count,
+	                          draw.instance_count,
+	                          draw.indexed,
+	                          primitive_restart_enable,
+	                          mesh_active};
 
 	if (shader_write_stages) {
 		buffer.EndRendering();

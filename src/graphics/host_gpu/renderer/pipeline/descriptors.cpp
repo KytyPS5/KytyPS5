@@ -420,12 +420,10 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 		return false;
 	}
 	ImageInfo physical = info;
-	// A view entirely past MAX_MIP addresses its own chain starting at its base mip (PPSA02110
-	// compresses mip 1 through a T# that declares one level).
+	// A view past MAX_MIP is decided by the caller against the mapped span; this helper only
+	// renumbers levels that the stored chain does hold.
 	if (base_level >= physical_levels) {
-		const auto mip  = info.MipExtent(base_level);
-		physical.extent = {mip.width, mip.height, info.IsVolume() ? mip.depth : 1u};
-		physical_levels = view_levels;
+		return false;
 	}
 	physical.resources.levels = physical_levels;
 	physical.UpdateSize();
@@ -502,12 +500,12 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const auto address         = descriptor.Base40();
 	const auto width           = static_cast<uint32_t>(descriptor.Width5()) + 1u;
 	const auto height          = static_cast<uint32_t>(descriptor.Height5()) + 1u;
-	const auto base_level      = descriptor.BaseLevel();
+	auto       base_level      = descriptor.BaseLevel();
 	const auto last_level      = descriptor.LastLevel();
 	const auto type            = TextureType(descriptor);
 	const bool multisampled    = IsMultisampledTexture(type);
 	const auto max_mip         = resource.r128 ? last_level : descriptor.MaxMip();
-	const auto physical_levels = multisampled ? 1u : static_cast<uint32_t>(max_mip) + 1u;
+	auto       physical_levels = multisampled ? 1u : static_cast<uint32_t>(max_mip) + 1u;
 	// IMAGE_STORE addresses BASE_LEVEL; only IMAGE_STORE_MIP selects other view mips.
 	const bool single_storage_mip =
 	    storage && resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic;
@@ -587,16 +585,57 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                           view_base)) {
 			// The layout stores no mip past MAX_MIP here, so a view starting in the chain ends at
 			// MAX_MIP; dynamic-mip shaders still count mips up to LAST_LEVEL.
-			if (base_level >= physical_levels ||
-			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+			// Astro Bot (PPSA21564) submits draws whose GCN descriptor has BASE_LEVEL == the
+			// texture's physical mip count — the view starts past the chain. Clamp to the
+			// deepest valid mip instead of panic; incorrect filtering on this one sampler is
+			// preferable to EXIT on first bind.
+			if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
 				     "max=%u extent=%ux%ux%u tile=%u\n",
 				     base_level, last_level, max_mip, width, height, depth,
 				     static_cast<uint32_t>(tile));
 			}
-			view_levels                = physical_levels - base_level;
-			desc.info.resources.levels = physical_levels;
-			desc.info.data.size        = 0;
+			if (base_level < physical_levels) {
+				view_levels                = physical_levels - base_level;
+				desc.info.resources.levels = physical_levels;
+			} else {
+				// The descriptor selects a mip past MAX_MIP while its base address is level 0 —
+				// the same address is bound with BASE_LEVEL 1, 2, ... 6, so the base is the chain
+				// start and not that level's own slice. Astro Bot builds one more level than
+				// MAX_MIP declares (1920x1080, mip 6 = 30x16). Grow the chain only if the guest
+				// mapping actually holds it; reading a level the allocation lacks is what the
+				// driver reports as a lost device.
+				const auto extended = base_level + view_levels;
+				auto       grown    = desc.info;
+				grown.resources.levels = extended;
+				grown.UpdateSize();
+				static std::atomic_bool warned {};
+				if (m_context.IsMapped(address, grown.data.size)) {
+					physical_levels            = extended;
+					desc.info.resources.levels = extended;
+					if (!warned.exchange(true, std::memory_order_relaxed)) {
+						LOGF("warning: texture mip view past MAX_MIP (base=%u last=%u max=%u extent=%ux%u "
+						     "tile=%u addr=0x%010" PRIx64 "): the mapping holds %u levels\n",
+						     base_level, last_level, max_mip, width, height,
+						     static_cast<uint32_t>(tile), address, physical_levels);
+					}
+				} else {
+					// The span is not mapped: the stored chain ends at MAX_MIP and the view is
+					// asking for a level the game never allocated. Sample the deepest stored one.
+					view_base                  = physical_levels - 1u;
+					view_levels                = 1u;
+					desc.info.resources.levels = physical_levels;
+					if (!warned.exchange(true, std::memory_order_relaxed)) {
+						LOGF("warning: texture mip view past MAX_MIP (base=%u last=%u max=%u extent=%ux%u "
+						     "tile=%u addr=0x%010" PRIx64 "): %" PRIu64
+						     " bytes are not mapped, sampling level %u\n",
+						     base_level, last_level, max_mip, width, height,
+						     static_cast<uint32_t>(tile), address, grown.data.size,
+						     physical_levels - 1u);
+					}
+				}
+			}
+			desc.info.data.size = 0;
 			desc.info.UpdateSize();
 		}
 	} else {

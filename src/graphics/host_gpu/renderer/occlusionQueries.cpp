@@ -9,6 +9,9 @@ namespace Libs::Graphics {
 
 // Queries no dump has read yet; past them a draw counts one sample.
 constexpr uint32_t QUERY_COUNT = 16384;
+// A query the GPU never ran (draw faulted or dropped between begin and end) stays unavailable
+// forever. After this many publishes its samples read as zero and the range is freed.
+constexpr uint64_t STALL_LIMIT = 256;
 
 OcclusionQueries::OcclusionQueries(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_scheduler(scheduler) {
@@ -53,18 +56,35 @@ void OcclusionQueries::Dump(uint64_t address) {
 }
 
 void OcclusionQueries::PublishDumps() {
-	if (const auto last = m_dumps.back().queries; last != m_read) {
+	if (m_dumps.empty()) {
+		return;
+	}
+	// Begins and ends of the same dump pair up, so the last dump carries the newest query range.
+	const auto last = m_dumps.back().queries;
+	if (last != m_read) {
 		m_scheduler.Wait(m_dumps.back().tick);
 		// The unread queries wrap around the pool at most once.
 		for (uint64_t read = m_read; read < last;) {
 			const auto first = static_cast<uint32_t>(read % QUERY_COUNT);
 			const auto count =
 			    static_cast<uint32_t>(std::min<uint64_t>(last - read, QUERY_COUNT - first));
-			RequireVulkanSuccess(
-			    m_device.getQueryPoolResults(m_pool, first, count, count * sizeof(uint64_t),
-				                             m_results.data() + first, sizeof(uint64_t),
-				                             vk::QueryResultFlagBits::e64),
-			    "vkGetQueryPoolResults");
+			const auto result = m_device.getQueryPoolResults(
+			    m_pool, first, count, count * sizeof(uint64_t), m_results.data() + first,
+			    sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+			if (result == vk::Result::eNotReady) {
+				// Not a failure: the results are not in yet. Keep the dumps and try on the next
+				// publish, so a slow frame does not lose the guest's counters.
+				if (++m_stalls < STALL_LIMIT) {
+					return;
+				}
+				LOGF("\tocclusion queries: %u samples still unavailable after %" PRIu64
+				     " publishes, counted as zero\n",
+				     count, m_stalls);
+				std::fill_n(m_results.begin() + first, count, 0);
+			}
+			RequireVulkanSuccess(result == vk::Result::eNotReady ? vk::Result::eSuccess : result,
+			                     "vkGetQueryPoolResults");
+			m_stalls = 0;
 			m_device.resetQueryPool(m_pool, first, count);
 			read += count;
 		}

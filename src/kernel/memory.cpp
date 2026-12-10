@@ -806,7 +806,7 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
-bool WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
+uint64_t WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
 	constexpr uint64_t PageSize = 0x4000;
 	const auto*        source   = static_cast<const uint8_t*>(data);
 	uint64_t           done     = 0;
@@ -826,7 +826,7 @@ bool WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
 		    (protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
 #else
 		const bool writable = true;
-		const DWORD protect = 0;
+		const uint32_t protect = 0;
 #endif
 		if (writable) {
 			std::memcpy(reinterpret_cast<void*>(page), source + done, part);
@@ -837,7 +837,7 @@ bool WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
 				LOGF("\tguest memory write: page 0x%016" PRIx64
 				     " is neither writable (protect = 0x%lx) nor backed\n",
 				     page, static_cast<unsigned long>(protect));
-				return false;
+				return done;
 			}
 			LOGF("\tguest memory write: page 0x%016" PRIx64
 			     " written through the backing (protect = 0x%lx)\n",
@@ -845,7 +845,7 @@ bool WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size) {
 		}
 		done += part;
 	}
-	return true;
+	return done;
 }
 
 bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {

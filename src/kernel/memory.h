@@ -135,6 +135,8 @@ int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot, bool req
 int MapPrtMemory(uint64_t vaddr, size_t size);
 int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int prot);
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
+// Writes through the backing alias, and refuses ranges with backing gaps: the sparse writer
+// skips them and would report a successful write that moved no byte.
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
@@ -149,7 +151,9 @@ void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t s
 // Deposits host-side bytes into guest memory page by page, writing through the backing store on
 // pages whose host view refuses the write. Returns false only when a page is neither writable nor
 // backed, which leaves the caller to report the short transfer.
-bool                   WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
+// Copies into a guest view page by page, through the backing store when the view refuses the
+// write. Returns the bytes deposited: a page that is neither writable nor backed ends the copy.
+uint64_t               WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;

@@ -945,8 +945,10 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		return;
 	}
 
-	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
-	m_renderer.GetOcclusionQueries().Publish();
+	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest. The
+	// GPU already ran this dump's tick, so an unavailable sample counts as zero now instead of
+	// holding the label over counters from an earlier publish.
+	(void)m_renderer.GetOcclusionQueries().Publish(false);
 
 	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and

@@ -665,32 +665,40 @@ int KYTY_SYSV_ABI KernelFcntl(int d, int command, int arg) {
 // the syscall reports a short read of zero. Game loaders read that as EOF, deserialize an empty
 // record and fault on the null it leaves behind, so deposit those bytes page by page and write
 // through the backing store on the pages whose view refuses the write.
-static bool DepositGuestBytes(uint64_t address, const uint8_t* source, uint64_t size) {
+static uint64_t DepositGuestBytes(uint64_t address, const uint8_t* source, uint64_t size) {
 	return Memory::WriteGuestMemory(address, source, size);
 }
 
+// Reads the request through a staging buffer and deposits what the guest view accepts. A short
+// deposit rewinds the file to the first byte the guest did not get, so the next sequential read
+// starts there instead of after it.
 static uint32_t ReadIntoGuestBuffer(File& file, void* buffer, uint64_t size, bool seek,
                                     int64_t offset) {
 	constexpr uint64_t ChunkSize = 0x40000;
 	if (size == 0) {
 		return 0;
 	}
+	const auto           start = seek ? static_cast<uint64_t>(offset) : file.f.Tell();
 	std::vector<uint8_t> staging(static_cast<size_t>(std::min<uint64_t>(ChunkSize, size)));
 	uint64_t             total = 0;
 	while (total < size) {
 		const auto chunk = static_cast<uint32_t>(std::min<uint64_t>(ChunkSize, size - total));
 		if (seek) {
-			file.f.Seek(static_cast<uint64_t>(offset) + total);
+			file.f.Seek(start + total);
 		}
 		uint32_t got = 0;
 		file.f.Read(staging.data(), chunk, &got);
 		if (got == 0) {
 			break;
 		}
-		if (!DepositGuestBytes(reinterpret_cast<uint64_t>(buffer) + total, staging.data(), got)) {
+		const auto deposited =
+		    DepositGuestBytes(reinterpret_cast<uint64_t>(buffer) + total, staging.data(), got);
+		total += deposited;
+		if (deposited != got) {
+			// The cursor sits past the bytes the guest did not receive.
+			file.f.Seek(start + total);
 			break;
 		}
-		total += got;
 	}
 	return static_cast<uint32_t>(total);
 }

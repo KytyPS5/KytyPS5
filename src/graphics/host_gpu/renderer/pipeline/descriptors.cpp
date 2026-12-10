@@ -420,10 +420,17 @@ static bool ResolveTextureMipView(ImageInfo& info, uint32_t physical_levels, boo
 		return false;
 	}
 	ImageInfo physical = info;
-	// A view past MAX_MIP is decided by the caller against the mapped span; this helper only
-	// renumbers levels that the stored chain does hold.
+	// A view that names the whole declared chain renumbers it instead of slicing a longer one:
+	// the T# address holds that chain (No Man's Sky compresses mip 1 through a T# that declares
+	// one level). A view past MAX_MIP inside a longer chain is decided by the caller against the
+	// mapped span; this helper only renumbers levels that the address really holds.
 	if (base_level >= physical_levels) {
-		return false;
+		if (physical_levels != view_levels) {
+			return false;
+		}
+		const auto mip  = info.MipExtent(base_level);
+		physical.extent = {mip.width, mip.height, info.IsVolume() ? mip.depth : 1u};
+		physical_levels = view_levels;
 	}
 	physical.resources.levels = physical_levels;
 	physical.UpdateSize();
@@ -619,6 +626,13 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 						     base_level, last_level, max_mip, width, height,
 						     static_cast<uint32_t>(tile), address, physical_levels);
 					}
+				} else if (storage) {
+					// A storage write lands on the level the descriptor selects, and the deepest
+					// stored mip is another level: reject the view rather than update it.
+					EXIT("unsupported storage texture mip view past MAX_MIP: base=%u last=%u "
+					     "max=%u extent=%ux%u tile=%u addr=0x%010" PRIx64 "\n",
+					     base_level, last_level, max_mip, width, height,
+					     static_cast<uint32_t>(tile), address);
 				} else {
 					// The span is not mapped: the stored chain ends at MAX_MIP and the view is
 					// asking for a level the game never allocated. Sample the deepest stored one.

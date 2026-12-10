@@ -622,6 +622,31 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+// Copies a diagnostic range with the kernel performing the access, so a guest thread that unmaps
+// the range after IsReadableRange reads it anyway cannot fault inside the reporter and keep the
+// report from reaching fflush and EXIT.
+static bool ProbeCopy(uint64_t addr, void* data, uint64_t size) {
+	if (addr == 0 || data == nullptr || size == 0 || UINT64_MAX - addr < size) {
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SIZE_T copied = 0;
+	return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr), data,
+	                         static_cast<SIZE_T>(size), &copied) != 0 &&
+	       copied == size;
+#elif defined(__APPLE__)
+	mach_vm_size_t copied = 0;
+	return mach_vm_read_overwrite(mach_task_self(), addr, size,
+	                              reinterpret_cast<mach_vm_address_t>(data), &copied) ==
+	           KERN_SUCCESS &&
+	       copied == size;
+#else
+	iovec local {data, size};
+	iovec remote {reinterpret_cast<void*>(addr), size};
+	return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+#endif
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -704,13 +729,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			constexpr size_t             probe_count   = sizeof(probes) / sizeof(probes[0]);
 			for (size_t index = 0; index < probe_count; index++) {
 				const uint64_t address = probes[index];
-				if (address < 0x10000 || !IsReadableRange(address, 0x1e8)) {
+				uint8_t        probed[0x1e8] {};
+				if (address < 0x10000 || !ProbeCopy(address, probed, sizeof(probed))) {
 					continue;
 				}
-				const auto* base  = reinterpret_cast<const uint8_t*>(address);
-				const auto  field = [base](size_t offset) {
+				const auto field = [&probed](size_t offset) {
 					uint64_t value = 0;
-					std::memcpy(&value, base + offset, sizeof(value));
+					std::memcpy(&value, probed + offset, sizeof(value));
 					return value;
 				};
 				std::printf("probe %s=0x%016" PRIx64 " count24=%u count34=%u array=0x%016" PRIx64
@@ -729,10 +754,12 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				if (frame < 0x10000 || (frame & 7) != 0 || !IsReadableRange(frame, 16)) {
 					break;
 				}
-				uint64_t saved_rbp = 0;
-				uint64_t return_address = 0;
-				std::memcpy(&saved_rbp, reinterpret_cast<const void*>(frame), 8);
-				std::memcpy(&return_address, reinterpret_cast<const void*>(frame + 8), 8);
+				uint64_t links[2] = {};
+				if (!ProbeCopy(frame, links, sizeof(links))) {
+					break;
+				}
+				const uint64_t saved_rbp      = links[0];
+				const uint64_t return_address = links[1];
 				std::printf("%s [%02d] rbp=%016" PRIx64 " ret=%016" PRIx64, (depth % 2 == 0) ? "\n " : "",
 				            depth, frame, return_address);
 				if (saved_rbp <= frame) {
@@ -754,14 +781,16 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				if (address < 0x10000 || !IsReadableRange(address, 8)) {
 					continue;
 				}
-				const auto* text = reinterpret_cast<const char*>(address);
-				char        shown[65];
-				size_t      shown_len = 0;
+				char   shown[65] {};
+				size_t shown_len = 0;
 				// The long probe is only taken when the whole window is mapped, so a name that
 				// runs into an unmapped page cannot fault a second time inside the reporter.
 				const size_t limit = IsReadableRange(address, sizeof(shown)) ? sizeof(shown) - 1 : 8;
+				if (!ProbeCopy(address, shown, limit)) {
+					continue;
+				}
 				for (; shown_len < limit; shown_len++) {
-					const char value = text[shown_len];
+					const char value = shown[shown_len];
 					if (value < 0x20 || value > 0x7e) {
 						break;
 					}

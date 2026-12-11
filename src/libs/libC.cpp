@@ -699,6 +699,21 @@ int KYTY_SYSV_ABI atoi(const char* str) {
 	return ::atoi(str);
 }
 
+char* KYTY_SYSV_ABI getenv(const char* name) {
+	if (name == nullptr || name[0] == '\0' || LibC::g_envp == nullptr) {
+		return nullptr;
+	}
+
+	const size_t name_len = std::strlen(name);
+	for (const char* const* env = LibC::g_envp; *env != nullptr; ++env) {
+		if (std::strncmp(*env, name, name_len) == 0 && (*env)[name_len] == '=') {
+			return const_cast<char*>(*env + name_len + 1);
+		}
+	}
+
+	return nullptr;
+}
+
 float KYTY_SYSV_ABI sinf(float x) {
 	return std::sin(x);
 }
@@ -769,6 +784,7 @@ LIB_DEFINE(InitLibcInternal_1) {
 	LIB_FUNC("QxmSHBCuKTk", LibcInternal::strtoul);
 	LIB_FUNC("zlfEH8FmyUA", LibcInternal::strtoul);
 	LIB_FUNC("fPxypibz2MY", LibcInternal::atoi);
+	LIB_FUNC("smbQukfxYJM", LibcInternal::getenv);
 	LIB_FUNC("Q4rRL34CEeE", LibcInternal::sinf);
 	LIB_FUNC("-P6FNMzk2Kc", LibcInternal::cosf);
 	LIB_FUNC("pztV4AF18iI", LibcInternal::sincosf);

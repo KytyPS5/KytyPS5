@@ -1812,7 +1812,8 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::PA_SC_BINNER_CNTL_0,
 	                             Pm4::PA_SC_BINNER_CNTL_1,
 	                             Pm4::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL,
-	                             Pm4::PA_SC_SHADER_CONTROL}) {
+	                             Pm4::PA_SC_SHADER_CONTROL,
+	                             Pm4::PA_STEREO_CNTL}) {
 		table[cmd_offset] = IgnoreRegister;
 	}
 	table[Pm4::PA_CL_VS_OUT_CNTL]  = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetClVsOutCntl(value); };

@@ -370,6 +370,7 @@ add_gpu_blit_shader(gpu_blit_ms_copy_uint_uint gpu_blit_ms_copy.frag -DSRC_UINT 
 add_gpu_blit_shader(gpu_blit_ms_copy_float_uint gpu_blit_ms_copy.frag -DSRC_FLOAT -DDST_UINT)
 add_gpu_blit_shader(gpu_blit_ms_copy_uint_depth gpu_blit_ms_copy.frag -DSRC_UINT -DDST_DEPTH)
 add_gpu_blit_shader(gpu_blit_ms_copy_float_depth gpu_blit_ms_copy.frag -DSRC_FLOAT -DDST_DEPTH)
+add_gpu_blit_shader(gpu_blit_ms_depth_to_color gpu_blit_ms_depth_to_color.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)

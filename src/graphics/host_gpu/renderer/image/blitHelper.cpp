@@ -7,6 +7,7 @@
 #include "gpu_blit_shaders/gpu_blit_ms_copy_float_uint_spv.h"
 #include "gpu_blit_shaders/gpu_blit_ms_copy_uint_depth_spv.h"
 #include "gpu_blit_shaders/gpu_blit_ms_copy_uint_uint_spv.h"
+#include "gpu_blit_shaders/gpu_blit_ms_depth_to_color_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -27,6 +28,15 @@ struct MsaaCopyParams {
 	uint32_t dst_kind;
 };
 static_assert(sizeof(MsaaCopyParams) == 16);
+
+// Push constants for gpu_blit_ms_depth_to_color; values match the shader.
+struct MsaaDepthToColorParams {
+	uint32_t sample_index;
+	uint32_t _pad0;
+	uint32_t _pad1;
+	uint32_t _pad2;
+};
+static_assert(sizeof(MsaaDepthToColorParams) == 16);
 
 enum class MsaaKind : uint8_t { Color, Depth32, Depth16, Depth24, Stencil8 };
 
@@ -101,7 +111,8 @@ BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
 	m_ms_shaders      = {CompileSPV(GPU_BLIT_MS_COPY_UINT_UINT_SPV, m_graphics.device),
 	                     CompileSPV(GPU_BLIT_MS_COPY_FLOAT_UINT_SPV, m_graphics.device),
 	                     CompileSPV(GPU_BLIT_MS_COPY_UINT_DEPTH_SPV, m_graphics.device),
-	                     CompileSPV(GPU_BLIT_MS_COPY_FLOAT_DEPTH_SPV, m_graphics.device)};
+	                     CompileSPV(GPU_BLIT_MS_COPY_FLOAT_DEPTH_SPV, m_graphics.device),
+	                     CompileSPV(GPU_BLIT_MS_DEPTH_TO_COLOR_SPV, m_graphics.device)};
 }
 
 BlitHelper::~BlitHelper() {
@@ -123,7 +134,8 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 		return cached->handle;
 	}
 
-	const bool color_dst = key.pass == Pass::MsaaUintToUint || key.pass == Pass::MsaaFloatToUint;
+	const bool color_dst = key.pass == Pass::MsaaUintToUint || key.pass == Pass::MsaaFloatToUint ||
+	                       key.pass == Pass::MsaaDepthToColor;
 	const bool depth_dst = !color_dst;
 	const auto samples   = vulkan_sample_count(key.samples);
 	EXIT_IF(samples == vk::SampleCountFlagBits {} || key.format == vk::Format::eUndefined);
@@ -149,7 +161,7 @@ vk::Pipeline BlitHelper::GetPipeline(PipelineKey key) {
 	rasterization.lineWidth = 1.0f;
 	vk::PipelineMultisampleStateCreateInfo multisample {};
 	multisample.rasterizationSamples = samples;
-	if (key.pass != Pass::ColorToMsDepth) {
+	if (key.pass > Pass::ColorToMsDepth && key.pass < Pass::MsaaDepthToColor) {
 		multisample.sampleShadingEnable = VK_TRUE;
 		multisample.minSampleShading    = 1.0f;
 	}
@@ -405,6 +417,92 @@ void BlitHelper::CopyMsaa(Image& source, Image& destination) {
 		command.draw(3, 1, 0, 0);
 		command.endRendering();
 	}
+	// The helper pipeline has static state that invalidates the guest draw's dynamic state.
+	m_scheduler.GetDynamicState().Invalidate();
+}
+
+void BlitHelper::CopyMsaaDepthToColor(Image& source, Image& destination, uint32_t sample,
+                                      vk::Rect2D region, uint32_t source_layer,
+                                      uint32_t destination_layer) {
+	const auto& src      = source.backing;
+	const auto& dst      = destination.backing;
+	const auto& src_info = source.info;
+	const auto& dst_info = destination.info;
+	EXIT_IF(src.samples == 1 || dst.samples != 1 ||
+	        src.image_type != vk::ImageType::e2D || dst.image_type != vk::ImageType::e2D ||
+	        src.mip_levels != 1 || dst.mip_levels != 1 ||
+	        src.extent.width != dst.extent.width || src.extent.height != dst.extent.height ||
+	        src_info.IsBlock() || dst_info.IsBlock() ||
+	        DepthAspectTransferFormat(src.format) == vk::Format::eUndefined ||
+	        ImageAspectMask(dst.format) != vk::ImageAspectFlagBits::eColor ||
+	        source_layer >= src.layers || destination_layer >= dst.layers ||
+	        src.image == nullptr || dst.image == nullptr);
+	const uint32_t src_samples = static_cast<uint32_t>(src.samples);
+	sample                  = std::min(sample, src_samples - 1u);
+
+	m_scheduler.EndRendering();
+	auto command = m_scheduler.Current().Handle();
+	source.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},
+	               command);
+	destination.Transit(vk::ImageLayout::eColorAttachmentOptimal,
+	                    vk::AccessFlagBits2::eColorAttachmentWrite, {}, command);
+
+	ImageViewInfo source_view_info {};
+	source_view_info.format     = src.format;
+	source_view_info.type       = vk::ImageViewType::e2D;
+	source_view_info.aspect     = vk::ImageAspectFlagBits::eDepth;
+	source_view_info.base_layer = source_layer;
+	source_view_info.layer_count = 1;
+	source_view_info.usage      = vk::ImageUsageFlagBits::eSampled;
+	const auto source_view      = source.FindView(source_view_info);
+
+	ImageViewInfo destination_view_info {};
+	destination_view_info.format      = dst.format;
+	destination_view_info.type        = vk::ImageViewType::e2D;
+	destination_view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+	destination_view_info.base_layer  = destination_layer;
+	destination_view_info.layer_count = 1;
+	destination_view_info.usage       = vk::ImageUsageFlagBits::eColorAttachment;
+	const auto destination_view       = destination.FindView(destination_view_info);
+
+	vk::RenderingAttachmentInfo attachment {};
+	attachment.imageView   = destination_view;
+	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+	attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
+	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+
+	vk::RenderingInfo rendering {};
+	rendering.renderArea = region;
+	rendering.layerCount = 1;
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachments    = &attachment;
+	command.beginRendering(&rendering);
+
+	vk::DescriptorImageInfo descriptor_image {};
+	descriptor_image.imageView   = source_view;
+	descriptor_image.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+	vk::WriteDescriptorSet descriptor_write {};
+	descriptor_write.dstBinding      = 0;
+	descriptor_write.descriptorCount = 1;
+	descriptor_write.descriptorType  = vk::DescriptorType::eSampledImage;
+	descriptor_write.pImageInfo      = &descriptor_image;
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_pipeline_layout, 0, 1,
+	                             &descriptor_write);
+	command.bindPipeline(vk::PipelineBindPoint::eGraphics,
+	                     GetPipeline({Pass::MsaaDepthToColor, 1, dst.format}));
+	const MsaaDepthToColorParams params {sample, 0, 0, 0};
+	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(params),
+	                      &params);
+	const vk::Viewport viewport {static_cast<float>(region.offset.x),
+	                             static_cast<float>(region.offset.y),
+	                             static_cast<float>(region.extent.width),
+	                             static_cast<float>(region.extent.height),
+	                             0.0f,
+	                             1.0f};
+	command.setViewport(0, 1, &viewport);
+	command.setScissor(0, 1, &region);
+	command.draw(3, 1, 0, 0);
+	command.endRendering();
 	// The helper pipeline has static state that invalidates the guest draw's dynamic state.
 	m_scheduler.GetDynamicState().Invalidate();
 }

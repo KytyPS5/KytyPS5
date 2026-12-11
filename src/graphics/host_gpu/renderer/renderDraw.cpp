@@ -858,10 +858,14 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	ResolveRenderDepthTarget(buffer, targets.depth);
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.
-	const auto colors       = std::span {targets.colors, targets.color_count};
+	// A depth-to-color copy draw never rasterizes: its attachments are copy source and
+	// destination, so the raster sample count does not apply to them.
+	const bool copy_depth_draw = buffer.GetRegisters().GetRenderControl().copy_depth_to_color;
+	const auto colors          = std::span {targets.colors, targets.color_count};
 	const auto pass_samples = targets.depth.image_id ? targets.depth.desc.info.samples
 	                                                 : targets.colors[0].desc.info.samples;
-	if (std::ranges::any_of(colors, [&](const RenderColorInfo& color) {
+	if (!copy_depth_draw &&
+	    std::ranges::any_of(colors, [&](const RenderColorInfo& color) {
 		    return color.desc.info.samples != pass_samples;
 	    })) {
 		const auto raster =
@@ -1019,6 +1023,22 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	const auto rect = calc_final_scissor(hw.GetScreenViewport(), hw.GetScanModeControl(),
 	                                    {rendering.width, rendering.height}, 0);
 	if (rect.right > rect.left && rect.bottom > rect.top) {
+		buffer.EndRendering();
+		if (source.backing.samples != 1) {
+			const vk::Rect2D region {{static_cast<int32_t>(rect.left),
+			                          static_cast<int32_t>(rect.top)},
+			                         {static_cast<uint32_t>(rect.right - rect.left),
+			                          static_cast<uint32_t>(rect.bottom - rect.top)}};
+			cache.GetBlitHelper().CopyMsaaDepthToColor(
+			    source, destination, hw.GetRenderControl().copy_sample, region,
+			    depth.desc.view_info.base_layer, color.desc.view_info.base_layer);
+			return true;
+		}
+		const auto command = buffer.Handle();
+		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+		               {}, command);
+		destination.Transit(vk::ImageLayout::eTransferDstOptimal,
+		                    vk::AccessFlagBits2::eTransferWrite, {}, command);
 		const vk::ImageCopy region {
 		    {vk::ImageAspectFlagBits::eDepth, depth.desc.view_info.base_level,
 		     depth.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
@@ -1026,12 +1046,6 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 		     color.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
 		    {static_cast<uint32_t>(rect.right - rect.left),
 		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
-		buffer.EndRendering();
-		const auto command = buffer.Handle();
-		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
-		               {}, command);
-		destination.Transit(vk::ImageLayout::eTransferDstOptimal,
-		                    vk::AccessFlagBits2::eTransferWrite, {}, command);
 		command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 		                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                  1, &region);

@@ -25,6 +25,8 @@ public:
 
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
 	void CopyMsaa(Image& source, Image& destination);
+	void CopyMsaaDepthToColor(Image& source, Image& destination, uint32_t sample,
+	                          vk::Rect2D region, uint32_t source_layer, uint32_t destination_layer);
 
 private:
 	enum class Pass : uint8_t {
@@ -32,7 +34,8 @@ private:
 		MsaaUintToUint,
 		MsaaFloatToUint,
 		MsaaUintToDepth,
-		MsaaFloatToDepth
+		MsaaFloatToDepth,
+		MsaaDepthToColor
 	};
 
 	struct PipelineKey {
@@ -56,7 +59,7 @@ private:
 	vk::PipelineLayout      m_pipeline_layout   = nullptr;
 	vk::ShaderModule        m_vertex_shader     = nullptr;
 	vk::ShaderModule        m_fragment_shader   = nullptr;
-	std::array<vk::ShaderModule, 4> m_ms_shaders {};
+	std::array<vk::ShaderModule, 5> m_ms_shaders {};
 	std::vector<Pipeline>   m_pipelines;
 };
 

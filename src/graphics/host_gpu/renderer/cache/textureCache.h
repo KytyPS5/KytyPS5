@@ -70,6 +70,7 @@ public:
 		TouchImage(image);
 		return image;
 	}
+	[[nodiscard]] BlitHelper& GetBlitHelper() { return m_blit_helper; }
 	void MarkGpuWritten(ImageId id);
 
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,

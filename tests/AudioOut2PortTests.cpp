@@ -845,10 +845,13 @@ void TestPortGainAndValidation() {
 	SetPcm(port, replacement_pcm.data());
 	check_output(gain, -0.25f);
 	SetPcm(port, pcm.data());
+	const std::array other_gain {0.9f, 0.9f};
 	const Attribute duplicates[] {{0, 0, &replacement, sizeof(replacement)},
-	                              {1, 0, &gain, sizeof(gain)}, {1, 0, &gain, sizeof(gain)}};
+	                              {1, 0, &gain, sizeof(gain)},
+	                              {1, 0, &other_gain, sizeof(other_gain)}};
 	Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(duplicates), 3) == OK,
 	      "duplicate gain attributes failed the call");
+	// The first valid attribute wins; the duplicate is ignored.
 	check_output(gain, -0.25f);
 	AudioOut2::AudioOut2ContextDestroy(context);
 }

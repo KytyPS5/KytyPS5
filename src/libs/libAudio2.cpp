@@ -805,6 +805,10 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 		}
 		switch (id) {
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM: {
+				if ((seen & (1u << id)) != 0) {
+					ignore(id, attribute);
+					break;
+				}
 				AudioOut2Pcm pcm {};
 				std::memcpy(&pcm, attribute.value, sizeof(pcm));
 				pcm_data = pcm.data;
@@ -825,33 +829,36 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 						}
 					}
 				}
-				if (valid) {
+				if (!valid || (seen & (1u << id)) != 0) {
+					ignore(id, attribute);
+				} else {
 					gains = next;
 					seen |= 1u << id;
-				} else {
-					ignore(id, attribute);
 				}
 				break;
 			}
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_POSITION:
-				if (spatial.SetPosition(attribute.value, attribute.value_size)) {
-					seen |= 1u << id;
-				} else {
+				if ((seen & (1u << id)) != 0 ||
+				    !spatial.SetPosition(attribute.value, attribute.value_size)) {
 					ignore(id, attribute);
+				} else {
+					seen |= 1u << id;
 				}
 				break;
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_SPREAD:
-				if (spatial.SetSpread(attribute.value, attribute.value_size)) {
-					seen |= 1u << id;
-				} else {
+				if ((seen & (1u << id)) != 0 ||
+				    !spatial.SetSpread(attribute.value, attribute.value_size)) {
 					ignore(id, attribute);
+				} else {
+					seen |= 1u << id;
 				}
 				break;
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_AMBISONICS:
-				if (spatial.SetAmbisonics(attribute.value, attribute.value_size, true)) {
-					seen |= 1u << id;
-				} else {
+				if ((seen & (1u << id)) != 0 ||
+				    !spatial.SetAmbisonics(attribute.value, attribute.value_size, true)) {
 					ignore(id, attribute);
+				} else {
+					seen |= 1u << id;
 				}
 				break;
 		}

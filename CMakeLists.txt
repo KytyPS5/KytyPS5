@@ -359,12 +359,18 @@ function(add_gpu_blit_shader shader_name shader_file)
 		COMMAND ${CMAKE_COMMAND} -DINPUT=${shader_spv} -DOUTPUT=${shader_header}
 		        -DSYMBOL=${shader_symbol} -P "${KYTY_SOURCE_DIR}/embed_spirv.cmake"
 		DEPENDS "${shader_source}" "${gpu_tiler_shader_dir}/gpu_video_out_hdr10_to_sdr.inc"
+		        "${gpu_tiler_shader_dir}/gpu_tiler_color.inc"
 		VERBATIM
 	)
 	set(gpu_blit_shader_headers ${gpu_blit_shader_headers} "${shader_header}" PARENT_SCOPE)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
+add_gpu_blit_shader(gpu_blit_ms_copy_uint_uint gpu_blit_ms_copy.frag -DSRC_UINT -DDST_UINT)
+add_gpu_blit_shader(gpu_blit_ms_copy_float_uint gpu_blit_ms_copy.frag -DSRC_FLOAT -DDST_UINT)
+add_gpu_blit_shader(gpu_blit_ms_copy_uint_depth gpu_blit_ms_copy.frag -DSRC_UINT -DDST_DEPTH)
+add_gpu_blit_shader(gpu_blit_ms_copy_float_depth gpu_blit_ms_copy.frag -DSRC_FLOAT -DDST_DEPTH)
+add_gpu_blit_shader(gpu_blit_ms_depth_to_color gpu_blit_ms_depth_to_color.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)

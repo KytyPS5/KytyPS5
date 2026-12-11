@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <array>
 #include <compare>
 #include <vector>
 
@@ -23,9 +24,23 @@ public:
 	KYTY_CLASS_NO_COPY(BlitHelper);
 
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
+	void CopyMsaa(Image& source, Image& destination);
+	void CopyMsaaDepthToColor(Image& source, Image& destination, uint32_t sample,
+	                          vk::Rect2D region, uint32_t destination_level,
+	                          uint32_t source_layer, uint32_t destination_layer);
 
 private:
+	enum class Pass : uint8_t {
+		ColorToMsDepth,
+		MsaaUintToUint,
+		MsaaFloatToUint,
+		MsaaUintToDepth,
+		MsaaFloatToDepth,
+		MsaaDepthToColor
+	};
+
 	struct PipelineKey {
+		Pass       pass    = Pass::ColorToMsDepth;
 		uint32_t   samples = 1;
 		vk::Format format  = vk::Format::eUndefined;
 
@@ -45,6 +60,7 @@ private:
 	vk::PipelineLayout      m_pipeline_layout   = nullptr;
 	vk::ShaderModule        m_vertex_shader     = nullptr;
 	vk::ShaderModule        m_fragment_shader   = nullptr;
+	std::array<vk::ShaderModule, 5> m_ms_shaders {};
 	std::vector<Pipeline>   m_pipelines;
 };
 

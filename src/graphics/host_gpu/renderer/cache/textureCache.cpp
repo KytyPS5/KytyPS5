@@ -574,10 +574,11 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	                           source_depth ? destination.backing.format : source.backing.format)));
 	if (direct_copy) {
 		destination.CopyImage(source);
+	} else if (source.backing.samples != 1 || destination.backing.samples != 1) {
+		// CopyMsaa handles every multisampled pair, including depth formats CopyD16 cannot
+		// service through its single-sample buffer path.
+		m_blit_helper.CopyMsaa(source, destination);
 	} else if (!CopyD16(destination, source)) {
-		if (source.backing.samples != 1 || destination.backing.samples != 1) {
-			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
-		}
 		auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}
@@ -716,7 +717,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		const bool copy_supported =
 		    cached.backing.samples == 1 || cached.backing.format == replacement.backing.format ||
 		    (!cached.info.IsDepth() && !replacement.info.IsDepth() &&
-		     ImageViewOps::FormatsCompatible(cached.backing.format, replacement.backing.format));
+		     ImageViewOps::FormatsCompatible(cached.backing.format, replacement.backing.format)) ||
+		    // CopyMsaa converts depth samples by value, so depth pairs need no format match.
+		    (cached.info.IsDepth() && replacement.info.IsDepth());
 		if (copy_supported) {
 			CopyImage(replacement_id, cached_id);
 		} else {

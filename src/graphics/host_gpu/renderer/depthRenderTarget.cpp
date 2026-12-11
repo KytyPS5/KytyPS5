@@ -264,10 +264,9 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		DepthFatal("unsupported depth register state");
 	}
 	if (rc.copy_depth_to_color &&
-	    (z.z_info.num_samples != 0 || rc.copy_sample != 0 ||
-	     z.z_info.format != Prospero::DepthFormat::kZ32F ||
-	     dc.z_enable || dc.z_write_enable || dc.depth_bounds_enable || dc.stencil_enable ||
-	     rc.depth_clear_enable || rc.stencil_clear_enable)) {
+	    (z.z_info.format != Prospero::DepthFormat::kZ32F || dc.z_enable || dc.z_write_enable ||
+	     dc.depth_bounds_enable || dc.stencil_enable || rc.depth_clear_enable ||
+	     rc.stencil_clear_enable)) {
 		DepthFatal("unsupported depth-to-color copy state");
 	}
 	if (!m_context.GetResolveCache().FindDepth(z, r.desc, r.image_id)) {

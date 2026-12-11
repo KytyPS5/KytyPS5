@@ -56225,6 +56225,42 @@ void CheckPm4DepthControlHighBits(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", "Pm4DepthControlHighBits");
 }
 
+void CheckPm4StereoControlIgnored(RenderContext &renderer) {
+  constexpr const char *name = "Pm4StereoControlIgnored";
+  constexpr uint32_t stereo_control = 0x00010022u;
+  constexpr uint32_t force_z_valid_and_dirty = 0x28000000u;
+  CommandProcessor processor(renderer, 0);
+  const bool handler_present =
+      g_hw_ctx_indirect_func[Pm4::PA_STEREO_CNTL] != nullptr;
+  const std::array<uint32_t, 3> direct_packet{
+      KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::PA_STEREO_CNTL,
+      stereo_control};
+  std::array<uint32_t, 4> registers{Pm4::PA_STEREO_CNTL, stereo_control,
+                                    Pm4::DB_RENDER_OVERRIDE,
+                                    force_z_valid_and_dirty};
+  const auto address = reinterpret_cast<uint64_t>(registers.data());
+  const std::array<uint32_t, 5> indirect_packet{
+      KYTY_PM4(5, Pm4::IT_SET_CONTEXT_REG_INDIRECT, Pm4::R_ZERO),
+      static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32u),
+      0x80000000u, 2u};
+  Pm4Execution direct_execution;
+  const bool direct_complete =
+      handler_present && processor.Process(direct_execution, direct_packet) ==
+                             Pm4ProcessResult::Complete;
+  Pm4Execution indirect_execution;
+  const bool indirect_complete =
+      handler_present &&
+      processor.Process(indirect_execution, indirect_packet) ==
+          Pm4ProcessResult::Complete;
+  const auto &override_flags = processor.GetCtx().GetDepthRenderOverride();
+  Require(name, "direct and indirect PA_STEREO_CNTL",
+          direct_complete && indirect_complete &&
+              override_flags.force_z_valid && override_flags.force_z_dirty,
+          "PA_STEREO_CNTL stopped the context register stream or dropped the "
+          "register after it");
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckPm4DepthRenderOverride(RenderContext &renderer) {
   constexpr const char *name = "Pm4DepthRenderOverride";
   CommandProcessor processor(renderer, 0);
@@ -59446,6 +59482,7 @@ int main(int argc, char **argv) {
     CheckPm4BlendColorRegisterRanges(vulkan.RuntimeRenderer());
     CheckPm4PolygonOffsetRegisters(vulkan.RuntimeRenderer());
     CheckPm4DepthControlHighBits(vulkan.RuntimeRenderer());
+    CheckPm4StereoControlIgnored(vulkan.RuntimeRenderer());
     CheckPm4DepthRenderOverride(vulkan.RuntimeRenderer());
     CheckPm4ContextStateOperations(vulkan.RuntimeRenderer());
     return 0;
@@ -59792,6 +59829,7 @@ int main(int argc, char **argv) {
   CheckPm4BlendColorRegisterRanges(vulkan.RuntimeRenderer());
   CheckPm4PolygonOffsetRegisters(vulkan.RuntimeRenderer());
   CheckPm4DepthControlHighBits(vulkan.RuntimeRenderer());
+  CheckPm4StereoControlIgnored(vulkan.RuntimeRenderer());
   CheckPm4DepthRenderOverride(vulkan.RuntimeRenderer());
   CheckShaderFusion();
   CheckAgcSystemTable(vulkan.RuntimeRenderer());

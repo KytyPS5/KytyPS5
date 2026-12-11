@@ -443,6 +443,7 @@ constexpr uint32_t PA_SU_SC_MODE_CNTL_PERSP_CORR_DIS_MASK            = 0x1;
 constexpr uint32_t PA_CL_VTE_CNTL        = 0x206;
 constexpr uint32_t PA_CL_VS_OUT_CNTL     = 0x207;
 constexpr uint32_t PA_CL_OBJPRIM_ID_CNTL = 0x20D;
+constexpr uint32_t PA_STEREO_CNTL        = 0x210;
 constexpr uint32_t PA_SU_POINT_SIZE      = 0x280;
 constexpr uint32_t PA_SU_POINT_MINMAX    = 0x281;
 

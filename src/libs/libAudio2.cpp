@@ -154,6 +154,7 @@ struct AudioOut2MasteringStatesV2 {
 static std::atomic_uint64_t g_audioout2_next_context {1};
 static std::atomic_uint64_t g_audioout2_next_port {1};
 static AudioOut2UserHandle  g_audioout2_next_user = 1;
+static std::atomic_uint     g_audioout2_ignored_attributes {0};
 
 static constexpr uint32_t AUDIOOUT2_CHANNEL_PORTS_MAX = 32;
 static constexpr uint32_t AUDIOOUT2_OBJECT_PORTS_MAX  = 512;
@@ -773,62 +774,92 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 	auto        gains      = state->gains;
 	auto        spatial    = state->spatial;
 	uint32_t    seen       = 0;
+	// Like a console, attributes a port cannot take or whose payload is unusable are
+	// skipped; only an unreadable attribute list fails the call.
+	auto ignore = [&](uint32_t attribute_id, const AudioOut2Attribute& attribute) {
+		if (g_audioout2_ignored_attributes.fetch_add(1, std::memory_order_relaxed) < 32) {
+			LOGF("\t port = 0x%016" PRIx64 ": ignored attribute id = %" PRIu32
+			     ", value = 0x%016" PRIx64 ", size = %zu\n",
+			     port, attribute_id, reinterpret_cast<uint64_t>(attribute.value),
+			     attribute.value_size);
+		}
+	};
 	for (uint32_t i = 0; i < num; i++) {
 		const auto& attribute = attributes[i];
 		const auto  id        = attribute.attribute_id;
+		const bool  is_spatial =
+		    id == AUDIO_OUT2_PORT_ATTRIBUTE_ID_POSITION ||
+		    id == AUDIO_OUT2_PORT_ATTRIBUTE_ID_SPREAD ||
+		    id == AUDIO_OUT2_PORT_ATTRIBUTE_ID_AMBISONICS;
 		if (id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM && id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_GAIN &&
-		    id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_POSITION &&
-		    id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_SPREAD &&
-		    id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_AMBISONICS) {
+		    !is_spatial) {
 			continue;
 		}
-		if ((seen & (1u << id)) != 0) {
-			return AUDIO_OUT2_ERROR_INVALID_PARAM;
-		}
-		seen |= 1u << id;
-		if (id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM && state->attributes_locked) {
+		if ((is_spatial && !audioout2_port_type_is_object(state->port_type)) ||
+		    (id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM && state->attributes_locked) ||
+		    (id == AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM &&
+		     (attribute.value == nullptr || attribute.value_size != sizeof(AudioOut2Pcm))) ||
+		    (is_spatial && attribute.value == nullptr)) {
+			ignore(id, attribute);
 			continue;
-		}
-		if (id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM && id != AUDIO_OUT2_PORT_ATTRIBUTE_ID_GAIN &&
-		    !audioout2_port_type_is_object(state->port_type))
-			return AUDIO_OUT2_ERROR_INVALID_PARAM;
-		if (attribute.value == nullptr) {
-			return AUDIO_OUT2_ERROR_INVALID_PARAM;
 		}
 		switch (id) {
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM: {
-				if (attribute.value_size < sizeof(AudioOut2Pcm)) {
-					return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				if ((seen & (1u << id)) != 0) {
+					ignore(id, attribute);
+					break;
 				}
 				AudioOut2Pcm pcm {};
 				std::memcpy(&pcm, attribute.value, sizeof(pcm));
 				pcm_data = pcm.data;
+				seen |= 1u << id;
 				break;
 			}
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_GAIN: {
 				const auto channels = audioout2_data_format_channels(state->data_format);
-				if (attribute.value_size != channels * sizeof(float)) {
-					return AUDIO_OUT2_ERROR_INVALID_PARAM;
-				}
-				std::memcpy(gains.data(), attribute.value, attribute.value_size);
-				for (uint32_t ch = 0; ch < channels; ch++) {
-					if (!std::isfinite(gains[ch]) || gains[ch] < 0.0f) {
-						return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				auto       next     = gains;
+				bool       valid    = attribute.value != nullptr &&
+				                     attribute.value_size == channels * sizeof(float);
+				if (valid) {
+					std::memcpy(next.data(), attribute.value, attribute.value_size);
+					for (uint32_t ch = 0; ch < channels; ch++) {
+						if (!std::isfinite(next[ch]) || next[ch] < 0.0f) {
+							valid = false;
+							break;
+						}
 					}
+				}
+				if (!valid || (seen & (1u << id)) != 0) {
+					ignore(id, attribute);
+				} else {
+					gains = next;
+					seen |= 1u << id;
 				}
 				break;
 			}
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_POSITION:
-				if (!spatial.SetPosition(attribute.value, attribute.value_size))
-					return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				if ((seen & (1u << id)) != 0 ||
+				    !spatial.SetPosition(attribute.value, attribute.value_size)) {
+					ignore(id, attribute);
+				} else {
+					seen |= 1u << id;
+				}
 				break;
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_SPREAD:
-				if (!spatial.SetSpread(attribute.value, attribute.value_size))
-					return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				if ((seen & (1u << id)) != 0 ||
+				    !spatial.SetSpread(attribute.value, attribute.value_size)) {
+					ignore(id, attribute);
+				} else {
+					seen |= 1u << id;
+				}
 				break;
 			case AUDIO_OUT2_PORT_ATTRIBUTE_ID_AMBISONICS:
-				if (!spatial.SetAmbisonics(attribute.value, attribute.value_size, true))
-					return AUDIO_OUT2_ERROR_INVALID_PARAM;
+				if ((seen & (1u << id)) != 0 ||
+				    !spatial.SetAmbisonics(attribute.value, attribute.value_size, true)) {
+					ignore(id, attribute);
+				} else {
+					seen |= 1u << id;
+				}
 				break;
 		}
 	}

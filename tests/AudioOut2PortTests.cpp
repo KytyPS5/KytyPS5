@@ -824,27 +824,35 @@ void TestPortGainAndValidation() {
 
 	const std::vector<float> replacement_pcm(pcm.size(), -0.25f);
 	const Pcm                replacement {replacement_pcm.data()};
+	// A malformed gain is ignored like on a console: the call still succeeds, the port keeps
+	// its level and the rest of the attribute set (here the PCM) still applies.
 	for (const float invalid: {-1.0f, std::numeric_limits<float>::infinity(),
 	                           std::numeric_limits<float>::quiet_NaN()}) {
 		SetPcm(port, pcm.data());
 		const std::array invalid_gain {1.0f, invalid};
 		const Attribute attributes[] {{0, 0, &replacement, sizeof(replacement)},
 		                              {1, 0, &invalid_gain, sizeof(invalid_gain)}};
-		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(attributes), 2) ==
-		          static_cast<int32_t>(0x80268001u), "invalid gain was accepted");
-		check_output(gain, 0.75f);
+		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(attributes), 2) == OK,
+		      "invalid gain failed the call");
+		check_output(gain, -0.25f);
 	}
 	for (const Attribute attribute: {Attribute {1, 0, nullptr, sizeof(gain)},
 	                                Attribute {1, 0, &gain, sizeof(float)}}) {
-		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(&attribute), 1) ==
-		          static_cast<int32_t>(0x80268001u), "malformed gain was accepted");
+		Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(&attribute), 1) == OK,
+		      "malformed gain failed the call");
 	}
+	// The previous push consumed the PCM; feed it again before checking the level held.
+	SetPcm(port, replacement_pcm.data());
+	check_output(gain, -0.25f);
 	SetPcm(port, pcm.data());
+	const std::array other_gain {0.9f, 0.9f};
 	const Attribute duplicates[] {{0, 0, &replacement, sizeof(replacement)},
-	                              {1, 0, &gain, sizeof(gain)}, {1, 0, &gain, sizeof(gain)}};
-	Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(duplicates), 3) ==
-	          static_cast<int32_t>(0x80268001u), "duplicate gain attributes were accepted");
-	check_output(gain, 0.75f);
+	                              {1, 0, &gain, sizeof(gain)},
+	                              {1, 0, &other_gain, sizeof(other_gain)}};
+	Check(AudioOut2::AudioOut2PortSetAttributes(port, AsAttribute(duplicates), 3) == OK,
+	      "duplicate gain attributes failed the call");
+	// The first valid attribute wins; the duplicate is ignored.
+	check_output(gain, -0.25f);
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 

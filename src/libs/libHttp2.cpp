@@ -98,9 +98,10 @@ struct Http2TriggerUserEventArgs {
 
 static_assert(sizeof(Http2TriggerUserEventArgs) == 32);
 
-static int g_http2_next_context_id  = 1;
-static int g_http2_next_template_id = 1;
-static int g_http2_next_request_id  = 1;
+static int g_http2_next_context_id    = 1;
+static int g_http2_next_template_id   = 1;
+static int g_http2_next_request_id    = 1;
+static int g_http2_next_cookie_box_id = 1;
 
 static std::map<int, Http2Context>  g_http2_contexts;
 static std::map<int, Http2Template> g_http2_templates;
@@ -760,6 +761,36 @@ static int KYTY_SYSV_ABI Http2DeleteRequest(int req_id) {
 	return 0;
 }
 
+static int KYTY_SYSV_ABI Http2CreateCookieBox(int lib_http2_ctx_id, void* cookie_pool,
+                                              size_t cookie_pool_size) {
+	PRINT_NAME();
+
+	LOGF("\t lib_http2_ctx_id = %d\n"
+	     "\t cookie_pool      = %p\n"
+	     "\t cookie_pool_size = %" PRIu64 "\n",
+	     lib_http2_ctx_id, cookie_pool, cookie_pool_size);
+
+	if (g_http2_contexts.find(lib_http2_ctx_id) == g_http2_contexts.end()) {
+		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	return g_http2_next_cookie_box_id++;
+}
+
+static int KYTY_SYSV_ABI Http2SetCookieBox(int id, int cookie_box_id) {
+	PRINT_NAME();
+
+	LOGF("\t id            = %d\n"
+	     "\t cookie_box_id = %d\n",
+	     id, cookie_box_id);
+
+	if (GetHttp2Options(id) == nullptr || cookie_box_id <= 0) {
+		return HTTP2_ERROR_INVALID_ID;
+	}
+
+	return OK;
+}
+
 LIB_DEFINE(InitNet_1_Http2) {
 	LIB_FUNC("3JCe3lCbQ8A", LibHttp2::Http2Init);
 	LIB_FUNC("YiBUtz-pGkc", LibHttp2::Http2Term);
@@ -792,6 +823,8 @@ LIB_DEFINE(InitNet_1_Http2) {
 	LIB_FUNC("bGN-6zbo7ms", LibHttp2::Http2ReadDataAsync);
 	LIB_FUNC("c8D9qIjo8EY", LibHttp2::Http2DeleteRequest);
 	LIB_FUNC("MOp-AUhdfi8", LibHttp2::Http2WaitAsync);
+	LIB_FUNC("N4UfjvWJsMw", LibHttp2::Http2CreateCookieBox);
+	LIB_FUNC("jrVHsKCXA0g", LibHttp2::Http2SetCookieBox);
 }
 
 } // namespace LibHttp2

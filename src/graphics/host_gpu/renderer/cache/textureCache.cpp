@@ -717,7 +717,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		const bool copy_supported =
 		    cached.backing.samples == 1 || cached.backing.format == replacement.backing.format ||
 		    (!cached.info.IsDepth() && !replacement.info.IsDepth() &&
-		     ImageViewOps::FormatsCompatible(cached.backing.format, replacement.backing.format));
+		     ImageViewOps::FormatsCompatible(cached.backing.format, replacement.backing.format)) ||
+		    // CopyMsaa converts depth samples by value, so depth pairs need no format match.
+		    (cached.info.IsDepth() && replacement.info.IsDepth());
 		if (copy_supported) {
 			CopyImage(replacement_id, cached_id);
 		} else {

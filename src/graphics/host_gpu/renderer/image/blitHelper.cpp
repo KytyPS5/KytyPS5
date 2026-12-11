@@ -322,6 +322,17 @@ void BlitHelper::CopyMsaa(Image& source, Image& destination) {
 	const uint32_t color_bytes = src_color ? src_bytes : dst_bytes;
 	const auto     uint_format =
 	    (src_color || dst_color) ? UintTexelFormat(color_bytes) : vk::Format::eUndefined;
+	if (uint_format != vk::Format::eUndefined) {
+		// Integer formats may only support single-sample views on some devices.
+		vk::ImageFormatProperties properties {};
+		const auto               usage = vk::ImageUsageFlagBits::eSampled |
+	                                  vk::ImageUsageFlagBits::eColorAttachment;
+		EXIT_IF(m_graphics.GetImageFormatProperties(uint_format, vk::ImageType::e2D,
+		                                            vk::ImageTiling::eOptimal, usage, {},
+		                                            &properties) != vk::Result::eSuccess ||
+		        (properties.sampleCounts & vulkan_sample_count(src.samples)) ==
+		            vk::SampleCountFlags {});
+	}
 
 	const Pass pass = dst_color ? (src_color ? Pass::MsaaUintToUint : Pass::MsaaFloatToUint)
 	                            : (src_color ? Pass::MsaaUintToDepth : Pass::MsaaFloatToDepth);
@@ -422,16 +433,18 @@ void BlitHelper::CopyMsaa(Image& source, Image& destination) {
 }
 
 void BlitHelper::CopyMsaaDepthToColor(Image& source, Image& destination, uint32_t sample,
-                                      vk::Rect2D region, uint32_t source_layer,
-                                      uint32_t destination_layer) {
+                                      vk::Rect2D region, uint32_t destination_level,
+                                      uint32_t source_layer, uint32_t destination_layer) {
 	const auto& src      = source.backing;
 	const auto& dst      = destination.backing;
 	const auto& src_info = source.info;
 	const auto& dst_info = destination.info;
+	const auto  dst_width  = std::max(dst.extent.width >> destination_level, 1u);
+	const auto  dst_height = std::max(dst.extent.height >> destination_level, 1u);
 	EXIT_IF(src.samples == 1 || dst.samples != 1 ||
 	        src.image_type != vk::ImageType::e2D || dst.image_type != vk::ImageType::e2D ||
-	        src.mip_levels != 1 || dst.mip_levels != 1 ||
-	        src.extent.width != dst.extent.width || src.extent.height != dst.extent.height ||
+	        src.mip_levels != 1 || destination_level >= dst.mip_levels ||
+	        src.extent.width != dst_width || src.extent.height != dst_height ||
 	        src_info.IsBlock() || dst_info.IsBlock() ||
 	        DepthAspectTransferFormat(src.format) == vk::Format::eUndefined ||
 	        ImageAspectMask(dst.format) != vk::ImageAspectFlagBits::eColor ||
@@ -460,6 +473,7 @@ void BlitHelper::CopyMsaaDepthToColor(Image& source, Image& destination, uint32_
 	destination_view_info.format      = dst.format;
 	destination_view_info.type        = vk::ImageViewType::e2D;
 	destination_view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+	destination_view_info.base_level  = destination_level;
 	destination_view_info.base_layer  = destination_layer;
 	destination_view_info.layer_count = 1;
 	destination_view_info.usage       = vk::ImageUsageFlagBits::eColorAttachment;

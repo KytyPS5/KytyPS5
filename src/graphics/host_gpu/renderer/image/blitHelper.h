@@ -26,7 +26,8 @@ public:
 	void ReinterpretColorAsMsDepth(Image& source, Image& destination);
 	void CopyMsaa(Image& source, Image& destination);
 	void CopyMsaaDepthToColor(Image& source, Image& destination, uint32_t sample,
-	                          vk::Rect2D region, uint32_t source_layer, uint32_t destination_layer);
+	                          vk::Rect2D region, uint32_t destination_level,
+	                          uint32_t source_layer, uint32_t destination_layer);
 
 private:
 	enum class Pass : uint8_t {

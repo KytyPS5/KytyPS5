@@ -999,7 +999,6 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	auto&       depth = m_targets.depth;
 	auto&       color = m_targets.colors[0];
 	EXIT_NOT_IMPLEMENTED(
-	    !m_context.GetGraphics().maintenance8_enabled ||
 	    !Prospero::IsRectList(ucfg.GetPrimType()) || draw.indexed || draw.index_count != 3 ||
 	    draw.instance_count != 1 || emit.vertex_offset != 0 || emit.first_instance != 0 ||
 	    m_targets.color_count != 1 || color.target_slot != 0 || !depth.image_id ||
@@ -1009,31 +1008,40 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	    hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
 	    state.ps_input_info.ps_depth_export_enable ||
 	    state.ps_input_info.ps_sample_mask_export_enable);
-	vk::ImageAspectFlags feedback;
-	const auto rendering = AcquireRenderTargets(buffer, &color, 1, depth, feedback);
-	if (depth.load_clear_aspects) {
-		buffer.BeginRendering(rendering);
-	}
-	auto& cache = m_context.GetTextureCache();
-	auto& source = cache.GetImage(depth.image_id);
+	auto& cache     = m_context.GetTextureCache();
+	auto& source    = cache.GetImage(depth.image_id);
 	auto& destination = cache.GetImage(color.image_id);
 	EXIT_NOT_IMPLEMENTED((source.backing.format != vk::Format::eD32Sfloat &&
 	                      source.backing.format != vk::Format::eD32SfloatS8Uint) ||
 	                     destination.backing.format != vk::Format::eR32Sfloat);
+	const bool msaa_depth = source.backing.samples != 1;
+	vk::ImageAspectFlags feedback;
+	// A multisampled depth target cannot share a pass with the single-sample color target;
+	// acquire depth only so a pending clear runs in a depth-only pass.
+	const auto rendering =
+	    AcquireRenderTargets(buffer, &color, msaa_depth ? 0 : 1, depth, feedback);
+	if (depth.load_clear_aspects) {
+		buffer.BeginRendering(rendering);
+		if (msaa_depth) {
+			buffer.EndRendering();
+		}
+	}
 	const auto rect = calc_final_scissor(hw.GetScreenViewport(), hw.GetScanModeControl(),
 	                                    {rendering.width, rendering.height}, 0);
 	if (rect.right > rect.left && rect.bottom > rect.top) {
 		buffer.EndRendering();
-		if (source.backing.samples != 1) {
+		if (msaa_depth) {
 			const vk::Rect2D region {{static_cast<int32_t>(rect.left),
 			                          static_cast<int32_t>(rect.top)},
 			                         {static_cast<uint32_t>(rect.right - rect.left),
 			                          static_cast<uint32_t>(rect.bottom - rect.top)}};
 			cache.GetBlitHelper().CopyMsaaDepthToColor(
 			    source, destination, hw.GetRenderControl().copy_sample, region,
-			    depth.desc.view_info.base_layer, color.desc.view_info.base_layer);
+			    color.desc.view_info.base_level, depth.desc.view_info.base_layer,
+			    color.desc.view_info.base_layer);
 			return true;
 		}
+		EXIT_NOT_IMPLEMENTED(!m_context.GetGraphics().maintenance8_enabled);
 		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 		               {}, command);

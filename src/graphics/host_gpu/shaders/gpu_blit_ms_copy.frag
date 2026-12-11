@@ -55,16 +55,9 @@ void main() {
 #else
 	float out_depth;
 #if defined(SRC_FLOAT)
-	// dst_kind matches src_kind numbering; kind 3 (stencil) has no depth encoding.
-	if (params.src_kind == params.dst_kind || params.src_kind == 3u) {
-		out_depth = depth;
-	} else if (params.src_kind == 2u && params.dst_kind == 0u) {
-		out_depth = uintBitsToFloat(words[0]);
-	} else if (params.src_kind == 0u && params.dst_kind == 2u) {
-		out_depth = float(words[0] & 0x00ffffffu) / 16777215.0;
-	} else {
-		out_depth = depth;
-	}
+	// Depth-to-depth copies convert by value: texelFetch already returns the normalized
+	// depth, and the depth write converts it to the destination format.
+	out_depth = depth;
 #else
 	if (params.dst_kind == 0u) {
 		out_depth = uintBitsToFloat(words[0]);

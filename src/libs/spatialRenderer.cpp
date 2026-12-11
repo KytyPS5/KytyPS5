@@ -28,8 +28,11 @@ AudioOut2::AudioOut2Position AudioOut2::AudioOut2Position::operator/(double divi
 
 bool SpatialAttributes::SetPosition(const void* value, size_t size) {
 	if (!value || size != sizeof(position)) return false;
-	std::memcpy(&position, value, size);
-	return position.IsFinite();
+	AudioOut2::AudioOut2Position p;
+	std::memcpy(&p, value, size);
+	if (!p.IsFinite()) return false;
+	position = p;
+	return true;
 }
 
 bool SpatialAttributes::SetSpread(const void* value, size_t size) {
@@ -43,9 +46,14 @@ bool SpatialAttributes::SetSpread(const void* value, size_t size) {
 
 bool SpatialAttributes::SetAmbisonics(const void* value, size_t size, bool allow_acn) {
 	if (!value || size != sizeof(ambisonics)) return false;
-	std::memcpy(&ambisonics, value, size);
-	return ambisonics == UINT32_MAX || ambisonics < 16 ||
-	       (allow_acn && ambisonics >= 64 && ambisonics < 100);
+	uint32_t channel;
+	std::memcpy(&channel, value, size);
+	if (channel != UINT32_MAX && channel >= 16 &&
+	    !(allow_acn && channel >= 64 && channel < 100)) {
+		return false;
+	}
+	ambisonics = channel;
+	return true;
 }
 
 struct SpatialRenderer::Impl {

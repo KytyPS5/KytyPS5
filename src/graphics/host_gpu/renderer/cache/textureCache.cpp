@@ -574,13 +574,13 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	                           source_depth ? destination.backing.format : source.backing.format)));
 	if (direct_copy) {
 		destination.CopyImage(source);
+	} else if (source.backing.samples != 1 || destination.backing.samples != 1) {
+		// CopyMsaa handles every multisampled pair, including depth formats CopyD16 cannot
+		// service through its single-sample buffer path.
+		m_blit_helper.CopyMsaa(source, destination);
 	} else if (!CopyD16(destination, source)) {
-		if (source.backing.samples != 1 || destination.backing.samples != 1) {
-			m_blit_helper.CopyMsaa(source, destination);
-		} else {
-			auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
-			destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
-		}
+		auto& copy_buffer = m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
+		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();

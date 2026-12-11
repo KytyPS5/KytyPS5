@@ -323,15 +323,17 @@ void BlitHelper::CopyMsaa(Image& source, Image& destination) {
 	const auto     uint_format =
 	    (src_color || dst_color) ? UintTexelFormat(color_bytes) : vk::Format::eUndefined;
 	if (uint_format != vk::Format::eUndefined) {
-		// Integer formats may only support single-sample views on some devices.
-		vk::ImageFormatProperties properties {};
-		const auto               usage = vk::ImageUsageFlagBits::eSampled |
-	                                  vk::ImageUsageFlagBits::eColorAttachment;
-		EXIT_IF(m_graphics.GetImageFormatProperties(uint_format, vk::ImageType::e2D,
-		                                            vk::ImageTiling::eOptimal, usage, {},
-		                                            &properties) != vk::Result::eSuccess ||
-		        (properties.sampleCounts & vulkan_sample_count(src.samples)) ==
-		            vk::SampleCountFlags {});
+		// Integer formats may only support single-sample views on some devices; the sampled
+		// source view and the color attachment view are limited independently.
+		const auto sample_count = vulkan_sample_count(src.samples);
+		for (const auto usage : {vk::ImageUsageFlagBits::eSampled,
+		                         vk::ImageUsageFlagBits::eColorAttachment}) {
+			vk::ImageFormatProperties properties {};
+			EXIT_IF(m_graphics.GetImageFormatProperties(uint_format, vk::ImageType::e2D,
+			                                            vk::ImageTiling::eOptimal, usage, {},
+			                                            &properties) != vk::Result::eSuccess ||
+			        (properties.sampleCounts & sample_count) == vk::SampleCountFlags {});
+		}
 	}
 
 	const Pass pass = dst_color ? (src_color ? Pass::MsaaUintToUint : Pass::MsaaFloatToUint)

@@ -1015,6 +1015,12 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	                      source.backing.format != vk::Format::eD32SfloatS8Uint) ||
 	                     destination.backing.format != vk::Format::eR32Sfloat);
 	const bool msaa_depth = source.backing.samples != 1;
+	if (msaa_depth) {
+		// The depth-only clear pass below skips color attachment acquisition; refresh the
+		// destination and register its readback anyway so the copy is not overwritten by
+		// pending CPU data or lost to storage tracking.
+		(void)cache.FindRenderTarget(color.image_id, color.desc);
+	}
 	vk::ImageAspectFlags feedback;
 	// A multisampled depth target cannot share a pass with the single-sample color target;
 	// acquire depth only so a pending clear runs in a depth-only pass.

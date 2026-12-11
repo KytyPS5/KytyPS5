@@ -537,6 +537,16 @@ void TestRandomDevices() {
     std::array<uint8_t, 32> entropy {};
     Check(FileSystem::KernelRead(fd, entropy.data(), entropy.size()) == entropy.size(),
           "character device supplies requested entropy");
+    // Sizes that are not a multiple of 4 bytes, and a large read in one call: every byte is
+    // written (a 0xa5 byte is left in about 1 of 256 places by chance).
+    for (const size_t size : {size_t {1}, size_t {3}, size_t {4097}, size_t {1} << 20u}) {
+      std::vector<uint8_t> bytes(size, 0xa5);
+      Check(FileSystem::KernelRead(fd, bytes.data(), bytes.size()) == bytes.size(),
+            "an entropy read returns every byte asked for");
+      const auto unchanged = std::count(bytes.begin(), bytes.end(), uint8_t {0xa5});
+      Check(size < 4097 || unchanged < static_cast<std::ptrdiff_t>(size / 64),
+            "an entropy read fills the whole buffer");
+    }
     // OpenSSL RAND_poll selects the device before reading it; a null timeout must not block.
     std::array<uint64_t, 16> readable {};
     readable[fd / 64] = uint64_t {1} << (fd % 64);

@@ -3,12 +3,28 @@
 
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
 namespace Libs::Graphics {
 
 static constexpr uint32_t RENDER_COLOR_ATTACHMENTS_MAX = 8;
+
+[[nodiscard]] inline constexpr vk::Extent2D IntersectRenderAreas(vk::Extent2D first,
+                                                                 vk::Extent2D second) {
+	return {std::min(first.width, second.width), std::min(first.height, second.height)};
+}
+
+[[nodiscard]] inline constexpr vk::Extent2D
+ClampRenderAreaToImageView(vk::Extent2D render_area, vk::Extent3D extent, uint32_t base_level) {
+	while (base_level != 0 && (extent.width > 1 || extent.height > 1)) {
+		extent.width  = std::max(extent.width >> 1u, 1u);
+		extent.height = std::max(extent.height >> 1u, 1u);
+		base_level--;
+	}
+	return {std::min(render_area.width, extent.width), std::min(render_area.height, extent.height)};
+}
 
 struct RenderAttachment {
 	vk::ImageView           image_view    = nullptr;

@@ -55250,6 +55250,42 @@ void CheckDepthFeedbackAspects() {
   std::printf("[host]    %-32s ok\n", "DepthFeedbackAspects");
 }
 
+void CheckRenderAttachmentExtent() {
+  const auto depth_view =
+      ClampRenderAreaToImageView({1448, 900}, {1440, 900, 1}, 0);
+  Require("RenderAttachmentExtent", "native depth-view extent",
+          depth_view.width == 1440 && depth_view.height == 900,
+          "render area was not clamped to the native depth view");
+
+  const auto guest_view =
+      ClampRenderAreaToImageView({1440, 900}, {1448, 900, 1}, 0);
+  Require("RenderAttachmentExtent", "larger cached image",
+          guest_view.width == 1440 && guest_view.height == 900,
+          "render area exceeded the guest target extent");
+
+  const auto small_then_large = IntersectRenderAreas({1440, 900}, {1448, 900});
+  Require("RenderAttachmentExtent", "minimum retained across color attachments",
+          small_then_large.width == 1440 && small_then_large.height == 900,
+          "larger later attachment expanded the render area");
+  const auto large_then_small = IntersectRenderAreas({1448, 900}, {1440, 900});
+  Require("RenderAttachmentExtent",
+          "minimum retained regardless of attachment order",
+          large_then_small.width == 1440 && large_then_small.height == 900,
+          "smaller later attachment did not constrain the render area");
+
+  const auto mip_level =
+      ClampRenderAreaToImageView({2880, 1800}, {2880, 1800, 1}, 1);
+  Require("RenderAttachmentExtent", "selected mip extent",
+          mip_level.width == 1440 && mip_level.height == 900,
+          "render area did not use the selected mip extent");
+
+  const auto tiny_mip = ClampRenderAreaToImageView({1448, 900}, {1, 2, 1}, 5);
+  Require("RenderAttachmentExtent", "minimum mip extent",
+          tiny_mip.width == 1 && tiny_mip.height == 1,
+          "mip extent fell below the Vulkan minimum dimension");
+  std::printf("[host]    %-32s ok\n", "RenderAttachmentExtent");
+}
+
 void CheckDynamicRenderingState() {
   RenderState first{};
   first.width = 64;
@@ -59502,6 +59538,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-overlap-only") == 0) {
     CheckDepthAttachmentWrites();
     CheckDepthFeedbackAspects();
+    CheckRenderAttachmentExtent();
     CheckDynamicRenderingState();
     VulkanHarness vulkan;
     vulkan.CheckRasterization(false);
@@ -59523,6 +59560,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--depth-feedback-only") == 0) {
     CheckDepthAttachmentWrites();
     CheckDepthFeedbackAspects();
+    CheckRenderAttachmentExtent();
     CheckDynamicRenderingState();
     return 0;
   }
@@ -59757,6 +59795,7 @@ int main(int argc, char **argv) {
   CheckPs5DepthRegisterDecoding();
   CheckDepthAttachmentWrites();
   CheckDepthFeedbackAspects();
+  CheckRenderAttachmentExtent();
   CheckDynamicRenderingState();
   CheckDepthTargetFootprints();
 #else
@@ -59766,6 +59805,7 @@ int main(int argc, char **argv) {
   }
   CheckShaderRecompilerFatalContracts();
   CheckDepthFeedbackAspects();
+  CheckRenderAttachmentExtent();
   VulkanHarness vulkan;
   const bool rasterization = vulkan.RasterizationSupported();
   bool skipped_device_checks = false;

@@ -2056,7 +2056,9 @@ int KYTY_SYSV_ABI getsockname(int s, void* addr, uint32_t* addrlen) {
 
 int KYTY_SYSV_ABI getpeername(int s, void* addr, uint32_t* addrlen) {
 	PRINT_NAME();
-	LOGF("\t s = %d, addr = %p, addrlen = %p (stubbed -> ENOTCONN)\n", s, addr, addrlen);
+	LOGF("\t s = %d, addr = %p, addrlen = %p (stubbed -> ENOTCONN)\n", s, addr,
+	     static_cast<const void*>(addrlen));
+	*GetErrorAddr() = POSIX_ENOTCONN;
 	return -1;
 }
 

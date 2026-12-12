@@ -55251,12 +55251,14 @@ void CheckDepthFeedbackAspects() {
 }
 
 void CheckRenderAttachmentExtent() {
-  const auto depth_view = ClampRenderAreaToImageView({1448, 900}, {1440, 900, 1}, 0);
+  const auto depth_view =
+      ClampRenderAreaToImageView({1448, 900}, {1440, 900, 1}, 0);
   Require("RenderAttachmentExtent", "native depth-view extent",
           depth_view.width == 1440 && depth_view.height == 900,
           "render area was not clamped to the native depth view");
 
-  const auto guest_view = ClampRenderAreaToImageView({1440, 900}, {1448, 900, 1}, 0);
+  const auto guest_view =
+      ClampRenderAreaToImageView({1440, 900}, {1448, 900, 1}, 0);
   Require("RenderAttachmentExtent", "larger cached image",
           guest_view.width == 1440 && guest_view.height == 900,
           "render area exceeded the guest target extent");
@@ -55266,11 +55268,13 @@ void CheckRenderAttachmentExtent() {
           small_then_large.width == 1440 && small_then_large.height == 900,
           "larger later attachment expanded the render area");
   const auto large_then_small = IntersectRenderAreas({1448, 900}, {1440, 900});
-  Require("RenderAttachmentExtent", "minimum retained regardless of attachment order",
+  Require("RenderAttachmentExtent",
+          "minimum retained regardless of attachment order",
           large_then_small.width == 1440 && large_then_small.height == 900,
           "smaller later attachment did not constrain the render area");
 
-  const auto mip_level = ClampRenderAreaToImageView({2880, 1800}, {2880, 1800, 1}, 1);
+  const auto mip_level =
+      ClampRenderAreaToImageView({2880, 1800}, {2880, 1800, 1}, 1);
   Require("RenderAttachmentExtent", "selected mip extent",
           mip_level.width == 1440 && mip_level.height == 900,
           "render area did not use the selected mip extent");

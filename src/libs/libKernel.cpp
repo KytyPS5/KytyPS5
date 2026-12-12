@@ -3159,24 +3159,6 @@ LIB_DEFINE(InitCoredump_1) {
 
 } // namespace Coredump
 
-static int KYTY_SYSV_ABI KernelChmod(const char* path, uint16_t mode) {
-	PRINT_NAME();
-
-	LOGF("\t path = %s, mode = 0%o\n", path != nullptr ? path : "<null>", mode);
-
-	if (path == nullptr) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	LibKernel::FileSystem::FileStat st {};
-	const int ret = LibKernel::FileSystem::KernelStat(path, &st);
-	if (ret != OK) {
-		return ret;
-	}
-
-	return OK;
-}
-
 LIB_DEFINE(InitLibKernel_1_FS) {
 	LIB_FUNC("1G3lF1Gg1k8", FileSystem::KernelOpen);
 	LIB_FUNC("UK2Tl2DWUns", FileSystem::KernelClose);
@@ -3199,7 +3181,7 @@ LIB_DEFINE(InitLibKernel_1_FS) {
 	LIB_FUNC("1-LFLmRFxxM", FileSystem::KernelMkdir);
 	LIB_FUNC("naInUjYt3so", FileSystem::KernelRmdir);
 	LIB_FUNC("uWyW3v98sU4", FileSystem::KernelCheckReachability);
-	LIB_FUNC("fgIsQ10xYVA", KernelChmod);
+	LIB_FUNC("fgIsQ10xYVA", FileSystem::KernelChmod);
 }
 
 LIB_DEFINE(InitLibKernel_1_Mem) {

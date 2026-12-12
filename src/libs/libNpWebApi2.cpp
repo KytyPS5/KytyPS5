@@ -34,6 +34,15 @@ struct NpWebApi2MemoryPoolStats {
 static std::mutex            g_np_webapi2_context_mutex;
 static std::map<int, size_t> g_np_webapi2_contexts;
 
+struct NpWebApi2PushEventFilter {
+	int lib_ctx_id = 0;
+	int handle_id  = 0;
+};
+
+static std::mutex                              g_push_event_filter_mutex;
+static std::map<int, NpWebApi2PushEventFilter> g_push_event_filters;
+static int                                     g_next_push_event_filter_id = 1;
+
 struct NpWebApi2ResponseInformationOption {
 	int32_t http_status;
 	char*   error_object;
@@ -323,9 +332,21 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventCreateFilter(int lib_ctx_id, int hand
 	LOGF("\t filter_param     = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(filter_param));
 	LOGF("\t filter_param_num = %" PRIu64 "\n", filter_param_num);
 
-	static int filter_id = 1;
+	if (lib_ctx_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_LIB_CONTEXT_ID;
+	}
+	{
+		std::lock_guard lock(g_np_webapi2_context_mutex);
+		if (g_np_webapi2_contexts.find(lib_ctx_id) == g_np_webapi2_contexts.end()) {
+			return NP_WEBAPI2_ERROR_LIB_CONTEXT_NOT_FOUND;
+		}
+	}
 
-	return filter_id++;
+	std::lock_guard filter_lock(g_push_event_filter_mutex);
+	const int       filter_id        = g_next_push_event_filter_id++;
+	g_push_event_filters[filter_id] = {lib_ctx_id, handle_id};
+
+	return filter_id;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterCallback(int user_context_id, int filter_id,
@@ -348,7 +369,27 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteFilter(int lib_ctx_id, int filt
 	LOGF("\t lib_ctx_id = %d\n", lib_ctx_id);
 	LOGF("\t filter_id  = %d\n", filter_id);
 
-	return 0;
+	if (lib_ctx_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_LIB_CONTEXT_ID;
+	}
+	{
+		std::lock_guard lock(g_np_webapi2_context_mutex);
+		if (g_np_webapi2_contexts.find(lib_ctx_id) == g_np_webapi2_contexts.end()) {
+			return NP_WEBAPI2_ERROR_LIB_CONTEXT_NOT_FOUND;
+		}
+	}
+	if (filter_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	std::lock_guard filter_lock(g_push_event_filter_mutex);
+	const auto      it = g_push_event_filters.find(filter_id);
+	if (it == g_push_event_filters.end() || it->second.lib_ctx_id != lib_ctx_id) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	g_push_event_filters.erase(it);
+	return OK;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterCallback(int user_context_id,

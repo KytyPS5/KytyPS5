@@ -9,7 +9,7 @@
 
 namespace Libs {
 
-LIB_VERSION("TextToSpeech2", 1, "TextToSpeech2", 1, 1);
+LIB_NAME("TextToSpeech2", "TextToSpeech2");
 
 namespace TextToSpeech2 {
 
@@ -81,10 +81,12 @@ static int KYTY_SYSV_ABI TextToSpeech2GetSpeechStatus(uint64_t a0, uint64_t a1, 
 	// After a Speak request, report a terminal (non-speaking) state: write it
 	// through a plausible out-param and return a configurable status value.
 	if (StatusWriteEnabled()) {
-		uint64_t p = a1;
-		if (!LooksLikeGuestPointer(p)) {
-			p = a0;
-		}
+		// The out-param lives in the first argument (per the recovered
+		// sceTextToSpeech2GetSpeechStatus signature). Do not fall back to a1:
+		// with a single out-param a1 is unspecified, and an aligned value that
+		// passes the heuristic would be written to blind - fatally so if the
+		// page is unmapped.
+		const uint64_t p = a0;
 		if (LooksLikeGuestPointer(p)) {
 			*reinterpret_cast<volatile uint32_t*>(p) = 0;
 		}

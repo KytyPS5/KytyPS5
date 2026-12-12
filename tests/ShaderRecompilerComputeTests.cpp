@@ -55261,6 +55261,15 @@ void CheckRenderAttachmentExtent() {
           guest_view.width == 1440 && guest_view.height == 900,
           "render area exceeded the guest target extent");
 
+  const auto small_then_large = IntersectRenderAreas({1440, 900}, {1448, 900});
+  Require("RenderAttachmentExtent", "minimum retained across color attachments",
+          small_then_large.width == 1440 && small_then_large.height == 900,
+          "larger later attachment expanded the render area");
+  const auto large_then_small = IntersectRenderAreas({1448, 900}, {1440, 900});
+  Require("RenderAttachmentExtent", "minimum retained regardless of attachment order",
+          large_then_small.width == 1440 && large_then_small.height == 900,
+          "smaller later attachment did not constrain the render area");
+
   const auto mip_level = ClampRenderAreaToImageView({2880, 1800}, {2880, 1800, 1}, 1);
   Require("RenderAttachmentExtent", "selected mip extent",
           mip_level.width == 1440 && mip_level.height == 900,

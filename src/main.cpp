@@ -84,6 +84,10 @@ static void PrintUsage() {
 	::printf("  --command-buffer-dump                Enable command buffer dumps.\n");
 	::printf("  --command-buffer-dump-folder <path>  Command buffer dump folder.\n");
 	::printf("  --graphics-debug-dump                Enable graphics debug dumps.\n");
+	::printf(
+	    "  --frame-dump-folder <path>           Save the presented frame there as a BMP every\n"
+	    "                                       --frame-dump-interval seconds. Default: off.\n");
+	::printf("  --frame-dump-interval <seconds>      Seconds between frame dumps. Default: 15.\n");
 	::printf("  --printf-direction <value>           Silent, Console, or File.\n");
 	::printf("  --printf-output-file <path>          Guest printf output file.\n");
 	::printf("  --profile                            Enable the Tracy profiler.\n");
@@ -441,6 +445,14 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			options.config.shader_log_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--command-buffer-dump-folder") {
 			options.config.command_buffer_dump_folder = Common::PathFromUtf8(value);
+		} else if (arg == "--frame-dump-folder") {
+			options.config.frame_dump_folder = Common::PathFromUtf8(value);
+		} else if (arg == "--frame-dump-interval") {
+			if (!ParseUint32(value, options.config.frame_dump_interval) ||
+			    options.config.frame_dump_interval == 0) {
+				::printf("invalid frame dump interval: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--printf-direction") {
 			if (!ParseEnum(value, options.config.printf_direction)) {
 				::printf("invalid printf direction: %s\n", value.c_str());

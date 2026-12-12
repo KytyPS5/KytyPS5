@@ -16754,6 +16754,34 @@ public:
                       std::to_string(face) + " did not select the packed array layer");
         }
       }
+      auto single_slice = packed_face;
+      single_slice.dwords[3] ^= (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) ^
+                                 static_cast<uint32_t>(Prospero::ImageType::kColor2D)) << 28u;
+      auto slice_resource = face_resource;
+      for (bool storage : {false, true}) {
+        slice_resource.resource_class = storage ? ShaderRecompiler::IR::ImageResourceClass::Storage
+                                                : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        slice_resource.read = !storage;
+        slice_resource.written = storage;
+        for (const auto dimension : {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+                                     ShaderRecompiler::Decoder::ImageDimension::Dim2DArray}) {
+          if (storage && dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray) {
+            continue;
+          }
+          slice_resource.dimension = dimension;
+          for (const uint32_t base_array : {0u, 3u}) {
+            single_slice.dwords[4] = base_array << 16u;
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, slice_resource, single_slice);
+            Require(name, "single-slice view", binding.image_id == owner.image_id &&
+                        binding.desc.view_info.base_layer == 0 &&
+                        binding.desc.view_info.layer_count == 1 &&
+                        cache.FindTexture(binding.image_id, binding.desc) != nullptr,
+                    std::string(storage ? "storage" : "sampled") + " view of a 2D T# with BASE_ARRAY " +
+                        std::to_string(base_array) + " did not select its only slice");
+          }
+        }
+      }
 
       // The destination can first appear as a one-layer UInt image. Its GPU
       // contents must survive the subsequent six-layer float descriptor.

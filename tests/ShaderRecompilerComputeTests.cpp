@@ -34505,6 +34505,54 @@ TestCase VectorFractF64CapturedChainRuntimeExec() {
   return test;
 }
 
+TestCase VectorExecRegionForwardsSelects() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "VectorExecRegionForwardsSelects";
+  auto &code = test.code;
+  code.push_back(EncodeVop1(0x01, 20, Vgpr(0)));
+  AppendVMovU32(&code, 3, 100);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(20), 3));
+  AppendVMovU32(&code, 2, 1000);
+  code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));
+  code.push_back(EncodeSop1(0x24, 8, 106));
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 1));
+  code.push_back(EncodeVop1(0x01, 3, Vgpr(1)));
+  code.push_back(EncodeVop2(0x1d, 2, Vgpr(1), 2));
+  code.push_back(EncodeVop2(0x25, 1, InlineU32(7), 2));
+  code.push_back(EncodeVop2(0x0b, 2, Vgpr(1), 1));
+  code.push_back(EncodeSop1(0x04, 126, 8));
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 20, 0);
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 64);
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 20, 128);
+  AppendEnd(&code);
+  test.initial.assign(192, 0);
+  test.expected.assign(192, 0);
+  for (u32 lane = 0; lane < 64; ++lane) {
+    u32 v1 = lane + 100, v2 = 1000, v3 = 100;
+    if (lane < 3) {
+      v1 += v1;
+      v3 = v1;
+      v2 ^= v1;
+      v1 = v2 + 7;
+      v2 = (v1 & 0xffffffu) * (v1 & 0xffffffu);
+    }
+    test.expected[lane] = v1;
+    test.expected[64 + lane] = v2;
+    test.expected[128 + lane] = v3;
+  }
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  test.ir_counts = {{" = SelectU32 ", 3}};
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B64,
+                  O::V_XOR_B32, O::V_MUL_U32_U24, O::S_MOV_B64, O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 TestCase VectorF64WideningConversions() {
   using O = ShaderOpcode;
   TestCase test;
@@ -50786,6 +50834,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorMinMaxF64CapturedAndEdges);
   AddCase(VectorRoundF64EdgesAndModifiers);
   AddCase(VectorFractF64CapturedChainRuntimeExec);
+  AddCase(VectorExecRegionForwardsSelects);
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
   AddCase(VectorSinCosMaxFiniteSpecialCases);

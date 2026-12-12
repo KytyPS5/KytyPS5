@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/stringUtils.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
@@ -21,6 +22,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -229,6 +235,8 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
 	command.clearColorImage(image.image, vk::ImageLayout::eTransferDstOptimal, &color, 1, &range);
 }
 
+class FrameDump;
+
 class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Recreate, SurfaceLost };
@@ -243,7 +251,8 @@ public:
 	[[nodiscard]] Status AcquireNextImage(CommandScheduler& scheduler);
 	[[nodiscard]] bool   PrepareSystemOverlay();
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-	                               const Presenter::Layer& overlay, bool draw_system_overlay);
+	                               const Presenter::Layer& overlay, bool draw_system_overlay,
+	                               FrameDump* dump = nullptr);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present();
 
@@ -271,6 +280,7 @@ private:
 	bool             m_hdr_requested = false;
 	bool             m_hdr_active    = false;
 	vk::Extent2D     m_extent {};
+	bool             m_transfer_src = false; // its images can be copied (--frame-dump-folder)
 	// Drawable pixel size observed when this swapchain was created.
 	vk::Extent2D                   m_window_extent {};
 	std::vector<vk::Image>         m_images;
@@ -287,10 +297,212 @@ private:
 	uint32_t                       m_frame_index         = 0;
 };
 
+// --frame-dump-folder: every --frame-dump-interval seconds (default 15), the swapchain image as the
+// game's layers left it (after color conversion, before the system overlay) is read back and
+// written to frame_<seconds>.bmp, so runs nobody watches still get pictures. SDR output only.
+class FrameDump final {
+public:
+	static std::unique_ptr<FrameDump> FromConfig(GraphicContext& graphics) {
+		auto folder = Config::GetFrameDumpFolder();
+		if (folder.empty()) {
+			return nullptr;
+		}
+		const auto      interval = std::max(Config::GetFrameDumpInterval(), 1u);
+		std::error_code error;
+		std::filesystem::create_directories(folder, error);
+		if (!std::filesystem::is_directory(folder, error)) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("Frame dump: {} is not a folder that can be made; no dumps\n",
+				            Common::PathToString(folder)));
+			return nullptr;
+		}
+		LOGF("Frame dump: every %u s into %s\n", interval, Common::PathToString(folder).c_str());
+		return std::make_unique<FrameDump>(graphics, std::move(folder), interval);
+	}
+
+	FrameDump(GraphicContext& graphics, std::filesystem::path folder, uint32_t interval)
+	    : m_graphics(graphics), m_folder(std::move(folder)), m_interval(interval),
+	      m_start(std::chrono::steady_clock::now()) {}
+	~FrameDump() { Release(); }
+	KYTY_CLASS_NO_COPY(FrameDump);
+
+	// Whether this presentation is dumped: the first at once, then one interval after the last.
+	bool Due() {
+		const auto now = std::chrono::steady_clock::now();
+		if (now < m_deadline) {
+			return false;
+		}
+		m_seconds = static_cast<uint32_t>(
+		    std::chrono::duration_cast<std::chrono::seconds>(now - m_start).count());
+		m_deadline = now + std::chrono::seconds(m_interval);
+		return true;
+	}
+
+	// The swapchain image, in TRANSFER_SRC_OPTIMAL, copied as it is (8-bit BGRA or RGBA).
+	void Record(vk::CommandBuffer command, vk::Image image, vk::Extent2D extent,
+	            vk::Format format) {
+		m_bgra = format == vk::Format::eB8G8R8A8Unorm;
+		if (!m_bgra && format != vk::Format::eR8G8B8A8Unorm) {
+			LOGF("Frame dump: swapchain format %d (HDR) is not dumped\n", static_cast<int>(format));
+			return;
+		}
+		if (!Configure(extent)) {
+			return;
+		}
+		vk::BufferImageCopy copy {};
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		copy.imageExtent      = vk::Extent3D {extent.width, extent.height, 1};
+		command.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, m_buffer, 1, &copy);
+		vk::MemoryBarrier to_host {};
+		to_host.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		to_host.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eHost, {}, 1, &to_host, 0, nullptr, 0,
+		                        nullptr);
+		m_recorded = true;
+	}
+
+	[[nodiscard]] bool Recorded() const noexcept { return m_recorded; }
+
+	// After the submission that recorded the dump finished. Not `shown` (its present failed): the
+	// dump stays due.
+	void Write(uint64_t presented, bool shown) {
+		m_recorded = false;
+		if (!shown) {
+			m_deadline = {};
+			return;
+		}
+		char name[32];
+		std::snprintf(name, sizeof(name), "frame_%04u.bmp", m_seconds);
+		const auto path = m_folder / name;
+		const bool ok   = vmaInvalidateAllocation(m_graphics.allocator, m_buffer_allocation, 0,
+		                                          VK_WHOLE_SIZE) == VK_SUCCESS &&
+		                  WriteBmp(path, static_cast<const uint8_t*>(m_mapped), m_extent, m_bgra);
+		if (!ok && !m_failed) { // the first failure in a row, whatever the log settings
+			Log::WriteToConsoleAndLog(
+			    fmt::format("Frame dump: could not write {}\n", Common::PathToString(path)));
+		}
+		m_failed = !ok;
+		LOGF("Frame dump: %s %s (%ux%u, presented frame %" PRIu64 ")\n",
+		     ok ? "wrote" : "failed to write", Common::PathToString(path).c_str(), m_extent.width,
+		     m_extent.height, presented);
+	}
+
+private:
+	// A 24-bit bottom-up BMP from 8-bit BGRA or RGBA rows (the alpha is dropped), converted a row
+	// at a time and written beside `path`, which it replaces only once complete.
+	static bool WriteBmp(const std::filesystem::path& path, const uint8_t* pixels,
+	                     vk::Extent2D extent, bool bgra) {
+		const uint64_t row   = (uint64_t {extent.width} * 3u + 3u) & ~uint64_t {3};
+		const uint64_t image = row * extent.height;
+		if (54u + image > std::numeric_limits<uint32_t>::max()) {
+			return false;
+		}
+		uint8_t    header[54] {};
+		const auto put = [&](size_t at, uint64_t value, int bytes) {
+			for (int i = 0; i < bytes; i++) {
+				header[at + i] = static_cast<uint8_t>(value >> (8 * i));
+			}
+		};
+		header[0] = 'B';
+		header[1] = 'M';
+		put(2, 54u + image, 4);
+		put(10, 54u, 4);
+		put(14, 40u, 4);
+		put(18, extent.width, 4);
+		put(22, extent.height, 4);
+		put(26, 1u, 2);
+		put(28, 24u, 2);
+		put(34, image, 4);
+		auto part = path; // a name of its own, so writers sharing the folder never share it
+		part +=
+		    fmt::format(".{}.part", std::chrono::steady_clock::now().time_since_epoch().count());
+		std::ofstream file(part, std::ios::binary);
+		const bool    opened = file.is_open();
+		file.write(reinterpret_cast<const char*>(header), sizeof(header));
+		const uint32_t       blue = bgra ? 0u : 2u;
+		std::vector<uint8_t> line(row);
+		for (uint32_t y = 0; y < extent.height && file; y++) {
+			const uint8_t* source =
+			    pixels + static_cast<size_t>(extent.height - 1u - y) * extent.width * 4u;
+			for (uint32_t x = 0; x < extent.width; x++) {
+				line[x * 3u + 0u] = source[x * 4u + blue];
+				line[x * 3u + 1u] = source[x * 4u + 1u];
+				line[x * 3u + 2u] = source[x * 4u + 2u - blue];
+			}
+			file.write(reinterpret_cast<const char*>(line.data()),
+			           static_cast<std::streamsize>(row));
+		}
+		file.close();
+		std::error_code error;
+		if (!file.fail()) {
+			std::filesystem::rename(part, path, error);
+		}
+		if (file.fail() || error) {
+			if (opened) {
+				std::filesystem::remove(part, error);
+			}
+			return false;
+		}
+		return true;
+	}
+
+	bool Configure(vk::Extent2D extent) {
+		if (m_buffer != VK_NULL_HANDLE && m_extent == extent) {
+			return true;
+		}
+		Release();
+		m_extent = extent;
+		VkBufferCreateInfo buffer {};
+		buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		buffer.size  = static_cast<VkDeviceSize>(extent.width) * extent.height * 4u;
+		buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo host {};
+		host.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		host.flags =
+		    VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo info {};
+		VkBuffer          native_buffer = VK_NULL_HANDLE;
+		if (vmaCreateBuffer(m_graphics.allocator, &buffer, &host, &native_buffer,
+		                    &m_buffer_allocation, &info) != VK_SUCCESS) {
+			LOGF("Frame dump: no readback buffer for %ux%u; dumps stop\n", extent.width,
+			     extent.height);
+			return false;
+		}
+		m_buffer = native_buffer;
+		m_mapped = info.pMappedData;
+		return true;
+	}
+
+	// Every dump waits for its submission, so nothing released here is still in use by the GPU.
+	void Release() {
+		if (m_buffer != VK_NULL_HANDLE) {
+			vmaDestroyBuffer(m_graphics.allocator, m_buffer, m_buffer_allocation);
+			m_buffer = VK_NULL_HANDLE;
+		}
+		m_mapped = nullptr;
+	}
+
+	GraphicContext&                       m_graphics;
+	std::filesystem::path                 m_folder;
+	uint32_t                              m_interval = 15;
+	std::chrono::steady_clock::time_point m_start;
+	std::chrono::steady_clock::time_point m_deadline {};
+	uint32_t                              m_seconds  = 0;
+	bool                                  m_recorded = false;
+	bool                                  m_failed   = false;
+	bool                                  m_bgra     = false;
+	vk::Extent2D                          m_extent {};
+	vk::Buffer                            m_buffer            = VK_NULL_HANDLE;
+	VmaAllocation                         m_buffer_allocation = nullptr;
+	void*                                 m_mapped            = nullptr;
+};
+
 struct Presenter::Impl {
 	explicit Impl(WindowContext& owner)
 	    : renderer(*owner.render_context), window(owner), swapchain(owner),
-	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler) {
+	      present_scheduler(renderer, owner.graphic_ctx), frames(owner, present_scheduler),
+	      frame_dump(FrameDump::FromConfig(owner.graphic_ctx)) {
 		swapchain.Create();
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 	}
@@ -333,6 +545,7 @@ struct Presenter::Impl {
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
+	std::unique_ptr<FrameDump> frame_dump;
 };
 
 vk::SurfaceFormatKHR Swapchain::SelectFormat() {
@@ -430,6 +643,17 @@ void Swapchain::Create() {
 	create_info.imageArrayLayers = 1;
 	create_info.imageUsage =
 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
+	m_transfer_src = !Config::GetFrameDumpFolder().empty() &&
+	                 static_cast<bool>(surface.capabilities.supportedUsageFlags &
+	                                   vk::ImageUsageFlagBits::eTransferSrc);
+	if (static bool told = false;
+	    !Config::GetFrameDumpFolder().empty() && !m_transfer_src && !told) {
+		told = true;
+		Log::WriteToConsoleAndLog("Frame dump: this window's images cannot be copied; no dumps\n");
+	}
+	if (m_transfer_src) {
+		create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
+	}
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
@@ -754,7 +978,8 @@ void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& lay
 }
 
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
-                                      const Presenter::Layer& overlay, bool draw_system_overlay) {
+                                      const Presenter::Layer& overlay, bool draw_system_overlay,
+                                      FrameDump* dump) {
 	auto       vk_command      = command.Handle();
 	const bool convert_source =
 	    source != nullptr && VideoOutSourceNeedsDraw(source->source_flags, m_hdr_active);
@@ -792,6 +1017,27 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	                           vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags {}, 0,
 	                           nullptr, 0, nullptr, 1, &to_transfer);
 
+	// --frame-dump-folder: the image as composed so far, the game's layers without the system
+	// overlay, copied out of `layout` and back.
+	const auto capture = [&](vk::ImageLayout layout, vk::AccessFlags written, vk::AccessFlags next,
+	                         vk::PipelineStageFlags stage) {
+		if (dump == nullptr || !m_transfer_src) {
+			return;
+		}
+		auto barrier          = to_transfer;
+		barrier.srcAccessMask = written;
+		barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+		barrier.oldLayout     = layout;
+		barrier.newLayout     = vk::ImageLayout::eTransferSrcOptimal;
+		vk_command.pipelineBarrier(stage, vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 0,
+		                           nullptr, 1, &barrier);
+		dump->Record(vk_command, m_images[m_image_index], m_extent, m_format);
+		std::swap(barrier.oldLayout, barrier.newLayout);
+		barrier.srcAccessMask = vk::AccessFlagBits::eTransferRead;
+		barrier.dstAccessMask = next;
+		vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, stage, {}, 0, nullptr, 0,
+		                           nullptr, 1, &barrier);
+	};
 	const auto* aspect_source = source != nullptr ? source : overlay.frame;
 	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
 	                               ? FitAspect(aspect_source->image.extent, m_extent)
@@ -833,6 +1079,10 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 		                     &region, vk::Filter::eLinear);
 	}
 
+	if (!draw_attachment) {
+		capture(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits::eTransferWrite,
+		        vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eTransfer);
+	}
 	vk::ImageMemoryBarrier to_present {};
 	to_present.sType               = vk::StructureType::eImageMemoryBarrier;
 	to_present.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
@@ -877,6 +1127,11 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 				attachment_barrier();
 			}
 		}
+		// The system overlay loads what is drawn so far: a read.
+		capture(vk::ImageLayout::eColorAttachmentOptimal, vk::AccessFlagBits::eColorAttachmentWrite,
+		        vk::AccessFlagBits::eColorAttachmentRead |
+		            vk::AccessFlagBits::eColorAttachmentWrite,
+		        vk::PipelineStageFlagBits::eColorAttachmentOutput);
 		if (draw_system_overlay) {
 			m_system_overlay->Record(vk_command, m_image_views[m_image_index]);
 		}
@@ -1074,8 +1329,11 @@ void Presenter::Impl::Present() {
 			return (overlay_visual.active || PerformanceOverlayEnabled()) &&
 			       swapchain.PrepareSystemOverlay();
 		}();
-		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
-		                                draw_system_overlay);
+		const bool dump = frame_dump != nullptr &&
+		                  (layers[0].frame != nullptr || layers[1].frame != nullptr) &&
+		                  frame_dump->Due();
+		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1], draw_system_overlay,
+		                                dump ? frame_dump.get() : nullptr);
 		const auto tick = swapchain.Submit(present_scheduler);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
@@ -1083,6 +1341,11 @@ void Presenter::Impl::Present() {
 			}
 		}
 		status = swapchain.Present();
+		if (dump && frame_dump->Recorded()) { // written only for a frame that was presented
+			present_scheduler.Wait(tick);
+			frame_dump->Write(window.loop.presented_frames.load(std::memory_order_relaxed),
+			                  status == Swapchain::Status::Success);
+		}
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;

@@ -2341,7 +2341,7 @@ void TestBoundedComputeImageLoop() {
       Check(first == 0u ? indirect->key_count.Resolve() == count.Resolve()
                         : indirect->selector_first == Value(first) && !indirect->signed_count,
             "bounded compute loop lost its runtime image count");
-    if (first != 0u)
+    if (first != 0u && !post_test)
       for (const auto word : words)
         Check(!word.Instruction()->HasUses() &&
                   fixture.program.memory_info[word.Instruction()->Flags<MemoryFlags>().index].planning_only,
@@ -2405,9 +2405,13 @@ void TestBoundedComputeImageLoop() {
                "post-tested image loop accepted a nonpositive signed bound");
   CheckFatal([&] { post_test_plan(PostTest::Unsigned, 0u); }, "not a valid runtime value",
              "post-tested image loop accepted a zero unsigned bound");
-  for (const auto first : {1u, UINT32_MAX})
-    CheckFatal([&] { post_test_plan(PostTest::Unsigned, 6u, first); }, "not a valid runtime value",
-               "post-tested image loop accepted a nonzero or wrapping initial value");
+  for (const auto post : {PostTest::Signed, PostTest::Unsigned}) {
+    for (const auto first : {1u, 5u})
+      post_test_plan(post, 6u, first);
+    for (const auto first : {6u, 0x80000000u, UINT32_MAX})
+      CheckFatal([&] { post_test_plan(post, 6u, first); }, "not a valid runtime value",
+                 "post-tested image loop accepted an initial value outside its bound");
+  }
   CheckFatal([&] { post_test_plan(PostTest::Signed, 6u, 0u, Variant::WrongStep); },
              "not a valid runtime value", "post-tested image loop accepted a two-step induction");
 

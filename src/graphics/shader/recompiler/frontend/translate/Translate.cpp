@@ -872,6 +872,7 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_MAX_F64:
 		case Decoder::Opcode::V_MUL_F64: include_vector(inst.src1, 2u); [[fallthrough]];
 		case Decoder::Opcode::V_RCP_F64:
+		case Decoder::Opcode::V_RSQ_F64:
 		case Decoder::Opcode::V_TRUNC_F64:
 		case Decoder::Opcode::V_CEIL_F64:
 		case Decoder::Opcode::V_FLOOR_F64:

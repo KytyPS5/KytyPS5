@@ -460,6 +460,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_EXP_F32: return FloatUnary(inst, IR::ValueOpcode::FPExp2);
 		case O::V_LOG_F32: return FloatUnary(inst, IR::ValueOpcode::FPLog2);
 		case O::V_RSQ_F32: return FloatUnary(inst, IR::ValueOpcode::FPRecipSqrt32);
+		case O::V_RSQ_F64: return FloatUnary(inst, IR::ValueOpcode::FPRecipSqrt64);
 		case O::V_SQRT_F32: return FloatUnary(inst, IR::ValueOpcode::FPSqrt);
 		case O::V_SIN_F32: return FloatUnary(inst, IR::ValueOpcode::FPSin);
 		case O::V_COS_F32: return FloatUnary(inst, IR::ValueOpcode::FPCos);

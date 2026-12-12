@@ -94,6 +94,7 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x18u, Opcode::V_CEIL_F64},
     {0x1au, Opcode::V_FLOOR_F64},
     {0x2fu, Opcode::V_RCP_F64},
+    {0x31u, Opcode::V_RSQ_F64},
     {0x05u, Opcode::V_CVT_F32_I32},
     {0x06u, Opcode::V_CVT_F32_U32},
     {0x07u, Opcode::V_CVT_U32_F32},
@@ -464,9 +465,9 @@ bool IsVopcCompareExec(Opcode opcode);
 bool IsVop1Float64Opcode(Opcode opcode) {
 	return opcode == Opcode::V_CVT_F64_I32 || opcode == Opcode::V_CVT_F32_F64 ||
 	       opcode == Opcode::V_CVT_F64_F32 || opcode == Opcode::V_CVT_F64_U32 ||
-	       opcode == Opcode::V_RCP_F64 || opcode == Opcode::V_FRACT_F64 ||
-	       opcode == Opcode::V_TRUNC_F64 || opcode == Opcode::V_CEIL_F64 ||
-	       opcode == Opcode::V_FLOOR_F64;
+	       opcode == Opcode::V_RCP_F64 || opcode == Opcode::V_RSQ_F64 ||
+	       opcode == Opcode::V_FRACT_F64 || opcode == Opcode::V_TRUNC_F64 ||
+	       opcode == Opcode::V_CEIL_F64 || opcode == Opcode::V_FLOOR_F64;
 }
 
 bool IsVop1FloatSourceOpcode(Opcode opcode) {
@@ -474,6 +475,7 @@ bool IsVop1FloatSourceOpcode(Opcode opcode) {
 		case Opcode::V_CVT_F32_F64:
 		case Opcode::V_CVT_F64_F32:
 		case Opcode::V_RCP_F64:
+		case Opcode::V_RSQ_F64:
 		case Opcode::V_FRACT_F64:
 		case Opcode::V_TRUNC_F64:
 		case Opcode::V_CEIL_F64:

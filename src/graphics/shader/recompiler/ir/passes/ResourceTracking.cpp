@@ -1878,6 +1878,7 @@ private:
 	};
 
 	static bool ZeroBased(uint32_t initial, uint32_t step) { return initial == 0u && step == 1u; }
+	static bool CountsUp(uint32_t, uint32_t step) { return step == 1u; }
 
 	std::optional<Induction> MatchInduction(Value key, const auto& accepts_step) const {
 		key = key.Resolve();
@@ -1945,9 +1946,10 @@ private:
 	}
 
 	uint32_t PostTestLoopMaximum(Value key) const {
-		const auto induction = MatchInduction(key, ZeroBased);
+		const auto induction = MatchInduction(key, CountsUp);
 		if (!induction) return UINT32_MAX;
 		const auto [phi, step, initial_arm] = *induction;
+		const auto start = phi->Arg(initial_arm).Resolve().U32();
 		const auto* incoming = phi->PhiBlock(initial_arm ^ 1u);
 		if (incoming == nullptr) return UINT32_MAX;
 		for (const auto& use: step->Uses()) {
@@ -1956,7 +1958,7 @@ private:
 			if (use.operand != 0u ||
 			    (compare->GetOpcode() != ValueOpcode::SLessThan32 &&
 			     compare->GetOpcode() != ValueOpcode::ULessThan32) ||
-			    !ImmediateU32(compare->Arg(1), bound) || bound == 0u ||
+			    !ImmediateU32(compare->Arg(1), bound) || start >= bound ||
 			    (compare->GetOpcode() == ValueOpcode::SLessThan32 && bound > INT32_MAX) ||
 			    !AvailableBefore(*step, *compare)) continue;
 			const auto accepts = [&](const EdgePredicate& edge) {
@@ -1968,7 +1970,6 @@ private:
 				// A guard before the increment may belong to the previous iteration.
 				return block == phi->Parent() || block == step->Parent();
 			}, accepts)) {
-				// Starting at zero, next < bound keeps the carried value in range;
 				// incrementing bound - 1 cannot overflow either accepted comparison domain.
 				return bound - 1u;
 			}

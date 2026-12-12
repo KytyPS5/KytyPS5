@@ -54,12 +54,21 @@ static KYTY_SYSV_ABI int RudpSetEventHandler(RudpEventHandler handler, void* arg
 	return OK;
 }
 
+static KYTY_SYSV_ABI int RudpProcessEvents(uint32_t timeout) {
+	PRINT_NAME();
+
+	LOGF("\t timeout = %" PRIu32 "\n", timeout);
+
+	return OK;
+}
+
 } // namespace Rudp
 
 LIB_DEFINE(InitRudp_1) {
 	LIB_FUNC("amuBfI-AQc4", Rudp::RudpInit);
 	LIB_FUNC("6PBNpsgyaxw", Rudp::RudpEnableInternalIOThread);
 	LIB_FUNC("SUEVes8gvmw", Rudp::RudpSetEventHandler);
+	LIB_FUNC("9U9m1YH0ScQ", Rudp::RudpProcessEvents);
 }
 
 } // namespace Libs

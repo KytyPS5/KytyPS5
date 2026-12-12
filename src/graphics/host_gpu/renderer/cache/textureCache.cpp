@@ -2248,10 +2248,10 @@ bool TextureCache::MaterializeReadTracked(uint64_t address, uint64_t size,
 				auto& image = m_slot_images[id];
 				if (!image.depth_id && image.SafeToDownload() && CanDownload(image)) {
 					const auto range = image.info.data;
-					auto       download =
-					    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-					        .MapDownload(range.size,
-					                     std::max<uint64_t>(image.info.bytes_per_block, 4));
+					auto       owner = std::make_unique<Buffer>(
+					    m_graphics, m_scheduler, MemoryUsage::Download, 0, AllFlags, range.size);
+					StreamBuffer::Download download {owner.get(), owner->Mapped().data(), 0,
+					                                std::move(owner)};
 					if (LibKernel::Memory::TryReadBacking(range.address, download.mapped,
 					                                      range.size)) {
 						download.buffer->Flush(download.offset, range.size);

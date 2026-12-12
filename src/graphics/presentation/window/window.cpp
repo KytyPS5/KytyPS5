@@ -18,12 +18,14 @@
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window/hostInput.h"
+#include "graphics/presentation/window/scriptedInput.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kytyGitVersion.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
@@ -776,7 +778,10 @@ void WindowContext::Run() {
 			title_time   = now;
 			title_frames = frames;
 		}
-		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		if (const int script_ms = ScriptedInputPoll(now); script_ms >= 0) {
+			wait_ms = std::min(wait_ms, script_ms);
+		}
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
@@ -839,6 +844,9 @@ static void WindowCreate(WindowContext& context) {
 	RefreshDisplayLuminance(context.window);
 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	HostInputInit(context.window);
+	if (!ScriptedInputInit(Config::GetInputScript())) {
+		EXIT("invalid --input-script: %s\n", Config::GetInputScript().c_str());
+	}
 	InitializeSystemOverlayInput(context.window);
 	context.UpdateIcon();
 }

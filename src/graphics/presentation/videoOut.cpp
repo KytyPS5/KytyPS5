@@ -15,9 +15,11 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/frameRateLog.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "graphics/presentation/window/scriptedInput.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
@@ -1147,6 +1149,7 @@ bool FlipQueue::Flip() {
 		}
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);
+			Graphics::FrameRateLogRecordFlip();
 		}
 	}
 
@@ -1184,6 +1187,7 @@ bool FlipQueue::Flip() {
 	}
 	if (due) {
 		Graphics::RenderDocOnGuestFlip(m_presenter.Renderer());
+		Graphics::ScriptedInputOnGuestFlip();
 		if (Config::GraphicsDebugDumpEnabled() &&
 		    Config::GetPrintfDirection() != Config::LogDirection::Silent) {
 			LOGF("Flip done: %d\n", requests[0].index);

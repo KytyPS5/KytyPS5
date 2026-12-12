@@ -276,12 +276,10 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
-	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
+	if (image.info.IsDepth()) {
 		// Only the last image to acquire an HTile range releases its clear state.
-		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
-		if (metadata != m_surface_metas.end() && metadata->second.owner == id) {
-			m_surface_metas.erase(metadata);
-		}
+		std::erase_if(m_surface_metas,
+		              [&](const auto& metadata) { return metadata.second.owner == id; });
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
@@ -736,9 +734,12 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
 		           cached.backing.samples, replacement.backing.samples);
 	}
-	if (grow_depth && owns_meta) {
-		// The grown image keeps the pending HTile clears of every slice.
-		metadata->second.owner = replacement_id;
+	if (info.IsDepth()) {
+		for (auto& [address, surface_meta]: m_surface_metas) {
+			if (surface_meta.owner == cached_id) {
+				surface_meta.owner = replacement_id;
+			}
+		}
 	}
 	FreeImage(cached_id);
 	return replacement_id;

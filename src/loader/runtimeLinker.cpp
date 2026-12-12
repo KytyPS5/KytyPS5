@@ -1001,6 +1001,30 @@ uint8_t* RuntimeLinker::TlsGetAddr(Program* program) {
 	return dtv[index].ptr;
 }
 
+static bool PatchStackGuardAccess(uint8_t* ptr) {
+	constexpr uint8_t STACK_GUARD_OPERAND[] = {0x25, 0x28, 0x00, 0x00, 0x00};
+	if (ptr[0] != 0x64 || (ptr[1] & 0xfbu) != 0x48 || (ptr[3] & 0xc7u) != 0x04 ||
+	    memcmp(ptr + 4, STACK_GUARD_OPERAND, sizeof(STACK_GUARD_OPERAND)) != 0) {
+		return false;
+	}
+	constexpr uint8_t MOV_LOAD = 0x8b;
+	constexpr uint8_t SUB_LOAD = 0x2b;
+	constexpr uint8_t XOR_LOAD = 0x33;
+	constexpr uint8_t CMP_LOAD = 0x3b;
+	const uint8_t     opcode   = ptr[2];
+	if (opcode != MOV_LOAD && opcode != SUB_LOAD && opcode != XOR_LOAD && opcode != CMP_LOAD) {
+		return false;
+	}
+	const uint8_t rex           = 0x48u | ((ptr[1] >> 2u) & 1u);
+	const uint8_t reg           = (ptr[3] >> 3u) & 7u;
+	const uint8_t immediate     = opcode == MOV_LOAD ? 0xc7u : 0x81u;
+	const uint8_t extension     = opcode == MOV_LOAD ? 0u : opcode & 0x38u;
+	const uint8_t modrm         = 0xc0u | extension | reg;
+	const uint8_t zero_access[] = {rex, immediate, modrm, 0, 0, 0, 0, 0x66, 0x90};
+	std::memcpy(ptr, zero_access, sizeof(zero_access));
+	return true;
+}
+
 void RuntimeLinker::PatchGuestCode(uint64_t address, uint64_t size) {
 	if (size >= 12) {
 		// Replace guest stack-canary/errno stores through fs:[0x28] with nops.
@@ -1035,6 +1059,8 @@ void RuntimeLinker::PatchGuestCode(uint64_t address, uint64_t size) {
 		    (ptr[5] | ptr[6] | ptr[7] | ptr[8]) == 0) {
 			ptr[0] = 0x65;
 			std::memcpy(ptr + 5, &offset, sizeof(offset));
+			ptr += 8;
+		} else if (PatchStackGuardAccess(ptr)) {
 			ptr += 8;
 		}
 	}

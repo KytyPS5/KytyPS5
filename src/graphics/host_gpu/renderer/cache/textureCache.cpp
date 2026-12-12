@@ -1980,7 +1980,8 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
-void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+                                           Buffer* shader_write_buffer) {
 	std::scoped_lock lock {m_lock};
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { image_ids.push_back(id); });
@@ -1990,7 +1991,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		const auto overlap_begin = std::max(address, range.address);
 		const auto overlap_end   = std::min(address + size, range.End());
 		const bool full_overlap  = overlap_begin == range.address && overlap_end == range.End();
-		if (!full_overlap && !image.HasBufferMirror()) {
+		if ((!full_overlap || shader_write_buffer != nullptr) && !image.HasBufferMirror()) {
 			if (image.depth_id || !CanDownload(image)) {
 				continue;
 			}
@@ -2036,8 +2037,26 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 					m_partial_download_scratch->CopyFrom(m_scheduler.Current(), dst, dst_offset,
 					                                     scratch_offset, chunk_size);
 				});
+				GuestRange shader_overlap;
+				if (shader_write_buffer != nullptr) {
+					const auto shader_begin = std::max(address, range.address);
+					const auto shader_end   = std::min(address + size, range.End());
+					if (shader_begin < shader_end) {
+						shader_overlap = {shader_begin, shader_end - shader_begin};
+						m_partial_download_scratch->CopyFrom(
+						    m_scheduler.Current(), *shader_write_buffer,
+						    shader_write_buffer->Offset(shader_overlap.address),
+						    shader_overlap.address - range.address, shader_overlap.size);
+					}
+				}
 				DownloadImage(image, *m_partial_download_scratch, 0, range.size,
 				              image.info.resources.levels);
+				if (shader_overlap.Valid()) {
+					shader_write_buffer->CopyFrom(
+					    m_scheduler.Current(), *m_partial_download_scratch,
+					    shader_overlap.address - range.address,
+					    shader_write_buffer->Offset(shader_overlap.address), shader_overlap.size);
+				}
 				for_each_unwritten_chunk([&](Buffer& dst, uint64_t dst_offset,
 				                             uint64_t scratch_offset, uint64_t chunk_size) {
 					dst.CopyFrom(m_scheduler.Current(), *m_partial_download_scratch,

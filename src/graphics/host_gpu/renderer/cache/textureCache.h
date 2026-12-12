@@ -77,7 +77,8 @@ public:
 	                                        uint32_t packed_clear);
 	bool               InvalidateMemory(uint64_t address, uint64_t size, bool defer_pending_storage = false);
 	[[nodiscard]] bool HasPendingStorageDownload(uint64_t address, uint64_t size);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+	                                           Buffer* shader_write_buffer = nullptr);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);

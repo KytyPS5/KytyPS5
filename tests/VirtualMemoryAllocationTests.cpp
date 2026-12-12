@@ -6306,6 +6306,81 @@ void TestGuestTlsReadsUseThreadTcb() {
 	      "patched fs:[0] reads did not return the thread TCB");
 	std::printf("[host]    %-48s ok\n", test);
 }
+
+void TestGuestStackGuardReadsTheEmptyTcbField() {
+	const char*        test           = "GuestStackGuardReadsTheEmptyTcbField";
+	constexpr uint64_t CODE_SIZE      = 0x1000;
+	constexpr uint8_t  FS_PREFIX      = 0x64;
+	constexpr uint8_t  GUARD_FIELD    = 0x28;
+	constexpr uint8_t  OTHER_FIELD    = 0x10;
+	constexpr uint64_t GUARDED_VALUE  = 0x1122334455667788ull;
+	constexpr uint64_t CARRY_AND_ZERO = 0x41;
+	const auto         mapping        = Libs::LibKernel::Memory::AllocateProgramMemory(
+	    0x0000000907000000ull, CODE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
+	    "stack_guard_test");
+	Check(test, mapping != 0, "failed to allocate stack guard test code");
+
+	Xbyak::CodeGenerator  code(CODE_SIZE, reinterpret_cast<void*>(mapping));
+	std::array<size_t, 5> accesses {};
+	size_t                access_count = 0;
+	const auto            emit_field   = [&](uint8_t rex, uint8_t opcode, uint8_t modrm,
+	                                         uint8_t field) {
+		for (const uint8_t byte: {FS_PREFIX, rex, opcode, modrm, uint8_t {0x25}, field,
+		                          uint8_t {0}, uint8_t {0}, uint8_t {0}}) {
+			code.db(byte);
+		}
+	};
+	const auto emit_access = [&](uint8_t rex, uint8_t opcode, uint8_t modrm) {
+		accesses[access_count++] = code.getSize();
+		emit_field(rex, opcode, modrm, GUARD_FIELD);
+	};
+	const auto store_flags = [&](uint32_t slot) {
+		code.pushfq();
+		code.pop(code.rax);
+		code.mov(code.qword[code.rdi + slot * 8], code.rax);
+	};
+	code.mov(code.rax, GUARDED_VALUE);
+	emit_access(0x48, 0x8b, 0x04);
+	code.mov(code.qword[code.rdi], code.rax);
+	code.mov(code.r9, GUARDED_VALUE);
+	emit_access(0x4c, 0x8b, 0x0c);
+	code.mov(code.qword[code.rdi + 8], code.r9);
+	code.xor_(code.ecx, code.ecx);
+	emit_access(0x48, 0x2b, 0x0c);
+	store_flags(2);
+	code.xor_(code.r10d, code.r10d);
+	emit_access(0x4c, 0x33, 0x14);
+	store_flags(3);
+	code.mov(code.rdx, GUARDED_VALUE);
+	emit_access(0x48, 0x3b, 0x14);
+	store_flags(4);
+	code.mov(code.qword[code.rdi + 40], code.rdx);
+	code.ret();
+	const auto other_field = code.getSize();
+	emit_field(0x48, 0x8b, 0x04, OTHER_FIELD);
+	Check(test, Xbyak::GetError() == 0, "failed to generate stack guard fixture");
+	Loader::RuntimeLinker::PatchGuestCode(mapping, code.getSize());
+	for (const auto access: accesses) {
+		Check(test, reinterpret_cast<const uint8_t*>(mapping)[access] != FS_PREFIX,
+		      "a stack guard access still uses the host's fs segment");
+	}
+	const auto* kept = reinterpret_cast<const uint8_t*>(mapping) + other_field;
+	Check(test, kept[0] == FS_PREFIX && kept[5] == OTHER_FIELD,
+	      "a load of another TCB field was replaced with the stack guard's value");
+	Check(test, Common::VirtualMemory::FlushInstructionCache(mapping, CODE_SIZE),
+	      "failed to flush stack guard test code");
+
+	std::array<uint64_t, 6> out {};
+	reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t*)>(mapping)(out.data());
+	Libs::LibKernel::Memory::FreeGuestMemory(mapping, CODE_SIZE);
+
+	Check(test, out[0] == 0 && out[1] == 0, "a stack guard load did not read the empty TCB field");
+	Check(test, (out[2] & CARRY_AND_ZERO) == 0x40 && (out[3] & CARRY_AND_ZERO) == 0x40,
+	      "an intact stack guard did not compare equal");
+	Check(test, (out[4] & CARRY_AND_ZERO) == 0 && out[5] == GUARDED_VALUE,
+	      "a changed stack guard compared equal or the compare wrote its register");
+	std::printf("[host]    %-48s ok\n", test);
+}
 #endif
 
 void TestGuestTlsGetAddrUsesPerThreadBlocks() {
@@ -6544,6 +6619,7 @@ int main(int argc, char** argv) {
 	RunTest(TestModuleSegmentsUseFlexibleMemory);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestGuestTlsReadsUseThreadTcb);
+	RunTest(TestGuestStackGuardReadsTheEmptyTcbField);
 #endif
 	RunTest(TestGuestTlsGetAddrUsesPerThreadBlocks);
 	// Memory callbacks remain registered for the rest of the process.

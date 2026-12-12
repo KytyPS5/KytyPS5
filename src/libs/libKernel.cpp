@@ -3165,7 +3165,13 @@ static int KYTY_SYSV_ABI KernelChmod(const char* path, uint16_t mode) {
 	LOGF("\t path = %s, mode = 0%o\n", path != nullptr ? path : "<null>", mode);
 
 	if (path == nullptr) {
-		return KERNEL_ERROR_EFAULT;
+		return LibKernel::KERNEL_ERROR_EFAULT;
+	}
+
+	LibKernel::FileSystem::FileStat st {};
+	const int ret = LibKernel::FileSystem::KernelStat(path, &st);
+	if (ret != OK) {
+		return ret;
 	}
 
 	return OK;

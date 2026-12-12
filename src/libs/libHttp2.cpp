@@ -760,18 +760,6 @@ static int KYTY_SYSV_ABI Http2DeleteRequest(int req_id) {
 	return 0;
 }
 
-static int KYTY_SYSV_ABI Http2AbortRequest(int req_id) {
-	PRINT_NAME();
-
-	LOGF("\t req_id = %d\n", req_id);
-
-	if (g_http2_requests.find(req_id) == g_http2_requests.end()) {
-		return HTTP2_ERROR_INVALID_ID;
-	}
-
-	return OK;
-}
-
 LIB_DEFINE(InitNet_1_Http2) {
 	LIB_FUNC("3JCe3lCbQ8A", LibHttp2::Http2Init);
 	LIB_FUNC("YiBUtz-pGkc", LibHttp2::Http2Term);
@@ -804,7 +792,6 @@ LIB_DEFINE(InitNet_1_Http2) {
 	LIB_FUNC("bGN-6zbo7ms", LibHttp2::Http2ReadDataAsync);
 	LIB_FUNC("c8D9qIjo8EY", LibHttp2::Http2DeleteRequest);
 	LIB_FUNC("MOp-AUhdfi8", LibHttp2::Http2WaitAsync);
-	LIB_FUNC("IZ-qjhRqvjk", LibHttp2::Http2AbortRequest);
 }
 
 } // namespace LibHttp2

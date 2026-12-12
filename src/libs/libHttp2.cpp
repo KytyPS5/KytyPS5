@@ -2,9 +2,11 @@
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "kernel/eventQueue.h"
+#include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <map>
@@ -101,7 +103,7 @@ static_assert(sizeof(Http2TriggerUserEventArgs) == 32);
 static int g_http2_next_context_id    = 1;
 static int g_http2_next_template_id   = 1;
 static int g_http2_next_request_id    = 1;
-static int g_http2_next_cookie_box_id = 1;
+static std::atomic<int> g_http2_next_cookie_box_id {1};
 
 static std::map<int, Http2Context>  g_http2_contexts;
 static std::map<int, Http2Template> g_http2_templates;
@@ -774,7 +776,7 @@ static int KYTY_SYSV_ABI Http2CreateCookieBox(int lib_http2_ctx_id, void* cookie
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
-	return g_http2_next_cookie_box_id++;
+	return g_http2_next_cookie_box_id.fetch_add(1, std::memory_order_relaxed);
 }
 
 static int KYTY_SYSV_ABI Http2SetCookieBox(int id, int cookie_box_id) {

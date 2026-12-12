@@ -31,8 +31,23 @@ constexpr DWORD READ_WRITE_DELETE = static_cast<DWORD>(GENERIC_READ) |
                                     static_cast<DWORD>(GENERIC_WRITE) | static_cast<DWORD>(DELETE);
 
 void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read) {
-	DWORD r = 0;
-	ReadFile(f.handle, data, size, &r, nullptr);
+	DWORD      r  = 0;
+	const BOOL ok = ReadFile(f.handle, data, size, &r, nullptr);
+	// A short read is the difference between a loaded model and an empty one, so report the
+	// exact failure instead of only the byte count.
+	if (ok == 0 || (size != 0 && r != size)) {
+		// The failing call owns the error until the next one; a short successful read has none.
+		const DWORD             error = ok != 0 ? ERROR_SUCCESS : GetLastError();
+		MEMORY_BASIC_INFORMATION info {};
+		const auto             query = VirtualQuery(data, &info, sizeof(info));
+		std::printf("\tSysFileRead: requested=%u read=%lu ok=%d error=%lu query=%llu base=%p "
+		            "region=0x%llx protect=0x%lx type=0x%lx\n",
+		            size, static_cast<unsigned long>(r), static_cast<int>(ok),
+		            static_cast<unsigned long>(error),
+		            static_cast<unsigned long long>(query), info.BaseAddress,
+		            static_cast<unsigned long long>(info.RegionSize),
+		            static_cast<unsigned long>(info.Protect), static_cast<unsigned long>(info.Type));
+	}
 	if (bytes_read != nullptr) {
 		*bytes_read = r;
 	}

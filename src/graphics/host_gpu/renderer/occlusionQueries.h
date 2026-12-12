@@ -49,11 +49,11 @@ public:
 
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
-	// Waits for the GPU to run the dumps and writes their counters.
-	void Publish() {
-		if (!m_dumps.empty()) {
-			PublishDumps();
-		}
+	// Waits for the GPU to run the dumps and writes their counters. Returns false while a stalled
+	// query keeps them pending; a caller that releases a label passes retry = false, which counts
+	// the unavailable samples as zero so the counters still land before the label.
+	bool Publish(bool allow_retry = true) {
+		return m_dumps.empty() || PublishDumps(allow_retry);
 	}
 
 private:
@@ -65,7 +65,7 @@ private:
 	};
 
 	int32_t BeginQuery(vk::CommandBuffer command);
-	void    PublishDumps();
+	bool    PublishDumps(bool allow_retry);
 
 	CommandScheduler&        m_scheduler;
 	vk::Device               m_device;
@@ -78,6 +78,7 @@ private:
 	uint64_t                 m_read      = 0;
 	uint64_t                 m_samples   = 0;
 	uint64_t                 m_uncounted = 0;
+	uint64_t                 m_stalls    = 0;
 };
 
 } // namespace Libs::Graphics

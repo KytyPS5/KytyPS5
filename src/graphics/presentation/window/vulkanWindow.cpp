@@ -827,8 +827,13 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 	}
 
 	if (error) {
-		EXIT("[Vulkan][%s][%u]: %s\n", severity_str, static_cast<uint32_t>(message_types),
-		     callback_data->pMessage);
+		// GPU-assisted validation instruments every shader, and the guest shaders race on
+		// shared memory in ways the PS5 GPU tolerates. Stopping on the first such report
+		// hides the access that actually kills the device, so keep going and log instead.
+		if (!Config::GpuAssistedValidationEnabled()) {
+			EXIT("[Vulkan][%s][%u]: %s\n", severity_str, static_cast<uint32_t>(message_types),
+			     callback_data->pMessage);
+		}
 	}
 
 	if (!skip) {

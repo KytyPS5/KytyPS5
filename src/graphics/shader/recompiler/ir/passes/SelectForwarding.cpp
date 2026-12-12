@@ -1,12 +1,13 @@
 #include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
 
+#include <algorithm>
+#include <array>
 #include <unordered_map>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 namespace {
 
-// Results depend only on operands of the same lane, with no side effect or fault.
 bool IsLaneLocal(ValueOpcode op) {
 	switch (op) {
 		case ValueOpcode::BitCastU16F16:
@@ -167,86 +168,69 @@ bool IsSelect(ValueOpcode op) {
 	       op == ValueOpcode::SelectU32;
 }
 
-// The condition every use of an instruction is guarded by, or an empty value. A result is
-// guarded by c when each use is the selected operand of Select(c, ., .) or a lane-local
-// instruction that is itself guarded by c. Users are visited first: in reverse order, a
-// non-Phi user follows the definition it reads.
-std::unordered_map<const Inst*, Value> ComputeGuards(const BlockList& blocks) {
-	std::unordered_map<const Inst*, Value> guards;
-	for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
-		auto& instructions = (*block)->Instructions();
-		for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) {
-			if (!IsLaneLocal(inst->GetOpcode()) || !inst->HasUses()) continue;
-			Value guard {};
-			bool  valid = true;
-			for (const auto& use: inst->Uses()) {
-				const auto* user = use.user;
-				Value       condition {};
-				if (user->Parent() != nullptr && IsSelect(user->GetOpcode()) && use.operand == 1) {
-					condition = user->Arg(0);
-				} else if (user->Parent() != nullptr && IsLaneLocal(user->GetOpcode())) {
-					if (const auto found = guards.find(user); found != guards.end()) {
-						condition = found->second;
-					}
-				}
-				if (condition.IsEmpty() || (!guard.IsEmpty() && !(guard == condition))) {
-					valid = false;
-					break;
-				}
-				guard = condition;
+class LaneGuards {
+public:
+	void RecordGuardOf(const Inst& inst) {
+		if (!IsLaneLocal(inst.GetOpcode()) || !inst.HasUses()) return;
+		for (const auto& guard: Guards(inst.Uses().front())) {
+			if (!guard.IsEmpty() && std::ranges::all_of(inst.Uses(), [&](const Use& use) {
+				    return IsGuardedBy(use, guard);
+			    })) {
+				m_guards.emplace(&inst, guard);
+				return;
 			}
-			if (valid) guards.emplace(&*inst, guard);
 		}
 	}
-	return guards;
-}
+
+	bool ForwardIfEveryUseAllows(Inst& select) const {
+		const auto condition   = select.Arg(0);
+		const auto reads_false = [&](const Use& use) {
+			return use.user->Parent() != nullptr && IsSelect(use.user->GetOpcode()) &&
+			       use.operand == 2 && use.user->Arg(0) == condition;
+		};
+		const auto reads_true = [&](const Use& use) {
+			return !(IsSelect(use.user->GetOpcode()) && use.operand == 0) &&
+			       IsGuardedBy(use, condition);
+		};
+		if (!std::ranges::all_of(select.Uses(), [&](const Use& use) {
+			    return reads_false(use) || reads_true(use);
+		    })) {
+			return false;
+		}
+		const auto uses = select.Uses();
+		for (const auto& use: uses) {
+			use.user->SetArg(use.operand, select.Arg(reads_false(use) ? 2 : 1));
+		}
+		select.Invalidate();
+		return true;
+	}
+
+private:
+	[[nodiscard]] std::array<Value, 2> Guards(const Use& use) const {
+		const auto* user = use.user;
+		if (user->Parent() == nullptr || !IsLaneLocal(user->GetOpcode())) return {};
+		const auto found = m_guards.find(user);
+		return {IsSelect(user->GetOpcode()) && use.operand == 1 ? user->Arg(0) : Value {},
+		        found != m_guards.end() ? found->second : Value {}};
+	}
+
+	[[nodiscard]] bool IsGuardedBy(const Use& use, const Value& condition) const {
+		const auto guards = Guards(use);
+		return guards[0] == condition || guards[1] == condition;
+	}
+
+	std::unordered_map<const Inst*, Value> m_guards;
+};
 
 } // namespace
 
 void ForwardGuardedSelects(const BlockList& blocks) {
-	for (bool changed = true; changed;) {
-		changed           = false;
-		const auto guards = ComputeGuards(blocks);
-		// Only a select whose every use can be rewritten is forwarded: it then dies, so its true
-		// operand replaces it instead of staying live beside it.
-		const auto removable = [&](const Inst& select) {
-			for (const auto& use: select.Uses()) {
-				const auto* user = use.user;
-				if (IsSelect(user->GetOpcode()) && user->GetOpcode() == select.GetOpcode() &&
-				    use.operand == 2 && user->Arg(0) == select.Arg(0)) {
-					continue;
-				}
-				const auto found = guards.find(user);
-				if ((IsSelect(user->GetOpcode()) && use.operand == 0) || found == guards.end() ||
-				    !(found->second == select.Arg(0))) {
-					return false;
-				}
-			}
-			return true;
-		};
-		for (auto* block: blocks) {
-			for (auto& inst: *block) {
-				// Select(c, x, Select(c, y, z)) only reads z through its false operand.
-				if (IsSelect(inst.GetOpcode())) {
-					const auto* inner = inst.Arg(2).TryInstruction();
-					if (inner != nullptr && inner->GetOpcode() == inst.GetOpcode() &&
-					    inner->Arg(0) == inst.Arg(0) && removable(*inner)) {
-						inst.SetArg(2, inner->Arg(2));
-						changed = true;
-					}
-				}
-				const auto found = guards.find(&inst);
-				if (found == guards.end()) continue;
-				const auto guard = found->second;
-				for (size_t arg = IsSelect(inst.GetOpcode()) ? 1 : 0; arg < inst.NumArgs(); ++arg) {
-					const auto* select = inst.Arg(arg).TryInstruction();
-					if (select != nullptr && IsSelect(select->GetOpcode()) &&
-					    select->Arg(0) == guard && removable(*select)) {
-						inst.SetArg(arg, select->Arg(1));
-						changed = true;
-					}
-				}
-			}
+	LaneGuards guards;
+	for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
+		auto& instructions = (*block)->Instructions();
+		for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) {
+			if (IsSelect(inst->GetOpcode()) && guards.ForwardIfEveryUseAllows(*inst)) continue;
+			guards.RecordGuardOf(*inst);
 		}
 	}
 }

@@ -7572,6 +7572,85 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckBdaPageTableMemory() {
+    constexpr const char *name = "BdaPageTableMemory";
+    constexpr std::array<uintptr_t, 2> bases{0x0000000207b00000ull, 0x0000000607b00000ull};
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t buffer_pages = 2;
+    constexpr uint64_t entry_size = sizeof(vk::DeviceAddress);
+    constexpr uint64_t stale_size = 64ull << 20;
+    EnsureRuntimeContext();
+    if (!m_runtime_context.sparse_buffers_enabled) {
+      std::printf("[host]    %-32s unavailable, the page table stays fully backed\n", name);
+      return;
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    auto &cache = context.GetBufferCache();
+    auto &table = *cache.GetBdaPageTableBuffer();
+    VmaTotalStatistics statistics{};
+    vmaCalculateStatistics(m_runtime_context.allocator, &statistics);
+    Require(name, "unused table memory",
+            statistics.total.allocationSizeMax < BufferCache::BDA_PAGETABLE_SIZE,
+            "the page table took device memory for the whole guest address space");
+    {
+      Libs::Graphics::Buffer stale(m_runtime_context, scheduler, MemoryUsage::DeviceLocal, 0,
+                                   AllFlags, stale_size);
+      stale.Fill(0, stale_size, 0xa5a5a5a5u);
+      scheduler.Finish();
+    }
+
+    const auto table_offset = [](uint64_t address) {
+      return BufferCache::PageIndex(address) * entry_size;
+    };
+    constexpr uint64_t range_entries = buffer_pages + 2;
+    constexpr uint64_t unused_address = 0x0000000a07b00000ull;
+    auto readback = CreateHostBuffer(name, (bases.size() * (range_entries + 1) + 1) * entry_size,
+                                    vk::BufferUsageFlagBits::eTransferDst, {});
+    std::vector<uint64_t> expected;
+    const auto copy_entries = [&](uint64_t first_address, uint64_t entries) {
+      const vk::BufferCopy copy{table_offset(first_address), expected.size() * entry_size,
+                                entries * entry_size};
+      scheduler.Current().Handle().copyBuffer(table.Handle(), readback.buffer, 1, &copy);
+    };
+    for (const auto base : bases) {
+      copy_entries(base, 1);
+      expected.push_back(0);
+      const auto tick = scheduler.CurrentTick();
+      const auto address =
+          cache.GetBuffer(cache.FindBuffer(base, buffer_pages * page)).BufferDeviceAddress();
+      (void)cache.FindBuffer(base + 8 * page, buffer_pages * page);
+      Require(name, "current tick", scheduler.CurrentTick() == tick,
+              "a registration submitted the command buffer that a draw was being prepared for");
+      copy_entries(base - page, range_entries);
+      expected.insert(expected.end(), {0, address, address + page, 0});
+    }
+    copy_entries(unused_address, 1);
+    expected.push_back(0);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    const auto words = ReadBuffer(name, readback, expected.size() * 2);
+    for (size_t index = 0; index < expected.size(); ++index) {
+      const auto actual = uint64_t{words[index * 2]} | (uint64_t{words[index * 2 + 1]} << 32);
+      Require(name, "table contents", actual == expected[index],
+              "a registered page was lost or an unregistered page was not zero");
+    }
+    DestroyBuffer(&readback);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
     constexpr uint64_t size = 576ull << 20, ring_size = 512ull << 20, page = 0x10000;
@@ -24921,6 +25000,7 @@ public:
 #include "RayQueryTraversalGpuTests.inc"
 
 private:
+  bool m_sparse_buffers_supported = false;
   bool m_rasterization_supported = true;
   u32   m_skipped_cases          = 0;
 
@@ -24947,6 +25027,7 @@ private:
     m_runtime_context.physical_device_memory_properties = m_memory_properties;
     m_runtime_context.queue_family = m_queue_family;
     m_runtime_context.queue = m_queue;
+    m_runtime_context.sparse_buffers_enabled = m_sparse_buffers_supported;
     m_runtime_context.shader_image_int64_atomics_enabled = true;
     m_runtime_context.maintenance8_enabled = true;
     m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
@@ -25298,6 +25379,13 @@ private:
     device_features.multiDrawIndirect = m_rasterization_supported;
     device_features.depthBounds = m_rasterization_supported;
     device_features.fragmentStoresAndAtomics = m_rasterization_supported;
+    m_sparse_buffers_supported =
+        available_features.sparseBinding && available_features.sparseResidencyBuffer &&
+        m_physical_device.getProperties().sparseProperties.residencyNonResidentStrict &&
+        (m_physical_device.getQueueFamilyProperties()[m_queue_family].queueFlags &
+         vk::QueueFlagBits::eSparseBinding);
+    device_features.sparseBinding = m_sparse_buffers_supported;
+    device_features.sparseResidencyBuffer = m_sparse_buffers_supported;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -59593,6 +59681,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
+    vulkan.CheckBdaPageTableMemory();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
@@ -59869,6 +59958,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
+  vulkan.CheckBdaPageTableMemory();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();

@@ -565,10 +565,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	EXIT_NOT_IMPLEMENTED(supported2.features.shaderInt64 != VK_TRUE);
 	EXIT_NOT_IMPLEMENTED(supported2.features.vertexPipelineStoresAndAtomics != VK_TRUE);
 	EXIT_NOT_IMPLEMENTED(supported2.features.dualSrcBlend != VK_TRUE);
+	const auto queue_flags = physical_device.getQueueFamilyProperties()[queue_family].queueFlags;
+	graphics.sparse_buffers_enabled =
+	    supported2.features.sparseBinding && supported2.features.sparseResidencyBuffer &&
+	    graphics.physical_device_properties.sparseProperties.residencyNonResidentStrict &&
+	    (queue_flags & vk::QueueFlagBits::eSparseBinding);
 	vk::PhysicalDeviceFeatures device_features {};
 	device_features.fragmentStoresAndAtomics = VK_TRUE;
 	device_features.samplerAnisotropy        = VK_TRUE;
 	device_features.robustBufferAccess       = VK_TRUE;
+	device_features.sparseBinding            = graphics.sparse_buffers_enabled;
+	device_features.sparseResidencyBuffer    = graphics.sparse_buffers_enabled;
 #if !defined(__APPLE__)
 	device_features.depthBounds = VK_TRUE; // unsupported by MoltenVK
 	device_features.depthClamp  = VK_TRUE;

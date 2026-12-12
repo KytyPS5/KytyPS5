@@ -24,6 +24,7 @@ struct GraphicContext;
 
 enum class MemoryUsage : uint8_t {
 	DeviceLocal,
+	Sparse,
 	Upload,
 	Download,
 	Stream,
@@ -68,6 +69,8 @@ public:
 	void CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
 	              uint64_t destination_offset, uint64_t size);
 	void Fill(uint64_t offset, uint64_t size, uint32_t value);
+	[[nodiscard]] bool IsSparse() const noexcept { return !m_sparse_chunks.empty(); }
+	void               CommitSparse(uint64_t offset, uint64_t size);
 
 	// BufferCache state lives directly on the resource.
 	bool   is_deleted   = false;
@@ -90,6 +93,7 @@ private:
 	vk::DeviceAddress             m_device_address = 0;
 	vk::Buffer                    m_buffer     = nullptr;
 	VmaAllocation                 m_allocation = nullptr;
+	std::vector<VmaAllocation>    m_sparse_chunks;
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

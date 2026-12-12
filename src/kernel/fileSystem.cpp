@@ -23,10 +23,12 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::LibKernel::FileSystem {
@@ -1156,6 +1158,9 @@ int64_t KYTY_SYSV_ABI KernelLseek(int d, int64_t offset, int whence) {
 	return static_cast<int64_t>(position);
 }
 
+static std::mutex                              g_chmod_mutex;
+static std::unordered_map<std::string, uint16_t> g_chmod_modes;
+
 int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 	PRINT_NAME();
 
@@ -1171,7 +1176,42 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		return OK;
 	}
 
-	return StatHostPath(g_mount_points->ResolvePath(path), sb);
+	int ret = OK;
+	if (IsRandomDevice(path)) {
+		*sb = {.st_mode = 0020644u};
+	} else {
+		ret = StatHostPath(g_mount_points->ResolvePath(path), sb);
+	}
+	if (ret == OK) {
+		std::lock_guard lock(g_chmod_mutex);
+		if (const auto it = g_chmod_modes.find(path); it != g_chmod_modes.end()) {
+			sb->st_mode = (sb->st_mode & ~07777u) | it->second;
+		}
+	}
+	return ret;
+}
+
+int KYTY_SYSV_ABI KernelChmod(const char* path, uint16_t mode) {
+	PRINT_NAME();
+
+	if (path == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	LOGF("\t KernelChmod: %s, mode = 0%o\n", path, mode);
+
+	FileStat st {};
+	const int ret = KernelStat(path, &st);
+	if (ret != OK) {
+		return ret;
+	}
+
+	{
+		std::lock_guard lock(g_chmod_mutex);
+		g_chmod_modes[path] = static_cast<uint16_t>(mode & 07777u);
+	}
+
+	return OK;
 }
 
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {

@@ -309,6 +309,25 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeletePushContext(int         user_co
 	return 0;
 }
 
+struct NpWebApi2PushEventFilter {
+	int lib_ctx_id = 0;
+};
+
+struct NpWebApi2PushEventCallback {
+	int   user_context_id = 0;
+	int   filter_id       = 0;
+	void* callback        = nullptr;
+	void* user_arg        = nullptr;
+	bool  in_flight       = false;
+	bool  pending_remove  = false;
+};
+
+static std::mutex                              g_push_event_mutex;
+static std::map<int, NpWebApi2PushEventFilter>   g_push_event_filters;
+static std::map<int, NpWebApi2PushEventCallback> g_push_event_callbacks;
+static int                                     g_next_filter_id   = 1;
+static int                                     g_next_callback_id = 1;
+
 static int KYTY_SYSV_ABI NpWebApi2PushEventCreateFilter(int lib_ctx_id, int handle_id,
                                                         const char* np_service_name,
                                                         uint32_t    np_service_label,
@@ -323,9 +342,21 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventCreateFilter(int lib_ctx_id, int hand
 	LOGF("\t filter_param     = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(filter_param));
 	LOGF("\t filter_param_num = %" PRIu64 "\n", filter_param_num);
 
-	static int filter_id = 1;
+	if (lib_ctx_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_LIB_CONTEXT_ID;
+	}
 
-	return filter_id++;
+	{
+		std::lock_guard lock(g_np_webapi2_context_mutex);
+		if (g_np_webapi2_contexts.find(lib_ctx_id) == g_np_webapi2_contexts.end()) {
+			return NP_WEBAPI2_ERROR_LIB_CONTEXT_NOT_FOUND;
+		}
+	}
+
+	std::lock_guard lock(g_push_event_mutex);
+	const int       filter_id        = g_next_filter_id++;
+	g_push_event_filters[filter_id]  = {lib_ctx_id};
+	return filter_id;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterCallback(int user_context_id, int filter_id,
@@ -337,9 +368,19 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventRegisterCallback(int user_context_id,
 	LOGF("\t callback        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(callback));
 	LOGF("\t user_arg        = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
 
-	static int callback_id = 1;
+	if (user_context_id <= 0 || filter_id <= 0 || callback == nullptr) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
 
-	return callback_id++;
+	std::lock_guard lock(g_push_event_mutex);
+	if (g_push_event_filters.find(filter_id) == g_push_event_filters.end()) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	const int callback_id             = g_next_callback_id++;
+	g_push_event_callbacks[callback_id] = {user_context_id, filter_id, callback, user_arg, false,
+	                                       false};
+	return callback_id;
 }
 
 static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteFilter(int lib_ctx_id, int filter_id) {
@@ -348,6 +389,20 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventDeleteFilter(int lib_ctx_id, int filt
 	LOGF("\t lib_ctx_id = %d\n", lib_ctx_id);
 	LOGF("\t filter_id  = %d\n", filter_id);
 
+	if (lib_ctx_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_LIB_CONTEXT_ID;
+	}
+	if (filter_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	std::lock_guard lock(g_push_event_mutex);
+	const auto      it = g_push_event_filters.find(filter_id);
+	if (it == g_push_event_filters.end() || it->second.lib_ctx_id != lib_ctx_id) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	g_push_event_filters.erase(it);
 	return 0;
 }
 
@@ -358,6 +413,21 @@ static int KYTY_SYSV_ABI NpWebApi2PushEventUnregisterCallback(int user_context_i
 	LOGF("\t user_context_id = %d\n", user_context_id);
 	LOGF("\t callback_id     = %d\n", callback_id);
 
+	if (user_context_id <= 0 || callback_id <= 0) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	std::lock_guard lock(g_push_event_mutex);
+	const auto      it = g_push_event_callbacks.find(callback_id);
+	if (it == g_push_event_callbacks.end() || it->second.user_context_id != user_context_id) {
+		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+	}
+
+	if (it->second.in_flight) {
+		it->second.pending_remove = true;
+	} else {
+		g_push_event_callbacks.erase(it);
+	}
 	return 0;
 }
 

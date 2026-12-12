@@ -150,7 +150,8 @@ void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t s
 // pages whose host view refuses the write. Returns false only when a page is neither writable nor
 // backed, which leaves the caller to report the short transfer.
 // Copies into a guest view page by page, through the backing store when the view refuses the
-// write. Returns the bytes deposited: a page that is neither writable nor backed ends the copy.
+// write; a page taken that way has its GPU copies dropped first, since no write fault runs.
+// Returns the bytes deposited: a page that is neither writable nor backed ends the copy.
 uint64_t               WriteGuestMemory(uint64_t vaddr, const void* data, uint64_t size);
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;

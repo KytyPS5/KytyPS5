@@ -55256,6 +55256,11 @@ void CheckRenderAttachmentExtent() {
           depth_view.width == 1440 && depth_view.height == 900,
           "render area was not clamped to the native depth view");
 
+  const auto guest_view = ClampRenderAreaToImageView({1440, 900}, {1448, 900, 1}, 0);
+  Require("RenderAttachmentExtent", "larger cached image",
+          guest_view.width == 1440 && guest_view.height == 900,
+          "render area exceeded the guest target extent");
+
   const auto mip_level = ClampRenderAreaToImageView({2880, 1800}, {2880, 1800, 1}, 1);
   Require("RenderAttachmentExtent", "selected mip extent",
           mip_level.width == 1440 && mip_level.height == 900,

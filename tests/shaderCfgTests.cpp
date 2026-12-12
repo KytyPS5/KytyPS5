@@ -2334,7 +2334,7 @@ void TestNewShaderRecompilerF64AluEncodings() {
   }
   for (const auto [opcode, expected] : {
       std::pair{0x17u, Opcode::V_TRUNC_F64}, std::pair{0x18u, Opcode::V_CEIL_F64},
-      std::pair{0x1au, Opcode::V_FLOOR_F64}}) {
+      std::pair{0x1au, Opcode::V_FLOOR_F64}, std::pair{0x31u, Opcode::V_RSQ_F64}}) {
     for (const bool vop3 : {false, true}) {
       const std::array<uint32_t, 2> words = vop3
           ? std::array<uint32_t, 2>{EncodeVop3Word0(0x180 + opcode, 1, 0, 1),
@@ -2345,7 +2345,7 @@ void TestNewShaderRecompilerF64AluEncodings() {
       Check(decoded.opcode == expected && decoded.word_count == (vop3 ? 2u : 1u) &&
                 decoded.dst.reg == 1 && decoded.src0.reg == (vop3 ? 8u : 2u) &&
                 decoded.src0.absolute == vop3 && decoded.src0.negate == vop3,
-            "FP64 rounding lost its VOP1/VOP3 encoding, odd pair, or source modifiers");
+            "FP64 unary lost its VOP1/VOP3 encoding, odd pair, or source modifiers");
     }
     for (const uint32_t source : {249u, 250u}) {
       const uint32_t invalid[] = {EncodeVop1(opcode, 1, source),
@@ -2353,7 +2353,7 @@ void TestNewShaderRecompilerF64AluEncodings() {
       Instruction decoded;
       DecodeInstruction(invalid, 0, decoded);
       Check(decoded.opcode == Opcode::UNSUPPORTED,
-            "FP64 rounding accepted unsupported SDWA or DPP encoding");
+            "FP64 unary accepted unsupported SDWA or DPP encoding");
     }
   }
 }

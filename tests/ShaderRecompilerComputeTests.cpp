@@ -25908,6 +25908,7 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::V_CVT_F64_F32:
   case Opcode::V_CVT_F64_U32:
   case Opcode::V_RCP_F64:
+  case Opcode::V_RSQ_F64:
   case Opcode::V_FRACT_F64:
   case Opcode::V_MUL_F64:
   case Opcode::V_FMA_F64:
@@ -34435,6 +34436,83 @@ TestCase VectorRoundF64EdgesAndModifiers() {
                   O::V_TRUNC_F64, O::V_CEIL_F64, O::V_FLOOR_F64, O::V_CMP_EQ_F64,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.required_spirv = {"OpCapability Float64", "OpTypeFloat 64", "Trunc", "Ceil", "Floor"};
+  return test;
+}
+
+TestCase VectorRsqF64CapturedAndEdges() {
+  using O = ShaderOpcode;
+  struct Finite {
+    uint64_t source;
+    uint64_t scale;
+    float expected;
+  };
+  constexpr uint64_t one = 0x3ff0000000000000ull, sign = 0x8000000000000000ull;
+  constexpr uint64_t infinity = 0x7ff0000000000000ull;
+  constexpr std::array<Finite, 6> finite{{
+      {0x4010000000000000ull, one, 0.5f},
+      {0x3fd0000000000000ull, one, 2.0f},
+      {0x3fbc71c71c71c71cull, one, 3.0f},
+      {0x4000000000000000ull, one, 0.70710677f},
+      {0x7fd0000000000000ull, 0x5fe0000000000000ull, 1.0f},
+      {0x0010000000000000ull, 0x2000000000000000ull, 1.0f}}};
+  constexpr std::array<std::array<uint64_t, 2>, 3> exact{{
+      {0, infinity}, {sign, infinity | sign}, {infinity, 0}}};
+  constexpr std::array<uint64_t, 4> invalid{
+      0xc010000000000000ull, infinity | sign, 0x7ff8123456789abcull, 0x7ff0000000000001ull};
+  constexpr u32 captured = 0x7e0c6303u;
+  TestCase test;
+  test.name = "VectorRsqF64CapturedAndEdges";
+  const auto load_pair = [&](u32 reg, uint64_t bits) {
+    for (u32 word = 0; word < 2; word++) {
+      AppendVMovU32(&test.code, 30, static_cast<u32>(test.initial.size()) * 4);
+      AppendBufferLoadDword(&test.code, reg + word, 30);
+      test.initial.push_back(u32(bits >> (word * 32)));
+    }
+  };
+  const auto store = [&](u32 reg, u32 expected) {
+    AppendStoreVgpr(&test.code, reg, static_cast<u32>(test.expected.size()));
+    test.expected.push_back(expected);
+  };
+  for (const auto& item : finite) {
+    load_pair(3, item.source);
+    load_pair(8, item.scale);
+    test.code.push_back(captured);
+    AppendVop3(&test.code, 0x165, 10, Vgpr(6), Vgpr(8));
+    test.code.push_back(EncodeVop1(0x0f, 12, Vgpr(10)));
+    store(12, std::bit_cast<u32>(item.expected));
+  }
+  for (const auto& [source, expected] : exact) {
+    load_pair(3, source);
+    test.code.push_back(captured);
+    store(6, u32(expected));
+    store(7, u32(expected >> 32));
+  }
+  AppendVMovLiteral(&test.code, 13, 0x7ff80000u);
+  for (const auto source : invalid) {
+    load_pair(3, source);
+    test.code.push_back(captured);
+    test.code.push_back(EncodeVop2(0x1b, 7, Vgpr(13), 7));
+    store(7, 0x7ff80000u);
+  }
+  load_pair(3, 0xc010000000000000ull);
+  AppendVop3(&test.code, 0x1b1, 1, Vgpr(3), 0, 0, 1);
+  test.code.push_back(EncodeVop1(0x0f, 12, Vgpr(1)));
+  store(12, std::bit_cast<u32>(0.5f));
+  AppendVMovLiteral(&test.code, 6, 0x11111111u);
+  AppendVMovLiteral(&test.code, 7, 0x22222222u);
+  test.code.push_back(EncodeSop1(0x04, 12, 126));
+  test.code.push_back(EncodeSop1(0x04, 126, InlineU32(0)));
+  test.code.push_back(captured);
+  test.code.push_back(EncodeSop1(0x04, 126, 12));
+  store(6, 0x11111111u);
+  store(7, 0x22222222u);
+  AppendEnd(&test.code);
+  test.expected.insert(test.expected.end(), test.initial.begin() + test.expected.size(),
+                       test.initial.end());
+  test.opcodes = {O::V_MOV_B32,     O::S_MOV_B64,     O::BUFFER_LOAD_DWORD, O::V_RSQ_F64,
+                  O::V_MUL_F64,     O::V_CVT_F32_F64, O::V_AND_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"OpCapability Float64", "OpTypeFloat 64", "InverseSqrt"};
   return test;
 }
 
@@ -50785,6 +50863,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorFractF64CapturedAndEdges);
   AddCase(VectorMinMaxF64CapturedAndEdges);
   AddCase(VectorRoundF64EdgesAndModifiers);
+  AddCase(VectorRsqF64CapturedAndEdges);
   AddCase(VectorFractF64CapturedChainRuntimeExec);
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
@@ -58764,6 +58843,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorFractF64CapturedAndEdges());
     RunCase(&vulkan, VectorMinMaxF64CapturedAndEdges());
     RunCase(&vulkan, VectorRoundF64EdgesAndModifiers());
+    RunCase(&vulkan, VectorRsqF64CapturedAndEdges());
     RunCase(&vulkan, VectorFractF64CapturedChainRuntimeExec());
     RunCase(&vulkan, VectorF64ModesModifiersAndExec());
     return 0;

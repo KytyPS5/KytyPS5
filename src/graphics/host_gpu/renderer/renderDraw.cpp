@@ -469,8 +469,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              buffer.Handle());
 		const auto extent = ClampRenderAreaToImageView(target.Extent(), image.backing.extent,
 		                                               target.desc.view_info.base_level);
-		state.width       = extent.width;
-		state.height      = extent.height;
+		state.width       = std::min(state.width, extent.width);
+		state.height      = std::min(state.height, extent.height);
 		state.num_layers  = std::min(state.num_layers, view.layer_count);
 		state.num_color_attachments = std::max(state.num_color_attachments, target.target_slot + 1);
 		auto& attachment            = state.color_attachments[target.target_slot];
@@ -537,8 +537,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		const auto view_extent = ClampRenderAreaToImageView(
 		    {depth.desc.info.extent.width, depth.desc.info.extent.height}, image.backing.extent,
 		    view.base_level);
-		state.width  = view_extent.width;
-		state.height = view_extent.height;
+		state.width               = std::min(state.width, view_extent.width);
+		state.height              = std::min(state.height, view_extent.height);
 		state.num_layers          = std::min(state.num_layers, view.layer_count);
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;

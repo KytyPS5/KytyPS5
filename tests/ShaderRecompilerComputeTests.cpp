@@ -489,10 +489,21 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  static void RegisterHtileMeta(TextureCache &cache, ImageInfo depth,
+                                GuestRange range) {
+    depth.metadata.kind = ImageMetadataKind::Htile;
+    depth.metadata.range = range;
     std::lock_guard lock(cache.m_lock);
-    auto &metadata = cache.m_surface_metas[address];
+    auto &metadata = cache.m_surface_metas[range.address];
     metadata.clear_mask.reset();
+    metadata.owner = cache.InsertImage(depth);
+  }
+
+  static void MoveHtileOwner(TextureCache &cache, uint64_t address,
+                             uint64_t new_address) {
+    std::lock_guard lock(cache.m_lock);
+    const auto owner = cache.m_surface_metas.at(address).owner;
+    cache.m_slot_images[owner].info.metadata.range.address = new_address;
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -7051,6 +7062,14 @@ public:
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
     constexpr uint64_t mixed_meta = 0x0000000204202200ull;
+    constexpr uint64_t single_meta = 0x0000000204202400ull;
+    constexpr uint64_t layered_meta = 0x0000000204202500ull;
+    constexpr uint64_t moved_meta = 0x0000000204202600ull;
+    constexpr uint64_t paired_meta = 0x0000000204202700ull;
+    constexpr uint64_t layer_size = 0x8000;
+    constexpr uint32_t layer_records = layer_size / 16;
+    constexpr uint32_t image_layers = 3;
+    constexpr uint32_t viewed_layers = 2;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -7059,10 +7078,31 @@ public:
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
     auto &texture_cache = context.GetTextureCache();
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
+    ImageInfo depth{};
+    depth.data = {0x0000000204210000ull, 0x10000};
+    depth.pixel_format = vk::Format::eD16Unorm;
+    depth.guest_format = Prospero::BufferFormat::k16UNorm;
+    depth.type = Prospero::ImageType::kColor2D;
+    depth.extent = {256, 128, 1};
+    depth.resources = {1, 1};
+    depth.pitch = 256;
+    depth.bytes_per_block = 2;
+    depth.samples = 1;
+    depth.tile_mode = Prospero::TileMode::kDepth;
+    depth.UpdateSize();
+    for (const auto address : {read_only_meta, read_write_meta, write_only_meta,
+                               mixed_meta, single_meta, moved_meta,
+                               paired_meta}) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                                {address, layer_size});
+    }
+    TextureCacheTestAccess::MoveHtileOwner(texture_cache, moved_meta,
+                                           moved_meta + layer_size);
+    depth.data.size *= image_layers;
+    depth.resources.layers = image_layers;
+    depth.UpdateSize();
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                              {layered_meta, layer_size * viewed_layers});
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -7087,7 +7127,8 @@ public:
 
     const auto MakeInput = [](uint64_t address, bool read, bool written,
                               ShaderModule &module,
-                              ShaderRecompiler::IR::ResourceSnapshot &snapshot) {
+                              ShaderRecompiler::IR::ResourceSnapshot &snapshot,
+                              uint32_t records = layer_records) {
       auto &program = module.info;
       program.stage = ShaderType::Compute;
       ShaderRecompiler::IR::BufferResource resource{};
@@ -7099,7 +7140,7 @@ public:
       ShaderBufferResource descriptor{};
       descriptor.UpdateAddress48(address);
       descriptor.fields[1] |= 16u << 16u;
-      descriptor.fields[2] = 8;
+      descriptor.fields[2] = records;
       descriptor.fields[3] =
           DstSel(4, 5, 6, 7) |
           (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt)
@@ -7153,6 +7194,60 @@ public:
             write_only_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
+
+    const auto ConsumesFill = [&](uint64_t address, uint32_t records) {
+      ShaderModule program;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      const auto input =
+          MakeInput(address, false, true, program, snapshot, records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      Require(name, "clear kept", texture_cache.IsMetaCleared(address, 0),
+              "a fill at an HTile base did not mark a pending clear");
+      (void)texture_cache.TouchMeta(address, 0, false);
+      return consumed;
+    };
+    Require(name, "part of a layer preserved",
+            !ConsumesFill(single_meta, layer_records / 4),
+            "a fill smaller than an HTile layer was dropped");
+    Require(name, "write past the layers preserved",
+            !ConsumesFill(single_meta, layer_records * 2) &&
+                !ConsumesFill(layered_meta, layer_records * (image_layers + 1)),
+            "a fill larger than the image's HTile was dropped");
+    Require(name, "moved owner preserved",
+            !ConsumesFill(moved_meta, layer_records),
+            "a fill of a range its depth image left was dropped");
+    Require(name, "whole layers consumed",
+            ConsumesFill(layered_meta, layer_records) &&
+                ConsumesFill(layered_meta, layer_records * image_layers),
+            "a fill of whole HTile layers was not consumed");
+
+    const auto ConsumesFills = [&](uint32_t first_records,
+                                   uint32_t second_records) {
+      ShaderModule program;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(single_meta, false, true, program, snapshot,
+                      first_records);
+      const auto input = MakeInput(paired_meta, false, true, program, snapshot,
+                                   second_records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      const bool first = texture_cache.IsMetaCleared(single_meta, 0);
+      const bool second = texture_cache.IsMetaCleared(paired_meta, 0);
+      (void)texture_cache.TouchMeta(single_meta, 0, false);
+      (void)texture_cache.TouchMeta(paired_meta, 0, false);
+      return std::array{consumed, first, second};
+    };
+    Require(name, "two whole ranges consumed",
+            ConsumesFills(layer_records, layer_records) ==
+                std::array{true, true, true},
+            "a dispatch that fills two HTile ranges did not clear both");
+    Require(name, "second range kept",
+            ConsumesFills(layer_records, layer_records / 4) ==
+                std::array{false, true, true},
+            "a dispatch that fills part of a second range was dropped");
 
     // PPSA20955 reuses a depth target's memory for counters, so a dispatch
     // clearing them writes a plain buffer at a stale HTile base.

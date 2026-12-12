@@ -76,23 +76,17 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 	}
 
+	bool cleared       = false;
+	bool only_metadata = true;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource = program.info.buffers[i];
-		if (resource.written) {
+		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			// Games reuse the memory of HTile ranges for other data, and a cached depth image
-			// can outlive that reuse. Only a write of exactly the live HTile range is a
-			// metadata clear; consuming any other drops the dispatch's real writes (a work
-			// queue that is then never reset hangs the GPU, a larger buffer is never filled).
-			const auto base      = descriptor.Base48();
-			const auto meta_size = cache.MetaRangeSize(base);
-			if (meta_size != 0 && descriptor.GetSize() == meta_size && cache.ClearMeta(base)) {
-				return true;
-			}
+			cleared |= cache.ClearMeta(descriptor.Base48());
+			only_metadata &= cache.IsMetaLayerWrite(descriptor.Base48(), descriptor.GetSize());
 		}
 	}
-	return false;
+	return cleared && only_metadata;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,

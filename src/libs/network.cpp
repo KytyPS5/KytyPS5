@@ -1423,10 +1423,10 @@ int KYTY_SYSV_ABI NetPoolCreate(const char* name, int size, int flags) {
 
 	EXIT_IF(g_net == nullptr);
 
-	EXIT_NOT_IMPLEMENTED(flags != 0);
 	if (size <= 0) {
 		return NET_ERROR_EINVAL;
 	}
+	EXIT_NOT_IMPLEMENTED(flags != 0);
 
 	int id = g_net->PoolCreate(name, size);
 

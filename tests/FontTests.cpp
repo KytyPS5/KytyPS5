@@ -148,6 +148,39 @@ TEST(Font, NullHandleAndCharacterAreRejected) {
 	EXPECT_EQ(level, 0);
 }
 
+TEST(Font, BrokenGameFontsAreRejected) {
+	constexpr int FONT_ERROR_NO_SUPPORT_CODE = static_cast<int>(0x80460041u);
+
+	Loader::SymbolDatabase symbols;
+	Libs::InitFont_1(&symbols);
+	const auto open_memory =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, const void*, uint32_t, const void*, void**)>(
+	        symbols.FindByNid("KXUpebrFk1U", Loader::SymbolType::Func)->vaddr);
+	const auto get_kerning =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, uint32_t, uint32_t, float*)>(
+	        symbols.FindByNid("sDuhHGNhHvE", Loader::SymbolType::Func)->vaddr);
+
+	void* font = nullptr;
+	for (const uint8_t offset: {0x10, 0x7f, 0xff}) {
+		const uint8_t collection[16] = {'t', 't', 'c', 'f', 0, 1, 0, 0, 0, 0, 0, 1, offset};
+		EXPECT_EQ(open_memory(nullptr, collection, sizeof(collection), nullptr, &font), 0);
+	}
+
+	std::ifstream        file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf", std::ios::binary);
+	std::vector<uint8_t> data {std::istreambuf_iterator<char>(file), {}};
+	const uint8_t        ascii_group[] = {0, 0, 0, 0x20, 0, 0, 0, 0x7e, 0, 0, 0, 3};
+	const uint8_t        first_glyph[] = {0xff, 0xff, 0xff, 0xe1};
+	const auto           group         = std::search(data.begin(), data.end(), std::begin(ascii_group),
+	                                                 std::end(ascii_group));
+	ASSERT_NE(group, data.end());
+	std::copy(std::begin(first_glyph), std::end(first_glyph), group + 8);
+	ASSERT_EQ(open_memory(nullptr, data.data(), static_cast<uint32_t>(data.size()), nullptr, &font),
+	          0);
+	float kerning[4] {};
+	EXPECT_EQ(get_kerning(font, 'A', 'B', kerning), 0);
+	EXPECT_EQ(get_kerning(font, '?', '?', kerning), FONT_ERROR_NO_SUPPORT_CODE);
+}
+
 TEST(Font, SystemFontDrawsOtherScripts) {
 	constexpr int      FONT_ERROR_NO_SUPPORT_CODE = static_cast<int>(0x80460041u);
 	constexpr uint32_t SYSTEM_FONT_SET            = 0x18070044u;

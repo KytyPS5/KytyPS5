@@ -761,12 +761,21 @@ static const std::vector<uint8_t>& fallback_font_data(bool bold, bool italic) {
 
 static bool init_font_info(stbtt_fontinfo* info, const uint8_t* data, size_t size) {
 	constexpr size_t MIN_FONT_HEADER_SIZE = 16;
+	constexpr size_t FACE_HEADER_SIZE     = 12;
+	constexpr size_t TABLE_COUNT_OFFSET   = 4;
+	constexpr size_t TABLE_RECORD_SIZE    = 16;
 
 	if (data == nullptr || size < MIN_FONT_HEADER_SIZE) {
 		return false;
 	}
 	const int offset = stbtt_GetFontOffsetForIndex(data, 0);
-	return offset >= 0 && stbtt_InitFont(info, data, offset) != 0;
+	if (offset < 0 || static_cast<size_t>(offset) > size - FACE_HEADER_SIZE) {
+		return false;
+	}
+	const auto*  table_count = data + offset + TABLE_COUNT_OFFSET;
+	const size_t tables_size = (table_count[0] * 256u + table_count[1]) * TABLE_RECORD_SIZE;
+	return tables_size <= size - FACE_HEADER_SIZE - static_cast<size_t>(offset) &&
+	       stbtt_InitFont(info, data, offset) != 0;
 }
 
 static bool init_stb_font(FontState* font, const uint8_t* data, uint32_t size) {
@@ -2246,7 +2255,9 @@ int KYTY_SYSV_ABI FontGetKerning(FontHandle font_handle, uint32_t pre_code, uint
 	if (left <= 0 || left >= font->font_info.numGlyphs ||
 	    right <= 0 || right >= font->font_info.numGlyphs) {
 		const auto drawn = [&](uint32_t value) {
-			return static_cast<uint32_t>(find_glyph(font, value).code) == value;
+			const auto [info, glyph_code] = find_glyph(font, value);
+			return static_cast<uint32_t>(glyph_code) == value &&
+			       stbtt_FindGlyphIndex(info, glyph_code) != 0;
 		};
 		return drawn(pre_code) && drawn(code) ? OK : FONT_ERROR_NO_SUPPORT_CODE;
 	}

@@ -15,7 +15,9 @@ namespace {
 
 using namespace Libs::LibKernel;
 
+constexpr int64_t EPOCH  = 0;
 constexpr int64_t WINTER = 1767225600;
+constexpr int64_t SPRING = 1773532800;
 constexpr int64_t SUMMER = 1782864000;
 constexpr int64_t HOUR   = 3600;
 
@@ -65,8 +67,12 @@ void CheckConversion(int64_t utc, int64_t standard, int64_t daylight, int64_t zo
 
 TEST(TimeZone, ConversionsUseTheSummerTimeOfTheGivenTime) {
 	ASSERT_TRUE(EASTERN_SET);
-	CheckConversion(WINTER, -5 * HOUR, 0, HOUR);
-	CheckConversion(SUMMER, -5 * HOUR, HOUR, HOUR);
+	for (const int64_t time: {EPOCH, WINTER}) {
+		CheckConversion(time, -5 * HOUR, 0, HOUR);
+	}
+	for (const int64_t time: {SPRING, SUMMER}) {
+		CheckConversion(time, -5 * HOUR, HOUR, HOUR);
+	}
 	EXPECT_EQ(KernelConvertLocaltimeToUtc(WINTER, 0, nullptr, nullptr, nullptr), OK);
 }
 
@@ -89,5 +95,14 @@ TEST(TimeZone, TheZoneIsInMinutesEastOfUtc) {
 	CheckConversion(SUMMER, 3 * HOUR, 0, 0);
 	ASSERT_TRUE(SetTimeZone("EST5EDT"));
 }
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+TEST(TimeZone, SummerTimeCanBeHalfAnHour) {
+	ASSERT_TRUE(SetTimeZone("LHST-10:30LHDT-11,M10.1.0,M4.1.0"));
+	CheckConversion(WINTER, 21 * HOUR / 2, HOUR / 2, HOUR / 2);
+	CheckConversion(SUMMER, 21 * HOUR / 2, 0, HOUR / 2);
+	ASSERT_TRUE(SetTimeZone("EST5EDT"));
+}
+#endif
 
 } // namespace

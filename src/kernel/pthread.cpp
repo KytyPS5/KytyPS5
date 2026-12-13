@@ -3703,11 +3703,8 @@ int KYTY_SYSV_ABI KernelGettimeofday(KernelTimeval* tp) {
 	return KERNEL_ERROR_EINVAL;
 }
 
-HostTimeZone GetHostTimeZone(int64_t utc_time) {
-	constexpr int64_t LAST_HOST_TIME = 32503679999;
-
-	const auto time = static_cast<std::time_t>(std::clamp<int64_t>(utc_time, 0, LAST_HOST_TIME));
-	std::tm    local {};
+static int64_t GetHostUtcOffset(std::time_t time) {
+	std::tm local {};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	_localtime64_s(&local, &time);
 #else
@@ -3718,14 +3715,23 @@ HostTimeZone GetHostTimeZone(int64_t utc_time) {
 	const std::chrono::sys_seconds local_time = date + std::chrono::hours {local.tm_hour} +
 	                                            std::chrono::minutes {local.tm_min} +
 	                                            std::chrono::seconds {local.tm_sec};
-	const int64_t                  daylight   = (local.tm_isdst > 0 ? 3600 : 0);
-	return {local_time.time_since_epoch().count() - time - daylight, daylight};
+	return local_time.time_since_epoch().count() - time;
 }
 
-static int64_t GetZoneDaylightSeconds(int64_t utc_time) {
-	constexpr int64_t HALF_YEAR = 182ll * 24 * 60 * 60;
-	return std::max(GetHostTimeZone(utc_time).daylight_sec,
-	                GetHostTimeZone(utc_time + HALF_YEAR).daylight_sec);
+HostTimeZone GetHostTimeZone(int64_t utc_time) {
+	constexpr int64_t LAST_HOST_TIME = 32503679999;
+	constexpr int64_t QUARTER_YEAR   = 91ll * 24 * 60 * 60;
+
+	const auto time     = std::clamp<int64_t>(utc_time, 0, LAST_HOST_TIME);
+	const auto offset   = GetHostUtcOffset(time);
+	auto       standard = offset;
+	auto       summer   = offset;
+	for (int quarter = 1; quarter < 4; quarter++) {
+		const auto other = GetHostUtcOffset(time + quarter * QUARTER_YEAR);
+		standard         = std::min(standard, other);
+		summer           = std::max(summer, other);
+	}
+	return {standard, offset - standard, summer - standard};
 }
 
 int KYTY_SYSV_ABI KernelGettimezone(KernelTimezone* tz) {
@@ -3759,7 +3765,7 @@ int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t  local_time, int64_t /*res
 		st->dst_sec  = static_cast<uint32_t>(zone.daylight_sec);
 	}
 	if (dst_seconds != nullptr) {
-		*dst_seconds = static_cast<int32_t>(GetZoneDaylightSeconds(utc));
+		*dst_seconds = static_cast<int32_t>(zone.daylight_shift_sec);
 	}
 
 	return OK;
@@ -3779,7 +3785,7 @@ int KYTY_SYSV_ABI KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_t
 		st->dst_sec  = static_cast<uint32_t>(zone.daylight_sec);
 	}
 	if (dst_sec != nullptr) {
-		*dst_sec = static_cast<uint64_t>(GetZoneDaylightSeconds(utc_time));
+		*dst_sec = static_cast<uint64_t>(zone.daylight_shift_sec);
 	}
 
 	return OK;

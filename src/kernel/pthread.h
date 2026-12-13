@@ -58,6 +58,7 @@ struct KernelTimesec {
 struct HostTimeZone {
 	int64_t standard_sec;
 	int64_t daylight_sec;
+	int64_t daylight_shift_sec;
 };
 
 HostTimeZone GetHostTimeZone(int64_t utc_time);

@@ -8,6 +8,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <vector>
+
 namespace {
 
 namespace LibKernel = Libs::LibKernel;
@@ -58,6 +66,68 @@ TEST(KernelThread, ThreadsWithoutACpuSetTakeTheCreatorsCpus) {
 	EXPECT_EQ(child_affinity(&attr), 0x3u);
 	EXPECT_EQ(LibKernel::PthreadAttrDestroy(&attr), 0);
 	EXPECT_EQ(LibKernel::PthreadSetaffinity(LibKernel::PthreadSelf(), 0x1fff), 0);
+}
+
+struct Broadcast {
+	LibKernel::PthreadMutex mutex   = nullptr;
+	LibKernel::PthreadCond  cond    = nullptr;
+	int                     waiting = 0;
+	std::atomic_int         woken   = 0;
+};
+
+void* KYTY_SYSV_ABI WaitForBroadcast(void* arg) {
+	auto* broadcast = static_cast<Broadcast*>(arg);
+	LibKernel::PthreadMutexLock(&broadcast->mutex);
+	broadcast->waiting++;
+	LibKernel::PthreadCondWait(&broadcast->cond, &broadcast->mutex);
+	LibKernel::PthreadMutexUnlock(&broadcast->mutex);
+	broadcast->woken++;
+	return nullptr;
+}
+
+std::vector<std::unique_ptr<uint8_t[]>> OverwriteFreedMemory() {
+	std::vector<std::unique_ptr<uint8_t[]>> blocks;
+	for (size_t size = 320; size <= 448; size += 16) {
+		for (int i = 0; i < 128; i++) {
+			blocks.push_back(std::make_unique<uint8_t[]>(size));
+			std::memset(blocks.back().get(), 0xff, size);
+		}
+	}
+	return blocks;
+}
+
+TEST(KernelThread, AConditionCanBeDestroyedRightAfterABroadcast) {
+	constexpr int THREADS   = 32;
+	auto*         broadcast = new Broadcast;
+	ASSERT_EQ(LibKernel::PthreadMutexInit(&broadcast->mutex, nullptr, nullptr), 0);
+	ASSERT_EQ(LibKernel::PthreadCondInit(&broadcast->cond, nullptr, nullptr), 0);
+
+	std::array<LibKernel::Pthread, THREADS> threads {};
+	for (auto& thread: threads) {
+		ASSERT_EQ(LibKernel::PthreadCreate(&thread, nullptr, WaitForBroadcast, broadcast, "Waiter"), 0);
+	}
+	LibKernel::PthreadMutexLock(&broadcast->mutex);
+	while (broadcast->waiting != THREADS) {
+		LibKernel::PthreadMutexUnlock(&broadcast->mutex);
+		std::this_thread::yield();
+		LibKernel::PthreadMutexLock(&broadcast->mutex);
+	}
+	EXPECT_EQ(LibKernel::PthreadCondBroadcast(&broadcast->cond), 0);
+	EXPECT_EQ(LibKernel::PthreadCondDestroy(&broadcast->cond), 0);
+	const auto blocks = OverwriteFreedMemory();
+	LibKernel::PthreadMutexUnlock(&broadcast->mutex);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (broadcast->woken != THREADS && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::yield();
+	}
+	ASSERT_EQ(broadcast->woken, THREADS);
+
+	for (auto* thread: threads) {
+		EXPECT_EQ(LibKernel::PthreadJoin(thread, nullptr), 0);
+	}
+	EXPECT_EQ(LibKernel::PthreadMutexDestroy(&broadcast->mutex), 0);
+	delete broadcast;
 }
 
 } // namespace

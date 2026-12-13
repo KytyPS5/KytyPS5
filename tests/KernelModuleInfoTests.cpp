@@ -5,6 +5,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "kernel/memory.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
@@ -241,6 +242,30 @@ TEST(RuntimeLinker, BindsImportsByNidLibraryAndModuleName) {
 	EXPECT_EQ(address, nullptr);
 }
 
+TEST(RuntimeLinker, UnloadsAModuleThatDestroyedItsLocks) {
+	using namespace Libs::LibKernel;
+	auto* program = LoadModule("locks.prx");
+	struct Locks {
+		PthreadMutex  mutex;
+		PthreadMutex  held_mutex;
+		PthreadCond   cond;
+		PthreadRwlock rwlock;
+	};
+	auto* locks = reinterpret_cast<Locks*>(program->base_vaddr + 0x8000);
+	for (auto* mutex: {&locks->mutex, &locks->held_mutex}) {
+		ASSERT_EQ(PthreadMutexLock(mutex), OK);
+	}
+	EXPECT_EQ(PthreadMutexUnlock(&locks->mutex), OK);
+	EXPECT_EQ(PthreadMutexDestroy(&locks->mutex), OK);
+	EXPECT_EQ(PthreadCondSignal(&locks->cond), OK);
+	EXPECT_EQ(PthreadCondDestroy(&locks->cond), OK);
+	EXPECT_EQ(PthreadRwlockWrlock(&locks->rwlock), OK);
+	PthreadDeleteStaticObjects(program);
+	EXPECT_EQ(reinterpret_cast<uintptr_t>(locks->mutex), 2u);
+	EXPECT_EQ(reinterpret_cast<uintptr_t>(locks->cond), 1u);
+	EXPECT_EQ(reinterpret_cast<uintptr_t>(locks->rwlock), 1u);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -249,6 +274,8 @@ int main(int argc, char** argv) {
 	subsystems.Initialize<Config::Lifecycle>();
 	subsystems.Initialize<Log::Lifecycle>();
 	subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
+	Libs::LibKernel::Initialize();
+	Libs::LibKernel::PthreadInitSelfForMainThread();
 	testing::InitGoogleTest(&argc, argv);
 	const int result = RUN_ALL_TESTS();
 	subsystems.Destroy();

@@ -668,10 +668,12 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	};
 	bool marked = ForEachChanged(
 	    [&](uint32_t index) { Mark(index, unmapped(index) ? State::Buried : State::Stale); });
-	for (const auto index: m_pending) {
-		if (m_elements[index].refs != 0u && unmapped(index)) {
-			Mark(index, State::Buried);
-			marked = true;
+	for (const auto* unresolved: {&m_pending, &m_held}) {
+		for (const auto index: *unresolved) {
+			if (m_elements[index].refs != 0u && unmapped(index)) {
+				Mark(index, State::Buried);
+				marked = true;
+			}
 		}
 	}
 	if (marked) Repoint();

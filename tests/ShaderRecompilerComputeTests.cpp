@@ -6936,6 +6936,40 @@ public:
       write(72, {});
       Require(name, "released textures", acquire(sampled), "the view was declined");
       draw();
+      auto narrow_words = streamed_texture(0);
+      narrow_words[1] = (narrow_words[1] & 0x3fffffffu) | (3u << 30u);
+      narrow_words[2] = 15u | (127u << 14u);
+      narrow_words[3] = (narrow_words[3] & ~(15u << 16u)) | (7u << 16u);
+      narrow_words[5] = 0x00700000u | (7u << 4u);
+      write(74, streamed_texture(1));
+      Require(name, "streamed texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "narrow texture", static_cast<bool>(resolve(sampled, narrow_words)),
+              "a texture of another extent was not resolved");
+      write(75, narrow_words);
+      Require(name, "textures of one address", acquire(sampled), "the view was declined");
+      draw();
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      Require(name, "held texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "held streamed texture",
+              streamed_extent(74) == 0u && streamed_extent(75) == 64u &&
+                  ImageHeapTestAccess::HeldCount(heap) == 1u,
+              "a texture did not wait for another extent at its address");
+      context.UnmapMemory(streamed + block, block);
+      context.MapMemory(streamed + block, 5u * block);
+      Require(name, "remapped texture", static_cast<bool>(resolve(sampled, streamed_texture(1))),
+              "a remapped texture was not resolved");
+      for (uint32_t pass = 0; pass < 2u; ++pass) {
+        Require(name, "retried texture", acquire(sampled), "the view was declined");
+        draw();
+      }
+      Require(name, "dead held texture", filtered.slots[592] == 0u,
+              "a texture lost its viewed mip while it waited and was resolved again");
+      write(74, {});
+      write(75, {});
+      Require(name, "released held textures", acquire(sampled), "the view was declined");
+      draw();
       auto layered_words = streamed_texture(1);
       layered_words[1] = (layered_words[1] & 0x3fffffffu) | (3u << 30u);
       layered_words[2] = 31u | (127u << 14u);

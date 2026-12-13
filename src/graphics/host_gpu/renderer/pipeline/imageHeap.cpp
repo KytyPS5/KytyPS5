@@ -663,7 +663,8 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		return true;
 	});
 	const auto unmapped = [&](uint32_t index) {
-		return ImageRangeOverlaps(m_elements[index].view_data, {address, size});
+		const auto data = m_elements[index].view_data;
+		return !data.Empty() && ImageRangeOverlaps(data, {address, size});
 	};
 	bool marked = ForEachChanged(
 	    [&](uint32_t index) { Mark(index, unmapped(index) ? State::Buried : State::Stale); });

@@ -6919,6 +6919,8 @@ public:
       context.MapMemory(streamed + block, 5u * block);
       write(72, streamed_texture(1));
       Require(name, "mapped texture", acquire(sampled), "the view was declined");
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      context.MapMemory(streamed + 2u * block, 4u * block);
       draw();
       Require(name, "whole streamed texture", streamed_extent(72) == 256u,
               "a texture that got its mips back was not resolved");

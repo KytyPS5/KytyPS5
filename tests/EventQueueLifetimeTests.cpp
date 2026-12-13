@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -66,6 +67,43 @@ void TestLevelUserEventDelivery() {
 	Check(EventQueue::KernelWaitEqueue(queue, events, 16, &out, &timeout) == KERNEL_ERROR_ETIMEDOUT,
 	      "retriggered edge clears after delivery");
 	Check(EventQueue::KernelDeleteEqueue(queue) == OK, "delete user event queue");
+}
+
+void TestUserEventsReportInTriggerOrder() {
+	EventQueue::KernelEqueue queue = EventQueue::KERNEL_EQUEUE_INVALID;
+	Check(EventQueue::KernelCreateEqueue(&queue, "user-event-order") == OK, "create order queue");
+	const auto trigger = [&](std::initializer_list<int> ids) {
+		for (const int id: ids) {
+			Check(EventQueue::KernelTriggerUserEvent(queue, id, nullptr) == OK, "trigger ordered event");
+		}
+	};
+	const auto reports = [&](int num, const std::vector<uintptr_t>& expected) {
+		EventQueue::KernelEvent         events[8] {};
+		Libs::LibKernel::KernelUseconds timeout = 0;
+		int                             out     = 0;
+		Check(EventQueue::KernelWaitEqueue(queue, events, num, &out, &timeout) == OK, "ordered wait");
+		return std::equal(events, events + out, expected.begin(), expected.end(),
+		                  [](const auto& event, uintptr_t id) { return event.ident == id; });
+	};
+	for (const int id: {1, 2, 3}) {
+		Check(EventQueue::KernelAddUserEvent(queue, id) == OK, "add ordered event");
+	}
+	trigger({2, 1, 3});
+	Check(reports(8, {2, 1, 3}), "events are reported in trigger order");
+	Check(reports(8, {2, 1, 3}), "levels keep their order");
+	trigger({1, 1});
+	Check(reports(8, {2, 1, 3}), "a second trigger keeps the place");
+	trigger({3, 2});
+	Check(reports(1, {2}), "the first level is reported");
+	Check(reports(1, {1}), "a reported level moves behind the others");
+	Check(reports(8, {3, 2, 1}), "every level is reported after the moves");
+	Check(EventQueue::KernelAddUserEventEdge(queue, 4) == OK &&
+	          EventQueue::KernelAddUserEventEdge(queue, 5) == OK, "add ordered edge events");
+	trigger({5, 4});
+	Check(reports(8, {3, 2, 1, 5, 4}), "edge events wait behind the levels in trigger order");
+	trigger({4, 5});
+	Check(reports(8, {3, 2, 1, 4, 5}), "a cleared event loses its place");
+	Check(EventQueue::KernelDeleteEqueue(queue) == OK, "delete order queue");
 }
 
 void TestLevelEventWakesEveryWaiter() {
@@ -571,6 +609,7 @@ void TestConcurrentDelete() {
 
 int main() {
 	TestLevelUserEventDelivery();
+	TestUserEventsReportInTriggerOrder();
 	TestLevelEventWakesEveryWaiter();
 	TestPeriodicTimerEvents();
 	TestDuplicateAddPreservesEventState();

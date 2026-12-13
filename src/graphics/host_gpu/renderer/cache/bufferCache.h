@@ -95,6 +95,7 @@ public:
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void               QueueBdaSync(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
+	void               RecordPendingWrites(bool address_writes = false);
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -146,7 +147,12 @@ private:
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
-	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool      DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                             bool detached = false);
+	[[nodiscard]] RangeSet& UnsubmittedWrites();
+	void                    MarkUnsubmittedWrite(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool      ClipToSubmittedWrites(uint64_t vaddr, uint64_t size, uint64_t& start,
+	                                              uint64_t& end);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
@@ -159,6 +165,8 @@ private:
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
 	RangeSet                                          m_gpu_modified_ranges;
+	RangeSet                                           m_unsubmitted_writes;
+	uint64_t                                           m_unsubmitted_tick = 0;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

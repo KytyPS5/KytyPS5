@@ -3336,6 +3336,105 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckHtileClearAcrossDepthFormats() {
+    constexpr const char *name = "HtileClearAcrossDepthFormats";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t depth_size = 0x4000;
+    constexpr uint64_t depth_htile = base + 0x80000;
+    constexpr uint64_t depth_stencil_htile = base + 0x90000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "HTile clear allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "HTile clear mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto linear = [&](uint64_t offset, vk::Format format) {
+        return MakeLinearDesc(base + offset, depth_size, format, Prospero::BufferFormat::k32Float,
+                              Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+      };
+      const auto depth_target = [&](uint64_t offset, vk::Format format, uint64_t htile) {
+        auto desc = linear(offset, format);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {htile, 0x1000};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        if (format == vk::Format::eD32SfloatS8Uint) {
+          desc.info.stencil = {base + offset + 0x10000, 0x1000};
+          desc.view_info.aspect |= vk::ImageAspectFlagBits::eStencil;
+        }
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto bind = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindDepthTarget(id, desc);
+        return id;
+      };
+      const auto depth = depth_target(0, vk::Format::eD32Sfloat, depth_htile);
+      const auto depth_stencil =
+          depth_target(0, vk::Format::eD32SfloatS8Uint, depth_stencil_htile);
+
+      const auto depth_id = bind(depth);
+      const bool initial_clear = cache.IsMetaCleared(depth_htile, 0) &&
+                                 cache.TouchMeta(depth_htile, 0, false);
+      const auto depth_stencil_id = bind(depth_stencil);
+      Require(name, "format change", initial_clear && depth_stencil_id != depth_id &&
+          !TextureCacheTestAccess::Contains(cache, depth_id),
+          "the depth/stencil binding did not replace the depth image");
+      Require(name, "clear of the unbound depth HTile", cache.ClearMeta(depth_htile),
+          "the depth HTile was forgotten when its surface was bound with stencil");
+      (void)bind(depth);
+      Require(name, "depth clear pending", cache.IsMetaCleared(depth_htile, 0) &&
+          !cache.IsMetaCleared(depth_stencil_htile, 0) && cache.TouchMeta(depth_htile, 0, false),
+          "the depth binding lost the clear of its HTile");
+      Require(name, "clear of the unbound depth/stencil HTile", cache.ClearMeta(depth_stencil_htile),
+          "the depth/stencil HTile was forgotten when its surface was bound without stencil");
+      (void)bind(depth_stencil);
+      Require(name, "depth/stencil clear pending", cache.IsMetaCleared(depth_stencil_htile, 0) &&
+          !cache.IsMetaCleared(depth_htile, 0),
+          "the depth/stencil binding lost its clear or repeated a consumed one");
+
+      auto storage = linear(0, vk::Format::eR32Sfloat);
+      storage.type = TextureCache::BindingType::Storage;
+      storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      (void)cache.FindImage(storage);
+      Require(name, "storage replacement",
+          !cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a storage replacement kept the HTile state of the depth surface");
+
+      (void)bind(depth);
+      (void)bind(depth_stencil);
+      const auto other = depth_target(0x40000, vk::Format::eD32Sfloat, depth_htile);
+      (void)bind(other);
+      cache.UnmapMemory(depth.info.data.address, depth_size);
+      Require(name, "HTile of another surface",
+          cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a retired surface kept its HTile or released one that another surface had bound");
+      cache.UnmapMemory(other.info.data.address, depth_size);
+      Require(name, "last surface", !cache.IsMeta(depth_htile),
+          "the last depth image kept its HTile state");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "HTile clear release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckStreamBufferRing() {
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -59226,6 +59325,11 @@ int main(int argc, char **argv) {
     vulkan.CheckResolveCache();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-depth-formats-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileClearAcrossDepthFormats();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-layout-only") == 0) {
     CheckStorageTextureLinearUploadLayout();
     CheckStorageTextureDepthTileUploadLayout();
@@ -59855,6 +59959,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
+  vulkan.CheckHtileClearAcrossDepthFormats();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);

@@ -40,6 +40,12 @@ size_t CommandScheduler::CommandPool::Grow() {
 	return first;
 }
 
+vk::CommandBuffer CommandScheduler::CommandPool::Reserve() {
+	const auto index = Grow();
+	m_ticks[index]   = UINT64_MAX;
+	return m_buffers[index];
+}
+
 vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 	auto       gpu_tick = m_master.KnownGpuTick();
 	const auto search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
@@ -76,11 +82,41 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
-      m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_command_pool(graphics, m_master), m_detached_command(m_command_pool.Reserve()),
+      m_command(*this),
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	const vk::FenceCreateInfo create {};
+	EXIT_NOT_IMPLEMENTED(graphics.device.createFence(&create, nullptr, &m_detached_fence) !=
+	                     vk::Result::eSuccess);
+}
 
 CommandScheduler::~CommandScheduler() {
 	Shutdown();
+	m_graphics.device.destroyFence(m_detached_fence);
+}
+
+vk::CommandBuffer CommandScheduler::BeginDetached() {
+	CheckActive();
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	EXIT_NOT_IMPLEMENTED(m_detached_command.begin(&begin) != vk::Result::eSuccess);
+	return m_detached_command;
+}
+
+void CommandScheduler::SubmitDetached() {
+	EXIT_NOT_IMPLEMENTED(m_detached_command.end() != vk::Result::eSuccess);
+	vk::SubmitInfo submit {};
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers    = &m_detached_command;
+	{
+		Common::LockGuard lock(m_graphics.queue_mutex);
+		EXIT_NOT_IMPLEMENTED(m_graphics.queue.submit(1, &submit, m_detached_fence) !=
+		                     vk::Result::eSuccess);
+	}
+	EXIT_NOT_IMPLEMENTED(m_graphics.device.waitForFences(1, &m_detached_fence, VK_TRUE,
+	                                                     UINT64_MAX) != vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(m_graphics.device.resetFences(1, &m_detached_fence) !=
+	                     vk::Result::eSuccess);
 }
 
 void CommandScheduler::Shutdown() {

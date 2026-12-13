@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
@@ -17,6 +18,8 @@ namespace {
 constexpr size_t WATCHES_INITIAL_RESERVE = 0x4000;
 constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
 
+constexpr uint64_t SPARSE_CHUNK_SIZE = 1ull << 20u;
+
 constexpr vk::AccessFlags MEMORY_ACCESS =
     vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 
@@ -28,7 +31,8 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 			       VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
 		case MemoryUsage::Download:
 			return VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
-		case MemoryUsage::DeviceLocal: return {};
+		case MemoryUsage::DeviceLocal:
+		case MemoryUsage::Sparse: return {};
 	}
 	return {};
 }
@@ -36,6 +40,7 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 [[nodiscard]] VmaMemoryUsage AllocationUsage(MemoryUsage usage) {
 	switch (usage) {
 		case MemoryUsage::DeviceLocal:
+		case MemoryUsage::Sparse:
 		case MemoryUsage::Stream: return VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 		case MemoryUsage::Upload:
 		case MemoryUsage::Download: return VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -69,14 +74,26 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	buffer_info.size        = size;
 	buffer_info.usage       = flags;
 
+	if (usage == MemoryUsage::Sparse && graphics.sparse_buffers_enabled) {
+		EXIT_IF(size % SPARSE_CHUNK_SIZE != 0);
+		buffer_info.flags =
+		    vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+		const auto created = graphics.device.createBuffer(buffer_info);
+		EXIT_NOT_IMPLEMENTED(created.result != vk::Result::eSuccess);
+		m_buffer = created.value;
+		m_sparse_chunks.resize(size / SPARSE_CHUNK_SIZE);
+		return;
+	}
+
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
 	allocation_info.flags =
 	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
 	allocation_info.usage = AllocationUsage(usage);
-	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
-	                                     ? VkMemoryPropertyFlags {}
-	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	allocation_info.preferredFlags =
+	    usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Sparse
+	        ? VkMemoryPropertyFlags {}
+	        : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
@@ -109,6 +126,68 @@ Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
+	for (auto* chunk: m_sparse_chunks) {
+		vmaFreeMemory(m_graphics->allocator, chunk);
+	}
+}
+
+void Buffer::CommitSparse(uint64_t offset, uint64_t size) {
+	if (!IsSparse()) {
+		return;
+	}
+	EXIT_IF(size == 0 || offset > Size() || size > Size() - offset);
+	VkMemoryRequirements requirements = m_graphics->device.getBufferMemoryRequirements(m_buffer);
+	EXIT_IF(SPARSE_CHUNK_SIZE % requirements.alignment != 0);
+	requirements.size = SPARSE_CHUNK_SIZE;
+	VmaAllocationCreateInfo allocation_info {};
+	allocation_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	std::vector<vk::SparseMemoryBind> binds;
+	for (auto chunk = offset / SPARSE_CHUNK_SIZE; chunk <= (offset + size - 1) / SPARSE_CHUNK_SIZE;
+	     ++chunk) {
+		if (m_sparse_chunks[chunk] != nullptr) {
+			continue;
+		}
+		VmaAllocationInfo allocation {};
+		const auto        result = static_cast<vk::Result>(
+		    vmaAllocateMemory(m_graphics->allocator, &requirements, &allocation_info,
+		                      &m_sparse_chunks[chunk], &allocation));
+		if (result != vk::Result::eSuccess) {
+			m_graphics->LogMemoryBudget();
+		}
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+		binds.emplace_back(chunk * SPARSE_CHUNK_SIZE, SPARSE_CHUNK_SIZE, allocation.deviceMemory,
+		                   allocation.offset);
+	}
+	if (binds.empty()) {
+		return;
+	}
+	m_scheduler->Wait(m_scheduler->CurrentTick() - 1);
+	const vk::SparseBufferMemoryBindInfo buffer_bind {m_buffer, static_cast<uint32_t>(binds.size()),
+	                                                  binds.data()};
+	vk::BindSparseInfo                   bind_info {};
+	bind_info.bufferBindCount = 1;
+	bind_info.pBufferBinds    = &buffer_bind;
+	const auto fence          = m_graphics->device.createFence({});
+	EXIT_NOT_IMPLEMENTED(fence.result != vk::Result::eSuccess);
+	{
+		Common::LockGuard lock(m_graphics->queue_mutex);
+		const auto        result = m_graphics->queue.bindSparse(1, &bind_info, fence.value);
+		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	}
+	const auto waited = m_graphics->device.waitForFences(1, &fence.value, VK_TRUE, UINT64_MAX);
+	EXIT_NOT_IMPLEMENTED(waited != vk::Result::eSuccess);
+	m_graphics->device.destroyFence(fence.value);
+	const auto command = m_scheduler->BeginDetached();
+	for (const auto& bind: binds) {
+		command.fillBuffer(m_buffer, bind.resourceOffset, bind.size, 0);
+	}
+	vk::MemoryBarrier barrier {};
+	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	barrier.dstAccessMask = MEMORY_ACCESS;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+	m_scheduler->SubmitDetached();
 }
 
 void Buffer::Flush(uint64_t offset, uint64_t size) {

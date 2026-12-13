@@ -2256,8 +2256,9 @@ int KYTY_SYSV_ABI FontGetKerning(FontHandle font_handle, uint32_t pre_code, uint
 	    right <= 0 || right >= font->font_info.numGlyphs) {
 		const auto drawn = [&](uint32_t value) {
 			const auto [info, glyph_code] = find_glyph(font, value);
-			return static_cast<uint32_t>(glyph_code) == value &&
-			       stbtt_FindGlyphIndex(info, glyph_code) != 0;
+			const int glyph               = stbtt_FindGlyphIndex(info, glyph_code);
+			return static_cast<uint32_t>(glyph_code) == value && glyph > 0 &&
+			       glyph < info->numGlyphs;
 		};
 		return drawn(pre_code) && drawn(code) ? OK : FONT_ERROR_NO_SUPPORT_CODE;
 	}

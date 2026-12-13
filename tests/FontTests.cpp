@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -169,16 +170,21 @@ TEST(Font, BrokenGameFontsAreRejected) {
 	std::ifstream        file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf", std::ios::binary);
 	std::vector<uint8_t> data {std::istreambuf_iterator<char>(file), {}};
 	const uint8_t        ascii_group[] = {0, 0, 0, 0x20, 0, 0, 0, 0x7e, 0, 0, 0, 3};
-	const uint8_t        first_glyph[] = {0xff, 0xff, 0xff, 0xe1};
 	const auto           group         = std::search(data.begin(), data.end(), std::begin(ascii_group),
 	                                                 std::end(ascii_group));
 	ASSERT_NE(group, data.end());
-	std::copy(std::begin(first_glyph), std::end(first_glyph), group + 8);
-	ASSERT_EQ(open_memory(nullptr, data.data(), static_cast<uint32_t>(data.size()), nullptr, &font),
-	          0);
-	float kerning[4] {};
-	EXPECT_EQ(get_kerning(font, 'A', 'B', kerning), 0);
-	EXPECT_EQ(get_kerning(font, '?', '?', kerning), FONT_ERROR_NO_SUPPORT_CODE);
+	const auto kerning_result = [&](std::array<uint8_t, 4> first_glyph, uint32_t left,
+	                                uint32_t right) {
+		std::copy(first_glyph.begin(), first_glyph.end(), group + 8);
+		EXPECT_EQ(
+		    open_memory(nullptr, data.data(), static_cast<uint32_t>(data.size()), nullptr, &font),
+		    0);
+		float kerning[4] {};
+		return get_kerning(font, left, right, kerning);
+	};
+	EXPECT_EQ(kerning_result({0xff, 0xff, 0xff, 0xe1}, 'A', 'B'), 0);
+	EXPECT_EQ(kerning_result({0xff, 0xff, 0xff, 0xe1}, '?', '?'), FONT_ERROR_NO_SUPPORT_CODE);
+	EXPECT_EQ(kerning_result({0, 0, 0xff, 0}, 'A', 'B'), FONT_ERROR_NO_SUPPORT_CODE);
 }
 
 TEST(Font, SystemFontDrawsOtherScripts) {
@@ -195,11 +201,6 @@ TEST(Font, SystemFontDrawsOtherScripts) {
 	    })) {
 		GTEST_SKIP() << "no Japanese font is installed";
 	}
-	const auto assets = std::filesystem::path(SDL_GetBasePath()) / "assets" / "fonts";
-	std::filesystem::create_directories(assets);
-	std::filesystem::copy_file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf",
-	                           assets / "NotoSans-Regular.ttf",
-	                           std::filesystem::copy_options::overwrite_existing);
 	std::ifstream              file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf", std::ios::binary);
 	const std::vector<uint8_t> data {std::istreambuf_iterator<char>(file), {}};
 	Config::Initialize();
@@ -263,5 +264,10 @@ TEST(Font, SystemFontDrawsOtherScripts) {
 
 int main(int argc, char** argv) {
 	testing::InitGoogleTest(&argc, argv);
+	const auto assets = std::filesystem::path(SDL_GetBasePath()) / "assets" / "fonts";
+	std::filesystem::create_directories(assets);
+	std::filesystem::copy_file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf",
+	                           assets / "NotoSans-Regular.ttf",
+	                           std::filesystem::copy_options::overwrite_existing);
 	return RUN_ALL_TESTS();
 }

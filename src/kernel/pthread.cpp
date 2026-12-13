@@ -3729,9 +3729,10 @@ HostTimeZone GetHostTimeZone(int64_t utc_time) {
 
 	const auto time   = std::clamp<int64_t>(utc_time, 0, LAST_HOST_TIME);
 	const auto offset = GetHostUtcOffset(time);
+	const auto step   = (time < 4 * QUARTER_YEAR ? QUARTER_YEAR : -QUARTER_YEAR);
 	for (int quarter = 1; quarter < 4; quarter++) {
-		const auto other = GetHostUtcOffset(time + quarter * QUARTER_YEAR);
-		if (other.summer_time != offset.summer_time) {
+		const auto other = GetHostUtcOffset(time + quarter * step);
+		if (other.summer_time != offset.summer_time && other.seconds != offset.seconds) {
 			const auto standard = std::min(offset.seconds, other.seconds);
 			const auto summer   = std::max(offset.seconds, other.seconds);
 			return {standard, offset.seconds - standard, summer - standard};

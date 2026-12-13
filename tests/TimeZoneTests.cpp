@@ -18,6 +18,7 @@ using namespace Libs::LibKernel;
 
 constexpr int64_t EPOCH  = 0;
 constexpr int64_t JULY_2014 = 1404172800;
+constexpr int64_t JULY_2016 = 1467331200;
 constexpr int64_t WINTER = 1767225600;
 constexpr int64_t SPRING = 1773532800;
 constexpr int64_t SUMMER = 1782864000;
@@ -113,6 +114,9 @@ TEST(TimeZone, APermanentChangeIsNotSummerTime) {
 	ASSERT_TRUE(SetTimeZone("Europe/Moscow"));
 	CheckConversion(JULY_2014, 4 * HOUR, 0, 0);
 	CheckConversion(WINTER, 3 * HOUR, 0, 0);
+	ASSERT_TRUE(SetTimeZone("Europe/Istanbul"));
+	CheckConversion(JULY_2016, 2 * HOUR, HOUR, HOUR);
+	CheckConversion(SUMMER, 3 * HOUR, 0, 0);
 	ASSERT_TRUE(SetTimeZone("EST5EDT"));
 }
 #endif

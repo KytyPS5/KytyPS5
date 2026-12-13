@@ -7804,6 +7804,10 @@ void TestMeshExportStorage() {
                 SpirvContainsCapability(binary, builtin == 3u ? 32u : 33u),
             "mesh distances lost their shared BuiltIn array, plane index or logical lane");
     }
+    constexpr uint32_t BuiltIn = 11u, BuiltInLayer = 9u;
+    Check(SpirvHasMemberDecorationValue(binary, BuiltIn, BuiltInLayer) &&
+              !SpirvHasDecorationValue(binary, BuiltIn, BuiltInLayer),
+          "mesh Layer must be a Block member: AMD's RDNA2 driver faults on a bare Layer array");
     std::vector<uint32_t> sizes(binary[3]), constants(binary[3]);
     uint32_t shared_bytes = 0, private_bytes = 0;
     for (size_t i = 5; i < binary.size(); i += binary[i] >> 16u) {

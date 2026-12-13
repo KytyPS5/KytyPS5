@@ -7,6 +7,7 @@
 #include "emulator.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
+#include "kernel/pthread.h"
 #include "libs/dialog.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -14,6 +15,7 @@
 #include "loader/symbolDatabase.h"
 
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <mutex>
 
@@ -113,15 +115,16 @@ static int KYTY_SYSV_ABI SystemServiceParamGetInt(int param_id, int* value) {
 		return SYSTEM_SERVICE_ERROR_PARAMETER;
 	}
 
-	int v = 0;
+	const auto zone = LibKernel::GetHostTimeZone(std::time(nullptr));
+	int        v    = 0;
 
 	switch (param_id) {
 		case PARAM_ID_LANG:
 		case PARAM_ID_LANG_PS5: v = static_cast<int>(Config::GetConsoleLanguage()); break;
 		case PARAM_ID_DATE_FORMAT: v = PARAM_DATE_FORMAT_DDMMYYYY; break;
 		case PARAM_ID_TIME_FORMAT: v = PARAM_TIME_FORMAT_24HOUR; break;
-		case PARAM_ID_TIME_ZONE: v = +180; break;
-		case PARAM_ID_SUMMERTIME: v = 0; break;
+		case PARAM_ID_TIME_ZONE: v = static_cast<int>(zone.standard_sec / 60); break;
+		case PARAM_ID_SUMMERTIME: v = (zone.daylight_sec != 0 ? 1 : 0); break;
 		case PARAM_ID_GAME_PARENTAL_LEVEL: v = PARAM_GAME_PARENTAL_OFF; break;
 		case PARAM_ID_CC_ENABLE: v = PARAM_CC_DISABLED; break;
 		case PARAM_ID_SCREEN_READER: v = 0; break;

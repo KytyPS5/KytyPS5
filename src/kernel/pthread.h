@@ -55,6 +55,13 @@ struct KernelTimesec {
 	uint32_t dst_sec;
 };
 
+struct HostTimeZone {
+	int64_t standard_sec;
+	int64_t daylight_sec;
+};
+
+HostTimeZone GetHostTimeZone(int64_t utc_time);
+
 using PthreadAttr       = PthreadAttrPrivate*;
 using Pthread           = PthreadPrivate*;
 using KernelCpumask     = uint64_t;
@@ -195,7 +202,7 @@ int KYTY_SYSV_ABI      KernelClockGettime(KernelClockid clock_id, KernelTimespec
 int KYTY_SYSV_ABI      KernelGettimeofday(KernelTimeval* tp);
 int KYTY_SYSV_ABI      KernelGettimezone(KernelTimezone* tz);
 int KYTY_SYSV_ABI      KernelConvertLocaltimeToUtc(int64_t local_time, int64_t reserved,
-                                                   int64_t* utc_time, KernelTimezone* timezone,
+                                                   int64_t* utc_time, KernelTimesec* st,
                                                    int32_t* dst_seconds);
 int KYTY_SYSV_ABI      KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_time,
                                                    KernelTimesec* st, uint64_t* dst_sec);

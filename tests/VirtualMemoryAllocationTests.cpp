@@ -2004,29 +2004,28 @@ void TestPageTableStatsTrackRangeEdits() {
 	        "KernelMapNamedFlexibleMemory(stats)");
 	expect_used(2, 0, "flexible mapping across two table entries");
 
-	// The existing ABI estimate counts each fragment's touched 2 MiB entries independently.
 	void* middle = reinterpret_cast<void*>(base + page);
 	CheckOk(test, KernelSetVirtualRangeName(middle, page, "table_stats_middle"),
 	        "KernelSetVirtualRangeName(stats split)");
-	expect_used(4, 0, "name split");
+	expect_used(2, 0, "name split");
 	CheckOk(test, KernelSetVirtualRangeName(middle, page, "table_stats"),
 	        "KernelSetVirtualRangeName(stats merge)");
 	expect_used(2, 0, "name coalescing");
 	CheckOk(test, KernelMprotect(middle, page, both), "KernelMprotect(stats split)");
-	expect_used(4, 1, "protection split");
+	expect_used(2, 2, "protection split");
 	CheckOk(test, KernelMprotect(address, size, both), "KernelMprotect(stats merge)");
-	expect_used(2, 2, "protection coalescing");
+	expect_used(2, 3, "protection coalescing");
 	CheckOk(test, KernelMprotect(address, size, gpu_write), "KernelMprotect(GPU only)");
-	expect_used(0, 2, "GPU-only protection");
+	expect_used(2, 3, "GPU-only protection");
 	CheckOk(test, KernelMprotect(address, size, SceKernelProtCpuRw), "KernelMprotect(CPU only)");
 	expect_used(2, 0, "CPU-only protection");
 	CheckOk(test, KernelMprotect(address, size, 0), "KernelMprotect(no access)");
-	expect_used(0, 0, "no-access protection");
+	expect_used(2, 0, "no-access protection");
 	CheckOk(test, KernelMprotect(address, size, both), "KernelMprotect(restore stats access)");
 	CheckOk(test, KernelMunmap(base + page, page), "KernelMunmap(stats middle)");
-	expect_used(3, 3, "partial removal");
+	expect_used(2, 3, "partial removal");
 	CheckOk(test, KernelMunmap(base, page), "KernelMunmap(stats left)");
-	expect_used(2, 2, "exact removal");
+	expect_used(2, 3, "exact removal");
 	CheckOk(test, KernelMunmap(base + 2 * page, size - 2 * page), "KernelMunmap(stats right)");
 	expect_used(0, 0, "flexible cleanup");
 
@@ -2043,10 +2042,10 @@ void TestPageTableStatsTrackRangeEdits() {
 	        KernelMapNamedDirectMemory(&address, 3 * page, both, SceKernelMapFixed, physical, page,
 	                                   "direct_table_stats"),
 	        "KernelMapNamedDirectMemory(stats)");
-	expect_used(1, 1, "direct mapping");
+	expect_used(1, 2, "direct mapping");
 	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(direct_base + page), page, both),
 	        "KernelMprotect(unchanged direct stats subspan)");
-	expect_used(3, 3, "unchanged direct protection split");
+	expect_used(1, 2, "unchanged direct protection split");
 	address = reinterpret_cast<void*>(direct_base);
 	CheckOk(test,
 	        KernelMapNamedDirectMemory(&address, 3 * page, SceKernelProtCpuRw, SceKernelMapFixed,
@@ -2056,6 +2055,94 @@ void TestPageTableStatsTrackRangeEdits() {
 	CheckOk(test, KernelReleaseDirectMemory(physical, 3 * page),
 	        "KernelReleaseDirectMemory(stats cleanup)");
 	expect_used(0, 0, "direct cleanup");
+
+	constexpr uint64_t directory_span = 0x40000000;
+	address                           = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&address, 2 * directory_span, 0, directory_span),
+	        "KernelReserveVirtualRange(directory stats)");
+	const auto directory_base = reinterpret_cast<uint64_t>(address);
+	address = reinterpret_cast<void*>(directory_base + directory_span - table_span);
+	CheckOk(test,
+	        KernelMapNamedFlexibleMemory(&address, 2 * table_span, both, SceKernelMapFixed,
+	                                     "directory_stats"),
+	        "KernelMapNamedFlexibleMemory(directory stats)");
+	expect_used(2, 4, "flexible mapping across two directories");
+	CheckOk(test, KernelMunmap(directory_base, 2 * directory_span),
+	        "KernelMunmap(directory stats)");
+	expect_used(0, 0, "directory cleanup");
+
+	constexpr uint64_t large_size = 8 * table_span;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), large_size, table_span,
+	                                   SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory(large page stats)");
+	struct DirectCase {
+		const char* name;
+		uint64_t    address_offset;
+		uint64_t    size;
+		int         protection;
+		int         cpu;
+		int         gpu;
+	};
+	constexpr uint64_t unaligned = 0x10000;
+	for (const auto& direct: {
+	         DirectCase {"aligned direct mapping", 0, large_size, both, 8, 1},
+	         DirectCase {"unaligned direct mapping", unaligned, large_size, both, 9, 10},
+	         DirectCase {"direct mapping past one large page", 0, table_span + unaligned, both, 2, 2},
+	         DirectCase {"CPU-only aligned direct mapping", 0, large_size, SceKernelProtCpuRw, 8, 0},
+	     }) {
+		constexpr uint64_t reserved = large_size + table_span;
+		address                     = nullptr;
+		CheckOk(test, KernelReserveVirtualRange(&address, reserved, 0, directory_span),
+		        "KernelReserveVirtualRange(large page stats)");
+		const auto large_base = reinterpret_cast<uint64_t>(address);
+		address               = reinterpret_cast<void*>(large_base + direct.address_offset);
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&address, direct.size, direct.protection,
+		                                   SceKernelMapFixed, physical, page, "large_page_stats"),
+		        "KernelMapNamedDirectMemory(large page stats)");
+		expect_used(direct.cpu, direct.gpu, direct.name);
+		CheckOk(test, KernelMunmap(large_base, reserved), "KernelMunmap(large page stats)");
+		expect_used(0, 0, "large page cleanup");
+	}
+
+	address = nullptr;
+	CheckOk(test,
+	        KernelMapNamedDirectMemory(&address, large_size, both, 0, physical, table_span,
+	                                   "large_page_split"),
+	        "KernelMapNamedDirectMemory(large page split)");
+	const auto split_base = reinterpret_cast<uint64_t>(address);
+	middle                = reinterpret_cast<void*>(split_base + page);
+	CheckOk(test, KernelSetVirtualRangeName(middle, page, "large_page_middle"),
+	        "KernelSetVirtualRangeName(large page split)");
+	expect_used(8, 1, "named part of a large page");
+	CheckOk(test, KernelMprotect(middle, page, SceKernelProtCpuRead | gpu_read),
+	        "KernelMprotect(CPU access of a large page)");
+	expect_used(8, 1, "CPU access of a part of a large page");
+	for (const int access: {SceKernelProtCpuRead | gpu_write, SceKernelProtCpuRead}) {
+		CheckOk(test, KernelMprotect(middle, page, access),
+		        "KernelMprotect(GPU access of a large page)");
+		expect_used(8, 2, "GPU access of a part of a large page");
+	}
+	CheckOk(test, KernelMunmap(split_base, large_size), "KernelMunmap(large page split)");
+
+	address = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&address, table_span, 0, table_span),
+	        "KernelReserveVirtualRange(scattered large page)");
+	const auto         scattered = reinterpret_cast<uint64_t>(address);
+	constexpr uint64_t half      = table_span / 2;
+	for (const uint64_t part: {uint64_t {0}, half}) {
+		address = reinterpret_cast<void*>(scattered + part);
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&address, half, both, SceKernelMapFixed,
+		                                   physical + part * 3, page, "scattered_large_page"),
+		        "KernelMapNamedDirectMemory(scattered large page)");
+	}
+	expect_used(1, 2, "large page with scattered direct memory");
+	CheckOk(test, KernelMunmap(scattered, table_span), "KernelMunmap(scattered large page)");
+	expect_used(0, 0, "large page split cleanup");
+	CheckOk(test, KernelReleaseDirectMemory(physical, large_size),
+	        "KernelReleaseDirectMemory(large page stats)");
 	std::printf("[host]    %-48s ok\n", test);
 }
 

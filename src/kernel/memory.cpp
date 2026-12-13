@@ -1846,15 +1846,19 @@ static int UnmapMemory(uint64_t vaddr, size_t len) {
 	     "\t len   = 0x%016" PRIx64 "\n",
 	     vaddr, len);
 
-	constexpr uint64_t page_size = 0x4000;
-	if (len == 0 || (vaddr & (page_size - 1)) != 0 || len > UINT64_MAX - vaddr - (page_size - 1)) {
+	constexpr uint64_t page_size   = 0x4000;
+	constexpr uint64_t address_end = 0x800000000000;
+
+	const uint64_t start = vaddr & ~(page_size - 1);
+	const uint64_t size  = (vaddr - start + len + page_size - 1) & ~(page_size - 1);
+	if (len == 0 || start < page_size || start > address_end || size > address_end - start) {
 		return KERNEL_ERROR_EINVAL;
 	}
-	len = (len + page_size - 1) & ~(page_size - 1);
-	std::vector<VirtualRanges::Range> ranges;
-	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
-		return KERNEL_ERROR_EACCES;
+	if (size == 0) {
+		return OK;
 	}
+	std::vector<VirtualRanges::Range> ranges;
+	g_virtual_ranges->QueryFragments(start, size, &ranges);
 	UnmapMemoryOwners(ranges, [] {});
 	return OK;
 }

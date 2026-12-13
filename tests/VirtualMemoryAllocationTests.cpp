@@ -2996,16 +2996,55 @@ void TestMunmapRoundsToPages() {
 	const char*        test     = "MunmapRoundsToPages";
 	constexpr uint64_t page     = SceKernelPageSize;
 	const auto         baseline = AvailableFlexibleMemory(test);
-	const auto         base     = MapNamedFlexible(test, 2 * page, SceKernelProtCpuRw, "round");
-	Check(test, KernelMunmap(base + page / 4, page) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-	      "munmap accepted an unaligned address");
-	CheckOk(test, KernelMunmap(base, 0x100), "unmap part of the first page");
-	ExpectUnmapped(test, base + 0x100);
-	ExpectRange(test, Query(test, base + page), base + page, base + 2 * page, SceKernelProtCpuRw, 1,
-	            0, 0, 1, "round");
-	CheckOk(test, KernelMunmap(base + page, 1), "unmap one byte of the second page");
-	ExpectUnmapped(test, base + page);
-	Check(test, AvailableFlexibleMemory(test) == baseline, "munmap leaked flexible budget");
+	struct Case {
+		uint64_t offset;
+		uint64_t length;
+		uint64_t pages;
+	};
+	for (const auto& [offset, length, pages]: {
+	         Case {0, page, 1},
+	         Case {0, 1, 1},
+	         Case {0, page + 1, 2},
+	         Case {1, 1, 1},
+	         Case {1, page, 2},
+	         Case {page - 1, 2, 2},
+	         Case {0, UINT64_MAX, 0},
+	         Case {1, UINT64_MAX - 1, 0},
+	         Case {2, UINT64_MAX, 1},
+	     }) {
+		const auto base = MapNamedFlexible(test, 4 * page, SceKernelProtCpuRw, "round");
+		CheckOk(test, KernelMunmap(base + page + offset, length), "unmap a part of four pages");
+		for (uint64_t i = 0; i < pages; ++i) {
+			ExpectUnmapped(test, base + (1 + i) * page);
+		}
+		ExpectRange(test, Query(test, base), base, base + (pages == 0 ? 4 : 1) * page,
+		            SceKernelProtCpuRw, 1, 0, 0, 1, "round");
+		ExpectRange(test, Query(test, base + 3 * page),
+		            base + (pages == 0 ? 0 : 1 + pages) * page, base + 4 * page,
+		            SceKernelProtCpuRw, 1, 0, 0, 1, "round");
+		CheckOk(test, KernelMunmap(base, 4 * page), "unmap the rest across the hole");
+		Check(test, AvailableFlexibleMemory(test) == baseline, "munmap leaked flexible budget");
+		CheckOk(test, KernelMunmap(base, 4 * page), "unmap pages without a mapping");
+	}
+
+	constexpr uint64_t address_end = 0x800000000000;
+	CheckOk(test, KernelMunmap(address_end - page, 1), "unmap the last page");
+	CheckOk(test, KernelMunmap(address_end, UINT64_MAX), "unmap nothing at the end");
+	const auto base = MapNamedFlexible(test, page, SceKernelProtCpuRw, "kept");
+	for (const auto& [address, length]: {
+	         std::pair {base, uint64_t {0}},
+	         {base, UINT64_MAX - page + 1},
+	         {uint64_t {0}, page},
+	         {uint64_t {1}, UINT64_MAX},
+	         {address_end, uint64_t {1}},
+	         {address_end - 1, uint64_t {2}},
+	         {UINT64_MAX - page + 1, page},
+	     }) {
+		Check(test, KernelMunmap(address, length) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
+		      "munmap accepted an empty range or one outside the user addresses");
+	}
+	ExpectRange(test, Query(test, base), base, base + page, SceKernelProtCpuRw, 1, 0, 0, 1, "kept");
+	CheckOk(test, KernelMunmap(base, page), "unmap the kept page");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -3731,8 +3770,7 @@ void TestAutomaticMemoryReuseAndAliases() {
 	const auto         end      = static_cast<int64_t>(KernelGetDirectMemorySize());
 	int64_t            physical = -1;
 	CheckOk(test, UnmapAmmMemory(base, block), "AMM unmap empty range");
-	Check(test, KernelMunmap(base, block) == Libs::LibKernel::KERNEL_ERROR_EACCES,
-	      "kernel unmap unexpectedly accepted an empty range");
+	CheckOk(test, KernelMunmap(base, block), "kernel unmap empty range");
 	for (const auto [address, size] : {std::pair{base + 1, page}, {base, page - 1},
 	                                  {kExtendedMemoryBase - page, page},
 	                                  {kExtendedMemoryBase + kExtendedMemorySize - page, page * 2}})

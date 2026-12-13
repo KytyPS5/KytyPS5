@@ -5,6 +5,7 @@
 #include "common/timer.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "libs/errno.h"
 
 #include <gtest/gtest.h>
 
@@ -58,6 +59,59 @@ TEST(KernelThread, ThreadsWithoutACpuSetTakeTheCreatorsCpus) {
 	EXPECT_EQ(child_affinity(&attr), 0x3u);
 	EXPECT_EQ(LibKernel::PthreadAttrDestroy(&attr), 0);
 	EXPECT_EQ(LibKernel::PthreadSetaffinity(LibKernel::PthreadSelf(), 0x1fff), 0);
+}
+
+struct SelfQuery {
+	LibKernel::PthreadKey  key    = 0;
+	LibKernel::PthreadAttr attr   = nullptr;
+	int                    result = -1;
+};
+
+void KYTY_SYSV_ABI QuerySelfInDestructor(void* arg) {
+	auto* query   = static_cast<SelfQuery*>(arg);
+	query->result = LibKernel::PthreadAttrGet(LibKernel::PthreadSelf(), &query->attr);
+}
+
+void* KYTY_SYSV_ABI RegisterSelfQuery(void* arg) {
+	LibKernel::PthreadSetspecific(static_cast<SelfQuery*>(arg)->key, arg);
+	return nullptr;
+}
+
+int WaitForFinishedThread(LibKernel::Pthread thread, LibKernel::PthreadAttr* attr) {
+	const auto deadline = Common::SteadyNs() + 5000000000u;
+	int        result   = OK;
+	while ((result = LibKernel::PthreadAttrGet(thread, attr)) == OK &&
+	       Common::SteadyNs() < deadline) {
+		LibKernel::KernelUsleep(1000);
+	}
+	return result;
+}
+
+TEST(KernelThread, FinishedThreadsHaveNoAttributes) {
+	using LibKernel::KERNEL_ERROR_EINVAL;
+	using LibKernel::KERNEL_ERROR_ESRCH;
+	SelfQuery query;
+	ASSERT_EQ(LibKernel::PthreadAttrInit(&query.attr), OK);
+	ASSERT_EQ(LibKernel::PthreadKeyCreate(&query.key, QuerySelfInDestructor), OK);
+	EXPECT_EQ(LibKernel::PthreadAttrGet(LibKernel::PthreadSelf(), &query.attr), OK);
+
+	LibKernel::Pthread thread = nullptr;
+	ASSERT_EQ(LibKernel::PthreadCreate(&thread, nullptr, RegisterSelfQuery, &query, "Joinable"), OK);
+	LibKernel::PthreadAttr attr = nullptr;
+	ASSERT_EQ(LibKernel::PthreadAttrInit(&attr), OK);
+	EXPECT_EQ(WaitForFinishedThread(thread, &attr), KERNEL_ERROR_ESRCH);
+	EXPECT_EQ(query.result, OK);
+	EXPECT_EQ(LibKernel::PthreadJoin(thread, nullptr), OK);
+	EXPECT_EQ(LibKernel::PthreadAttrGet(thread, &attr), KERNEL_ERROR_ESRCH);
+	EXPECT_EQ(LibKernel::PthreadAttrGet(thread, nullptr), KERNEL_ERROR_EINVAL);
+
+	ASSERT_EQ(LibKernel::PthreadAttrSetdetachstate(&attr, 1), OK);
+	ASSERT_EQ(LibKernel::PthreadCreate(&thread, &attr, ReturnNull, nullptr, "Detached"), OK);
+	EXPECT_EQ(WaitForFinishedThread(thread, &query.attr), KERNEL_ERROR_ESRCH);
+
+	EXPECT_EQ(LibKernel::PthreadKeyDelete(query.key), OK);
+	EXPECT_EQ(LibKernel::PthreadAttrDestroy(&attr), OK);
+	EXPECT_EQ(LibKernel::PthreadAttrDestroy(&query.attr), OK);
 }
 
 } // namespace

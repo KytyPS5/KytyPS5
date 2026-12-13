@@ -21,6 +21,7 @@ public:
 
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return &m_fault_buffer; }
 	void                  ProcessFaultBuffer();
+	[[nodiscard]] bool    HasUnreportedPages() const noexcept { return m_unreported_pages; }
 
 private:
 	GraphicContext&                            m_graphics;
@@ -33,6 +34,8 @@ private:
 	vk::DescriptorSetLayout                    m_fault_process_desc_layout = nullptr;
 	vk::Pipeline                               m_fault_process_pipeline = nullptr;
 	vk::PipelineLayout                         m_fault_process_pipeline_layout = nullptr;
+
+	bool m_unreported_pages = false;
 };
 
 } // namespace Libs::Graphics

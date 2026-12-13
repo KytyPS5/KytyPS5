@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include <algorithm>
+#include <optional>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -14,6 +15,45 @@ bool IsTessellationInput(IR::TessellationAttribute kind) {
 bool IsTessellationPatch(IR::TessellationAttribute kind) {
 	using Attribute = IR::TessellationAttribute;
 	return kind == Attribute::PatchOutput || kind == Attribute::PatchInput;
+}
+
+std::optional<uint32_t> ConstantRecordOffset(const IR::Value& address, uint32_t stride) {
+	using Opcode        = IR::ValueOpcode;
+	const auto resolved = address.Resolve();
+	if (resolved.IsImmediate()) {
+		const auto offset = static_cast<int32_t>(resolved.U32()) % int64_t {stride};
+		return static_cast<uint32_t>(offset < 0 ? offset + stride : offset);
+	}
+	const auto* inst = resolved.TryInstruction();
+	const auto  arg  = [&](size_t index) { return ConstantRecordOffset(inst->Arg(index), stride); };
+	const auto  immediate = [&](size_t index) {
+		const auto value = inst->Arg(index).Resolve();
+		return value.IsImmediate() ? std::optional(value.U32()) : std::nullopt;
+	};
+	switch (inst != nullptr ? inst->GetOpcode() : Opcode::Void) {
+		case Opcode::IAdd32:
+			if (const auto lhs = arg(0), rhs = arg(1); lhs && rhs) return (*lhs + *rhs) % stride;
+			break;
+		case Opcode::ISub32:
+			if (const auto lhs = arg(0), rhs = arg(1); lhs && rhs)
+				return (*lhs + stride - *rhs) % stride;
+			break;
+		case Opcode::IMul32:
+			if (arg(0) == 0u || arg(1) == 0u) return 0u;
+			break;
+		case Opcode::ShiftLeftLogical32:
+			if (const auto shift = immediate(1);
+			    arg(0) == 0u || (shift && *shift < 32u && (1u << *shift) % stride == 0u))
+				return 0u;
+			break;
+		case Opcode::BitwiseAnd32:
+			for (const auto mask: {immediate(0), immediate(1)}) {
+				if (mask && std::has_single_bit(stride) && *mask % stride == 0u) return 0u;
+			}
+			break;
+		default: break;
+	}
+	return std::nullopt;
 }
 
 uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -39,20 +79,22 @@ uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                          ConstantU32(state, outer ? index : index - outer_count));
 		return pointer;
 	}
-	auto address = ctx.Arg(inst, 1);
-	if (patch) {
-		address = EmitBinaryU32(state, spv::OpISub, address, ConstantU32(state, tess.patch_base));
-	}
 	const bool local  = kind == Attribute::LocalOutput || kind == Attribute::ControlInput;
 	const auto stride = local ? tess.ls_stride : tess.hs_stride;
-	const auto offset =
-	    patch ? address : EmitBinaryU32(state, spv::OpUMod, address, ConstantU32(state, stride));
-	const auto attribute =
-	    EmitBinaryU32(state, spv::OpShiftRightLogical, offset, ConstantU32(state, 4));
-	const auto component =
-	    EmitBinaryU32(state, spv::OpBitwiseAnd,
-	                  EmitBinaryU32(state, spv::OpShiftRightLogical, offset, ConstantU32(state, 2)),
-	                  ConstantU32(state, 3));
+	uint32_t   attribute, component;
+	if (const auto constant = patch ? inst.Arg(1).U32() - tess.patch_base
+	                                : ConstantRecordOffset(inst.Arg(1), stride)) {
+		attribute = ConstantU32(state, *constant / 16u);
+		component = ConstantU32(state, *constant / 4u % 4u);
+	} else {
+		const auto offset =
+		    EmitBinaryU32(state, spv::OpUMod, ctx.Arg(inst, 1), ConstantU32(state, stride));
+		attribute = EmitBinaryU32(state, spv::OpShiftRightLogical, offset, ConstantU32(state, 4));
+		component = EmitBinaryU32(
+		    state, spv::OpBitwiseAnd,
+		    EmitBinaryU32(state, spv::OpShiftRightLogical, offset, ConstantU32(state, 2)),
+		    ConstantU32(state, 3));
+	}
 	const auto type = TypePointer(state, storage, TypeU32(state));
 	if (kind == Attribute::LocalOutput || patch) {
 		state.builder.AddFunction(spv::OpAccessChain, type, pointer, variable, attribute,
@@ -63,7 +105,7 @@ uint32_t TessellationPointer(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    kind == Attribute::ControlOutput &&
 		            inst.GetOpcode() == IR::ValueOpcode::SetTessellationAttribute
 		        ? EmitLaneId(state)
-		        : EmitBinaryU32(state, spv::OpUDiv, address, ConstantU32(state, stride));
+		        : EmitBinaryU32(state, spv::OpUDiv, ctx.Arg(inst, 1), ConstantU32(state, stride));
 		state.builder.AddFunction(spv::OpAccessChain, type, pointer, variable, vertex, attribute,
 		                          component);
 	}

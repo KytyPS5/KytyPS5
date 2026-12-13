@@ -284,8 +284,9 @@ void StreamBuffer::Commit() {
 	watch.tick        = tick;
 }
 
-StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
-	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
+StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment,
+                                                 bool allow_wait) {
+	if (const auto [mapped, offset] = Map(size, alignment, allow_wait); mapped != nullptr) {
 		Commit();
 		return {this, mapped, offset, nullptr};
 	}

@@ -1227,6 +1227,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	m_context.GetBufferCache().RecordPendingWrites(
+	    std::ranges::any_of(stages, [](const PreparedBindings* stage) {
+		    return stage->runtime->module->info.has_address_writes;
+	    }));
 
 	if (shader_write_stages) {
 		buffer.EndRendering();

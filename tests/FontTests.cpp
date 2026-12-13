@@ -1,5 +1,6 @@
 #include "common/abi.h"
 #include "common/emulatorConfig.h"
+#include "common/stringUtils.h"
 #include "common/systemFonts.h"
 #include "loader/symbolDatabase.h"
 
@@ -264,7 +265,7 @@ TEST(Font, SystemFontDrawsOtherScripts) {
 
 int main(int argc, char** argv) {
 	testing::InitGoogleTest(&argc, argv);
-	const auto assets = std::filesystem::path(SDL_GetBasePath()) / "assets" / "fonts";
+	const auto assets = Common::PathFromUtf8(SDL_GetBasePath()) / "assets" / "fonts";
 	std::filesystem::create_directories(assets);
 	std::filesystem::copy_file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf",
 	                           assets / "NotoSans-Regular.ttf",

@@ -418,6 +418,7 @@ public:
 
 	PageTables CountPageTables() const {
 		PageTables tables;
+		Range      direct {};
 		uint64_t   next_cpu       = 0;
 		uint64_t   next_gpu       = 0;
 		uint64_t   next_directory = 0;
@@ -435,9 +436,15 @@ public:
 				continue;
 			}
 			tables.gpu += count_new(range, PAGE_DIRECTORY_GRANULARITY, next_directory) +
-			              count_new(range, PAGE_TABLE_GRANULARITY, next_gpu) -
-			              CountLargePages(range);
+			              count_new(range, PAGE_TABLE_GRANULARITY, next_gpu);
+			if (ContinuesDirectMemory(direct, range)) {
+				direct.size += range.size;
+			} else {
+				tables.gpu -= CountLargePages(direct);
+				direct = range;
+			}
 		}
+		tables.gpu -= CountLargePages(direct);
 		return tables;
 	}
 
@@ -476,6 +483,14 @@ private:
 
 	static bool CanMerge(const Range& left, const Range& right) {
 		return End(left.start, left.size) == right.start && SameMergeKey(left, right);
+	}
+
+	static bool ContinuesDirectMemory(const Range& left, const Range& right) {
+		constexpr int gpu_access = PROT_GPU_READ | PROT_GPU_WRITE;
+		return left.type == VirtualRangeType::Direct && right.type == VirtualRangeType::Direct &&
+		       End(left.start, left.size) == right.start &&
+		       left.offset + left.size == right.offset && left.memory_type == right.memory_type &&
+		       (left.protection & gpu_access) == (right.protection & gpu_access);
 	}
 
 	static uint64_t CountLargePages(const Range& range) {

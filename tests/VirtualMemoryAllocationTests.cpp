@@ -2105,6 +2105,42 @@ void TestPageTableStatsTrackRangeEdits() {
 		CheckOk(test, KernelMunmap(large_base, reserved), "KernelMunmap(large page stats)");
 		expect_used(0, 0, "large page cleanup");
 	}
+
+	address = nullptr;
+	CheckOk(test,
+	        KernelMapNamedDirectMemory(&address, large_size, both, 0, physical, table_span,
+	                                   "large_page_split"),
+	        "KernelMapNamedDirectMemory(large page split)");
+	const auto split_base = reinterpret_cast<uint64_t>(address);
+	middle                = reinterpret_cast<void*>(split_base + page);
+	CheckOk(test, KernelSetVirtualRangeName(middle, page, "large_page_middle"),
+	        "KernelSetVirtualRangeName(large page split)");
+	expect_used(8, 1, "named part of a large page");
+	CheckOk(test, KernelMprotect(middle, page, SceKernelProtCpuRead | gpu_read),
+	        "KernelMprotect(CPU access of a large page)");
+	expect_used(8, 1, "CPU access of a part of a large page");
+	for (const int access: {SceKernelProtCpuRead | gpu_write, SceKernelProtCpuRead}) {
+		CheckOk(test, KernelMprotect(middle, page, access),
+		        "KernelMprotect(GPU access of a large page)");
+		expect_used(8, 2, "GPU access of a part of a large page");
+	}
+	CheckOk(test, KernelMunmap(split_base, large_size), "KernelMunmap(large page split)");
+
+	address = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&address, table_span, 0, table_span),
+	        "KernelReserveVirtualRange(scattered large page)");
+	const auto         scattered = reinterpret_cast<uint64_t>(address);
+	constexpr uint64_t half      = table_span / 2;
+	for (const uint64_t part: {uint64_t {0}, half}) {
+		address = reinterpret_cast<void*>(scattered + part);
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&address, half, both, SceKernelMapFixed,
+		                                   physical + part * 3, page, "scattered_large_page"),
+		        "KernelMapNamedDirectMemory(scattered large page)");
+	}
+	expect_used(1, 2, "large page with scattered direct memory");
+	CheckOk(test, KernelMunmap(scattered, table_span), "KernelMunmap(scattered large page)");
+	expect_used(0, 0, "large page split cleanup");
 	CheckOk(test, KernelReleaseDirectMemory(physical, large_size),
 	        "KernelReleaseDirectMemory(large page stats)");
 	std::printf("[host]    %-48s ok\n", test);

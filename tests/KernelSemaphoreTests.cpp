@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <latch>
 #include <limits>
 #include <thread>
 
@@ -22,7 +23,11 @@ KernelSema Create(uint32_t attr, int count, int max) {
 
 struct Waiter {
 	Waiter(KernelSema sema, int need, KernelUseconds micros)
-	    : timeout(micros), thread([this, sema, need] { ret = KernelWaitSema(sema, need, &timeout); }) {
+	    : timeout(micros), thread([this, sema, need] {
+		      running.count_down();
+		      ret = KernelWaitSema(sema, need, &timeout);
+	      }) {
+		running.wait();
 		std::this_thread::sleep_for(QUEUE_TIME);
 	}
 
@@ -33,6 +38,7 @@ struct Waiter {
 
 	int            ret = KERNEL_ERROR_EAGAIN;
 	KernelUseconds timeout;
+	std::latch     running {1};
 	std::thread    thread;
 };
 

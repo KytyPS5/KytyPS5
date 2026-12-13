@@ -2970,15 +2970,19 @@ public:
     const auto open_tick = scheduler.CurrentTick();
     const auto open_handle = scheduler.Current().Handle();
 
+    std::binary_semaphore submitting{0};
     std::atomic<bool> opened{false};
     std::jthread opener([&] {
+      submitting.acquire();
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       opened = true;
       vk::SemaphoreSignalInfo signal_info{};
       signal_info.sType = vk::StructureType::eSemaphoreSignalInfo;
       signal_info.semaphore = gate;
       signal_info.value = 1;
-      (void)m_runtime_context.device.signalSemaphore(&signal_info);
+      RequireVk(name, "gate signal",
+                m_runtime_context.device.signalSemaphore(&signal_info),
+                "vkSignalSemaphore");
     });
     const auto command = scheduler.BeginDetached();
     vk::MemoryBarrier before{};
@@ -2997,6 +3001,7 @@ public:
     command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                             vk::PipelineStageFlagBits::eHost, {}, 1, &after,
                             0, nullptr, 0, nullptr);
+    submitting.release();
     scheduler.SubmitDetached();
     const bool waited_for_gate = opened.load();
     opener.join();
@@ -6634,6 +6639,10 @@ public:
         return cache.IsRegionGpuModified(base + offset, sizeof(uint32_t)) &&
                cache.HasGpuDirtyBytes(base + offset, sizeof(uint32_t));
       };
+      const auto Released = [&](uint64_t offset) {
+        return !cache.IsRegionGpuModified(base + offset, sizeof(uint32_t)) &&
+               !cache.HasGpuDirtyBytes(base + offset, sizeof(uint32_t));
+      };
 
       (void)cache.FindBuffer(base, owner_size);
       GpuWrite(old_offset, 0x11111111u);
@@ -6647,14 +6656,14 @@ public:
       const auto open_handle = scheduler.Current().Handle();
       cache.ReadMemory(base + old_offset, sizeof(uint32_t));
       Require(name, "detached download",
-              Backing(old_offset) == 0x11111111u && !Owned(old_offset) &&
+              Backing(old_offset) == 0x11111111u && Released(old_offset) &&
                   scheduler.CurrentTick() == open_tick &&
                   scheduler.Current().Handle() == open_handle,
               "submitted GPU data was not published without flushing the "
               "open command buffer");
       Require(name, "finished neighbour",
               Backing(old_neighbour_offset) == 0x22222222u &&
-                  !Owned(old_neighbour_offset),
+                  Released(old_neighbour_offset),
               "a finished neighbouring page was not published with the "
               "download");
       Require(name, "unsubmitted neighbour",
@@ -6668,7 +6677,7 @@ public:
 
       cache.ReadMemory(base + new_offset, sizeof(uint32_t));
       Require(name, "unsubmitted write",
-              Backing(new_offset) == 0x55555555u && !Owned(new_offset) &&
+              Backing(new_offset) == 0x55555555u && Released(new_offset) &&
                   scheduler.CurrentTick() == open_tick + 1,
               "data written by the open command buffer was read without a "
               "flush");
@@ -6678,7 +6687,7 @@ public:
       Require(name, "completed writes",
               Backing(new_neighbour_offset) == 0x44444444u &&
                   Backing(far_offset) == 0x33333333u &&
-                  !Owned(new_neighbour_offset) && !Owned(far_offset) &&
+                  Released(new_neighbour_offset) && Released(far_offset) &&
                   scheduler.CurrentTick() == later_tick,
               "flushed data was not published by detached downloads");
 

@@ -1441,6 +1441,7 @@ struct GraphicsCase {
   u32 width = 1;
   std::vector<u32> object_ids;
   std::vector<u32> gds_initial;
+  u32 wave_size = 64;
 };
 
 struct CompiledShader {
@@ -1929,6 +1930,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
 
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Pixel;
+  options.wave_size = pixel_info.wave_size = test.wave_size;
   options.profile = &Maintenance8Profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -44335,6 +44337,50 @@ GraphicsCase GraphicsDsOrderedCountSkipsHelperLanes() {
   return test;
 }
 
+GraphicsCase GraphicsWave32HelperWaterfallEnds() {
+  using O = ShaderOpcode;
+  constexpr u32 kRoundCap = 64;
+  constexpr u32 kExecHi = 5;
+
+  std::vector<u32> code;
+  AppendVop3(&code, 0x365, 2, 193, InlineU32(0));
+  code.push_back(EncodeSMovB32(127, InlineU32(kExecHi)));
+  code.push_back(EncodeSop1(0x09, 126, 126));
+  code.push_back(EncodeSMovB32(2, 126));
+  code.push_back(EncodeSMovB32(0, InlineU32(0)));
+  const auto loop = code.size();
+  code.push_back(EncodeSop2(0x00, 0, 0, InlineU32(1)));
+  code.push_back(EncodeVop1(0x02, 1, Vgpr(2)));
+  code.push_back(EncodeVopc(0xc2, 1, 2));
+  code.push_back(EncodeSop2(0x14, 126, 126, 106));
+  code.push_back(EncodeSopp(0x04, 2));
+  code.push_back(EncodeSopc(0x0a, 0, InlineU32(kRoundCap)));
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(loop - code.size() - 1u)));
+  code.push_back(EncodeSMovB32(126, 2));
+  code.push_back(EncodeSopc(0x0a, 0, InlineU32(kRoundCap)));
+  code.push_back(EncodeSop2(0x0a, 3, 242, InlineU32(0)));
+  code.push_back(EncodeVop1(0x01, 4, 3));
+  code.push_back(EncodeSopc(0x06, 127, InlineU32(kExecHi)));
+  code.push_back(EncodeSop2(0x0a, 3, 242, InlineU32(0)));
+  code.push_back(EncodeVop1(0x01, 5, 3));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32HelperWaterfallEnds";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = 32;
+  test.expected_pixel = {0, 0, 0, 0, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u};
+  test.opcodes = {O::V_MBCNT_LO_U32_B32, O::S_WQM_B32, O::S_MOV_B32, O::S_ADD_U32,
+                  O::V_READFIRSTLANE_B32, O::V_CMP_EQ_U32, O::S_ANDN2_B32, O::S_CBRANCH_SCC0,
+                  O::S_CMP_LT_U32, O::S_CBRANCH_SCC1, O::S_CSELECT_B32, O::S_CMP_EQ_U32, O::V_MOV_B32, O::EXP,
+                  O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDirectSgprPushConstantExport() {
   using O = ShaderOpcode;
 
@@ -45210,6 +45256,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
+      GraphicsWave32HelperWaterfallEnds(),
       GraphicsDirectSgprPushConstantExport(),
       GraphicsInlineSrtScalarPromotionExport(),
       GraphicsNullVmExportDiscardsInactiveExec(),
@@ -51212,6 +51259,7 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(false));
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(true));
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
+    RunGraphicsCase(&vulkan, GraphicsWave32HelperWaterfallEnds());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {

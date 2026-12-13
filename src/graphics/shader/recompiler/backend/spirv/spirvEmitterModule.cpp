@@ -678,6 +678,12 @@ void DefineOutputs(EmitterState& state) {
 				    BuiltIn(state.sample_mask_variable, SampleMaskArrayType(state), "gl_SampleMask",
 				            spv::BuiltInSampleMask);
 				break;
+			case IR::StageOutputKind::StencilRef:
+				state.builder.RequireCapability(spv::CapabilityStencilExportEXT);
+				state.builder.RequireExtension("SPV_EXT_shader_stencil_export");
+				binding.variable_id = BuiltIn(state.stencil_ref_variable, TypeU32(state),
+				                              "gl_FragStencilRef", spv::BuiltInFragStencilRefEXT);
+				break;
 			case IR::StageOutputKind::ObjectPrimitiveId:
 				binding.variable_id = DefineInterfaceVariable(
 				    state, TypeU32(state), spv::StorageClassOutput, binding.debug_name.c_str());
@@ -889,6 +895,10 @@ void DefineModule(EmitterState& state) {
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOriginUpperLeft);
 		if (state.depth_variable != 0) {
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDepthReplacing);
+		}
+		if (state.stencil_ref_variable != 0) {
+			state.builder.AddExecutionMode(state.main_func,
+			                               spv::ExecutionModeStencilRefReplacingEXT);
 		}
 		if (state.input_info.pixel->ps_early_z) {
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeEarlyFragmentTests);

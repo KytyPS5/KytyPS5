@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 
@@ -35,7 +37,86 @@ namespace Libs::Graphics {
 	EXIT("unsupported render state; details were printed above\n");
 }
 
-static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t op_value) {
+static bool ComparesStencil(uint8_t compare, uint8_t compare_mask) {
+	return compare != static_cast<uint8_t>(vk::CompareOp::eAlways) &&
+	       compare != static_cast<uint8_t>(vk::CompareOp::eNever) && compare_mask != 0;
+}
+
+static bool ReadsStencilOperationValue(Prospero::StencilOp operation) {
+	switch (operation) {
+		case Prospero::StencilOp::kKeep:
+		case Prospero::StencilOp::kZero:
+		case Prospero::StencilOp::kOnes:
+		case Prospero::StencilOp::kReplaceTest:
+		case Prospero::StencilOp::kInvert: return false;
+		default: return true;
+	}
+}
+
+ShaderStencilExport ResolveStencilExport(const HW::Context& registers, bool supported) {
+	const auto& db            = registers.GetShaderRegisters().db_shader_control;
+	const auto& target        = registers.GetDepthRenderTarget();
+	const auto& depth_control = registers.GetDepthControl();
+	if ((!db.shader_stencil_test_export_enable && !db.shader_stencil_op_export_enable) ||
+	    !depth_control.stencil_enable ||
+	    target.stencil_info.format == Prospero::StencilFormat::kInvalid) {
+		return ShaderStencilExport::None;
+	}
+	const auto& control  = registers.GetStencilControl();
+	const auto& mask     = registers.GetStencilMask();
+	const bool  writable = !registers.GetRenderControl().stencil_clear_enable &&
+	                       !target.depth_view.stencil_write_disable;
+
+	bool       test_value      = false;
+	bool       replaces        = false;
+	bool       other_operation = false;
+	const auto add_face        = [&](uint8_t compare, uint8_t compare_mask, uint8_t write_mask,
+	                                 const std::array<uint8_t, 3>& operations) {
+		test_value |= ComparesStencil(compare, compare_mask);
+		if (!writable || write_mask == 0) {
+			return;
+		}
+		for (const auto value: operations) {
+			const auto operation = static_cast<Prospero::StencilOp>(value);
+			test_value |= operation == Prospero::StencilOp::kReplaceTest;
+			replaces |= operation == Prospero::StencilOp::kReplaceOp;
+			other_operation |= operation != Prospero::StencilOp::kReplaceOp &&
+			                   ReadsStencilOperationValue(operation);
+		}
+	};
+	add_face(depth_control.stencilfunc, mask.stencil_mask, mask.stencil_writemask,
+	         {control.stencil_fail, control.stencil_zpass, control.stencil_zfail});
+	if (depth_control.backface_enable) {
+		add_face(depth_control.stencilfunc_bf, mask.stencil_mask_bf, mask.stencil_writemask_bf,
+		         {control.stencil_fail_bf, control.stencil_zpass_bf, control.stencil_zfail_bf});
+	}
+
+	const bool exports_test = db.shader_stencil_test_export_enable && test_value;
+	const bool exports_operation =
+	    db.shader_stencil_op_export_enable && (replaces || other_operation);
+	if (!exports_test && !exports_operation) {
+		return ShaderStencilExport::None;
+	}
+	if (supported && !db.depth_before_shader) {
+		if (exports_test && !exports_operation && !replaces) {
+			return ShaderStencilExport::Test;
+		}
+		if (exports_operation && !test_value && !other_operation) {
+			return ShaderStencilExport::Operation;
+		}
+	}
+	static std::atomic_bool warned = false;
+	if (!warned.exchange(true, std::memory_order_relaxed)) {
+		LOGF("Pixel shader stencil export is ignored: host support=%d test=%d operation=%d "
+		     "early tests=%d, the draw needs test=%d replace=%d other=%d\n",
+		     supported, db.shader_stencil_test_export_enable, db.shader_stencil_op_export_enable,
+		     db.depth_before_shader, test_value, replaces, other_operation);
+	}
+	return ShaderStencilExport::None;
+}
+
+static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t op_value,
+                                      ShaderStencilExport stencil_export) {
 	if (write_mask == 0) {
 		return vk::StencilOp::eKeep;
 	}
@@ -44,7 +125,7 @@ static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t
 		case Prospero::StencilOp::kZero: return vk::StencilOp::eZero;
 		case Prospero::StencilOp::kReplaceTest: return vk::StencilOp::eReplace;
 		case Prospero::StencilOp::kReplaceOp:
-			if ((op_value & write_mask) == 0) {
+			if (stencil_export != ShaderStencilExport::Operation && (op_value & write_mask) == 0) {
 				return vk::StencilOp::eZero;
 			}
 			return vk::StencilOp::eReplace;
@@ -67,9 +148,10 @@ static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t
 	}
 }
 
-static vk::StencilOpState ConvertStencilState(
-    uint8_t compare, const std::array<uint8_t, 3>& operations, uint8_t op_value,
-    const vk::StencilOpState& state) {
+static vk::StencilOpState ConvertStencilState(uint8_t                       compare,
+                                              const std::array<uint8_t, 3>& operations,
+                                              uint8_t op_value, ShaderStencilExport stencil_export,
+                                              const vk::StencilOpState& state) {
 	const auto test_value = state.reference;
 	auto reference       = test_value;
 	auto required_bits   = state.compareMask;
@@ -79,7 +161,7 @@ static vk::StencilOpState ConvertStencilState(
 	}
 	std::array<vk::StencilOp, 3> converted {};
 	for (size_t i = 0; i < operations.size(); i++) {
-		converted[i] = ConvertStencilOp(operations[i], state.writeMask, op_value);
+		converted[i] = ConvertStencilOp(operations[i], state.writeMask, op_value, stencil_export);
 		if (converted[i] != vk::StencilOp::eReplace) {
 			continue;
 		}
@@ -298,15 +380,21 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		     dc.stencilfunc_bf > static_cast<uint8_t>(vk::CompareOp::eAlways))) {
 			DepthFatal("unsupported stencil compare state");
 		}
-		r.stencil_front = ConvertStencilState(
-		    dc.stencilfunc, {sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail},
-		    sm.stencil_opval, {.compareMask = sm.stencil_mask, .writeMask = front_write_mask,
-		                       .reference = sm.stencil_testval});
+		const auto stencil_export =
+		    ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled);
+		r.stencil_front = ConvertStencilState(dc.stencilfunc,
+		                                      {sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail},
+		                                      sm.stencil_opval, stencil_export,
+		                                      {.compareMask = sm.stencil_mask,
+		                                       .writeMask   = front_write_mask,
+		                                       .reference   = sm.stencil_testval});
 		if (dc.backface_enable) {
 			r.stencil_back = ConvertStencilState(
 			    dc.stencilfunc_bf, {sc.stencil_fail_bf, sc.stencil_zpass_bf, sc.stencil_zfail_bf},
-			    sm.stencil_opval_bf, {.compareMask = sm.stencil_mask_bf, .writeMask = back_write_mask,
-			                          .reference = sm.stencil_testval_bf});
+			    sm.stencil_opval_bf, stencil_export,
+			    {.compareMask = sm.stencil_mask_bf,
+			     .writeMask   = back_write_mask,
+			     .reference   = sm.stencil_testval_bf});
 		} else {
 			r.stencil_back = r.stencil_front;
 		}

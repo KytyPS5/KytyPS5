@@ -22080,6 +22080,101 @@ public:
               wave_ids[0] != wave_ids[1] && wave_keys[0] != wave_keys[1],
               "wave32 and wave64 pixel programs shared a cache key");
 
+      constexpr u32 exported_test_value = 0x5a;
+      constexpr u32 exported_operation_value = 0xa5;
+      static const auto stencil_pixel = [] {
+        std::vector<u32> code;
+        AppendVMovU32(&code, 0, 0);
+        AppendVMovLiteral(&code, 1, exported_operation_value << 8u | exported_test_value);
+        AppendVMovLiteral(&code, 2, 0x3f800000u);
+        code.push_back(EncodeExp0(0x08, 0x2, false));
+        code.push_back(EncodeExp1(0, 1, 0, 0));
+        code.push_back(EncodeExp0(0x00, 0xf));
+        code.push_back(EncodeExp1(2, 2, 2, 2));
+        AppendEnd(&code);
+        return code;
+      }();
+      const auto stencil_pixel_address = reinterpret_cast<uint64_t>(stencil_pixel.data());
+      ShaderMapUserData(stencil_pixel_address,
+          {.type = Prospero::ShaderBinaryType::kPs,
+           .code_size_bytes = static_cast<uint32_t>(stencil_pixel.size() * sizeof(u32))});
+      shaders.SetPsShaderBase(stencil_pixel_address);
+      struct StencilExportCase {
+        const char *label;
+        HW::DepthShaderControl control;
+        vk::CompareOp compare;
+        Prospero::StencilOp pass;
+        uint8_t test, compare_mask, write_mask, operation;
+        uint8_t initial, exported, from_registers;
+        ShaderStencilExport use;
+      };
+      using Prospero::StencilOp;
+      const std::array stencil_export_cases{
+          StencilExportCase{"operation value",
+              {.shader_z_behavior = 1, .shader_stencil_op_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0xff, 0x00,
+              0x35, 0xa5, 0x00, ShaderStencilExport::Operation},
+          StencilExportCase{"masked operation value", {.shader_stencil_op_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0x0f, 0x00,
+              0x3b, 0x35, 0x30, ShaderStencilExport::Operation},
+          StencilExportCase{"test value comparison", {.shader_stencil_test_export_enable = true},
+              vk::CompareOp::eEqual, StencilOp::kZero, 0x11, 0xff, 0xff, 0x00,
+              0x5a, 0x00, 0x5a, ShaderStencilExport::Test},
+          StencilExportCase{"test value replacement", {.shader_stencil_test_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceTest, 0x11, 0xff, 0xff, 0x00,
+              0x35, 0x5a, 0x11, ShaderStencilExport::Test},
+          StencilExportCase{"operation value beside a register comparison",
+              {.shader_stencil_op_export_enable = true},
+              vk::CompareOp::eEqual, StencilOp::kReplaceOp, 0x08, 0x08, 0x01, 0x00,
+              0xb9, 0xb8, 0xb8, ShaderStencilExport::None},
+          StencilExportCase{"early tests",
+              {.shader_stencil_op_export_enable = true, .depth_before_shader = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0xff, 0x42,
+              0x35, 0x42, 0x42, ShaderStencilExport::None},
+      };
+      const bool stencil_export_supported = m_runtime_context.stencil_export_enabled;
+      for (const auto &test : stencil_export_cases) {
+        const auto pass = static_cast<uint8_t>(test.pass);
+        auto control = stencil_control;
+        control.stencilfunc = control.stencilfunc_bf = static_cast<uint8_t>(test.compare);
+        registers.SetDepthControl(control);
+        registers.SetStencilControl({0, pass, 0, 0, pass, 0});
+        registers.SetStencilMask({test.test, test.compare_mask, test.write_mask, test.operation,
+                                  test.test, test.compare_mask, test.write_mask, test.operation});
+        registers.SetDepthShaderControl(test.control);
+        registers.SetTargetOutputMode(0, 0);
+        const bool uses_export = stencil_export_supported && test.use != ShaderStencilExport::None;
+        Require(name, "pixel stage activity for a stencil export", refresh().ps_active == uses_export,
+                test.label);
+        registers.SetTargetOutputMode(0, 4);
+        native_programs();
+        Require(name, "pixel stencil export selection",
+                pixel.ps_stencil_export ==
+                        (stencil_export_supported ? test.use : ShaderStencilExport::None) &&
+                    pixel.ps_early_z == (!uses_export && (test.control.depth_before_shader ||
+                                                          test.control.shader_z_behavior == 1)),
+                test.label);
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+        vk::ClearValue clear{};
+        clear.depthStencil = vk::ClearDepthStencilValue{0.625f, test.initial};
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+             0, 1, 0, 1}, clear);
+        draw(pipeline(true, 2, 2));
+        const auto result = read_stencil();
+        const std::span stencil_bytes{reinterpret_cast<const uint8_t *>(result.data()),
+                                      extent * extent};
+        const auto expected = uses_export ? test.exported : test.from_registers;
+        Require(name, "pixel stencil export result",
+                std::ranges::all_of(stencil_bytes, [&](uint8_t value) { return value == expected; }),
+                test.label);
+      }
+      registers.SetDepthShaderControl({});
+      registers.SetDepthControl(stencil_control);
+      shaders.SetPsShaderBase(pixel_address);
+      native_programs();
+      depth.stencil_test_enable = false;
+
       static const auto waterfall_vertex = [&] {
         std::vector<u32> code;
         AppendVMovU32(&code, 9, 0);
@@ -24968,6 +25063,7 @@ private:
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
     m_runtime_context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
+    m_runtime_context.stencil_export_enabled = m_stencil_export_supported;
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr =
@@ -25323,6 +25419,16 @@ private:
           VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     }
+    const auto available_extensions =
+        m_physical_device.enumerateDeviceExtensionProperties().value;
+    m_stencil_export_supported = std::ranges::any_of(
+        available_extensions, [](const vk::ExtensionProperties &extension) {
+          return std::strcmp(extension.extensionName.data(),
+                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0;
+        });
+    if (m_stencil_export_supported) {
+      device_extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+    }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
@@ -25650,6 +25756,7 @@ private:
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
   GraphicContext m_runtime_context{};
+  bool m_stencil_export_supported = false;
   std::unique_ptr<RenderContext> m_renderer;
 };
 
@@ -57436,7 +57543,9 @@ void CheckDeviceCreation() {
                   has(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME) &&
               command("vkCmdDrawMeshTasksEXT") == has(VK_EXT_MESH_SHADER_EXTENSION_NAME) &&
               command("vkCmdSetAttachmentFeedbackLoopEnableEXT") == feedback &&
-              graphics.memory_budget_ext_enabled == has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME),
+              graphics.memory_budget_ext_enabled == has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) &&
+              graphics.stencil_export_enabled ==
+                  has(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME),
           "an optional extension the GPU has was not enabled");
   Require(name, "features",
           matches(graphics.maintenance8_enabled, VK_KHR_MAINTENANCE_8_EXTENSION_NAME,

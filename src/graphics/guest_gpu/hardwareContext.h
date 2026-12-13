@@ -332,6 +332,8 @@ struct DepthShaderControl {
 	bool    shader_kill_enable        = false;
 	bool    shader_z_export_enable    = false;
 	bool    shader_mask_export_enable = false;
+	bool    shader_stencil_test_export_enable = false;
+	bool    shader_stencil_op_export_enable   = false;
 	bool    shader_dual_export_enable = false;
 	bool    shader_execute_on_noop    = false;
 	bool    alpha_to_mask_disable     = false;

@@ -10463,6 +10463,21 @@ void TestNewShaderRecompilerExpPixelOutputs() {
         "compressed UINT16 MRT export was incorrectly decoded as FP16");
   CheckSpirvBinaryValidates(uint16_result.spirv);
 
+  ShaderPixelInputInfo stencil_info;
+  stencil_info.ps_stencil_export = ShaderStencilExport::Operation;
+  options.input_info.pixel = &stencil_info;
+  for (const bool compressed : {false, true}) {
+    const uint32_t stencil_shader[] = {
+        EncodeExp0(0x08, 0x3, true, compressed),
+        EncodeExp1(0, 1, 0, 0),
+        0xbf810000u,
+    };
+    const auto stencil_result = RecompileForTest(stencil_shader, options);
+    Check(SpirvContainsCapability(stencil_result.spirv, 5013u) != compressed,
+          "only an uncompressed MRTZ export holds the stencil value in its second component");
+    CheckSpirvBinaryValidates(stencil_result.spirv);
+  }
+
   ShaderPixelInputInfo sint16_info;
   sint16_info.target_output_mode[0] = 8;
   sint16_info.target_sint_mask = 1;
@@ -12704,6 +12719,13 @@ void TestPixelProgramCacheBindingIdentity() {
   depth_export.ps_depth_export_enable = true;
   Check(MakeStageStaticKey(no_depth_export) != MakeStageStaticKey(depth_export),
         "pixel shader identity omitted depth-export semantics");
+  auto test_export = no_depth_export;
+  test_export.ps_stencil_export = ShaderStencilExport::Test;
+  auto operation_export = no_depth_export;
+  operation_export.ps_stencil_export = ShaderStencilExport::Operation;
+  Check(MakeStageStaticKey(no_depth_export) != MakeStageStaticKey(test_export) &&
+            MakeStageStaticKey(test_export) != MakeStageStaticKey(operation_export),
+        "pixel shader identity omitted the exported stencil value");
 
   auto check_program_identity = [&](std::span<const uint32_t> shader) {
     HW::PixelShaderInfo regs{};

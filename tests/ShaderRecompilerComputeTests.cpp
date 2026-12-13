@@ -52171,12 +52171,14 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
     Require(name, "record division", stage->assembly.find("OpUMod") == std::string::npos,
             "a fixed place in a record was computed at run time");
   }
-  const auto moved_read = [&](u32 addend, u32 dwords) {
+  const auto moved_read = [&](u32 addend, u32 dwords, size_t doublings = 0) {
     auto code = control;
     const auto read = std::ranges::find(code, EncodeDs0(0x37, (3u << 8u) | 1u));
     read[0] = EncodeDs0(0x37, ((3u + dwords) << 8u) | (1u + dwords));
     read[1] = EncodeDs1Ex(10, 0, 0, 40);
-    code.insert(read, EncodeVop2(0x25, 40, addend, input_address));
+    std::vector<u32> address(1 + doublings, EncodeVop2(0x25, 40, Vgpr(40), 40));
+    address.front() = EncodeVop2(0x25, 40, addend, input_address);
+    code.insert(read, address.begin(), address.end());
     return CompileTessellationStage(name, code, ShaderType::TessellationControl, tess);
   };
   constexpr u32 minus_16 = 208;
@@ -52190,6 +52192,11 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
           ConstantTessellationOffsets(varying, "Input").empty() &&
               varying.assembly.find("OpUMod") != std::string::npos,
           "a record offset that differs between control points became a constant");
+  const auto long_chain = moved_read(minus_16, 4, 24);
+  Require(name, "long address chain",
+          ConstantTessellationOffsets(long_chain, "Input").empty() &&
+              long_chain.assembly.find("OpUMod") != std::string::npos,
+          "every path through a shared address chain was followed");
   Require(name, "native local inputs",
           ls.assembly.find("VertexIndex") != std::string::npos &&
               ls.assembly.find("InstanceIndex") != std::string::npos,

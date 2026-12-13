@@ -17,16 +17,20 @@ bool IsTessellationPatch(IR::TessellationAttribute kind) {
 	return kind == Attribute::PatchOutput || kind == Attribute::PatchInput;
 }
 
-std::optional<uint32_t> ConstantRecordOffset(const IR::Value& address, uint32_t stride) {
-	using Opcode        = IR::ValueOpcode;
-	const auto resolved = address.Resolve();
+std::optional<uint32_t> ConstantRecordOffset(const IR::Value& address, uint32_t stride,
+                                             uint32_t depth = 0) {
+	constexpr uint32_t MAX_DEPTH = 16;
+	using Opcode                 = IR::ValueOpcode;
+	const auto resolved          = address.Resolve();
 	if (resolved.IsImmediate()) {
 		const auto offset = static_cast<int32_t>(resolved.U32()) % int64_t {stride};
 		return static_cast<uint32_t>(offset < 0 ? offset + stride : offset);
 	}
-	const auto* inst = resolved.TryInstruction();
-	const auto  arg  = [&](size_t index) { return ConstantRecordOffset(inst->Arg(index), stride); };
-	const auto  immediate = [&](size_t index) {
+	const auto* inst = depth < MAX_DEPTH ? resolved.TryInstruction() : nullptr;
+	const auto  arg  = [&](size_t index) {
+		return ConstantRecordOffset(inst->Arg(index), stride, depth + 1);
+	};
+	const auto immediate = [&](size_t index) {
 		const auto value = inst->Arg(index).Resolve();
 		return value.IsImmediate() ? std::optional(value.U32()) : std::nullopt;
 	};

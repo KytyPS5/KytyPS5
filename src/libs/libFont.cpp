@@ -1,8 +1,11 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/emulatorConfig.h"
+#include "common/localization.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
+#include "common/systemFonts.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
@@ -13,6 +16,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -755,23 +759,19 @@ static const std::vector<uint8_t>& fallback_font_data(bool bold, bool italic) {
 	return regular;
 }
 
-static bool ttf_data_has_supported_magic(const uint8_t* data, uint32_t size) {
-	if (data == nullptr || size < 12) {
+static bool init_font_info(stbtt_fontinfo* info, const uint8_t* data, size_t size) {
+	constexpr size_t MIN_FONT_HEADER_SIZE = 16;
+
+	if (data == nullptr || size < MIN_FONT_HEADER_SIZE) {
 		return false;
 	}
-
-	return (data[0] == 0x00 && data[1] == 0x01 && data[2] == 0x00 && data[3] == 0x00) ||
-	       (data[0] == 't' && data[1] == 'r' && data[2] == 'u' && data[3] == 'e') ||
-	       (data[0] == 'O' && data[1] == 'T' && data[2] == 'T' && data[3] == 'O');
+	const int offset = stbtt_GetFontOffsetForIndex(data, 0);
+	return offset >= 0 && stbtt_InitFont(info, data, offset) != 0;
 }
 
 static bool init_stb_font(FontState* font, const uint8_t* data, uint32_t size) {
-	if (font == nullptr || !ttf_data_has_supported_magic(data, size)) {
-		return false;
-	}
-
 	stbtt_fontinfo info {};
-	if (stbtt_InitFont(&info, data, 0) == 0) {
+	if (font == nullptr || !init_font_info(&info, data, size)) {
 		return false;
 	}
 
@@ -812,14 +812,65 @@ static bool ensure_stb_font(FontState* font) {
 	return font->has_ttf;
 }
 
-static uint32_t stb_supported_codepoint(FontState* font, uint32_t code) {
-	if (font == nullptr || !ensure_stb_font(font)) {
-		return static_cast<uint32_t>('?');
+struct ScriptFace {
+	std::vector<uint8_t> data;
+	stbtt_fontinfo       info {};
+};
+
+static const stbtt_fontinfo* find_script_face(int code) {
+	static std::mutex              mutex;
+	static std::deque<ScriptFace>  faces;
+	static std::deque<const char*> paths = [] {
+		const auto locale = Common::Localization::LocaleName(Config::GetConsoleLanguage());
+		auto       fonts  = Common::ScriptFonts(locale);
+		for (const char* path: Common::ScriptFonts({})) {
+			if (std::find(fonts.begin(), fonts.end(), path) == fonts.end()) {
+				fonts.push_back(path);
+			}
+		}
+		return std::deque<const char*>(fonts.begin(), fonts.end());
+	}();
+
+	std::scoped_lock lock(mutex);
+	for (const auto& face: faces) {
+		if (stbtt_FindGlyphIndex(&face.info, code) != 0) {
+			return &face.info;
+		}
 	}
-	if (code > 0x10ffffu || stbtt_FindGlyphIndex(&font->font_info, static_cast<int>(code)) == 0) {
-		return static_cast<uint32_t>('?');
+	while (!paths.empty()) {
+		auto& face = faces.emplace_back(ScriptFace {read_file_bytes(paths.front())});
+		paths.pop_front();
+		if (!init_font_info(&face.info, face.data.data(), face.data.size())) {
+			faces.pop_back();
+		} else if (stbtt_FindGlyphIndex(&face.info, code) != 0) {
+			return &face.info;
+		}
 	}
-	return code;
+	return nullptr;
+}
+
+struct FaceGlyph {
+	const stbtt_fontinfo* info;
+	int                   code;
+};
+
+static FaceGlyph find_glyph(const FontState* font, uint32_t character) {
+	constexpr uint32_t LAST_ASCII_CODE   = 0x7f;
+	constexpr uint32_t LAST_UNICODE_CODE = 0x10ffff;
+
+	const auto* own  = &font->font_info;
+	const auto  code = static_cast<int>(character);
+	if (character <= LAST_UNICODE_CODE) {
+		if (stbtt_FindGlyphIndex(own, code) != 0) {
+			return {own, code};
+		}
+		if (font->ttf_data != font->data && character > LAST_ASCII_CODE) {
+			if (const auto* script = find_script_face(code); script != nullptr) {
+				return {script, code};
+			}
+		}
+	}
+	return {own, '?'};
 }
 
 static bool get_stb_metrics(FontState* font, uint32_t code, FontGlyphMetrics* metrics) {
@@ -827,17 +878,17 @@ static bool get_stb_metrics(FontState* font, uint32_t code, FontGlyphMetrics* me
 		return false;
 	}
 
-	code                = stb_supported_codepoint(font, code);
-	const float scale_x = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
-	const float scale_y = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
+	const auto [info, glyph_code] = find_glyph(font, code);
+	const float scale_x           = stbtt_ScaleForMappingEmToPixels(info, font->scale_w);
+	const float scale_y           = stbtt_ScaleForMappingEmToPixels(info, font->scale_h);
 
 	int advance = 0;
 	int x0      = 0;
 	int y0      = 0;
 	int x1      = 0;
 	int y1      = 0;
-	stbtt_GetCodepointHMetrics(&font->font_info, static_cast<int>(code), &advance, nullptr);
-	stbtt_GetCodepointBox(&font->font_info, static_cast<int>(code), &x0, &y0, &x1, &y1);
+	stbtt_GetCodepointHMetrics(info, glyph_code, &advance, nullptr);
+	stbtt_GetCodepointBox(info, glyph_code, &x0, &y0, &x1, &y1);
 
 	metrics->width                = static_cast<float>(x1 - x0) * scale_x;
 	metrics->height               = static_cast<float>(y1 - y0) * scale_y;
@@ -857,16 +908,15 @@ static bool init_stb_image(std::vector<uint8_t>* image, FontTransImage* trans_im
 		return false;
 	}
 
-	code                = stb_supported_codepoint(font, code);
-	const float scale_x = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
-	const float scale_y = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
+	const auto [info, glyph_code] = find_glyph(font, code);
+	const float scale_x           = stbtt_ScaleForMappingEmToPixels(info, font->scale_w);
+	const float scale_y           = stbtt_ScaleForMappingEmToPixels(info, font->scale_h);
 
 	int x0 = 0;
 	int y0 = 0;
 	int x1 = 0;
 	int y1 = 0;
-	stbtt_GetCodepointBitmapBox(&font->font_info, static_cast<int>(code), scale_x, scale_y, &x0, &y0,
-	                            &x1, &y1);
+	stbtt_GetCodepointBitmapBox(info, glyph_code, scale_x, scale_y, &x0, &y0, &x1, &y1);
 
 	const auto width  = static_cast<uint32_t>(std::clamp(x1 - x0, 0, FONT_GLYPH_MAX_DIM));
 	const auto height = static_cast<uint32_t>(std::clamp(y1 - y0, 0, FONT_GLYPH_MAX_DIM));
@@ -881,9 +931,9 @@ static bool init_stb_image(std::vector<uint8_t>* image, FontTransImage* trans_im
 		return true;
 	}
 
-	stbtt_MakeCodepointBitmap(&font->font_info, image->data(), static_cast<int>(width),
+	stbtt_MakeCodepointBitmap(info, image->data(), static_cast<int>(width),
 	                          static_cast<int>(height), static_cast<int>(width), scale_x, scale_y,
-	                          static_cast<int>(code));
+	                          glyph_code);
 
 	return true;
 }
@@ -982,13 +1032,12 @@ static void init_outline(GlyphState* glyph, FontState* font) {
 		return;
 	}
 
-	const auto  code    = stb_supported_codepoint(font, glyph->code);
-	const float scale_x = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);
-	const float scale_y = stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_h);
+	const auto [info, glyph_code] = find_glyph(font, glyph->code);
+	const float scale_x           = stbtt_ScaleForMappingEmToPixels(info, font->scale_w);
+	const float scale_y           = stbtt_ScaleForMappingEmToPixels(info, font->scale_h);
 
 	stbtt_vertex* vertices = nullptr;
-	const int     num_vertices =
-	    stbtt_GetCodepointShape(&font->font_info, static_cast<int>(code), &vertices);
+	const int     num_vertices = stbtt_GetCodepointShape(info, glyph_code, &vertices);
 
 	auto&      points    = glyph->outline_points;
 	auto&      tags      = glyph->outline_tags;
@@ -1031,11 +1080,11 @@ static void init_outline(GlyphState* glyph, FontState* font) {
 		}
 	}
 	close_contour(begin);
-	stbtt_FreeShape(&font->font_info, vertices);
+	stbtt_FreeShape(info, vertices);
 
 	glyph->outline = {static_cast<int16_t>(contours.size()),
 	                  static_cast<int16_t>(points.size()),
-	                  (font->font_info.cff.size != 0 ? FONT_OUTLINE_REVERSE_FILL : 0u),
+	                  (info->cff.size != 0 ? FONT_OUTLINE_REVERSE_FILL : 0u),
 	                  points.data(),
 	                  tags.data(),
 	                  contours.data()};
@@ -2196,7 +2245,10 @@ int KYTY_SYSV_ABI FontGetKerning(FontHandle font_handle, uint32_t pre_code, uint
 	const int right = glyph_index(code);
 	if (left <= 0 || left >= font->font_info.numGlyphs ||
 	    right <= 0 || right >= font->font_info.numGlyphs) {
-		return FONT_ERROR_NO_SUPPORT_CODE;
+		const auto drawn = [&](uint32_t value) {
+			return static_cast<uint32_t>(find_glyph(font, value).code) == value;
+		};
+		return drawn(pre_code) && drawn(code) ? OK : FONT_ERROR_NO_SUPPORT_CODE;
 	}
 	kerning->offset_x = static_cast<float>(stbtt_GetGlyphKernAdvance(&font->font_info, left, right)) *
 	                    stbtt_ScaleForMappingEmToPixels(&font->font_info, font->scale_w);

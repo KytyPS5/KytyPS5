@@ -1,8 +1,12 @@
 #include "common/abi.h"
+#include "common/emulatorConfig.h"
+#include "common/systemFonts.h"
 #include "loader/symbolDatabase.h"
 
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
@@ -142,6 +146,84 @@ TEST(Font, NullHandleAndCharacterAreRejected) {
 	EXPECT_EQ(bidi_level(&level, nullptr), FONT_ERROR_INVALID_PARAMETER);
 	EXPECT_EQ(bidi_level(nullptr, &level), FONT_ERROR_INVALID_PARAMETER);
 	EXPECT_EQ(level, 0);
+}
+
+TEST(Font, SystemFontDrawsOtherScripts) {
+	constexpr int      FONT_ERROR_NO_SUPPORT_CODE = static_cast<int>(0x80460041u);
+	constexpr uint32_t SYSTEM_FONT_SET            = 0x18070044u;
+	constexpr uint32_t OPEN_MODE                  = 1u;
+	constexpr uint32_t HIRAGANA_A                 = 0x3042u;
+	constexpr float    EM_SIZE                    = 48.0f;
+
+	std::error_code error;
+	const auto      fonts = Common::ScriptFonts("ja-JP");
+	if (std::none_of(fonts.begin(), fonts.end(), [&](const char* path) {
+		    return std::filesystem::is_regular_file(path, error);
+	    })) {
+		GTEST_SKIP() << "no Japanese font is installed";
+	}
+	const auto assets = std::filesystem::path(SDL_GetBasePath()) / "assets" / "fonts";
+	std::filesystem::create_directories(assets);
+	std::filesystem::copy_file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf",
+	                           assets / "NotoSans-Regular.ttf",
+	                           std::filesystem::copy_options::overwrite_existing);
+	std::ifstream              file(KYTY_NOTO_SANS_DIR "/NotoSans-Regular.ttf", std::ios::binary);
+	const std::vector<uint8_t> data {std::istreambuf_iterator<char>(file), {}};
+	Config::Initialize();
+
+	Loader::SymbolDatabase symbols;
+	Libs::InitFont_1(&symbols);
+	const auto find = [&](const char* nid) {
+		return symbols.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
+	};
+	const auto open_set =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, uint32_t, uint32_t, const void*, void**)>(
+	        find("cKYtVmeSTcw"));
+	const auto open_memory =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, const void*, uint32_t, const void*, void**)>(
+	        find("KXUpebrFk1U"));
+	const auto set_scale =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, float, float)>(find("N1EBMeGhf7E"));
+	const auto get_metrics =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, uint32_t, GlyphMetrics*)>(find("L97d+3OgMlE"));
+	const auto get_kerning =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, uint32_t, uint32_t, float*)>(
+	        find("sDuhHGNhHvE"));
+	const auto generate =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, uint32_t, const GlyphDetail*, void**)>(
+	        find("C-4Qw5Srlyw"));
+	const auto refers_outline =
+	    reinterpret_cast<const GlyphOutline*(KYTY_SYSV_ABI*)(void*)>(find("R1T4i+DOhNY"));
+
+	void* system_font = nullptr;
+	void* game_font   = nullptr;
+	ASSERT_EQ(open_set(nullptr, SYSTEM_FONT_SET, OPEN_MODE, nullptr, &system_font), 0);
+	ASSERT_EQ(open_memory(nullptr, data.data(), static_cast<uint32_t>(data.size()), nullptr,
+	                      &game_font),
+	          0);
+	const auto draws_question_mark = [&](void* font) {
+		const GlyphDetail outline_detail {0x0fd3, 0, 0, 1, 1};
+		void*             kana     = nullptr;
+		void*             question = nullptr;
+		EXPECT_EQ(set_scale(font, EM_SIZE, EM_SIZE), 0);
+		EXPECT_EQ(generate(font, HIRAGANA_A, &outline_detail, &kana), 0);
+		EXPECT_EQ(generate(font, '?', &outline_detail, &question), 0);
+		const auto* drawn    = refers_outline(kana);
+		const auto* fallback = refers_outline(question);
+		EXPECT_GT(drawn->points_count, 0);
+		return drawn->points_count == fallback->points_count;
+	};
+	EXPECT_FALSE(draws_question_mark(system_font));
+	EXPECT_TRUE(draws_question_mark(game_font));
+
+	GlyphMetrics metrics {};
+	EXPECT_EQ(get_metrics(system_font, HIRAGANA_A, &metrics), 0);
+	EXPECT_FLOAT_EQ(metrics.horizontal_advance, EM_SIZE);
+
+	float kerning[4] {};
+	EXPECT_EQ(get_kerning(system_font, 'A', HIRAGANA_A, kerning), 0);
+	EXPECT_EQ(get_kerning(game_font, 'A', HIRAGANA_A, kerning), FONT_ERROR_NO_SUPPORT_CODE);
+	Config::Shutdown();
 }
 
 } // namespace

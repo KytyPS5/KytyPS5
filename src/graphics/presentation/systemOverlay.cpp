@@ -6,6 +6,7 @@
 #include "common/localization.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
+#include "common/systemFonts.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
@@ -32,7 +33,6 @@
 #include <cstring>
 #include <deque>
 #include <fmt/format.h>
-#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -286,7 +286,7 @@ std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_
 // ImGui's built-in font covers Latin only. Merge installed fonts for the selected console language.
 void AddSystemFontFallbacks(ImGuiIO& io) {
 	io.Fonts->AddFontDefault();
-	const auto add = [&](std::initializer_list<const char*> paths) {
+	const auto add = [&](const std::vector<const char*>& paths) {
 		for (const char* path: paths) {
 			std::error_code error;
 			if (std::filesystem::is_regular_file(path, error)) {
@@ -304,33 +304,9 @@ void AddSystemFontFallbacks(ImGuiIO& io) {
 	    add({"C:/Windows/Fonts/segoeui.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
 	         "/Library/Fonts/Arial Unicode.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 	         "/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/noto/NotoSans-Regular.ttf"});
-	const auto  locale     = Common::Localization::LocaleName(Config::GetConsoleLanguage());
-	const char* noto_cjk[] = {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-	                          "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-	                          "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"};
-	if (locale == "ja-JP") {
-		found = add({"C:/Windows/Fonts/meiryo.ttc", "C:/Windows/Fonts/YuGothM.ttc",
-		             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", noto_cjk[0], noto_cjk[1],
-		             noto_cjk[2]});
-	} else if (locale == "ko-KR") {
-		found = add({"C:/Windows/Fonts/malgun.ttf", "/System/Library/Fonts/AppleSDGothicNeo.ttc",
-		             noto_cjk[0], noto_cjk[1], noto_cjk[2]});
-	} else if (locale == "zh-Hans" || locale == "zh-Hant") {
-		found =
-		    add({locale == "zh-Hans" ? "C:/Windows/Fonts/msyh.ttc" : "C:/Windows/Fonts/msjh.ttc",
-		         "/System/Library/Fonts/PingFang.ttc", noto_cjk[0], noto_cjk[1], noto_cjk[2]});
-	} else if (locale == "th-TH") {
-		found = add({"C:/Windows/Fonts/leelawui.ttf", "C:/Windows/Fonts/tahoma.ttf",
-		             "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
-		             "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
-		             "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
-		             "/usr/share/fonts/noto/NotoSansThai-Regular.ttf"});
-	} else if (locale == "ar-AE") {
-		found = add({"C:/Windows/Fonts/tahoma.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
-		             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-		             "/usr/share/fonts/TTF/DejaVuSans.ttf",
-		             "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-		             "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf"});
+	const auto locale = Common::Localization::LocaleName(Config::GetConsoleLanguage());
+	if (const auto fonts = Common::ScriptFonts(locale); !fonts.empty()) {
+		found = add(fonts);
 	}
 	if (!found) {
 		LOGF("[Trophy] no installed fallback font for %.*s\n", static_cast<int>(locale.size()),

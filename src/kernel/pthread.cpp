@@ -1153,22 +1153,6 @@ static void PthreadAttrDbgPrint(const PthreadAttr* src) {
 	     reinterpret_cast<uint64_t>(stack_addr), static_cast<uint64_t>(stack_size));
 }
 
-static constexpr int32_t DST_NONE = 0;
-static constexpr int32_t DST_MET  = 4;
-
-static int32_t GetDstSeconds() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	TIME_ZONE_INFORMATION tzi {};
-	const DWORD           result = GetTimeZoneInformation(&tzi);
-	return (result == TIME_ZONE_ID_DAYLIGHT ? -tzi.DaylightBias * 60 : 0);
-#else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local_tm {};
-	localtime_r(&now, &local_tm);
-	return (local_tm.tm_isdst > 0 ? 3600 : 0);
-#endif
-}
-
 static bool GetPosixClockId(KernelClockid clock_id, clockid_t* out) {
 	EXIT_IF(out == nullptr);
 
@@ -3719,6 +3703,44 @@ int KYTY_SYSV_ABI KernelGettimeofday(KernelTimeval* tp) {
 	return KERNEL_ERROR_EINVAL;
 }
 
+struct HostUtcOffset {
+	int64_t seconds;
+	bool    summer_time;
+};
+
+static HostUtcOffset GetHostUtcOffset(std::time_t time) {
+	std::tm local {};
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	_localtime64_s(&local, &time);
+#else
+	localtime_r(&time, &local);
+#endif
+	const std::chrono::sys_days    date {std::chrono::year {local.tm_year + 1900} /
+	                                     (local.tm_mon + 1) / local.tm_mday};
+	const std::chrono::sys_seconds local_time = date + std::chrono::hours {local.tm_hour} +
+	                                            std::chrono::minutes {local.tm_min} +
+	                                            std::chrono::seconds {local.tm_sec};
+	return {local_time.time_since_epoch().count() - time, local.tm_isdst > 0};
+}
+
+HostTimeZone GetHostTimeZone(int64_t utc_time) {
+	constexpr int64_t LAST_HOST_TIME = 32503679999;
+	constexpr int64_t QUARTER_YEAR   = 91ll * 24 * 60 * 60;
+
+	const auto time   = std::clamp<int64_t>(utc_time, 0, LAST_HOST_TIME);
+	const auto offset = GetHostUtcOffset(time);
+	const auto step   = (time < 4 * QUARTER_YEAR ? QUARTER_YEAR : -QUARTER_YEAR);
+	for (int quarter = 1; quarter < 4; quarter++) {
+		const auto other = GetHostUtcOffset(time + quarter * step);
+		if (other.summer_time != offset.summer_time && other.seconds != offset.seconds) {
+			const auto standard = std::min(offset.seconds, other.seconds);
+			const auto summer   = std::max(offset.seconds, other.seconds);
+			return {standard, offset.seconds - standard, summer - standard};
+		}
+	}
+	return {offset.seconds, 0, 0};
+}
+
 int KYTY_SYSV_ABI KernelGettimezone(KernelTimezone* tz) {
 	// Hot path in Unity's time/date code.
 
@@ -3726,51 +3748,31 @@ int KYTY_SYSV_ABI KernelGettimezone(KernelTimezone* tz) {
 		return KERNEL_ERROR_EFAULT;
 	}
 
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	TIME_ZONE_INFORMATION tzi {};
-	const DWORD           result = GetTimeZoneInformation(&tzi);
-
-	tz->tz_minuteswest = tzi.Bias;
-	tz->tz_dsttime     = (result == TIME_ZONE_ID_UNKNOWN ? DST_NONE : DST_MET);
-#else
-	const std::time_t now = std::time(nullptr);
-	std::tm           local_tm {};
-	std::tm           utc_tm {};
-	localtime_r(&now, &local_tm);
-	gmtime_r(&now, &utc_tm);
-	const auto local = std::mktime(&local_tm);
-	const auto utc   = std::mktime(&utc_tm);
-
-	tz->tz_minuteswest = static_cast<int32_t>((utc - local) / 60);
-	tz->tz_dsttime     = (local_tm.tm_isdst > 0 ? DST_MET : DST_NONE);
-#endif
+	const auto zone    = GetHostTimeZone(std::time(nullptr));
+	tz->tz_minuteswest = static_cast<int32_t>(zone.standard_sec / 60);
+	tz->tz_dsttime     = static_cast<int32_t>(zone.daylight_sec / 60);
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t  local_time, int64_t /*reserved*/,
-                                              int64_t* utc_time, KernelTimezone* timezone,
+                                              int64_t* utc_time, KernelTimesec* st,
                                               int32_t* dst_seconds) {
 	// Hot path in Unity's time/date code.
 
-	if (timezone == nullptr) {
-		return KERNEL_ERROR_EINVAL;
-	}
-
-	KernelTimezone local_timezone {};
-	auto           ret = KernelGettimezone(&local_timezone);
-	if (ret != OK) {
-		return ret;
-	}
-
-	const auto dst_sec = GetDstSeconds();
-	*timezone          = local_timezone;
-
+	const auto near_zone = GetHostTimeZone(local_time);
+	const auto zone = GetHostTimeZone(local_time - near_zone.standard_sec - near_zone.daylight_sec);
+	const auto utc  = local_time - zone.standard_sec - zone.daylight_sec;
 	if (utc_time != nullptr) {
-		*utc_time = local_time + static_cast<int64_t>(local_timezone.tz_minuteswest) * 60 - dst_sec;
+		*utc_time = utc;
+	}
+	if (st != nullptr) {
+		st->t        = utc;
+		st->west_sec = static_cast<uint32_t>(zone.standard_sec);
+		st->dst_sec  = static_cast<uint32_t>(zone.daylight_sec);
 	}
 	if (dst_seconds != nullptr) {
-		*dst_seconds = dst_sec;
+		*dst_seconds = static_cast<int32_t>(zone.daylight_shift_sec);
 	}
 
 	return OK;
@@ -3780,24 +3782,17 @@ int KYTY_SYSV_ABI KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_t
                                               KernelTimesec* st, uint64_t* dst_sec) {
 	// Hot path in Unity's time/date code.
 
-	KernelTimezone tz {};
-	auto           ret = KernelGettimezone(&tz);
-	if (ret != OK) {
-		return ret;
-	}
-
-	const auto dst  = static_cast<int64_t>(GetDstSeconds());
-	const auto west = static_cast<int64_t>(tz.tz_minuteswest) * 60;
+	const auto zone = GetHostTimeZone(utc_time);
 	if (local_time != nullptr) {
-		*local_time = utc_time - west + dst;
+		*local_time = utc_time + zone.standard_sec + zone.daylight_sec;
 	}
 	if (st != nullptr) {
 		st->t        = utc_time;
-		st->west_sec = static_cast<uint32_t>(-west);
-		st->dst_sec  = static_cast<uint32_t>(dst);
+		st->west_sec = static_cast<uint32_t>(zone.standard_sec);
+		st->dst_sec  = static_cast<uint32_t>(zone.daylight_sec);
 	}
 	if (dst_sec != nullptr) {
-		*dst_sec = static_cast<uint64_t>(dst);
+		*dst_sec = static_cast<uint64_t>(zone.daylight_shift_sec);
 	}
 
 	return OK;

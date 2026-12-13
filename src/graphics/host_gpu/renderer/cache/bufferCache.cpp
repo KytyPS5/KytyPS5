@@ -174,7 +174,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 
-	auto download = m_download_buffer.MapDownload(total_size, 64);
+	auto download = m_download_buffer.MapDownload(total_size, 64, !detached);
 	for (auto& copy: copies) {
 		copy.dstOffset += download.offset;
 	}

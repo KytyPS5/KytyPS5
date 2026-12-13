@@ -6691,6 +6691,19 @@ public:
                   scheduler.CurrentTick() == later_tick,
               "flushed data was not published by detached downloads");
 
+      GpuWrite(new_offset, 0xbbbbbbbbu);
+      scheduler.Flush();
+      auto &ring = BufferCacheTestAccess::DownloadBuffer(cache);
+      (void)ring.Map(ring.Size());
+      ring.Commit();
+      const auto full_tick = scheduler.CurrentTick();
+      cache.ReadMemory(base + new_offset, sizeof(uint32_t));
+      Require(name, "full download ring",
+              Backing(new_offset) == 0xbbbbbbbbu && Released(new_offset) &&
+                  scheduler.CurrentTick() == full_tick,
+              "a detached download flushed the open command buffer to reuse "
+              "the download ring");
+
       GpuWrite(pending_offset, 0x66666666u);
       GpuWrite(pending_offset + page, 0x77777777u);
       scheduler.Flush();

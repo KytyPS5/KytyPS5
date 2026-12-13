@@ -3703,7 +3703,12 @@ int KYTY_SYSV_ABI KernelGettimeofday(KernelTimeval* tp) {
 	return KERNEL_ERROR_EINVAL;
 }
 
-static int64_t GetHostUtcOffset(std::time_t time) {
+struct HostUtcOffset {
+	int64_t seconds;
+	bool    summer_time;
+};
+
+static HostUtcOffset GetHostUtcOffset(std::time_t time) {
 	std::tm local {};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	_localtime64_s(&local, &time);
@@ -3715,23 +3720,24 @@ static int64_t GetHostUtcOffset(std::time_t time) {
 	const std::chrono::sys_seconds local_time = date + std::chrono::hours {local.tm_hour} +
 	                                            std::chrono::minutes {local.tm_min} +
 	                                            std::chrono::seconds {local.tm_sec};
-	return local_time.time_since_epoch().count() - time;
+	return {local_time.time_since_epoch().count() - time, local.tm_isdst > 0};
 }
 
 HostTimeZone GetHostTimeZone(int64_t utc_time) {
 	constexpr int64_t LAST_HOST_TIME = 32503679999;
 	constexpr int64_t QUARTER_YEAR   = 91ll * 24 * 60 * 60;
 
-	const auto time     = std::clamp<int64_t>(utc_time, 0, LAST_HOST_TIME);
-	const auto offset   = GetHostUtcOffset(time);
-	auto       standard = offset;
-	auto       summer   = offset;
+	const auto time   = std::clamp<int64_t>(utc_time, 0, LAST_HOST_TIME);
+	const auto offset = GetHostUtcOffset(time);
 	for (int quarter = 1; quarter < 4; quarter++) {
 		const auto other = GetHostUtcOffset(time + quarter * QUARTER_YEAR);
-		standard         = std::min(standard, other);
-		summer           = std::max(summer, other);
+		if (other.summer_time != offset.summer_time) {
+			const auto standard = std::min(offset.seconds, other.seconds);
+			const auto summer   = std::max(offset.seconds, other.seconds);
+			return {standard, offset.seconds - standard, summer - standard};
+		}
 	}
-	return {standard, offset - standard, summer - standard};
+	return {offset.seconds, 0, 0};
 }
 
 int KYTY_SYSV_ABI KernelGettimezone(KernelTimezone* tz) {

@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 
 namespace Libs {
 void InitSystemService_1(Loader::SymbolDatabase* symbols);
@@ -16,6 +17,7 @@ namespace {
 using namespace Libs::LibKernel;
 
 constexpr int64_t EPOCH  = 0;
+constexpr int64_t JULY_2014 = 1404172800;
 constexpr int64_t WINTER = 1767225600;
 constexpr int64_t SPRING = 1773532800;
 constexpr int64_t SUMMER = 1782864000;
@@ -101,6 +103,16 @@ TEST(TimeZone, SummerTimeCanBeHalfAnHour) {
 	ASSERT_TRUE(SetTimeZone("LHST-10:30LHDT-11,M10.1.0,M4.1.0"));
 	CheckConversion(WINTER, 21 * HOUR / 2, HOUR / 2, HOUR / 2);
 	CheckConversion(SUMMER, 21 * HOUR / 2, 0, HOUR / 2);
+	ASSERT_TRUE(SetTimeZone("EST5EDT"));
+}
+
+TEST(TimeZone, APermanentChangeIsNotSummerTime) {
+	if (!std::filesystem::exists("/usr/share/zoneinfo/Europe/Moscow")) {
+		GTEST_SKIP();
+	}
+	ASSERT_TRUE(SetTimeZone("Europe/Moscow"));
+	CheckConversion(JULY_2014, 4 * HOUR, 0, 0);
+	CheckConversion(WINTER, 3 * HOUR, 0, 0);
 	ASSERT_TRUE(SetTimeZone("EST5EDT"));
 }
 #endif

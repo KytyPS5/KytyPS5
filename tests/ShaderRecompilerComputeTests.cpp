@@ -104,6 +104,7 @@
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <regex>
 #include <semaphore>
 #include <set>
 #include <span>
@@ -51978,6 +51979,17 @@ TessellationStage CompileTessellationStage(const char *name, const std::vector<u
   return result;
 }
 
+std::set<u32> ConstantTessellationOffsets(const TessellationStage &stage, const char *storage) {
+  const std::regex access(std::string("OpAccessChain %_ptr_") + storage +
+                          R"(_uint %\w+(?: %\w+)? %uint_(\d+) %uint_(\d+)\n)");
+  std::set<u32> offsets;
+  for (std::sregex_iterator it(stage.assembly.begin(), stage.assembly.end(), access), end;
+       it != end; ++it) {
+    offsets.insert(16u * std::stoul((*it)[1]) + 4u * std::stoul((*it)[2]));
+  }
+  return offsets;
+}
+
 std::vector<u32> TessellationStageKey(ShaderType stage, const ShaderTessellationInputInfo &tess) {
   ShaderVertexInputInfo vertex{};
   vertex.logical_stage = stage;
@@ -52147,6 +52159,44 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   Require(name, "predicated patch addresses",
           hs.addresses[Attribute::PatchOutput] == std::set<u32>{0x7fc0, 0x7fd0, 0x7fe0, 0x7ff0},
           "CP0 patch stores must use the address assigned on their active predicate");
+  const std::set<u32> input_offsets{4, 12};
+  Require(name, "constant record offsets",
+          ConstantTessellationOffsets(ls, "Output") == std::set<u32>{4, 12} &&
+              ConstantTessellationOffsets(hs, "Input") == input_offsets &&
+              ConstantTessellationOffsets(hs, "Output") ==
+                  std::set<u32>{0, 16, 28, 32, 48, hs_stride - 8} &&
+              ConstantTessellationOffsets(ds, "Input") == std::set<u32>{28},
+          "ring accesses at a fixed place in their record must use constant indices");
+  for (const auto *stage : {&ls, &hs, &ds}) {
+    Require(name, "record division", stage->assembly.find("OpUMod") == std::string::npos,
+            "a fixed place in a record was computed at run time");
+  }
+  const auto moved_read = [&](u32 addend, u32 dwords, size_t doublings = 0) {
+    auto code = control;
+    const auto read = std::ranges::find(code, EncodeDs0(0x37, (3u << 8u) | 1u));
+    read[0] = EncodeDs0(0x37, ((3u + dwords) << 8u) | (1u + dwords));
+    read[1] = EncodeDs1Ex(10, 0, 0, 40);
+    std::vector<u32> address(1 + doublings, EncodeVop2(0x25, 40, Vgpr(40), 40));
+    address.front() = EncodeVop2(0x25, 40, addend, input_address);
+    code.insert(read, address.begin(), address.end());
+    return CompileTessellationStage(name, code, ShaderType::TessellationControl, tess);
+  };
+  constexpr u32 minus_16 = 208;
+  const auto negative = moved_read(minus_16, 4);
+  Require(name, "negative address term",
+          ConstantTessellationOffsets(negative, "Input") == input_offsets &&
+              negative.assembly.find("OpUMod") == std::string::npos,
+          "a negative inline constant moved the record offset");
+  const auto varying = moved_read(Vgpr(control_point), 0);
+  Require(name, "varying record offset",
+          ConstantTessellationOffsets(varying, "Input").empty() &&
+              varying.assembly.find("OpUMod") != std::string::npos,
+          "a record offset that differs between control points became a constant");
+  const auto long_chain = moved_read(minus_16, 4, 24);
+  Require(name, "long address chain",
+          ConstantTessellationOffsets(long_chain, "Input").empty() &&
+              long_chain.assembly.find("OpUMod") != std::string::npos,
+          "every path through a shared address chain was followed");
   Require(name, "native local inputs",
           ls.assembly.find("VertexIndex") != std::string::npos &&
               ls.assembly.find("InstanceIndex") != std::string::npos,

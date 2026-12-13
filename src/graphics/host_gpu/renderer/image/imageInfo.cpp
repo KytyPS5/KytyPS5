@@ -75,6 +75,36 @@ vk::Extent3D ImageInfo::MipExtent(uint32_t level) const {
 	        IsVolume() ? std::max(extent.depth >> level, 1u) : resources.layers};
 }
 
+ImageInfo ImageInfo::LowerMips(uint32_t first) const {
+	const auto mip         = MipExtent(first);
+	auto       lower       = *this;
+	lower.extent           = {mip.width, mip.height, extent.depth};
+	lower.resources.levels = resources.levels - first;
+	lower.data.size        = 0;
+	lower.pitch            = 0;
+	lower.UpdateSize();
+	return lower;
+}
+
+bool ImageInfo::SharesMips(const ImageInfo& other) const {
+	const auto levels = resources.levels;
+	if (levels > other.resources.levels) {
+		return other.SharesMips(*this);
+	}
+	const auto first = other.resources.levels - levels;
+	if (first == 0 || data.address != other.data.address || type != other.type || IsVolume() ||
+	    resources.layers != 1 || other.resources.layers != 1 || samples != other.samples ||
+	    tile_mode != other.tile_mode || tile_mode == Prospero::TileMode::kLinear ||
+	    tile_mode == Prospero::TileMode::kStandard256B || tile_mode == Prospero::TileMode::kDepth ||
+	    bytes_per_block != other.bytes_per_block) {
+		return false;
+	}
+	const auto mip = other.MipExtent(first);
+	return extent.width == mip.width && extent.height == mip.height &&
+	       std::equal(mip_layout.begin(), mip_layout.begin() + levels,
+	                  other.mip_layout.begin() + first);
+}
+
 void ImageInfo::UpdateSize() {
 	EXIT_IF(guest_format == Prospero::BufferFormat::kInvalid || extent.width == 0 ||
 	        extent.height == 0 || extent.depth == 0 || resources.levels == 0 ||

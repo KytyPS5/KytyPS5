@@ -6888,6 +6888,36 @@ public:
       Require(name, "volume plane", static_cast<bool>(plane),
               "a 2D view of a pinned volume was held as another extent");
 
+      constexpr uint64_t streamed = base + 0x80000;
+      constexpr uint64_t block = 0x10000;
+      const auto streamed_texture = [&](uint32_t base_level) {
+        auto words = descriptor(0, Format::k8_8_8_8UNorm);
+        words[0] = static_cast<uint32_t>(streamed >> 8u);
+        words[1] |= 3u << 30u;
+        words[2] = 63u | (255u << 14u);
+        words[3] |= (base_level << 12u) | (8u << 16u) |
+                    (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u);
+        words[5] = 0x00700000u | (8u << 4u);
+        return words;
+      };
+      const auto streamed_extent = [&](size_t probe) {
+        const auto id = ImageHeapTestAccess::ImageOf(heap, filtered.slots[probe * 8u]);
+        return id ? textures.GetImage(id).info.extent.width : 0u;
+      };
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      write(70, streamed_texture(1));
+      write(71, streamed_texture(2));
+      Require(name, "streamed textures", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "partly mapped texture", streamed_extent(70) == 128u && streamed_extent(71) == 128u,
+              "a texture whose viewed mips are mapped was not resolved");
+      context.UnmapMemory(streamed + block, block);
+      Require(name, "shrunk textures", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "shrunk texture", streamed_extent(70) == 0u && streamed_extent(71) == 64u,
+              "unmapping a mip did not keep exactly the textures that do not view it");
+      context.MapMemory(streamed + block, 5u * block);
+
       // A table follows its descriptor's size and keeps its elements. Growing probes the new
       // words, shrinking releases them, and a draw sees one size.
       write(table_size / 32u, descriptor(40, Format::k8_8_8_8UNorm));
@@ -16608,6 +16638,207 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+
+  void CheckPartlyMappedTexture() {
+    constexpr const char *name = "PartlyMappedTexture";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t block = 0x10000;
+    constexpr uint64_t size = 22 * block;
+    constexpr uint32_t side = 512;
+    uint32_t levels = 10;
+    constexpr std::array<uint64_t, 4> mip_end{size, 6 * block, 2 * block, block};
+    constexpr std::array<uint64_t, 2> two_mip_end{20 * block, 4 * block};
+    constexpr std::array<uint32_t, 4> guest{0x10101010u, 0x21212121u, 0x32323232u, 0x43434343u};
+    constexpr std::array<uint32_t, 4> gpu{0x600d0001u, 0x600d0002u, 0x600d0003u, 0x600d0004u};
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size, block, 0,
+                &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10,
+                                                               direct_offset, block) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture mapping failed");
+    for (size_t mip = 0; mip < mip_end.size(); ++mip) {
+      const auto begin = mip + 1 < mip_end.size() ? mip_end[mip + 1] : 0;
+      std::fill_n(reinterpret_cast<uint32_t *>(base + begin),
+                  (mip_end[mip] - begin) / sizeof(uint32_t), guest[mip]);
+    }
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      context.InitializeGpu(nullptr);
+      scheduler.Begin(registers, user_config, shaders);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      enum class Use { Sampled, Heap, Storage };
+      const auto resolve = [&](uint32_t base_level, Use use = Use::Sampled) {
+        ShaderRecompiler::IR::DescriptorValue value{};
+        value.dword_count = 8;
+        value.dwords = {static_cast<uint32_t>(base >> 8u),
+                        (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 20u) |
+                            (((side - 1u) & 3u) << 30u),
+                        ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+                        0x90900000u | DstSel(4, 4, 4, 4) | (base_level << 12u) |
+                            ((levels - 1u) << 16u),
+                        0, 0x00700000u | ((levels - 1u) << 4u), 0, 0};
+        ShaderRecompiler::IR::ImageResource resource{};
+        resource.resource_class = use == Use::Storage
+            ? ShaderRecompiler::IR::ImageResourceClass::Storage
+            : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        resource.numeric_class = Prospero::TextureNumericClass::Uint;
+        resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+        resource.read = use != Use::Storage;
+        resource.written = use == Use::Storage;
+        resource.heap = use == Use::Heap;
+        auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        if (binding.image_id) {
+          (void)cache.FindTexture(binding.image_id, binding.desc);
+        }
+        return binding;
+      };
+      const auto views = [&](const TextureBinding &binding, uint32_t first_mip, uint32_t level) {
+        return binding.image_id &&
+               cache.GetImage(binding.image_id).info.extent ==
+                   vk::Extent3D{side >> first_mip, side >> first_mip, 1} &&
+               cache.GetImage(binding.image_id).info.resources.levels == levels - first_mip &&
+               binding.desc.view_info.base_level == level;
+      };
+      const auto texel = [&](const TextureBinding &binding, uint32_t level) {
+        return ReadCachedTexel(name, context, binding.image_id, {}, {1, 1, 1}, 0, level)[0];
+      };
+      const auto write = [&](const TextureBinding &binding, uint32_t level, uint32_t value) {
+        auto &image = cache.GetImage(binding.image_id);
+        image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+                      scheduler.Current().Handle());
+        vk::ClearColorValue clear{};
+        clear.uint32.fill(value);
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, level, 1, 0, 1};
+        scheduler.Current().Handle().clearColorImage(
+            image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
+        cache.MarkGpuWritten(binding.image_id);
+      };
+
+      context.MapMemory(base, mip_end[2]);
+      const auto third = resolve(2);
+      Require(name, "mapped mips", views(third, 2, 0),
+              "a texture whose first two mips are unmapped got an image with those mips");
+      Require(name, "mapped mip contents",
+              texel(third, 0) == guest[2] && texel(third, 1) == guest[3],
+              "an image without its unmapped mips holds wrong texels");
+      const auto fourth = resolve(3);
+      Require(name, "one image per chain", fourth.image_id == third.image_id && views(fourth, 2, 1),
+              "views of one partly mapped texture got different images");
+      Require(name, "image heap view", resolve(2, Use::Heap).image_id == third.image_id,
+              "an image heap lost a texture whose viewed mips are mapped");
+      const auto whole = resolve(1);
+      Require(name, "unmapped view", views(whole, 0, 1),
+              "a view of an unmapped mip did not keep the whole chain");
+      write(whole, 2, gpu[0]);
+      Require(name, "write to the whole chain", texel(resolve(2), 0) == gpu[0],
+              "the mapped mips missed a GPU write to the whole chain");
+      write(resolve(2, Use::Storage), 0, gpu[1]);
+      Require(name, "write to the mapped mips", texel(resolve(1), 2) == gpu[1],
+              "the whole chain missed a GPU write to the mapped mips");
+      Require(name, "storage image of the mapped mips", views(resolve(2, Use::Storage), 2, 0),
+              "a storage view of the mapped mips got a level of the whole chain");
+      TextureCacheTestAccess::DeleteImage(cache, resolve(1).image_id);
+      (void)resolve(2);
+      const auto storage = resolve(1, Use::Storage);
+      Require(name, "storage image of the whole chain",
+              views(storage, 0, 1) && texel(storage, 2) == gpu[1] && texel(storage, 3) == guest[3],
+              "a storage view of the whole chain holds wrong texels");
+      const auto lower = resolve(2);
+      (void)resolve(1);
+      auto &heap_refs = cache.GetImage(lower.image_id).heap_refs;
+      heap_refs.fetch_add(1u);
+      context.MapMemory(base, mip_end[1]);
+      const auto second = resolve(1, Use::Heap);
+      Require(name, "grown heap texture", views(second, 1, 0),
+              "an image heap refused a texture that gained a mip");
+      heap_refs.fetch_sub(1u);
+      Require(name, "grown texture contents",
+              texel(second, 0) == guest[1] && texel(second, 1) == gpu[1],
+              "a texture that gained a mip holds wrong texels");
+
+      Require(name, "storage view", resolve(2, Use::Storage).image_id == second.image_id,
+              "a storage view of a partly mapped texture got another image");
+      Require(name, "one written image", !cache.GetImage(lower.image_id).registered,
+              "a GPU write left an older image of the same mips");
+      registers.SetColorBase(0, {.addr = base});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32,
+                                 .channel_type = Prospero::ChannelType::kUInt,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorAttrib2(0, {.height = side - 1, .width = side - 1,
+                                    .num_mip_levels = levels - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kStandard64KB,
+                                    .dimension = 1});
+      registers.SetColorView(0, {.current_mip_level = 2});
+      registers.SetRenderTargetMask(0x0f);
+      RenderColorInfo target{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      Require(name, "color target",
+              target.image_id == second.image_id && target.guest_mip_level == 1 &&
+                  target.desc.view_info.base_level == 1,
+              "a color target in a partly mapped texture got another image");
+      write(resolve(2, Use::Storage), 1, gpu[2]);
+      const auto feedback = resolve(0);
+      Require(name, "bound color target",
+              views(feedback, 0, 0) && cache.GetImage(target.image_id).registered,
+              "a texture of the same mips replaced the color target of its draw");
+      RenderExecutorTestAccess::ResetBindings(executor);
+      Require(name, "write by a color target", texel(resolve(0), 2) == gpu[2],
+              "a texture missed the GPU write of the draw that created it");
+
+      write(resolve(2, Use::Storage), 1, gpu[3]);
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.MapMemory(base, mip_end[0]);
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      Require(name, "grown color target", target.guest_mip_level == 2,
+              "a color target kept the image of a texture that gained a mip");
+      RenderExecutorTestAccess::ResetBindings(executor);
+      const auto first = resolve(0);
+      Require(name, "whole texture", views(first, 0, 0), "a mapped texture lost a mip");
+      Require(name, "GPU contents",
+              texel(first, 0) == guest[0] && texel(first, 1) == guest[1] &&
+                  texel(first, 2) == gpu[3],
+              "a texture that gained a mip lost the texels the GPU wrote to a lower one");
+      Require(name, "mapped view", resolve(2).image_id == first.image_id,
+              "a view of a mapped texture got another image");
+      context.UnmapMemory(base + mip_end[2], size - mip_end[2]);
+      Require(name, "shrunk texture", views(resolve(2), 2, 0),
+              "a texture that lost its first mips kept them in its image");
+      context.UnmapMemory(base, mip_end[2]);
+
+      levels = 2;
+      context.MapMemory(base, two_mip_end[1]);
+      const auto last = resolve(1);
+      Require(name, "one mapped mip", views(last, 1, 0),
+              "a texture with one mapped mip got an image with both mips");
+      write(last, 0, gpu[0]);
+      const auto both = resolve(0);
+      Require(name, "both mips", views(both, 0, 0) && texel(both, 1) == gpu[0],
+              "a texture with two mips missed a GPU write to its mapped mip");
+      const auto shared = resolve(1);
+      Require(name, "mapped mip of both",
+              shared.image_id == both.image_id && shared.desc.view_info.base_level == 1,
+              "the mapped mip of a texture got a second image");
+      context.UnmapMemory(base, two_mip_end[0]);
+      scheduler.Finish();
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, size) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, size) == 0,
+            "texture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
 
   void CheckCubeFaceStorage() {
     constexpr const char *name = "CubeFaceStorage";
@@ -59606,6 +59837,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--partly-mapped-texture-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckPartlyMappedTexture();
+    vulkan.CheckResidentImageHeap();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {

@@ -556,6 +556,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
 			element.image      = binding.image_id;
 			element.serial     = image.serial;
+			element.mip        = binding.desc.view_info.base_level;
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
@@ -657,7 +658,20 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Drop(*memory);
 		return true;
 	});
-	if (ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); })) Repoint();
+	const auto& images = m_context.GetTextureCache().m_slot_images;
+	if (ForEachChanged([&](uint32_t index) {
+		    const auto& element = m_elements[index];
+		    const auto* image   = images.try_get(element.image);
+		    const bool  mapped  = image != nullptr && image->serial == element.serial &&
+		                          element.mip != 0 &&
+		                          !ImageRangeOverlaps(image->info.data.address,
+		                                              image->info.mip_layout[element.mip].offset +
+		                                                  image->info.mip_layout[element.mip].size,
+		                                              address, size);
+		    Mark(index, mapped ? State::Stale : State::Buried);
+	    })) {
+		Repoint();
+	}
 }
 
 void ImageHeap::RunGarbageCollector() {

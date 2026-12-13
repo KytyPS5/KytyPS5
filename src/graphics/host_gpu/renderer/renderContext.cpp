@@ -116,6 +116,25 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 	return m_mapped_ranges.Contains(vaddr, size);
 }
 
+uint32_t RenderContext::SkipUnmappedMips(ImageInfo& info, uint32_t base_level) const {
+	if (base_level == 0 || info.HasMetadata() || IsMapped(info.data.address, info.data.size)) {
+		return 0;
+	}
+	for (uint32_t first = 1; first <= base_level; ++first) {
+		const auto& mip = info.mip_layout[first];
+		if (!IsMapped(info.data.address, mip.offset + mip.size)) {
+			continue;
+		}
+		auto lower = info.LowerMips(first);
+		if (!lower.SharesMips(info)) {
+			return 0;
+		}
+		info = std::move(lower);
+		return first;
+	}
+	return 0;
+}
+
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);

@@ -108,7 +108,9 @@ struct ExportInfo {
 };
 
 struct BufferResource {
-	static constexpr uint32_t NoIndirectBuffer = UINT32_MAX;
+	static constexpr uint32_t NoIndirectBuffer    = UINT32_MAX;
+	static constexpr uint32_t IndexCheckBit       = 1u << 21u;
+	static constexpr uint32_t MaxIndexCheckedSize = 0xf0000000u;
 
 	uint32_t               source             = 0;
 	uint32_t               descriptor_index   = UINT32_MAX;

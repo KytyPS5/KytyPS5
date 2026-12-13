@@ -90,11 +90,17 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, BufferLane(state));
 	}
 	const bool swizzle = stride != 0u && (packed & (1u << 14u)) != 0u;
-	return CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
-	                              ConstantU32(state, stride),
-	                              swizzle ? ConstantBool(state, true) : 0u,
-	                              ConstantU32(state, (packed >> 16u) & 3u))
-	    .byte;
+	const auto address =
+	    CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
+	                           ConstantU32(state, stride), swizzle ? ConstantBool(state, true) : 0u,
+	                           ConstantU32(state, (packed >> 16u) & 3u))
+	        .byte;
+	if ((packed & IR::BufferResource::IndexCheckBit) == 0u || index == ConstantU32(state, 0))
+		return address;
+	constexpr auto end = IR::BufferResource::MaxIndexCheckedSize;
+	const auto     valid =
+	    Binary(state, spv::OpULessThan, TypeBool(state), index, ConstantU32(state, end / stride));
+	return Select(state, TypeU32(state), valid, address, ConstantU32(state, end));
 }
 
 uint32_t AddU64Low(EmitterState& state, uint32_t low, uint32_t high, uint32_t add_low,

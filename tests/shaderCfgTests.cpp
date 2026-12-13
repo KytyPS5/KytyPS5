@@ -7791,6 +7791,8 @@ void TestMeshExportStorage() {
     Check(SpirvSourceHasInstructionUsing(source, "OpBitFieldUExtract", "%uint_10 %uint_9"),
           "NGG primitive vertex indices must be 9 bits; bit 9 of each field is the edge flag");
     const auto &binary = result.spirv;
+    Check(SpirvHasDecorationValueWithDecoration(binary, 11u, 0u, 18u),
+          "mesh Position is not invariant");
     for (const auto builtin : {3u, 4u}) {
       auto expected = builtin == 3u ? std::vector<uint32_t>{0, 3}
                                     : std::vector<uint32_t>{1, 2};
@@ -8643,6 +8645,8 @@ void TestNewShaderRecompilerAuxPositionExports() {
             SpirvContainsCapability(all.spirv, 69u),
         "auxiliary vertex BuiltIns or capabilities are missing");
   const auto all_source = DisassembleSpirvBinary(all.spirv);
+  Check(SpirvSourceHasInstructionUsing(all_source, "OpMemberDecorate", " 0 Invariant"),
+        "vertex Position is not invariant");
   Check(all.spirv[1] == 0x00010500u &&
             (all_source.find("SPV_EXT_shader_viewport_index_layer") == std::string::npos) &&
             SpirvBuiltInStoreUsesOperation(all.spirv, 9u, 199u, {0x7ffu}),

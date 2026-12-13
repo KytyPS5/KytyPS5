@@ -199,6 +199,7 @@ uint32_t PerVertexType(EmitterState& state) {
 	return state.builder.DecoratedType(
 	    spv::OpTypeStruct,
 	    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInPosition}},
+	     {spv::OpMemberDecorate, {0, spv::DecorationInvariant}},
 	     {spv::OpDecorate, {spv::DecorationBlock}}},
 	    TypeF32Vector(state, 4));
 }

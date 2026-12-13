@@ -1356,6 +1356,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				block_alias = true;
 			}
 		}
+		for (const auto id: candidates) {
+			const auto& image = m_slot_images[id];
+			if (id != result && image.IsGpuModified() && !image.binding.is_target &&
+			    !image.binding.shader_write && image.info.SharesMips(desc.info)) {
+				BcAlias::Resolve(*this, id, result);
+			}
+		}
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
 
 		int32_t view_mip   = -1;
@@ -1383,7 +1390,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
 					       image->info.data.address == desc.info.data.address &&
 					       image->info.type == desc.info.type &&
-					       image->info.extent != desc.info.extent;
+					       image->info.extent != desc.info.extent &&
+					       !image->info.SharesMips(desc.info);
 			    })) {
 				return {};
 			}
@@ -1602,6 +1610,20 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
+	}
+	if (!image.IsGpuModified()) {
+		Common::SmallVector<ImageId, 8> shared;
+		ForEachImageInRegion(image.info.data.address, image.info.data.size,
+		                     [&](ImageId id, Image& other) {
+			                     if (!other.IsGpuModified() && other.info.SharesMips(image.info)) {
+				                     shared.push_back(id);
+			                     }
+		                     });
+		for (const auto id: shared) {
+			auto& binding = m_slot_images[id].binding;
+			binding.needs_rebind |= binding.is_bound || binding.is_target;
+			FreeImage(id);
+		}
 	}
 	image.ClearBufferModified();
 	image.RefreshComplete();

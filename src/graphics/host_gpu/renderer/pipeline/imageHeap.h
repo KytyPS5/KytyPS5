@@ -76,6 +76,7 @@ private:
 		uint32_t kind   = 0;
 		uint32_t refs   = 0; // Slots of all views that select it.
 		State    state  = State::Live;
+		GuestRange view_data;
 	};
 
 	struct Memory;

@@ -120,6 +120,9 @@ struct ImageInfo {
 	[[nodiscard]] ImageLinearLayout                LinearLayout() const;
 	[[nodiscard]] uint64_t                         LinearSize(uint32_t levels = 0) const;
 	[[nodiscard]] vk::Extent3D                     MipExtent(uint32_t level) const;
+	[[nodiscard]] bool                             HasMipPrefix() const;
+	[[nodiscard]] bool                             SharesMips(const ImageInfo& other) const;
+	[[nodiscard]] std::optional<ImageInfo>         LowerMips(uint32_t first) const;
 	[[nodiscard]] std::vector<vk::BufferImageCopy> BufferCopies(uint64_t buffer_offset = 0,
 	                                                            uint32_t levels        = 0) const;
 

@@ -238,6 +238,8 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		    rt.clear_word0.word0 | (uint64_t {rt.clear_word1.word1} << 32u);
 		desc.info.metadata.clear_register_valid = true;
 	}
+	const auto unmapped_mips = m_context.SkipUnmappedMips(desc.info, mip);
+	mip -= unmapped_mips;
 	desc.view_info.format = target_format.format;
 	desc.view_info.type =
 	    view.layer_count == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
@@ -251,6 +253,9 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	r.guest_mip_level          = mip;
 	r.guest_array_layer        = view.base_layer;
 	r.image_id                 = texture_cache.FindImage(r.desc, exact_format);
+	if (unmapped_mips != 0) {
+		r.desc.stamp = {};
+	}
 	r.export_mapping           = target_format.export_mapping;
 	BindRenderTarget(r.image_id);
 	m_context.GetResolveCache().SetColor(rt_slot, rt, exact_format, r);

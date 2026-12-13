@@ -135,12 +135,15 @@ std::array<IR::U32, 2> Translator::BallotMask(IR::U1 value) {
 // a lane the host does not run never clears its bit, and a waterfall loop waiting for EXEC to
 // empty would spin forever (GT7's tessellation vertex shaders on a 32-lane host).
 std::array<IR::U32, 2> Translator::PresentMask() {
-	if (program.stage == ShaderType::Pixel) {
-		const auto mask = ir.Emit(IR::ValueOpcode::LiveMask);
-		return {ir.CompositeExtract(mask, 0),
-		        program.wave_size == 64u ? ir.CompositeExtract(mask, 1) : IR::U32(IR::Value(0u))};
+	const bool    wave64 = program.wave_size == 64u;
+	const IR::U32 unmasked(IR::Value(0xffffffffu));
+	if (!wave64 && program.stage == ShaderType::Compute) {
+		return {unmasked, unmasked};
 	}
-	return BallotMask(IR::U1(IR::Value(true)));
+	const auto mask = program.stage == ShaderType::Pixel
+	                      ? ir.Emit(IR::ValueOpcode::LiveMask)
+	                      : ir.Emit(IR::ValueOpcode::Ballot, {IR::Value(true)});
+	return {ir.CompositeExtract(mask, 0), wave64 ? ir.CompositeExtract(mask, 1) : unmasked};
 }
 
 std::array<IR::U32, 2> Translator::ExecMask() {

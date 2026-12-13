@@ -44,12 +44,11 @@ TEST(KernelSemaphore, SignalStopsAtAWaiterThatNeedsMore) {
 		EXPECT_EQ(KernelSignalSema(sema, 1), OK);
 		EXPECT_EQ(KernelPollSema(sema, 1), OK);
 		EXPECT_EQ(KernelSignalSema(sema, 2), OK);
-		EXPECT_EQ(KernelPollSema(sema, 2), OK);
 		EXPECT_EQ(KernelSignalSema(sema, 3), OK);
 		EXPECT_EQ(first.Join(), OK);
-		EXPECT_EQ(KernelPollSema(sema, 1), KERNEL_ERROR_EBUSY);
-		EXPECT_EQ(KernelSignalSema(sema, 1), OK);
 		EXPECT_EQ(second.Join(), OK);
+		EXPECT_EQ(KernelPollSema(sema, 2), KERNEL_ERROR_EBUSY);
+		EXPECT_EQ(KernelPollSema(sema, 1), OK);
 		EXPECT_EQ(KernelDeleteSema(sema), OK);
 	}
 }

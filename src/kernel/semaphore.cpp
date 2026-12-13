@@ -132,7 +132,7 @@ KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
 		return Result::Deleted;
 	}
 
-	if (m_count + signal_count > m_max_count) {
+	if (signal_count < 1 || signal_count > m_max_count - m_count) {
 		return Result::InvalCount;
 	}
 
@@ -165,12 +165,12 @@ void KernelSemaPrivate::RemoveWaiter(WaitingThread* waiter) {
 
 void KernelSemaPrivate::WakeWaiters() {
 	for (auto* waiter: m_waiting_threads) {
-		if (!waiter->ready && waiter->need_count <= m_count) {
-			m_count -= waiter->need_count;
-			waiter->result = Result::Ok;
-			waiter->ready  = true;
-			waiter->cond_var.Signal();
-		}
+		if (waiter->ready) continue;
+		if (waiter->need_count > m_count) break;
+		m_count -= waiter->need_count;
+		waiter->result = Result::Ok;
+		waiter->ready  = true;
+		waiter->cond_var.Signal();
 	}
 }
 

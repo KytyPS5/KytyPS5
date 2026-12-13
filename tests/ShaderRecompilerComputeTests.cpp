@@ -6917,6 +6917,47 @@ public:
       Require(name, "shrunk texture", streamed_extent(70) == 0u && streamed_extent(71) == 64u,
               "unmapping a mip did not keep exactly the textures that do not view it");
       context.MapMemory(streamed + block, 5u * block);
+      write(72, streamed_texture(1));
+      Require(name, "mapped texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "whole streamed texture", streamed_extent(72) == 256u,
+              "a texture that got its mips back was not resolved");
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      context.UnmapMemory(streamed + block, block);
+      context.MapMemory(streamed + block, 5u * block);
+      Require(name, "twice shrunk texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "dead replacement", streamed_extent(72) == 0u,
+              "a texture lost its viewed mip before its next draw and was resolved again");
+      write(70, {});
+      write(71, {});
+      write(72, {});
+      Require(name, "released textures", acquire(sampled), "the view was declined");
+      draw();
+      auto layered_words = streamed_texture(1);
+      layered_words[1] = (layered_words[1] & 0x3fffffffu) | (3u << 30u);
+      layered_words[2] = 31u | (127u << 14u);
+      layered_words[3] = DstSel(4, 5, 6, 7) | (1u << 12u) | (7u << 16u) |
+                         (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u) |
+                         (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) << 28u);
+      layered_words[4] = 1u;
+      layered_words[5] = 0x00700000u | (7u << 4u);
+      write(73, layered_words);
+      auto layered_root = sampled;
+      layered_root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+      Require(name, "layered view", acquire(layered_root), "the view was declined");
+      const auto &layered = *views.back();
+      draw();
+      Require(name, "layered texture",
+              static_cast<bool>(ImageHeapTestAccess::ImageOf(heap, layered.slots[584])),
+              "an array texture was not resolved");
+      context.UnmapMemory(streamed + 2u * block, block);
+      context.MapMemory(streamed + 2u * block, block);
+      Require(name, "shrunk layered texture", acquire(layered_root), "the view was declined");
+      draw();
+      Require(name, "dead layered texture", layered.slots[584] == 0u,
+              "an array texture whose second layer was unmapped was resolved again");
+      write(73, {});
 
       // A table follows its descriptor's size and keeps its elements. Growing probes the new
       // words, shrinking releases them, and a draw sees one size.
@@ -16644,7 +16685,8 @@ public:
     constexpr uintptr_t base = 0x0000000205000000ull;
     constexpr uint64_t block = 0x10000;
     constexpr uint64_t size = 22 * block;
-    constexpr uint32_t side = 512;
+    uint32_t width = 512;
+    uint32_t height = 512;
     uint32_t levels = 10;
     constexpr std::array<uint64_t, 4> mip_end{size, 6 * block, 2 * block, block};
     constexpr std::array<uint64_t, 2> two_mip_end{20 * block, 4 * block};
@@ -16682,8 +16724,8 @@ public:
         value.dword_count = 8;
         value.dwords = {static_cast<uint32_t>(base >> 8u),
                         (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 20u) |
-                            (((side - 1u) & 3u) << 30u),
-                        ((side - 1u) >> 2u) | ((side - 1u) << 14u),
+                            (((width - 1u) & 3u) << 30u),
+                        ((width - 1u) >> 2u) | ((height - 1u) << 14u),
                         0x90900000u | DstSel(4, 4, 4, 4) | (base_level << 12u) |
                             ((levels - 1u) << 16u),
                         0, 0x00700000u | ((levels - 1u) << 4u), 0, 0};
@@ -16705,15 +16747,15 @@ public:
       const auto views = [&](const TextureBinding &binding, uint32_t first_mip, uint32_t level) {
         return binding.image_id &&
                cache.GetImage(binding.image_id).info.extent ==
-                   vk::Extent3D{side >> first_mip, side >> first_mip, 1} &&
+                   vk::Extent3D{width >> first_mip, height >> first_mip, 1} &&
                cache.GetImage(binding.image_id).info.resources.levels == levels - first_mip &&
                binding.desc.view_info.base_level == level;
       };
       const auto texel = [&](const TextureBinding &binding, uint32_t level) {
         return ReadCachedTexel(name, context, binding.image_id, {}, {1, 1, 1}, 0, level)[0];
       };
-      const auto write = [&](const TextureBinding &binding, uint32_t level, uint32_t value) {
-        auto &image = cache.GetImage(binding.image_id);
+      const auto clear_level = [&](ImageId id, uint32_t level, uint32_t value) {
+        auto &image = cache.GetImage(id);
         image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
                       scheduler.Current().Handle());
         vk::ClearColorValue clear{};
@@ -16721,6 +16763,9 @@ public:
         const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, level, 1, 0, 1};
         scheduler.Current().Handle().clearColorImage(
             image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
+      };
+      const auto write = [&](const TextureBinding &binding, uint32_t level, uint32_t value) {
+        clear_level(binding.image_id, level, value);
         cache.MarkGpuWritten(binding.image_id);
       };
 
@@ -16766,15 +16811,17 @@ public:
               texel(second, 0) == guest[1] && texel(second, 1) == gpu[1],
               "a texture that gained a mip holds wrong texels");
 
-      Require(name, "storage view", resolve(2, Use::Storage).image_id == second.image_id,
-              "a storage view of a partly mapped texture got another image");
+      const auto second_storage = resolve(2, Use::Storage);
+      Require(name, "storage view",
+              second_storage.image_id == second.image_id && views(second_storage, 1, 1),
+              "a storage view of a partly mapped texture got another image or level");
       Require(name, "one written image", !cache.GetImage(lower.image_id).registered,
               "a GPU write left an older image of the same mips");
       registers.SetColorBase(0, {.addr = base});
       registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32,
                                  .channel_type = Prospero::ChannelType::kUInt,
                                  .channel_order = Prospero::ChannelOrder::kStandard});
-      registers.SetColorAttrib2(0, {.height = side - 1, .width = side - 1,
+      registers.SetColorAttrib2(0, {.height = height - 1, .width = width - 1,
                                     .num_mip_levels = levels - 1});
       registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kStandard64KB,
                                     .dimension = 1});
@@ -16786,11 +16833,12 @@ public:
               target.image_id == second.image_id && target.guest_mip_level == 1 &&
                   target.desc.view_info.base_level == 1,
               "a color target in a partly mapped texture got another image");
-      write(resolve(2, Use::Storage), 1, gpu[2]);
       const auto feedback = resolve(0);
       Require(name, "bound color target",
               views(feedback, 0, 0) && cache.GetImage(target.image_id).registered,
               "a texture of the same mips replaced the color target of its draw");
+      (void)cache.FindRenderTarget(target.image_id, target.desc);
+      clear_level(target.image_id, 1, gpu[2]);
       RenderExecutorTestAccess::ResetBindings(executor);
       Require(name, "write by a color target", texel(resolve(0), 2) == gpu[2],
               "a texture missed the GPU write of the draw that created it");
@@ -16830,6 +16878,14 @@ public:
               shared.image_id == both.image_id && shared.desc.view_info.base_level == 1,
               "the mapped mip of a texture got a second image");
       context.UnmapMemory(base, two_mip_end[0]);
+
+      width = 257;
+      height = 256;
+      levels = 9;
+      context.MapMemory(base, 4 * block);
+      Require(name, "later mip chain", views(resolve(3, Use::Heap), 3, 0),
+              "a texture whose second mip is laid out differently lost its mapped lower mips");
+      context.UnmapMemory(base, 4 * block);
       scheduler.Finish();
     }
     Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, size) == 0,

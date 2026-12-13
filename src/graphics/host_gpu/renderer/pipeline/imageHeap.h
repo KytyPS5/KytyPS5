@@ -75,8 +75,8 @@ private:
 		uint64_t serial = 0; // Image::serial of image.
 		uint32_t kind   = 0;
 		uint32_t refs   = 0; // Slots of all views that select it.
-		uint32_t mip    = 0;
 		State    state  = State::Live;
+		GuestRange view_data;
 	};
 
 	struct Memory;

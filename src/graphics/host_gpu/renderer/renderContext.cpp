@@ -125,12 +125,10 @@ uint32_t RenderContext::SkipUnmappedMips(ImageInfo& info, uint32_t base_level) c
 		if (!IsMapped(info.data.address, mip.offset + mip.size)) {
 			continue;
 		}
-		auto lower = info.LowerMips(first);
-		if (!lower.SharesMips(info)) {
-			return 0;
+		if (const auto lower = info.LowerMips(first)) {
+			info = *lower;
+			return first;
 		}
-		info = std::move(lower);
-		return first;
 	}
 	return 0;
 }

@@ -412,8 +412,11 @@ void ImageHeap::Repoint() {
 					memory->dead[slot] = Hash(element.key.value);
 					Assign(*view, slot, 0u);
 				} else if (element.state == State::Stale) {
-					const auto key = element.key; // Intern may grow m_elements.
-					Assign(*view, slot, Intern(*view, element.kind, key));
+					const auto key       = element.key; // Intern may grow m_elements.
+					const auto view_data = element.view_data;
+					const auto entry     = Intern(*view, element.kind, key);
+					m_elements[entry & ElementMask].view_data = view_data;
+					Assign(*view, slot, entry);
 				}
 			}
 		}
@@ -556,7 +559,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
 			element.image      = binding.image_id;
 			element.serial     = image.serial;
-			element.mip        = binding.desc.view_info.base_level;
+			const auto viewed  = image.info.LowerMips(binding.desc.view_info.base_level);
+			element.view_data  = viewed ? viewed->data : image.info.data;
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
@@ -658,20 +662,18 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 		Drop(*memory);
 		return true;
 	});
-	const auto& images = m_context.GetTextureCache().m_slot_images;
-	if (ForEachChanged([&](uint32_t index) {
-		    const auto& element = m_elements[index];
-		    const auto* image   = images.try_get(element.image);
-		    const bool  mapped  = image != nullptr && image->serial == element.serial &&
-		                          element.mip != 0 &&
-		                          !ImageRangeOverlaps(image->info.data.address,
-		                                              image->info.mip_layout[element.mip].offset +
-		                                                  image->info.mip_layout[element.mip].size,
-		                                              address, size);
-		    Mark(index, mapped ? State::Stale : State::Buried);
-	    })) {
-		Repoint();
+	const auto unmapped = [&](uint32_t index) {
+		return ImageRangeOverlaps(m_elements[index].view_data, {address, size});
+	};
+	bool marked = ForEachChanged(
+	    [&](uint32_t index) { Mark(index, unmapped(index) ? State::Buried : State::Stale); });
+	for (const auto index: m_pending) {
+		if (m_elements[index].refs != 0u && unmapped(index)) {
+			Mark(index, State::Buried);
+			marked = true;
+		}
 	}
+	if (marked) Repoint();
 }
 
 void ImageHeap::RunGarbageCollector() {

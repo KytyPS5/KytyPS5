@@ -123,6 +123,8 @@ TEST(KernelThread, DestroyedRwlocksStayDestroyed) {
 		EXPECT_EQ(PthreadRwlockTryrdlock(&rwlock), KERNEL_ERROR_EINVAL);
 		EXPECT_EQ(PthreadRwlockTrywrlock(&rwlock), KERNEL_ERROR_EINVAL);
 		EXPECT_EQ(PthreadRwlockUnlock(&rwlock), KERNEL_ERROR_EINVAL);
+		EXPECT_EQ(Libs::Posix::pthread_rwlock_tryrdlock(&rwlock), Libs::Posix::POSIX_EINVAL);
+		EXPECT_EQ(Libs::Posix::pthread_rwlock_trywrlock(&rwlock), Libs::Posix::POSIX_EINVAL);
 		EXPECT_EQ(PthreadRwlockDestroy(&rwlock), KERNEL_ERROR_EINVAL);
 		EXPECT_EQ(PthreadRwlockInit(&rwlock, nullptr, nullptr), OK);
 		EXPECT_EQ(PthreadRwlockTrywrlock(&rwlock), OK);

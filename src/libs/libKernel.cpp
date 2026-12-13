@@ -2263,8 +2263,8 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC_POSIX_KERNEL("1471ajPzxh0", Posix::pthread_rwlock_destroy);
 	LIB_FUNC_POSIX_KERNEL("ytQULN-nhL4", Posix::pthread_rwlock_init);
 	LIB_FUNC("sIlRvQqsN2Y", Posix::pthread_rwlock_wrlock);
-	LIB_FUNC("SFxTMOfuCkE", LibKernel::PthreadRwlockTryrdlock);
-	LIB_FUNC("XhWHn6P5R7U", LibKernel::PthreadRwlockTrywrlock);
+	LIB_FUNC("SFxTMOfuCkE", Posix::pthread_rwlock_tryrdlock);
+	LIB_FUNC("XhWHn6P5R7U", Posix::pthread_rwlock_trywrlock);
 	LIB_FUNC_POSIX_KERNEL("mqULNdimTn0", Posix::pthread_key_create);
 	LIB_FUNC_POSIX_KERNEL("6BpEZuDT7YI", Posix::pthread_key_delete);
 	LIB_FUNC_POSIX_KERNEL("WrOLvHU0yQM", Posix::pthread_setspecific);

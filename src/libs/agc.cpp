@@ -4588,7 +4588,7 @@ bool KYTY_SYSV_ABI AgcDriverIsCaptureInProgress() {
 int KYTY_SYSV_ABI AgcDriverRegisterDefaultOwner() {
 	PRINT_NAME();
 
-	return static_cast<int>(0x8a6c9018u);
+	return OK;
 }
 
 } // namespace AgcDriver

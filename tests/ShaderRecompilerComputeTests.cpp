@@ -16786,7 +16786,25 @@ public:
       const auto whole = resolve(1);
       Require(name, "unmapped view", views(whole, 0, 1),
               "a view of an unmapped mip did not keep the whole chain");
-      write(whole, 2, gpu[0]);
+      registers.SetColorBase(0, {.addr = base});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32,
+                                 .channel_type = Prospero::ChannelType::kUInt,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorAttrib2(0, {.height = height - 1, .width = width - 1,
+                                    .num_mip_levels = levels - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kStandard64KB,
+                                    .dimension = 1});
+      registers.SetColorView(0, {.current_mip_level = 2});
+      registers.SetRenderTargetMask(0x0f);
+      RenderColorInfo target{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      (void)cache.FindRenderTarget(target.image_id, target.desc);
+      clear_level(target.image_id, 0, gpu[2]);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      Require(name, "draw to the mapped mips",
+              target.image_id == third.image_id && texel(resolve(1), 2) == gpu[2],
+              "the whole chain missed a draw to the mapped mips");
+      write(resolve(1), 2, gpu[0]);
       Require(name, "write to the whole chain", texel(resolve(2), 0) == gpu[0],
               "the mapped mips missed a GPU write to the whole chain");
       write(resolve(2, Use::Storage), 0, gpu[1]);
@@ -16819,17 +16837,6 @@ public:
               "a storage view of a partly mapped texture got another image or level");
       Require(name, "one written image", !cache.GetImage(lower.image_id).registered,
               "a GPU write left an older image of the same mips");
-      registers.SetColorBase(0, {.addr = base});
-      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32,
-                                 .channel_type = Prospero::ChannelType::kUInt,
-                                 .channel_order = Prospero::ChannelOrder::kStandard});
-      registers.SetColorAttrib2(0, {.height = height - 1, .width = width - 1,
-                                    .num_mip_levels = levels - 1});
-      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kStandard64KB,
-                                    .dimension = 1});
-      registers.SetColorView(0, {.current_mip_level = 2});
-      registers.SetRenderTargetMask(0x0f);
-      RenderColorInfo target{};
       RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
       Require(name, "color target",
               target.image_id == second.image_id && target.guest_mip_level == 1 &&

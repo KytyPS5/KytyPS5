@@ -60,6 +60,7 @@ constexpr int PROT_GPU_READ  = 0x10;
 constexpr int PROT_GPU_WRITE = 0x20;
 
 constexpr uint64_t PAGE_TABLE_GRANULARITY       = 2ull * 1024ull * 1024ull;
+constexpr uint64_t PAGE_DIRECTORY_GRANULARITY   = 1024ull * 1024ull * 1024ull;
 constexpr uint64_t DEFAULT_FLEXIBLE_MEMORY_SIZE = 448ull * 1024ull * 1024ull;
 // A game gets 12.5 GiB. A fixed 64 MiB cache and mapping table memory past the 64 MiB included
 // for each of the CPU, GPU and AMM tables come off the top; flexible and direct memory share what
@@ -234,16 +235,14 @@ public:
 		r.type           = type;
 		r.disallow_merge = disallow_merge;
 		CopyVirtualRangeName(r.name, name);
-		auto inserted = m_ranges.emplace_hint(position, start, r);
-		UpdatePageTableEntries(inserted->second, true);
-		MergeAroundUnlocked(inserted);
+		MergeAroundUnlocked(m_ranges.emplace_hint(position, start, r));
 		return true;
 	}
 
 	bool Remove(uint64_t start, uint64_t size) {
 		auto position = m_ranges.find(start);
 		if (position != m_ranges.end() && position->second.size == size) {
-			EraseUnlocked(position);
+			m_ranges.erase(position);
 			return true;
 		}
 		return RemoveUnlocked(start, size);
@@ -267,7 +266,7 @@ public:
 		auto position = m_ranges.find(start);
 		if (position != m_ranges.end() && position->second.size == size &&
 		    IsReservedRangeType(position->second.type)) {
-			EraseUnlocked(position);
+			m_ranges.erase(position);
 		}
 		return true;
 	}
@@ -303,11 +302,9 @@ public:
 		auto first = SplitAtUnlocked(start);
 		auto last  = SplitAtUnlocked(end);
 		for (auto it = std::next(first); it != last;) {
-			it = EraseUnlocked(it);
+			it = m_ranges.erase(it);
 		}
-		UpdatePageTableEntries(first->second, false);
 		first->second = replacement;
-		UpdatePageTableEntries(first->second, true);
 		MergeAroundUnlocked(first);
 		return true;
 	}
@@ -414,8 +411,34 @@ public:
 		return clamped_size;
 	}
 
-	uint64_t CountPageTableEntries(bool gpu) {
-		return gpu ? m_gpu_page_table_entries : m_cpu_page_table_entries;
+	struct PageTables {
+		uint64_t cpu = 0;
+		uint64_t gpu = 0;
+	};
+
+	PageTables CountPageTables() const {
+		PageTables tables;
+		uint64_t   next_cpu       = 0;
+		uint64_t   next_gpu       = 0;
+		uint64_t   next_directory = 0;
+		const auto count_new      = [](const Range& range, uint64_t granularity, uint64_t& next) {
+			const auto first = std::max(range.start / granularity, next);
+			next             = std::max(next, (End(range.start, range.size) - 1) / granularity + 1);
+			return next - first;
+		};
+		for (const auto& [start, range]: m_ranges) {
+			if (!IsCommittedRangeType(range.type)) {
+				continue;
+			}
+			tables.cpu += count_new(range, PAGE_TABLE_GRANULARITY, next_cpu);
+			if ((range.protection & (PROT_GPU_READ | PROT_GPU_WRITE)) == 0) {
+				continue;
+			}
+			tables.gpu += count_new(range, PAGE_DIRECTORY_GRANULARITY, next_directory) +
+			              count_new(range, PAGE_TABLE_GRANULARITY, next_gpu) -
+			              CountLargePages(range);
+		}
+		return tables;
 	}
 
 private:
@@ -455,35 +478,19 @@ private:
 		return End(left.start, left.size) == right.start && SameMergeKey(left, right);
 	}
 
-	void UpdatePageTableEntries(const Range& range, bool add) {
-		if (!IsCommittedRangeType(range.type)) {
-			return;
+	static uint64_t CountLargePages(const Range& range) {
+		if (range.type != VirtualRangeType::Direct ||
+		    range.start % PAGE_TABLE_GRANULARITY != range.offset % PAGE_TABLE_GRANULARITY) {
+			return 0;
 		}
-		// Preserve the statistics API's per-range accounting: splitting within a page-table
-		// entry counts it for each fragment, and merging removes that duplicate contribution.
-		const auto entries = (End(range.start, range.size) - 1) / PAGE_TABLE_GRANULARITY -
-		                     range.start / PAGE_TABLE_GRANULARITY + 1;
-		if ((range.protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0) {
-			m_cpu_page_table_entries =
-			    add ? m_cpu_page_table_entries + entries : m_cpu_page_table_entries - entries;
-		}
-		if ((range.protection & (PROT_GPU_READ | PROT_GPU_WRITE)) != 0) {
-			m_gpu_page_table_entries =
-			    add ? m_gpu_page_table_entries + entries : m_gpu_page_table_entries - entries;
-		}
-	}
-
-	Iterator EraseUnlocked(Iterator position) {
-		UpdatePageTableEntries(position->second, false);
-		return m_ranges.erase(position);
+		const auto first = (range.start + PAGE_TABLE_GRANULARITY - 1) / PAGE_TABLE_GRANULARITY;
+		const auto end   = End(range.start, range.size) / PAGE_TABLE_GRANULARITY;
+		return end > first ? end - first : 0;
 	}
 
 	Iterator MergeNextUnlocked(Iterator left, Iterator right) {
-		UpdatePageTableEntries(left->second, false);
 		left->second.size += right->second.size;
-		auto next = EraseUnlocked(right);
-		UpdatePageTableEntries(left->second, true);
-		return next;
+		return m_ranges.erase(right);
 	}
 
 	void MergeAroundUnlocked(Iterator current) {
@@ -515,10 +522,7 @@ private:
 					right.offset += address - previous.start;
 				}
 				position = m_ranges.emplace_hint(position, address, right);
-				UpdatePageTableEntries(previous, false);
 				previous.size = address - previous.start;
-				UpdatePageTableEntries(previous, true);
-				UpdatePageTableEntries(right, true);
 			}
 		}
 		return position;
@@ -551,9 +555,7 @@ private:
 		auto first = SplitAtUnlocked(start);
 		auto last  = SplitAtUnlocked(End(start, size));
 		for (auto it = first; it != last; ++it) {
-			UpdatePageTableEntries(it->second, false);
 			edit(&it->second);
-			UpdatePageTableEntries(it->second, true);
 		}
 		MergeSpanUnlocked(first, last);
 	}
@@ -568,7 +570,7 @@ private:
 			return false;
 		}
 		while (first != last) {
-			first = EraseUnlocked(first);
+			first = m_ranges.erase(first);
 		}
 		// Removal leaves an address gap, so it cannot make surviving ranges mergeable.
 		return true;
@@ -590,8 +592,6 @@ private:
 	}
 
 	RangeMap m_ranges;
-	uint64_t m_cpu_page_table_entries = 0;
-	uint64_t m_gpu_page_table_entries = 0;
 };
 
 static void RemoveFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size) {
@@ -1956,16 +1956,15 @@ int KYTY_SYSV_ABI KernelGetPageTableStats(int* cpu_total, int* cpu_available, in
 	}
 
 	std::shared_lock state(g_memory_state_mutex);
-	const auto       cpu_used = g_virtual_ranges->CountPageTableEntries(false);
-	const auto       gpu_used = g_virtual_ranges->CountPageTableEntries(true);
+	const auto       used = g_virtual_ranges->CountPageTables();
 	state.unlock();
 
 	const auto cpu_tables = g_cpu_table_memory / MAPPING_TABLE_SIZE;
 	const auto gpu_tables = g_gpu_table_memory / MAPPING_TABLE_SIZE;
 	*cpu_total            = static_cast<int>(cpu_tables);
 	*gpu_total            = static_cast<int>(gpu_tables);
-	*cpu_available        = static_cast<int>(cpu_tables - std::min(cpu_used, cpu_tables));
-	*gpu_available        = static_cast<int>(gpu_tables - std::min(gpu_used, gpu_tables));
+	*cpu_available        = static_cast<int>(cpu_tables - std::min(used.cpu, cpu_tables));
+	*gpu_available        = static_cast<int>(gpu_tables - std::min(used.gpu, gpu_tables));
 
 	LOGF_COLOR(Log::Color::Green,
 	           "\t cpu_total     = %d\n"
@@ -3406,8 +3405,9 @@ DebugStats GetDebugStats() {
 		stats.flexible_used = stats.flexible_total - g_flexible_memory->Available();
 	}
 	if (g_virtual_ranges != nullptr) {
-		stats.cpu_page_entries = g_virtual_ranges->CountPageTableEntries(false);
-		stats.gpu_page_entries = g_virtual_ranges->CountPageTableEntries(true);
+		const auto tables      = g_virtual_ranges->CountPageTables();
+		stats.cpu_page_entries = tables.cpu;
+		stats.gpu_page_entries = tables.gpu;
 	}
 	return stats;
 }

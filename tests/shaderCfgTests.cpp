@@ -4044,6 +4044,19 @@ void TestPixelAncillaryLayerInput() {
         "layer extraction unexpectedly enabled SampleId");
   CheckSpirvBinaryValidates(result.spirv);
 
+  pixel.mesh_layer_window = true;
+  Check(MakeStageStaticKey(pixel) != ancillary_key,
+        "mesh layer window is missing from the pixel shader cache key");
+  const auto windowed =
+      RecompileForTest(shader, options, PushData::GraphicsWindow(true, false, 0, true));
+  CheckSpirvBinaryValidates(windowed.spirv);
+  const auto layer_base = "vsharp %uint_0 %uint_" + std::to_string(PushData::MeshLayerBaseDword);
+  Check(SpirvSourceHasInstructionUsing(DisassembleSpirvBinary(windowed.spirv), "OpAccessChain",
+                                       layer_base.c_str()) &&
+            !SpirvSourceHasInstructionUsing(source, "OpAccessChain", layer_base.c_str()),
+        "pixel layer read lost the base of its mesh layer window");
+  pixel.mesh_layer_window = false;
+
   for (const uint32_t destination : {126u, 106u, 0u}) {
     std::vector<uint32_t> wqm = {
         EncodeSop1(0x04, 8, 126), // Save the incoming EXEC predicate.
@@ -7757,6 +7770,17 @@ void TestMeshExportStorage() {
       {32u, PushData::MeshDrawDwordCount, false}, {64u, PushData::MeshDrawDwordCount, false},
       {32u, PushData::DwordCount, false}, {64u, PushData::DwordCount, false},
   };
+  const auto unwindowed_key = MakeStageStaticKey(input);
+  mesh.layer_window = 8;
+  Check(MakeStageStaticKey(input) != unwindowed_key,
+        "mesh layer window is missing from the mesh shader cache key");
+  mesh.layer_window = 0;
+  constexpr auto LayerWindow = PushData::GraphicsWindow(true, false, 0, true);
+  Check(LayerWindow.begin == PushData::MeshDrawDwordCount &&
+            LayerWindow.end == PushData::MeshLayerBaseDword &&
+            PushData::GraphicsWindow(true, true, 0, true).end == PushData::MeshLayerBaseDword &&
+            PushData::MeshLayerBaseDword < PushData::ObjectIdDword,
+        "mesh layer base and object ID need separate push constants");
   for (const auto [subgroup_size, push_data_start, split] : cases) {
     mesh.host_subgroup_size = subgroup_size;
     options.back_code = split ? std::span{back} : std::span<const uint32_t>{};
@@ -7838,6 +7862,19 @@ void TestMeshExportStorage() {
           "mesh staging must retain guest LDS, shared Layer and allocation within the host budget");
     Check(private_bytes == (4u * 16u + 4u + 4u * 4u) * (64u / subgroup_size),
           "mesh vertex and primitive exports lost their separate logical-lane storage");
+    mesh.layer_window = 8;
+    const auto windowed = DisassembleSpirvBinary(
+        RecompileForTest(split ? std::span{front} : std::span<const uint32_t>{monolithic}, options,
+                         {.begin = push_data_start, .end = PushData::MeshLayerBaseDword}).spirv);
+    mesh.layer_window = 0;
+    const auto layer_base = "vsharp %uint_0 %uint_" + std::to_string(PushData::MeshLayerBaseDword);
+    const auto half_count = 64u / subgroup_size;
+    Check(CountSourceOccurrences(windowed, layer_base.c_str()) == half_count &&
+              !SpirvSourceHasInstructionUsing(source, "OpAccessChain", layer_base.c_str()) &&
+              SpirvSourceHasInstructionUsing(windowed, "OpUGreaterThanEqual", "%uint_8") &&
+              CountSourceOccurrences(windowed, "OpLogicalOr ") ==
+                  CountSourceOccurrences(source, "OpLogicalOr ") + half_count,
+          "mesh primitives outside the layer window were not culled");
   }
 }
 

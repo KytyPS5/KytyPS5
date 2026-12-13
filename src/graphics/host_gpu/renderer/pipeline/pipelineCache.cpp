@@ -654,6 +654,14 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		mesh.output_primitive_id = object_primitive_id;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
 		const auto& limits      = m_graphics.mesh_shader_properties;
+		const bool  layered      = ShaderRecompiler::IR::DecodePositionExportComponent(
+		                               vertex_info[0].pa_cl_vs_out_cntl, 1, 2)
+		                               .layer;
+		mesh.layer_window =
+		    layered && limits.maxMeshOutputLayers <
+		                   m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers
+		        ? limits.maxMeshOutputLayers
+		        : 0u;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
 		const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
@@ -682,6 +690,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_draw    = true;
 		}
 	}
+	const bool   mesh_layer_window = mesh_active && vertex_info[0].mesh.layer_window != 0;
 	ShaderParams pixel_params;
 	if (pixel_active) {
 		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
@@ -697,6 +706,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		pixel_info.mesh_layer_window   = mesh_layer_window;
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
@@ -792,7 +802,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
-	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	    mesh_active, object_primitive_id, last_stage.user_clip_planes, mesh_layer_window);
 	if (pixel_active) {
 		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
 		for (const auto& output: pixel_module.info.info.outputs) {

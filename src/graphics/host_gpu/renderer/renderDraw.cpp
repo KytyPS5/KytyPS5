@@ -925,6 +925,30 @@ static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBu
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
 
+static std::vector<RenderState> SplitLayers(TextureCache& cache, const DrawTargets& targets,
+                                            const RenderState& rendering, uint32_t layer_window) {
+	std::vector<RenderState> windows;
+	for (uint32_t base = 0; base < rendering.num_layers; base += layer_window) {
+		auto& window         = windows.emplace_back(rendering);
+		window.num_layers    = std::min(layer_window, rendering.num_layers - base);
+		const auto find_view = [&](ImageId id, ImageViewInfo view) {
+			view.base_layer += base;
+			view.layer_count = window.num_layers;
+			return cache.GetImage(id).FindView(view);
+		};
+		for (uint32_t i = 0; i < targets.color_count; i++) {
+			const auto& color = targets.colors[i];
+			window.color_attachments[color.target_slot].image_view =
+			    find_view(color.image_id, color.desc.view_info);
+		}
+		if (targets.depth.image_id) {
+			window.depth_stencil_attachment.image_view =
+			    find_view(targets.depth.image_id, targets.depth.desc.view_info);
+		}
+	}
+	return windows;
+}
+
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
                                  const DrawRenderState& state, const DrawTargets& targets,
                                  uint32_t index_type_and_size, const void* index_addr) {
@@ -1130,6 +1154,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);
+	const bool layer_split = mesh_active && mesh.layer_window != 0;
+	std::vector<RenderState> layer_windows;
+	if (layer_split) {
+		layer_windows =
+		    SplitLayers(m_context.GetTextureCache(), m_targets, rendering, mesh.layer_window);
+	}
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
 		const MeshTaskParams params {
@@ -1180,6 +1210,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
 		                        PushData::ObjectIdDword * sizeof(uint32_t), sizeof(object_id), &object_id);
 	}
+	const auto push_layer_base = [&](uint32_t base) {
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+		                        PushData::MeshLayerBaseDword * sizeof(uint32_t), sizeof(base),
+		                        &base);
+	};
+	if (layer_split) {
+		push_layer_base(0);
+	}
 	if (const auto planes = vertex_stages.back().user_clip_planes; planes != 0) {
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
 		                        PushData::UserClipPlaneDword * sizeof(uint32_t),
@@ -1207,14 +1245,19 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
 	}
-	buffer.BeginRendering(rendering);
+	buffer.BeginRendering(layer_split ? layer_windows.front() : rendering);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
+	const auto    draw_mesh         = [&] {
+		if (mesh_task) {
+			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+		} else {
+			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+		}
+	};
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
-	if (mesh_task) {
-		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-	} else if (mesh_active) {
-		vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+	if (mesh_active) {
+		draw_mesh();
 	} else if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 	} else if (draw.indexed) {
@@ -1225,6 +1268,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                       emit.indirect.count, emit.indirect.stride);
 	}
 	occlusion_queries.End(vk_buffer, occlusion_query);
+	for (uint32_t i = 1; i < layer_windows.size(); i++) {
+		push_layer_base(i * mesh.layer_window);
+		buffer.BeginRendering(layer_windows[i]);
+		const int32_t window_query = occlusion_queries.Begin(vk_buffer);
+		draw_mesh();
+		occlusion_queries.End(vk_buffer, window_query);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 

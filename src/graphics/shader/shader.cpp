@@ -455,13 +455,14 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	key.push_back(info.mesh.threads_num[0]);
 	if (info.mesh.threads_num[0] != 0) {
 		const auto& mesh = info.mesh;
-		key.insert(key.end(), {mesh.wave_size, mesh.host_subgroup_size, mesh.lds_size_dwords,
-		                       mesh.scratch_size_dwords, mesh.input_primitive,
-		                       mesh.output_primitive_size, mesh.primitives_per_group,
-		                       mesh.vertices_per_group, mesh.max_vertices, mesh.max_primitives,
-		                       mesh.provoking_vertex, static_cast<uint32_t>(mesh.fast_launch),
-		                       static_cast<uint32_t>(mesh.input_primitive_id),
-		                       static_cast<uint32_t>(mesh.output_primitive_id)});
+		key.insert(key.end(),
+		           {mesh.wave_size, mesh.host_subgroup_size, mesh.lds_size_dwords,
+		            mesh.scratch_size_dwords, mesh.input_primitive, mesh.output_primitive_size,
+		            mesh.primitives_per_group, mesh.vertices_per_group, mesh.max_vertices,
+		            mesh.max_primitives, mesh.provoking_vertex, mesh.layer_window,
+		            static_cast<uint32_t>(mesh.fast_launch),
+		            static_cast<uint32_t>(mesh.input_primitive_id),
+		            static_cast<uint32_t>(mesh.output_primitive_id)});
 	}
 	// Each tessellation stage keys only the layout fields its module depends on.
 	const auto& tess = info.tess;
@@ -517,6 +518,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.ps_early_z));
 	key.push_back(static_cast<uint32_t>(info.dual_source_blending));
 	key.push_back(static_cast<uint32_t>(info.object_primitive_id));
+	key.push_back(static_cast<uint32_t>(info.mesh_layer_window));
 	key.push_back(static_cast<uint32_t>(info.alpha_blend_source));
 	key.insert(key.end(), std::begin(info.target_output_mode), std::end(info.target_output_mode));
 	key.push_back(info.target_packed_unorm_mask | (uint32_t {info.target_round_mode} << 8u) |

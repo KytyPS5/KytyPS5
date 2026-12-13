@@ -90,6 +90,7 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	uint32_t max_vertices          = 0;
 	uint32_t max_primitives        = 0;
 	uint32_t provoking_vertex      = 0;
+	uint32_t layer_window          = 0;
 	bool     fast_launch           = false;
 	bool     input_primitive_id    = false;
 	bool     output_primitive_id   = false;
@@ -225,6 +226,7 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_sample_shading            = false;
 	bool                                           dual_source_blending         = false;
 	bool                                           object_primitive_id          = false;
+	bool                                           mesh_layer_window            = false;
 	// Export logical alpha or per-channel source factors through MRT1 after channel swizzling.
 	ShaderAlphaBlendSource                         alpha_blend_source = ShaderAlphaBlendSource::None;
 	bool                                           ps_early_z                   = false;

@@ -9,6 +9,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
+
 namespace {
 
 namespace LibKernel = Libs::LibKernel;
@@ -133,6 +136,47 @@ TEST(KernelThread, DestroyedRwlocksStayDestroyed) {
 	}
 }
 
+struct HeldRwlock {
+	static constexpr int ROUNDS = 20000;
+
+	void Meet() {
+		const int both = (arrived.fetch_add(1) / 2 + 1) * 2;
+		while (arrived.load() < both) {
+			std::this_thread::yield();
+		}
+	}
+
+	LibKernel::PthreadRwlock rwlock = nullptr;
+	std::atomic<int>         arrived {0};
+};
+
+void* KYTY_SYSV_ABI UnlockWhileDestroyed(void* arg) {
+	using namespace Libs::LibKernel;
+	auto* test = static_cast<HeldRwlock*>(arg);
+	for (int round = 0; round < HeldRwlock::ROUNDS; round++) {
+		EXPECT_EQ(PthreadRwlockInit(&test->rwlock, nullptr, nullptr), OK);
+		EXPECT_EQ(PthreadRwlockRdlock(&test->rwlock), OK);
+		test->Meet();
+		const int ret = PthreadRwlockUnlock(&test->rwlock);
+		EXPECT_TRUE(ret == OK || ret == KERNEL_ERROR_EINVAL) << ret;
+		test->Meet();
+	}
+	return nullptr;
+}
+
+TEST(KernelThread, AHeldRwlockCanBeDestroyedDuringItsUnlock) {
+	using namespace Libs::LibKernel;
+	HeldRwlock test;
+	Pthread    thread = nullptr;
+	ASSERT_EQ(PthreadCreate(&thread, nullptr, UnlockWhileDestroyed, &test, "holder"), OK);
+	for (int round = 0; round < HeldRwlock::ROUNDS; round++) {
+		test.Meet();
+		EXPECT_EQ(PthreadRwlockDestroy(&test.rwlock), OK);
+		test.Meet();
+	}
+	EXPECT_EQ(PthreadJoin(thread, nullptr), OK);
+}
+
 TEST(KernelThread, EmptyLockAttributesAreRejectedOrUseTheDefaults) {
 	using namespace Libs::LibKernel;
 	PthreadMutexattr  mutex_attr  = nullptr;
@@ -142,6 +186,9 @@ TEST(KernelThread, EmptyLockAttributesAreRejectedOrUseTheDefaults) {
 	EXPECT_EQ(PthreadMutexattrSetprotocol(&mutex_attr, 0), KERNEL_ERROR_EINVAL);
 	EXPECT_EQ(PthreadMutexattrDestroy(&mutex_attr), KERNEL_ERROR_EINVAL);
 	EXPECT_EQ(PthreadCondattrDestroy(&cond_attr), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(PthreadRwlockattrSettype(&rwlock_attr, 1), KERNEL_ERROR_EINVAL);
+	int type = 0;
+	EXPECT_EQ(PthreadRwlockattrGettype(&rwlock_attr, &type), KERNEL_ERROR_EINVAL);
 	EXPECT_EQ(PthreadRwlockattrDestroy(&rwlock_attr), KERNEL_ERROR_EINVAL);
 
 	PthreadMutex mutex = nullptr;

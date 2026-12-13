@@ -2254,7 +2254,8 @@ int KYTY_SYSV_ABI PthreadRwlockDestroy(PthreadRwlock* rwlock) {
 	}
 
 	auto* object = *rwlock;
-	*rwlock      = reinterpret_cast<PthreadRwlock>(DESTROYED_COND_OR_RWLOCK);
+	std::atomic_ref(*rwlock).store(reinterpret_cast<PthreadRwlock>(DESTROYED_COND_OR_RWLOCK),
+	                               std::memory_order_release);
 
 	LOGF("\trwlock destroy: %s, 0\n", object->name.c_str());
 
@@ -2335,6 +2336,20 @@ static bool RwlockRemoveReader(PthreadRwlock rwlock, Pthread thread) {
 	return false;
 }
 
+static PthreadRwlock GetRwlock(PthreadRwlock* rwlock) {
+	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
+
+	rwlock = static_cast<PthreadRwlock*>(
+	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
+
+	if (rwlock == nullptr) {
+		return nullptr;
+	}
+
+	auto* object = std::atomic_ref(*rwlock).load(std::memory_order_acquire);
+	return (reinterpret_cast<uintptr_t>(object) == DESTROYED_COND_OR_RWLOCK ? nullptr : object);
+}
+
 static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUseconds* timeout_us) {
 	EXIT_IF(rwlock == nullptr);
 
@@ -2403,67 +2418,43 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 int KYTY_SYSV_ABI PthreadRwlockRdlock(PthreadRwlock* rwlock) {
 	// Hot path for some PS5 titles; per-call name logging can dominate runtime.
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
-
-	return RwlockLockCooperative(*rwlock, false, nullptr);
+	return RwlockLockCooperative(object, false, nullptr);
 }
 
 int KYTY_SYSV_ABI PthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds usec) {
 	PRINT_NAME();
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
-
-	return RwlockLockCooperative(*rwlock, false, &usec);
+	return RwlockLockCooperative(object, false, &usec);
 }
 
 int KYTY_SYSV_ABI PthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {
 	PRINT_NAME();
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
-
-	return RwlockLockCooperative(*rwlock, true, &usec);
+	return RwlockLockCooperative(object, true, &usec);
 }
 
 int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 	PRINT_NAME();
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
 
 	auto* self = g_pthread_self;
 	if (self == nullptr) {
@@ -2471,11 +2462,11 @@ int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 	}
 
 	{
-		std::lock_guard lock((*rwlock)->m);
-		const bool      already_reader = (RwlockFindReader(*rwlock, self) != nullptr);
-		if (((*rwlock)->writer == nullptr && ((*rwlock)->waiting_writers == 0 || already_reader)) ||
-		    (*rwlock)->writer == self) {
-			RwlockAddReader(*rwlock, self);
+		std::lock_guard lock(object->m);
+		const bool      already_reader = (RwlockFindReader(object, self) != nullptr);
+		if ((object->writer == nullptr && (object->waiting_writers == 0 || already_reader)) ||
+		    object->writer == self) {
+			RwlockAddReader(object, self);
 			return OK;
 		}
 	}
@@ -2486,16 +2477,10 @@ int KYTY_SYSV_ABI PthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
 int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 	PRINT_NAME();
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
 
 	auto* self = g_pthread_self;
 	if (self == nullptr) {
@@ -2503,13 +2488,13 @@ int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 	}
 
 	{
-		std::lock_guard lock((*rwlock)->m);
-		if ((*rwlock)->writer == self || RwlockFindReader(*rwlock, self) != nullptr) {
+		std::lock_guard lock(object->m);
+		if (object->writer == self || RwlockFindReader(object, self) != nullptr) {
 			return KERNEL_ERROR_EDEADLK;
 		}
-		if ((*rwlock)->writer == nullptr && (*rwlock)->reader_count == 0) {
-			(*rwlock)->writer       = self;
-			(*rwlock)->writer_count = 1;
+		if (object->writer == nullptr && object->reader_count == 0) {
+			object->writer       = self;
+			object->writer_count = 1;
 			return OK;
 		}
 	}
@@ -2520,16 +2505,10 @@ int KYTY_SYSV_ABI PthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
 int KYTY_SYSV_ABI PthreadRwlockUnlock(PthreadRwlock* rwlock) {
 	// PRINT_NAME();
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
-
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
 
 	auto* self = g_pthread_self;
 	if (self == nullptr) {
@@ -2537,17 +2516,17 @@ int KYTY_SYSV_ABI PthreadRwlockUnlock(PthreadRwlock* rwlock) {
 	}
 
 	{
-		std::lock_guard lock((*rwlock)->m);
-		if (RwlockRemoveReader(*rwlock, self)) {
-			(*rwlock)->cv.notify_all();
+		std::lock_guard lock(object->m);
+		if (RwlockRemoveReader(object, self)) {
+			object->cv.notify_all();
 			return OK;
 		}
-		if ((*rwlock)->writer == self) {
-			EXIT_IF((*rwlock)->writer_count == 0);
-			(*rwlock)->writer_count--;
-			if ((*rwlock)->writer_count == 0) {
-				(*rwlock)->writer = nullptr;
-				(*rwlock)->cv.notify_all();
+		if (object->writer == self) {
+			EXIT_IF(object->writer_count == 0);
+			object->writer_count--;
+			if (object->writer_count == 0) {
+				object->writer = nullptr;
+				object->cv.notify_all();
 			}
 			return OK;
 		}
@@ -2559,18 +2538,12 @@ int KYTY_SYSV_ABI PthreadRwlockUnlock(PthreadRwlock* rwlock) {
 int KYTY_SYSV_ABI PthreadRwlockWrlock(PthreadRwlock* rwlock) {
 	// PRINT_NAME();
 
-	auto* pthread_static_objects = g_pthread_context->GetPthreadStaticObjects();
-
-	rwlock = static_cast<PthreadRwlock*>(
-	    pthread_static_objects->CreateObject(rwlock, PthreadStaticObject::Type::Rwlock));
-
-	if (rwlock == nullptr) {
+	auto* object = GetRwlock(rwlock);
+	if (object == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	EXIT_NOT_IMPLEMENTED(*rwlock == nullptr);
-
-	return RwlockLockCooperative(*rwlock, true, nullptr);
+	return RwlockLockCooperative(object, true, nullptr);
 }
 
 int KYTY_SYSV_ABI PthreadRwlockattrDestroy(PthreadRwlockattr* attr) {
@@ -2610,7 +2583,7 @@ int KYTY_SYSV_ABI PthreadRwlockattrInit(PthreadRwlockattr* attr) {
 int KYTY_SYSV_ABI PthreadRwlockattrGettype(PthreadRwlockattr* attr, int* type) {
 	PRINT_NAME();
 
-	if (type == nullptr || attr == nullptr) {
+	if (type == nullptr || attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
@@ -2622,7 +2595,7 @@ int KYTY_SYSV_ABI PthreadRwlockattrGettype(PthreadRwlockattr* attr, int* type) {
 int KYTY_SYSV_ABI PthreadRwlockattrSettype(PthreadRwlockattr* attr, int type) {
 	PRINT_NAME();
 
-	if (attr == nullptr) {
+	if (attr == nullptr || *attr == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 

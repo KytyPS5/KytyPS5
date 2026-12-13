@@ -14,7 +14,6 @@
 // failure modes entirely.
 
 #include "common/archive.h"
-#include "common/logging/log.h"
 
 #include <chrono>
 #include <cstdio>
@@ -66,8 +65,8 @@ int main(int argc, char** argv) {
 
 	::printf("\n");
 	if (!ok) {
-		::fprintf(stderr, "kyty-pack: FAILED - %s left behind (remove it before retrying)\n",
-		          archive.string().c_str());
+		// PackArchive removes the partial archive itself on failure or cancel.
+		::fprintf(stderr, "kyty-pack: FAILED - no archive was left behind, safe to retry\n");
 		return 1;
 	}
 

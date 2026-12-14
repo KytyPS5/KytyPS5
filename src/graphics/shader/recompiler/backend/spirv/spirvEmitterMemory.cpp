@@ -1433,21 +1433,37 @@ void DefineGetBdaPointer(EmitterState& state) {
 	                          page);
 	const auto entry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
+	const auto accessed =
+	    Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+	           Unary(state, spv::OpUConvert, TypeU32(state), entry),
+	           ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_ACCESSED_BIT)));
+	const auto unmarked =
+	    Binary(state, spv::OpIEqual, TypeBool(state), accessed, ConstantU32(state, 0));
+	const auto report_label = state.builder.AllocateId();
+	const auto merge_label  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, unmarked, report_label, merge_label);
+
+	EmitLabel(state, report_label);
+	RecordBdaFault(state, page);
 	const auto unbacked =
 	    Binary(state, spv::OpIEqual, TypeBool(state), entry, ConstantU64(state, 0));
-	const auto fault_label = state.builder.AllocateId();
-	const auto merge_label = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
-	state.builder.AddFunction(spv::OpBranchConditional, unbacked, fault_label, merge_label);
-
+	const auto fault_label  = state.builder.AllocateId();
+	const auto backed_label = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, backed_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, unbacked, fault_label, backed_label);
 	EmitLabel(state, fault_label);
-	RecordBdaFault(state, page);
 	state.builder.AddFunction(spv::OpReturnValue, ConstantU64(state, 0));
+	EmitLabel(state, backed_label);
+	state.builder.AddFunction(spv::OpBranch, merge_label);
 
 	EmitLabel(state, merge_label);
+	const auto host_page = Binary(state, spv::OpBitwiseAnd, type, entry,
+	                              ConstantU64(state, ~BufferCache::BDA_ACCESSED_BIT));
 	const auto offset = Binary(state, spv::OpBitwiseAnd, type, address,
 	                           ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1));
-	state.builder.AddFunction(spv::OpReturnValue, Binary(state, spv::OpIAdd, type, entry, offset));
+	state.builder.AddFunction(spv::OpReturnValue,
+	                          Binary(state, spv::OpIAdd, type, host_page, offset));
 	state.builder.AddFunction(spv::OpFunctionEnd);
 }
 

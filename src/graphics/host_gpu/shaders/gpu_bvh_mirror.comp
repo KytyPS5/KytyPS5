@@ -23,6 +23,8 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer PageTable { uint64_t pages[]; };
 layout(std430, binding = 1) buffer Faults { uint faults[]; };
 
+const uint BDA_ACCESSED_BIT = 1u;
+
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Word { uint value; };
 
 struct Blas {
@@ -127,12 +129,15 @@ uint64_t Host(uint64_t address) {
 		return 0ul;
 	}
 	const uint64_t entry = pages[uint(page)];
-	if (entry == 0ul) {
+	if ((uint(entry) & BDA_ACCESSED_BIT) == 0u) {
 		atomicOr(faults[uint(page >> 5)], 1u << uint(page & 31ul));
-		g_present = false;
-		return 0ul;
+		if (entry == 0ul) {
+			g_present = false;
+			return 0ul;
+		}
 	}
-	return entry + (address & ((1ul << params.page_bits) - 1ul));
+	return (entry & ~uint64_t(BDA_ACCESSED_BIT)) +
+	       (address & ((1ul << params.page_bits) - 1ul));
 }
 
 uint Read(uint64_t host, uint offset) {

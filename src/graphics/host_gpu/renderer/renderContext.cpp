@@ -165,7 +165,7 @@ void RenderContext::PrepareBda() {
 }
 
 void RenderContext::RunGarbageCollector() {
-	if (m_fault_process_pending) {
+	if (m_fault_process_pending || m_buffer_cache.HasUnreportedPages()) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	}

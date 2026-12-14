@@ -1127,6 +1127,13 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    entry_ir.Emit(IR::ValueOpcode::GetBuiltin,
 			                  {IR::Value(static_cast<uint32_t>(kind)), IR::Value(component)}));
 		};
+		const auto index_before_prolog = [&](IR::StageInputKind kind, int32_t offset_sgpr) {
+			const auto index = builtin(kind);
+			return offset_sgpr < 0
+			           ? index
+			           : entry_ir.ISub(
+			                 index, entry_ir.GetUserData(static_cast<IR::ScalarReg>(offset_sgpr)));
+		};
 		for (uint32_t index = 0; index < options.user_data_count; index++) {
 			const auto reg = static_cast<IR::ScalarReg>(options.user_data_base + index);
 			if (IR::RegIndex(reg) >= IR::NumScalarRegs) {
@@ -1334,10 +1341,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		} else if (options.stage == ShaderType::Local) {
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), active_lane_count());
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2),
-			                      builtin(IR::StageInputKind::VertexIndex));
+			                      index_before_prolog(IR::StageInputKind::VertexIndex,
+			                                          result.info.vertex_offset_sgpr));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(3), IR::U32(IR::Value(0u)));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      builtin(IR::StageInputKind::InstanceIndex));
+			                      index_before_prolog(IR::StageInputKind::InstanceIndex,
+			                                          result.info.instance_offset_sgpr));
 		} else if (options.stage == ShaderType::TessellationControl) {
 			const auto& tess = options.input_info.vertex->tess;
 			entry_ir.SetScalarReg(
@@ -1423,9 +1432,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			// it does not make the record's bases zero.
 			const auto& offsets = options.input_info.vertex->indirect_offsets;
 			const auto  index   = [&](uint8_t slot, IR::StageInputKind kind,
-			                          IR::StageInputKind base_kind) {
+			                          IR::StageInputKind base_kind, int32_t offset_sgpr) {
 				if (!options.input_info.vertex->indirect_draw) {
-					return builtin(kind);
+					return index_before_prolog(kind, offset_sgpr);
 				}
 				const auto base = builtin(base_kind);
 				if (slot < options.user_data_count) {
@@ -1436,10 +1445,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			};
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 			                      index(offsets.vertex, IR::StageInputKind::VertexIndex,
-			                            IR::StageInputKind::BaseVertex));
+			                            IR::StageInputKind::BaseVertex,
+			                            result.info.vertex_offset_sgpr));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
 			                      index(offsets.instance, IR::StageInputKind::InstanceIndex,
-			                            IR::StageInputKind::BaseInstance));
+			                            IR::StageInputKind::BaseInstance,
+			                            result.info.instance_offset_sgpr));
 		}
 	}
 	for (const auto& cfg_block: cfg.blocks) {

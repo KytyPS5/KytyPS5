@@ -48,34 +48,27 @@
 
 namespace Libs::Graphics {
 
-std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
-	                                           const ShaderVertexInputInfo& vs_input_info) {
-	auto     vertex_offset   = static_cast<int32_t>(index_offset);
-	uint32_t instance_offset = 0;
+std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t                     index_offset,
+                                                const ShaderVertexInputInfo& vs_input_info,
+                                                int32_t first_vertex, uint32_t first_instance) {
 	if (!vs_input_info.has_dynamic_vertex_fetch) {
-		return {vertex_offset, instance_offset};
+		return {static_cast<int32_t>(index_offset), 0};
 	}
 
 	EXIT_IF(!vs_input_info.stage);
 	const auto& program   = vs_input_info.stage.module->info;
 	const auto& resources = *vs_input_info.stage.resources;
-	if (index_offset == 0 &&
-	    program.info.vertex_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.vertex_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			vertex_offset = static_cast<int32_t>(resources.user_data[index]);
-		}
-	}
-	if (program.info.instance_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.instance_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			instance_offset = resources.user_data[index];
-		}
-	}
-
-	return {vertex_offset, instance_offset};
+	const auto  rewritten = std::ranges::any_of(program.info.vertex_fetch_components,
+	                                            [](uint8_t components) { return components != 0; });
+	const auto  fetch_offset = [&](int32_t sgpr, uint32_t first) {
+		const auto index = static_cast<uint32_t>(sgpr) - program.user_data_base;
+		return index < resources.user_data.size() ? resources.user_data[index]
+		       : rewritten                        ? first
+		                                          : 0u;
+	};
+	return {static_cast<int32_t>(index_offset + fetch_offset(program.info.vertex_offset_sgpr,
+	                                                         static_cast<uint32_t>(first_vertex))),
+	        fetch_offset(program.info.instance_offset_sgpr, first_instance)};
 }
 
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
@@ -1260,12 +1253,11 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 		}
 		return DrawEmitInfo {.indirect = indirect};
 	}
-	if (source == DrawOffsetSource::IndirectArgs) {
-		// Native fetches consume the patched SGPRs; rewritten fetches need Vulkan offsets.
-		return vs.has_dynamic_vertex_fetch ? DrawEmitInfo {first_vertex, first_instance} : DrawEmitInfo {};
-	}
-	const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vs);
-	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
+	// Native fetches consume the patched SGPRs; rewritten fetches need Vulkan offsets.
+	const auto index_offset = source == DrawOffsetSource::IndirectArgs ? 0 : ucfg.GetIndexOffset();
+	const auto [vertex_offset, instance_offset] =
+	    ResolveDrawOffsets(index_offset, vs, first_vertex, first_instance);
+	return DrawEmitInfo {vertex_offset, instance_offset};
 }
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) {

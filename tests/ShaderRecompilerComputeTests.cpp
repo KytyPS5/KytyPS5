@@ -21474,6 +21474,9 @@ public:
     constexpr uint64_t allocation_size = 0x40000;
     constexpr uint64_t rect_address = depth_address + 0x8000;
     constexpr uint64_t index_address = rect_address + 0x1000;
+    constexpr uint64_t fetch_vertex_address = index_address + 0x1000;
+    constexpr uint64_t fetch_instance_address = fetch_vertex_address + 0x1000;
+    constexpr uint64_t fetch_table_address = fetch_instance_address + 0x1000;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -21519,6 +21522,36 @@ public:
                   sizeof(rect_vertices));
       constexpr std::array<uint32_t, 3> indices{0, 1, 2};
       std::memcpy(reinterpret_cast<void *>(index_address), indices.data(), sizeof(indices));
+      for (uint32_t element = 0; element < 16; element++) {
+        const auto marker = [](bool selected) {
+          return selected ? 0x3f800000u : 0u;
+        };
+        const std::array<u32, 4> vertex_record{
+            marker(element >= 7 && element <= 9), 0, 0, 0};
+        const std::array<u32, 4> instance_record{marker(element == 6), 0, 0, 0};
+        std::memcpy(
+            reinterpret_cast<void *>(fetch_vertex_address + element * 16),
+            vertex_record.data(), sizeof(vertex_record));
+        std::memcpy(
+            reinterpret_cast<void *>(fetch_instance_address + element * 16),
+            instance_record.data(), sizeof(instance_record));
+      }
+      std::array<u32, 10> fetch_tables{};
+      for (const auto [slot, address] :
+           {std::pair<u32, uint64_t>{0, fetch_vertex_address},
+            {1, fetch_instance_address}}) {
+        ShaderBufferResource descriptor{
+            {0, 16u << 16u, 16,
+             DstSel(4, 5, 6, 7) |
+                 (static_cast<u32>(Prospero::BufferFormat::k32_32_32_32Float)
+                  << 12u)}};
+        descriptor.UpdateAddress48(address);
+        std::copy_n(descriptor.fields, 4, fetch_tables.begin() + slot * 4);
+      }
+      constexpr u32 second_buffer = 1u, instance_rate = 1u << 26u;
+      fetch_tables[9] = second_buffer | instance_rate;
+      std::memcpy(reinterpret_cast<void *>(fetch_table_address),
+                  fetch_tables.data(), sizeof(fetch_tables));
     }
     resources.MapMemory(depth_address, allocation_size);
     if (depth_feedback) {
@@ -22874,6 +22907,136 @@ public:
                   "empty one bound bytes");
         }
       }
+      static const auto fetch_vertex = [] {
+        std::vector<u32> code;
+        AppendVop3(&code, 0x15du, 5, 12, InlineU32(0),
+                   Vgpr(5));
+        AppendVop3(&code, 0x15du, 8, 13, InlineU32(0),
+                   Vgpr(8));
+        code.push_back(EncodeSMovB32(0, InlineU32(0)));
+        code.push_back(EncodeSmem0(0x02u, 20, 4));
+        code.push_back(EncodeSmem1(0));
+        code.push_back(EncodeSmem0(0x02u, 24, 4));
+        code.push_back(EncodeSmem1(16));
+        code.push_back(EncodeVop2(0x01u, 0, Vgpr(8), 5));
+        code.push_back(EncodeMubuf0(0x03u, 0, true));
+        code.push_back(EncodeMubuf1(9, 5, 0));
+        code.push_back(EncodeMubuf0(0x03u, 0, true));
+        code.push_back(EncodeMubuf1(13, 6, 0));
+        AppendVMovLiteral(&code, 1, 0xbf800000u);
+        AppendVMovLiteral(&code, 2, 0x40400000u);
+        code.push_back(EncodeVopc(0xc2, InlineU32(8), 5));
+        code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+        code.push_back(EncodeVopc(0xc2, InlineU32(9), 5));
+        code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+        code.push_back(EncodeVopc(0xc2, InlineU32(6), 8));
+        code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 3));
+        code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 4));
+        AppendVMovU32(&code, 0, 0);
+        code.push_back(EncodeVop2(0x08, 6, Vgpr(9), 13));
+        code.push_back(EncodeExp0(0x0c, 0xf));
+        code.push_back(EncodeExp1(3, 4, 0, 6));
+        for (u32 parameter = 0; parameter < 8; parameter++) {
+          code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+          code.push_back(EncodeExp1(0, 0, 0, 0));
+        }
+        AppendEnd(&code);
+        return code;
+      }();
+      static auto fetch_offsets = [] {
+        std::array<uint16_t,
+                   static_cast<size_t>(DirectResourceType::Last) + 1>
+            offsets{};
+        offsets.fill(ILLEGAL_DIRECT_OFFSET);
+        offsets[static_cast<size_t>(
+            DirectResourceType::PtrVertexBufferTable)] = 0;
+        offsets[static_cast<size_t>(
+            DirectResourceType::PtrVertexAttribDescTable)] = 2;
+        return offsets;
+      }();
+      static ShaderUserData fetch_user_data{};
+      fetch_user_data.direct_resource_offset = fetch_offsets.data();
+      fetch_user_data.direct_resource_count =
+          static_cast<uint16_t>(fetch_offsets.size());
+      static std::array<ShaderSemantic, 2> fetch_semantics{};
+      for (u32 semantic = 0; semantic < fetch_semantics.size(); semantic++) {
+        fetch_semantics[semantic].semantic = semantic;
+        fetch_semantics[semantic].hardware_mapping = semantic;
+        fetch_semantics[semantic].size_in_elements = 4;
+      }
+      const auto fetch_vs = reinterpret_cast<uint64_t>(fetch_vertex.data());
+      ShaderMapUserData(
+          fetch_vs,
+          {.type = Prospero::ShaderBinaryType::kGs,
+           .user_data = &fetch_user_data,
+           .input_semantics = fetch_semantics.data(),
+           .num_input_semantics = static_cast<uint32_t>(fetch_semantics.size()),
+           .code_size_bytes =
+               static_cast<uint32_t>(fetch_vertex.size() * sizeof(u32))});
+      shaders.SetEsShaderBase(fetch_vs);
+      shaders.SetGsShaderResource2({.user_sgpr = 6});
+      for (const auto [sgpr, value] :
+           {std::pair<u32, u32>{0, static_cast<u32>(fetch_table_address)},
+            {1, static_cast<u32>(fetch_table_address >> 32u)},
+            {2, static_cast<u32>(fetch_table_address + 32)},
+            {3, static_cast<u32>((fetch_table_address + 32) >> 32u)},
+            {5, 5}}) {
+        shaders.SetGsUserSgpr(sgpr, value);
+      }
+      struct FetchDrawCase {
+        const char *label;
+        bool indexed;
+        DrawOffsetSource source;
+        uint32_t index_offset;
+        uint32_t vertex_sgpr;
+      };
+      for (const auto test :
+           {FetchDrawCase{"indirect indexed", true,
+                          DrawOffsetSource::IndirectArgs, 0, 7},
+            FetchDrawCase{"indirect auto", false,
+                          DrawOffsetSource::IndirectArgs, 0, 7},
+            FetchDrawCase{"direct indexed", true, DrawOffsetSource::DrawState,
+                          0, 7},
+            FetchDrawCase{"direct auto", false, DrawOffsetSource::DrawState, 0,
+                          7},
+            FetchDrawCase{"direct index offset", true,
+                          DrawOffsetSource::DrawState, 3, 4}}) {
+        const bool indirect = test.source == DrawOffsetSource::IndirectArgs;
+        shaders.SetGsUserSgpr(4, test.vertex_sgpr);
+        user_config.SetIndexOffset(test.index_offset);
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), sparse_color.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        if (test.indexed) {
+          RenderExecutorTestAccess::DrawIndex(
+              executor, scheduler.Current(),
+              {.index_count = 3,
+               .index_addr = reinterpret_cast<const void *>(index_address),
+               .instance_count = 2,
+               .index_type_and_size = 1,
+               .base_vertex = indirect ? 7 : 0,
+               .first_instance = indirect ? 5u : 0u,
+               .offset_source = test.source});
+        } else {
+          RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(),
+              {.vertex_count = 3,
+               .instance_count = 2,
+               .first_vertex = indirect ? 7u : 0u,
+               .first_instance = indirect ? 5u : 0u,
+               .offset_source = test.source});
+        }
+        const auto pixels = ReadCachedTexel(
+            name, context, sparse_color.image_id, {}, {extent, extent, 1});
+        for (size_t component = 0; component < pixels.size(); component++) {
+          Require("EmbeddedFetchDrawOffsets", test.label,
+                  pixels[component] ==
+                      (component % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                  "a rewritten fetch missed its offset or VertexID/InstanceID "
+                  "counted it twice");
+        }
+      }
+      user_config.SetIndexOffset(0);
 
       // Mesh (NGG) indirect draws take their records from the GPU copy; the CPU backing holds
       // zeros. Subgroups carry two triangles, and only vertex ids 8/9 with instance id 5 cover
@@ -52493,7 +52656,8 @@ void CheckEmbeddedFetchVertexOffset() {
 
   const auto Compile = [&](const char *name, const std::vector<u32> &code,
                            u32 slot10, ShaderType stage = ShaderType::Vertex,
-                           Prospero::BufferFormat format = Prospero::BufferFormat::k32_32_32_32Float) {
+                           Prospero::BufferFormat format = Prospero::BufferFormat::k32_32_32_32Float,
+                           bool constant = false) {
     std::array<u32, 11> user_data{};
     user_data[10] = slot10;
     ShaderVertexInputInfo vertex{};
@@ -52506,7 +52670,7 @@ void CheckEmbeddedFetchVertexOffset() {
     vertex.fetch_attrib_reg = 2;
     vertex.resources_num = 1;
     vertex.resources[0].fields[3] =
-        BufferFormat(format) << 12u | DstSel(4, 5, 6, 7);
+        BufferFormat(format) << 12u | (constant ? DstSel(0, 0, 0, 1) : DstSel(4, 5, 6, 7));
     vertex.resources_dst[0].attr_id = 0;
     vertex.resources_dst[0].registers_num = 4;
 
@@ -52532,34 +52696,36 @@ void CheckEmbeddedFetchVertexOffset() {
     auto result = ShaderRecompiler::CompileProgram(
         std::move(translated), options, specialization);
     Require(name, "fetch rewrite",
-            result.program.info.vertex_fetch_components[0] == 4,
+            result.program.info.vertex_fetch_components[0] == (constant ? 0 : 4),
             "encoded fetch sequence was not recognized and rewritten");
     return CompiledShader{std::move(result.spirv), std::move(result.program),
                           std::move(resources), {}};
   };
 
-  const auto Resolve = [](const CompiledShader &result,
-                          u32 index_offset) {
+  const auto ResolveBoth = [](const CompiledShader &result, u32 index_offset,
+                              int32_t first_vertex, u32 first_instance,
+                              bool rewritten = true) {
     ShaderVertexInputInfo vertex{};
     vertex.has_dynamic_vertex_fetch = true;
     ShaderModule module;
     module.info.user_data_base = result.program.user_data_base;
     module.info.info.vertex_offset_sgpr = result.program.info.vertex_offset_sgpr;
-    vertex.stage.module = &module;
-    vertex.stage.resources = &result.resources;
-    return ResolveDrawOffsets(index_offset, vertex).first;
-  };
-
-  const auto ResolveInstance = [](const CompiledShader &result) {
-    ShaderVertexInputInfo vertex{};
-    vertex.has_dynamic_vertex_fetch = true;
-    ShaderModule module;
-    module.info.user_data_base = result.program.user_data_base;
     module.info.info.instance_offset_sgpr =
         result.program.info.instance_offset_sgpr;
+    if (rewritten) {
+      module.info.info.vertex_fetch_components =
+          result.program.info.vertex_fetch_components;
+    }
     vertex.stage.module = &module;
     vertex.stage.resources = &result.resources;
-    return ResolveDrawOffsets(0, vertex).second;
+    return ResolveDrawOffsets(index_offset, vertex, first_vertex,
+                              first_instance);
+  };
+  const auto Resolve = [&](const CompiledShader &result, u32 index_offset) {
+    return ResolveBoth(result, index_offset, 0, 0).first;
+  };
+  const auto ResolveInstance = [&](const CompiledShader &result) {
+    return ResolveBoth(result, 0, 0, 0).second;
   };
 
   // Packed integer formats load integers too.
@@ -52586,13 +52752,27 @@ void CheckEmbeddedFetchVertexOffset() {
     }
   }
 
+  for (const u32 index_vgpr : {2u, 5u}) {
+    auto code = MakeFetch({{18, index_vgpr}}, {}, index_vgpr, true, true);
+    *std::ranges::find(code, EncodeDs1Ex(0, 10, 9, 20)) =
+        EncodeDs1Ex(0, index_vgpr, 9, 20);
+    const auto local = Compile("LocalEmbeddedFetchOffset", code, 7, ShaderType::Local);
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+    std::string assembly;
+    Require("LocalEmbeddedFetchOffset", "disassembly",
+            tools.Disassemble(local.spirv, &assembly),
+            "failed to disassemble an LS fetch with an offset");
+    Require("LocalEmbeddedFetchOffset", index_vgpr == 2u ? "vertex" : "instance",
+            assembly.find("OpISub") < assembly.find("UMin"),
+            "an LS index kept the offset that its fetch prolog adds");
+  }
+
   const auto valid =
       Compile("EmbeddedFetchVertexOffset", MakeFetch({{18, 0}}), 7);
-  Require(
-      "EmbeddedFetchVertexOffset", "parse",
-      valid.program.info.vertex_offset_sgpr == 18 && Resolve(valid, 0) == 7 &&
-          Resolve(valid, 5) == 5,
-      "canonical fetch offset or register index-offset precedence is wrong");
+  Require("EmbeddedFetchVertexOffset", "parse",
+          valid.program.info.vertex_offset_sgpr == 18 &&
+              Resolve(valid, 0) == 7 && Resolve(valid, 5) == 12,
+          "canonical fetch offset did not add to the register index offset");
 
   const auto ngg_code = MakeFetch({{18, 5}}, {}, 5, true);
   Require("EmbeddedFetchNggVertexOffset", "encoding",
@@ -52601,9 +52781,9 @@ void CheckEmbeddedFetchVertexOffset() {
   const auto ngg = Compile("EmbeddedFetchNggVertexOffset", ngg_code, 8);
   Require("EmbeddedFetchNggVertexOffset", "parse",
           ngg.program.info.vertex_offset_sgpr == 18 && Resolve(ngg, 0) == 8 &&
-              Resolve(ngg, 5) == 5,
-          "PS5 NGG vertex-index offset or register index-offset precedence is "
-          "wrong");
+              Resolve(ngg, 5) == 13,
+          "PS5 NGG vertex-index offset did not add to the register index "
+          "offset");
 
   const auto ngg_instance =
       Compile("EmbeddedFetchNggInstanceOffset",
@@ -52648,6 +52828,21 @@ void CheckEmbeddedFetchVertexOffset() {
             "non-prolog, conflicting, malformed, or out-of-window add was "
             "classified");
   }
+
+  using Offsets = std::pair<int32_t, uint32_t>;
+  const auto constant = Compile("EmbeddedFetchConstant", MakeFetch({{18, 0}}), 7, ShaderType::Vertex,
+                                Prospero::BufferFormat::k32_32_32_32Float, true);
+  Require("EmbeddedFetchConstant", "vertex offset",
+          constant.program.info.vertex_offset_sgpr == 18 &&
+              ResolveBoth(constant, 5, 3, 4) == Offsets{12, 0},
+          "a fetch of constants lost the prolog's offset");
+  Require("EmbeddedFetchVertexOffset", "indirect offsets",
+          ResolveBoth(conflict, 0, 3, 4) == Offsets{3, 4} &&
+              ResolveBoth(valid, 0, 3, 4) == Offsets{7, 4} &&
+              ResolveBoth(ngg_instance, 0, 3, 4) == Offsets{3, 81} &&
+              ResolveBoth(conflict, 0, 3, 4, false) == Offsets{0, 0},
+          "indirect packet offsets replaced a recognized prolog SGPR or "
+          "reached a program that loads its own vertex data");
   std::printf("[host]    %-32s ok\n", "EmbeddedFetchVertexOffset");
 }
 

@@ -94,6 +94,15 @@ bool SetGuestSignalDispatchBlocked(bool blocked) {
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
+static void RestoreGuardPage(uint64_t vaddr) {
+	auto*                    address = reinterpret_cast<void*>(vaddr);
+	MEMORY_BASIC_INFORMATION page {};
+	if (VirtualQuery(address, &page, sizeof(page)) != 0 && page.State == MEM_COMMIT) {
+		DWORD previous = 0;
+		VirtualProtect(address, 1, page.Protect | PAGE_GUARD, &previous);
+	}
+}
+
 static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	auto* exception_record = exception->ExceptionRecord;
 
@@ -103,7 +112,8 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	}
 
 	ExceptionInfo info {};
-	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+	const bool    guard_page = exception_record->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
+	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || guard_page) {
 		info.type = ExceptionType::AccessViolation;
 		switch (exception_record->ExceptionInformation[0]) {
 			case 0: info.access_violation_type = AccessViolationType::Read; break;
@@ -141,6 +151,9 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
+		if (guard_page) {
+			RestoreGuardPage(info.access_violation_vaddr);
+		}
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
 	return EXCEPTION_CONTINUE_SEARCH;

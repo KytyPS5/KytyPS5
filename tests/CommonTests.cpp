@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -25,6 +26,13 @@
 
 #ifdef __linux__
 #include <sched.h>
+#endif
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace {
@@ -81,6 +89,45 @@ TEST(HostException, TheFirstHandlerStaysInstalledAndResolvesFaults) {
 	    },
 	    testing::ExitedWithCode(0), "");
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+constexpr uint8_t LOAD_EAX_FROM_RCX[] = {0x8b, 0x01};
+constexpr uint8_t RETURN[]            = {0xc3};
+
+bool CompleteLoadWithZero(const Common::HostException::ExceptionInfo& info) {
+	if (info.type != Common::HostException::ExceptionType::AccessViolation ||
+	    info.access_violation_type != Common::HostException::AccessViolationType::Read ||
+	    info.access_violation_vaddr != BASE) {
+		return false;
+	}
+	auto* context = static_cast<CONTEXT*>(info.native_context);
+	context->Rip += sizeof(LOAD_EAX_FROM_RCX);
+	context->Rax = 0;
+	return true;
+}
+
+TEST(HostException, LoadFromAGuardPageIsResolvedAndKeepsTheGuard) {
+	EXPECT_EXIT(
+	    {
+		    auto*      data = reinterpret_cast<uint32_t*>(BASE);
+		    auto*      code = reinterpret_cast<uint8_t*>(BASE + PAGE);
+		    const bool ready =
+		        Common::HostException::InstallHandler(CompleteLoadWithZero) &&
+		        VirtualMemory::AllocFixed(BASE, PAGE, VirtualMemory::Mode::ReadWrite) &&
+		        VirtualMemory::AllocFixed(BASE + PAGE, PAGE, VirtualMemory::Mode::ExecuteReadWrite);
+		    *data = 7;
+		    std::memcpy(code, LOAD_EAX_FROM_RCX, sizeof(LOAD_EAX_FROM_RCX));
+		    std::memcpy(code + sizeof(LOAD_EAX_FROM_RCX), RETURN, sizeof(RETURN));
+		    const auto load     = reinterpret_cast<uint32_t (*)(const uint32_t*)>(code);
+		    const bool plain    = load(data) == 7;
+		    DWORD      previous = 0;
+		    const bool guarded = VirtualProtect(data, 1, PAGE_READWRITE | PAGE_GUARD, &previous) != 0;
+		    const bool zero    = load(data) == 0 && load(data) == 0;
+		    std::_Exit(ready && plain && guarded && zero ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+#endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 volatile sig_atomic_t g_dispatched = 0;

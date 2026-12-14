@@ -4292,6 +4292,34 @@ private:
 		return bound->source;
 	}
 
+	static std::vector<Value> AddressTerms(Value value) {
+		constexpr auto numbers =
+		    Type::U16 | Type::U32 | Type::U64 | Type::F16 | Type::F32 | Type::F64;
+		std::vector<Value>              terms;
+		std::vector<Value>              pending {value};
+		std::unordered_set<const Inst*> visited;
+		while (!pending.empty()) {
+			const auto term = pending.back().Resolve();
+			pending.pop_back();
+			const auto* inst = term.TryInstruction();
+			if (inst == nullptr || !TypesOverlap(term.GetType(), numbers) ||
+			    !visited.insert(inst).second)
+				continue;
+			terms.push_back(term);
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
+				pending.push_back(inst->Arg(arg));
+		}
+		return terms;
+	}
+
+	bool ShareAddressTerm(Value left, Value right) const {
+		const auto terms = AddressTerms(left);
+		return std::ranges::any_of(AddressTerms(right), [&](Value term) {
+			return std::ranges::any_of(
+			    terms, [&](Value other) { return EquivalentValue(m_program, term, other); });
+		});
+	}
+
 	bool MayOverwrite(const Inst& load) const {
 		if (m_shader_writes == ShaderWrites::Address) return true;
 		const auto&  source = *load.Arg(0).ResolveInstruction();
@@ -4302,10 +4330,17 @@ private:
 			return std::ranges::any_of(*block, [&](const Inst& inst) {
 				const auto access = BufferAccessOf(inst.GetOpcode());
 				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
-				const auto*  handle = inst.Arg(0).ResolveInstruction();
+				const auto* handle = inst.Arg(0).ResolveInstruction();
+				if (handle == nullptr) return true;
+				auto        address = handle->Arg(0);
+				const auto* lane    = address.Resolve().TryInstruction();
+				if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
+				    Implies(inst.Arg(inst.NumArgs() - 1u), lane->Arg(1)))
+					address = ActiveValue(lane->Arg(0), lane->Arg(1));
 				AffineOffset base;
-				if (handle == nullptr || !MatchAffineOffset(handle->Arg(0), {}, base)) return true;
-				if (!EquivalentValue(m_program, base.index, table.index)) return false;
+				if (!MatchAffineOffset(address, {}, base)) return true;
+				if (!EquivalentValue(m_program, base.index, table.index))
+					return ShareAddressTerm(base.index, table.index);
 				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
 				const auto  zero   = [&](uint32_t arg) {
 					return inst.Arg(arg).Resolve() == Value(0u);

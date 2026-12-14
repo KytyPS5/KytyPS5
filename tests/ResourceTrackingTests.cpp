@@ -8677,8 +8677,8 @@ void TestLoopExitAtomicBindsCarriedBuffer() {
 void TestStoreRecordCountAtLoadOffset() {
   enum class Variant {
     Counted, SameWord, WideStore, RuntimeIndex, RuntimeTarget, ShiftedStore, EarlierStore, AddressStore,
-    BaseStore, RuntimeBase, ScaledBase, VectorOffset, ScalarOffset, OtherStride, OtherFormat,
-    MaskedLoad, Load
+    BaseStore, RuntimeBase, ScaledBase, SubtractedBase, WideBase, SelectedBase, LaneBase, MaskedLane,
+    VectorOffset, ScalarOffset, OtherStride, OtherFormat, MaskedLoad, Load
   };
   const auto make = [](Variant variant) {
     auto fixture = std::make_unique<Fixture>();
@@ -8702,9 +8702,15 @@ void TestStoreRecordCountAtLoadOffset() {
                     {header(), Value(0u), Value(0u), Value(0u), exec}, memory(offset, pc));
     };
     const auto count = load(108u, 0x10u);
-    const auto low = variant == Variant::BaseStore
-        ? f.Emit(ValueOpcode::ReadFirstLane, {load(0u, 0x18u), Value(true)})
-        : shifted(variant == Variant::RuntimeTarget ? 64u : 256u);
+    const auto mask = variant == Variant::MaskedLane
+        ? f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)}) : Value(true);
+    const auto low = f.Emit(
+        ValueOpcode::ReadFirstLane,
+        {variant == Variant::BaseStore
+             ? load(0u, 0x18u)
+             : f.Emit(ValueOpcode::SelectU32,
+                      {mask, shifted(variant == Variant::RuntimeTarget ? 64u : 256u), shifted(64u)}),
+         mask});
     const auto store = [&](Value buffer, Value index, uint32_t offset) {
       f.Emit(ValueOpcode::StoreBufferU32,
              {buffer, index, Value(0u), Value(0u), Value(7u), Value(true)},
@@ -8724,6 +8730,23 @@ void TestStoreRecordCountAtLoadOffset() {
                           : f.Emit(ValueOpcode::ShiftLeftLogical32, {base, Value(1u)}),
                       stride, rows, Value(0x16204u)}),
             Value(0u), 112u);
+    const auto store_before = [&](Value address) {
+      store(f.Buffer({address, stride, rows, Value(0x16204u)}), Value(0u), 124u);
+    };
+    const auto wide = [&](Value low) {
+      return f.Emit(ValueOpcode::CompositeConstructU64, {low, Value(0u)});
+    };
+    if (variant == Variant::SubtractedBase)
+      store_before(f.Emit(ValueOpcode::ISub32, {base, Value(16u)}));
+    if (variant == Variant::WideBase)
+      store_before(f.Emit(ValueOpcode::CompositeExtractU64,
+                          {f.Emit(ValueOpcode::ISub64, {wide(base), wide(Value(16u))}), Value(0u)}));
+    if (variant == Variant::SelectedBase)
+      store_before(f.Emit(ValueOpcode::SelectU32,
+                          {f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)}), shifted(0u - 16u),
+                           f.UserData(5)}));
+    if (variant == Variant::LaneBase)
+      store_before(f.Emit(ValueOpcode::ReadFirstLane, {shifted(0u - 16u), Value(true)}));
     if (variant == Variant::VectorOffset || variant == Variant::ScalarOffset)
       f.Emit(ValueOpcode::StoreBufferU32,
              {header(), Value(0u), variant == Variant::VectorOffset ? lane : Value(0u),
@@ -8788,8 +8811,10 @@ void TestStoreRecordCountAtLoadOffset() {
   for (const auto variant : {Variant::SameWord, Variant::WideStore, Variant::RuntimeIndex,
                              Variant::RuntimeTarget, Variant::ShiftedStore, Variant::EarlierStore,
                              Variant::AddressStore, Variant::BaseStore, Variant::RuntimeBase,
-                             Variant::ScaledBase, Variant::VectorOffset, Variant::ScalarOffset,
-                             Variant::OtherStride, Variant::OtherFormat, Variant::MaskedLoad}) {
+                             Variant::ScaledBase, Variant::SubtractedBase, Variant::WideBase,
+                             Variant::SelectedBase, Variant::LaneBase, Variant::MaskedLane,
+                             Variant::VectorOffset, Variant::ScalarOffset, Variant::OtherStride,
+                             Variant::OtherFormat, Variant::MaskedLoad}) {
     auto invalid = std::move(std::get<0>(make(variant)));
     CheckFatal([&] { invalid->PlanAndTrack(); },
                "pc=0x00000030 buffer descriptor is not a valid runtime value",

@@ -1902,7 +1902,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
+bool TextureCache::DownloadImageMemory(ImageId id, bool evicted) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -1934,19 +1934,18 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
-	// With storage readback, guest accesses to its pages wait until the stored data lands.
-	if (m_readback_storage_images) {
+	const bool guest_waits = m_readback_storage_images || evicted;
+	if (guest_waits) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
-	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, guest_waits] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
-		if (trapped) {
+		if (guest_waits) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
@@ -1957,9 +1956,6 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images) {
-		return 0;
-	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	uint64_t   tick  = 0;
@@ -2179,7 +2175,7 @@ void TextureCache::RunGarbageCollector() {
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
 				continue;
 			}
 			--deletions;

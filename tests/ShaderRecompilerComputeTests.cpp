@@ -12413,6 +12413,47 @@ public:
                   std::memcmp(reinterpret_cast<const void *>(base + 0x800), &reused,
                               sizeof(reused)) == 0,
               "the GC wrote an image back over the guest's write to its untracked edge");
+      const auto evicted = textures.FindImage(desc);
+      constexpr u32 image_value = 0x3c5a3c5au;
+      constexpr u32 guest_value = 0x51515151u;
+      Require(name, "evicted image clear",
+              textures.ClearImageFromBuffer(scheduler.Current(), desc.info.data.address,
+                                            desc.info.data.size, image_value),
+              "failed to write the evicted image");
+      TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{evicted}, 81, 0);
+      std::binary_semaphore parked{0};
+      scheduler.DeferPriorityOperation([&] { parked.acquire(); });
+      textures.RunGarbageCollector();
+      scheduler.Flush();
+      auto *evicted_memory = reinterpret_cast<void *>(desc.info.data.address);
+      Libs::LibKernel::Memory::InstallGpuResources(&context);
+      Common::DebugCounters::SetEnabled(true);
+      const auto faults = Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+      std::atomic<bool> stored{false};
+      std::binary_semaphore started{0};
+      std::jthread guest([&] {
+        started.release();
+        std::memcpy(evicted_memory, &guest_value, sizeof(guest_value));
+        stored = true;
+      });
+      started.acquire();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const bool store_waited = !stored;
+      parked.release();
+      guest.join();
+      const auto store_faults =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults) - faults;
+      Common::DebugCounters::SetEnabled(false);
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      std::array<u32, 2> landed{};
+      std::memcpy(landed.data(), evicted_memory, sizeof(landed));
+      Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+      Require(name, "guest store after an eviction",
+              !TextureCacheTestAccess::Contains(textures, evicted) && store_waited &&
+                  store_faults < 16 && landed == std::array{guest_value, image_value} &&
+                  !TextureCacheTestAccess::WriteBacksPending(textures),
+              "the write-back of an evicted image replaced a later guest store");
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }

@@ -44381,6 +44381,39 @@ GraphicsCase GraphicsWave32HelperWaterfallEnds() {
   return test;
 }
 
+GraphicsCase GraphicsWave32ExecSccFollowsKeptLanes() {
+  using O = ShaderOpcode;
+
+  // One live lane and three helpers. A result whose bits are all for lanes EXEC does not keep
+  // (helpers and lanes the host does not run) leaves EXEC empty, so SCC is 0, as for
+  // S_CBRANCH_EXECZ. Each check exports 1.0 when SCC is 0: s_not_b32 exec_lo, exec_lo, then
+  // s_orn2_saveexec_b32 with 0 (EXEC = ~EXEC).
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(2, 126));
+  code.push_back(EncodeSop1(0x07, 126, 126));
+  code.push_back(EncodeSop2(0x0a, 3, InlineU32(0), 242));
+  code.push_back(EncodeSMovB32(126, 2));
+  code.push_back(EncodeSop1(0x40, 4, InlineU32(0)));
+  code.push_back(EncodeSop2(0x0a, 5, InlineU32(0), 242));
+  code.push_back(EncodeSMovB32(126, 2));
+  code.push_back(EncodeVop1(0x01, 4, 3));
+  code.push_back(EncodeVop1(0x01, 5, 5));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32ExecSccFollowsKeptLanes";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = 32;
+  test.expected_pixel = {0, 0, 0, 0, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u};
+  test.opcodes = {O::S_MOV_B32, O::S_NOT_B32, O::S_CSELECT_B32, O::S_ORN2_SAVEEXEC_B32,
+                  O::V_MOV_B32, O::EXP, O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDirectSgprPushConstantExport() {
   using O = ShaderOpcode;
 
@@ -45257,6 +45290,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
       GraphicsWave32HelperWaterfallEnds(),
+      GraphicsWave32ExecSccFollowsKeptLanes(),
       GraphicsDirectSgprPushConstantExport(),
       GraphicsInlineSrtScalarPromotionExport(),
       GraphicsNullVmExportDiscardsInactiveExec(),
@@ -51260,6 +51294,7 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(true));
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
     RunGraphicsCase(&vulkan, GraphicsWave32HelperWaterfallEnds());
+    RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanes());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {

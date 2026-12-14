@@ -759,6 +759,21 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	}
 }
 
+// SCC of a scalar result just written to `operand` (`result_scc`: the result is not zero). EXEC
+// keeps only the lanes the host runs (PresentMask), so after a write to EXEC, SCC comes from the
+// words EXEC now holds: a result whose bits are all for lanes the host does not run leaves EXEC
+// empty, and SCC must agree with S_CBRANCH_EXECZ instead of taking the path for active lanes.
+IR::U1 Translator::WrittenScc(const Decoder::Operand& operand, IR::U1 result_scc, bool write_64) {
+	const auto zero = IR::U32(IR::Value(0u));
+	switch (operand.kind) {
+		case Decoder::OperandKind::ExecLo:
+			return ir.INotEqual(
+			    write_64 ? ir.BitwiseOr(ir.GetExecLo(), ir.GetExecHi()) : ir.GetExecLo(), zero);
+		case Decoder::OperandKind::ExecHi: return ir.INotEqual(ir.GetExecHi(), zero);
+		default: return result_scc;
+	}
+}
+
 void Translator::WriteVectorMask(const Decoder::Operand& operand, IR::U1 value) {
 	// VALU instructions only write lanes enabled by the incoming EXEC mask. This is
 	// especially important for V_CMPX: replacing EXEC with the ungated comparison would

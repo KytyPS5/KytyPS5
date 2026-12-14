@@ -63,7 +63,8 @@ void Translator::S_SAVEEXEC(const Decoder::Instruction& inst, IR::ValueOpcode op
 		const auto result = combine(old, ReadU32(inst.src0));
 		WriteRawU32(inst.dst, old);
 		WriteRawU32(ConditionOperand(Decoder::OperandKind::ExecLo), result);
-		ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+		ir.SetScc(WrittenScc(ConditionOperand(Decoder::OperandKind::ExecLo),
+		                     ir.INotEqual(result, IR::U32(IR::Value(0u)))));
 		return;
 	}
 	// EXEC words combine bitwise; the per-lane EXEC combines the per-lane masks, so helper lanes
@@ -78,7 +79,9 @@ void Translator::S_SAVEEXEC(const Decoder::Instruction& inst, IR::ValueOpcode op
 	WriteMask(inst.dst, old, old_mask, true);
 	WriteMask(ConditionOperand(Decoder::OperandKind::ExecLo), IR::U1(ir.Emit(operation, {lhs, rhs})),
 	          mask);
-	ir.SetScc(ir.INotEqual(ir.BitwiseOr(mask[0], mask[1]), IR::U32(IR::Value(0u))));
+	ir.SetScc(WrittenScc(ConditionOperand(Decoder::OperandKind::ExecLo),
+	                     ir.INotEqual(ir.BitwiseOr(mask[0], mask[1]), IR::U32(IR::Value(0u))),
+	                     true));
 }
 
 void Translator::ADD_U32(const Decoder::Instruction& inst, bool vector, bool use_carry_in) {
@@ -374,7 +377,7 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 				ir.SetVcc(live);
 			}
 		}
-		ir.SetScc(ir.INotEqual(low, IR::U32(IR::Value(0u))));
+		ir.SetScc(WrittenScc(inst.dst, ir.INotEqual(low, IR::U32(IR::Value(0u)))));
 		return;
 	}
 
@@ -392,7 +395,9 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 		ir.SetThreadBitScalarReg(dst, live);
 		ir.SetScalarMaskTag(dst, source_valid);
 	}
-	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+	ir.SetScc(WrittenScc(
+	    DestinationOperand(inst),
+	    IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})), true));
 }
 
 void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {

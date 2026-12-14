@@ -136,7 +136,8 @@ void Translator::S_U64_MASK(const Decoder::Instruction& inst, IR::ValueOpcode lo
 			ir.SetScalarMaskTag(dst, mask_valid);
 		}
 	}
-	ir.SetScc(ir.INotEqual(ir.BitwiseOr(result[0], result[1]), IR::U32(IR::Value(0u))));
+	ir.SetScc(WrittenScc(
+	    inst.dst, ir.INotEqual(ir.BitwiseOr(result[0], result[1]), IR::U32(IR::Value(0u))), true));
 }
 
 void Translator::SimpleInteger(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
@@ -158,13 +159,17 @@ void Translator::SimpleInteger(const Decoder::Instruction& inst, IR::ValueOpcode
 		case 3: result = ir.Emit(opcode, {args[0], args[1], args[2]}); break;
 		default: EXIT("invalid simple integer source count: %u", inst.src_count);
 	}
-	WriteOperand(DestinationOperand(inst), result);
+	const auto destination = DestinationOperand(inst);
+	WriteOperand(destination, result);
 	if (update_scc) {
 		if (IR::TypeOf(opcode) == IR::Type::U64) {
-			ir.SetScc(
-			    IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+			ir.SetScc(WrittenScc(
+			    destination,
+			    IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})),
+			    true));
 		} else {
-			ir.SetScc(ir.INotEqual(IR::U32(result), IR::U32(IR::Value(0u))));
+			ir.SetScc(
+			    WrittenScc(destination, ir.INotEqual(IR::U32(result), IR::U32(IR::Value(0u)))));
 		}
 	}
 }
@@ -194,9 +199,10 @@ void Translator::ComposedIntegerBinary(const Decoder::Instruction& inst, IR::Val
 	if (negate_result) {
 		result = ir.BitwiseNot(result);
 	}
-	WriteOperand(DestinationOperand(inst), result);
+	const auto destination = DestinationOperand(inst);
+	WriteOperand(destination, result);
 	if (update_scc) {
-		ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+		ir.SetScc(WrittenScc(destination, ir.INotEqual(result, IR::U32(IR::Value(0u)))));
 	}
 }
 

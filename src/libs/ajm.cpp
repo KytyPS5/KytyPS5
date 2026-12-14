@@ -81,6 +81,7 @@ enum class AjmCodec : uint32_t {
 
 constexpr int32_t AJM_ERROR_INVALID_CONTEXT     = static_cast<int32_t>(0x80930002u);
 constexpr int32_t AJM_ERROR_INVALID_PARAMETER   = static_cast<int32_t>(0x80930005u);
+constexpr int32_t AJM_ERROR_OUT_OF_RESOURCES    = static_cast<int32_t>(0x80930007u);
 constexpr int32_t AJM_ERROR_CODEC_NOT_SUPPORTED = static_cast<int32_t>(0x80930008u);
 constexpr int32_t AJM_ERROR_JOB_CREATION        = static_cast<int32_t>(0x80930012u);
 constexpr size_t  AJM_JOB_CONTROL_SIZE          = 48;
@@ -109,7 +110,9 @@ constexpr uint64_t AJM_INSTANCE_FLAG_FORMAT_OFFSET    = 7u;
 constexpr uint64_t AJM_INSTANCE_FLAG_FORMAT_MASK      = 0x7u;
 constexpr uint64_t AJM_INSTANCE_FLAG_MAX_CHANNEL_MASK = 0x7fu;
 
-static std::atomic_uint32_t g_ajm_next_instance {1};
+constexpr uint32_t AJM_INSTANCE_SLOT_BITS = 14u;
+constexpr uint32_t AJM_MAX_INSTANCES      = (1u << AJM_INSTANCE_SLOT_BITS) - 1u;
+
 static std::atomic_uint32_t g_ajm_next_batch {1};
 
 static uint32_t AjmGetFlagChannelCount(uint64_t flags) {
@@ -199,6 +202,7 @@ struct AjmInstanceState {
 
 static std::mutex                                     g_ajm_instances_mutex;
 static std::unordered_map<uint32_t, AjmInstanceState> g_ajm_instances;
+static uint32_t                                       g_ajm_last_instance_slot = 0;
 
 static bool AjmCodecIsSupported(uint32_t codec) {
 	return codec == static_cast<uint32_t>(AjmCodec::DecMp3) ||
@@ -688,9 +692,6 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 	EXIT_NOT_IMPLEMENTED(instance == nullptr);
 	const auto supported = AjmLogCodecSupport(codec);
 
-	const auto slot = (g_ajm_next_instance.fetch_add(1, std::memory_order_relaxed) & 0x3fffu);
-	*instance       = (codec << 14u) | slot;
-
 	auto state    = AjmInstanceState {};
 	state.context = context;
 	state.codec   = codec;
@@ -699,6 +700,14 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 
 	{
 		std::scoped_lock lock(g_ajm_instances_mutex);
+		if (g_ajm_instances.size() >= AJM_MAX_INSTANCES) {
+			LOGF("\t all instance ids are in use\n");
+			return AJM_ERROR_OUT_OF_RESOURCES;
+		}
+		do {
+			g_ajm_last_instance_slot = g_ajm_last_instance_slot % AJM_MAX_INSTANCES + 1u;
+			*instance                = (codec << AJM_INSTANCE_SLOT_BITS) | g_ajm_last_instance_slot;
+		} while (g_ajm_instances.contains(*instance));
 		g_ajm_instances[*instance] = std::move(state);
 	}
 

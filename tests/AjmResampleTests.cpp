@@ -451,9 +451,41 @@ void Mp3ParseFrame() {
 	      "MP3 parse of a Layer II frame");
 }
 
+void InstanceIdsOfLiveInstancesStayUnique() {
+	constexpr uint32_t codec_without_decoder = 9;
+	constexpr uint32_t max_instances         = 0x3fff;
+	constexpr int32_t  out_of_resources      = static_cast<int32_t>(0x80930007u);
+
+	uint32_t live = 0;
+	Check(AjmInstanceCreate(1, codec_without_decoder, 0, &live) == OK, "create the live instance");
+	for (uint32_t i = 0; i <= max_instances; i++) {
+		uint32_t other = 0;
+		Check(AjmInstanceCreate(1, codec_without_decoder, 0, &other) == OK && other != live,
+		      "a new instance got the id of a live one");
+		AjmInstanceDestroy(1, other);
+	}
+
+	std::vector<uint32_t> others(max_instances - 1u);
+	for (auto& other: others) {
+		Check(AjmInstanceCreate(1, codec_without_decoder, 0, &other) == OK, "fill the ids");
+	}
+	uint32_t extra = 0;
+	Check(AjmInstanceCreate(1, codec_without_decoder, 0, &extra) == out_of_resources,
+	      "an instance was created without a free id");
+	const auto freed = others.back();
+	AjmInstanceDestroy(1, freed);
+	Check(AjmInstanceCreate(1, codec_without_decoder, 0, &others.back()) == OK && others.back() == freed,
+	      "the only free id was not found");
+	for (const auto other: others) {
+		AjmInstanceDestroy(1, other);
+	}
+	AjmInstanceDestroy(1, live);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+	InstanceIdsOfLiveInstancesStayUnique();
 	Mp3ParseFrame();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);

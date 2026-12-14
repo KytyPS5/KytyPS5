@@ -14853,6 +14853,23 @@ public:
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .eliminate_fast_clear = true},
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .reuse_mips = true,
                  .dcc_mips = true},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {UINT32_MAX},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {0x7fffffffu},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0, 0xffff0000u},
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x40404040u, .texel = {0xffff0000u},
+                 .layout = Prospero::ChannelLayout::k16_16, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x3fffffffu},
+                 .layout = Prospero::ChannelLayout::k10_10_10_2,
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x007f7f7fu},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0x7f000000u},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSNorm},
     };
     EnsureRuntimeContext();
     // Astro's generic metadata fill, through S_ENDPGM; trailing debug data is omitted.
@@ -15069,9 +15086,15 @@ public:
                   "materialization retained a clear key or changed an unselected slice");
         };
 
+        const bool integer = type == Prospero::ChannelType::kUInt ||
+                             type == Prospero::ChannelType::kSInt;
         const auto paint = [&] {
           vk::ClearValue clear{};
-          clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          if (integer) {
+            clear.color.uint32 = std::array{1u, 0u, 1u, 1u};
+          } else {
+            clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          }
           TextureCacheTestAccess::ClearImage(
               texture_cache, scheduler.Current(), color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, selected_layer, 1}, clear);
@@ -15174,6 +15197,13 @@ public:
           painted = {0x0000ffffu, 0xffffffffu};
         } else if (fill_case.cmask) {
           painted = {0xffff00ffu};
+        } else if (layout == Prospero::ChannelLayout::k8_8_8_8) {
+          painted = {integer ? 0x01010001u : 0x7f7f007fu};
+        } else if (layout == Prospero::ChannelLayout::k10_10_10_2) {
+          painted = {0x40100001u};
+        } else if (integer) {
+          painted = {1u};
+          if (bytes_per_pixel == 8) painted.push_back(0x00010001u);
         } else if (bytes_per_pixel <= 4) {
           const uint32_t one = type == Prospero::ChannelType::kFloat ? 0x3c00u : 0xffffu;
           painted = {bytes_per_pixel == 2 ? one | (one << 16u) : one};
@@ -15239,7 +15269,7 @@ public:
         Require(name, "complete raw native fill after partial fill", read_texel() == expected,
                 "completing a GPU-written metadata fill did not restore its clear");
         if (layout == Prospero::ChannelLayout::k16_16_16_16 && !fill_case.cmask &&
-            !fill_case.reuse_unorm) {
+            !fill_case.reuse_unorm && !integer) {
           auto video = color.desc;
           video.type = BindingType::VideoOut;
           paint();

@@ -8677,7 +8677,7 @@ void TestLoopExitAtomicBindsCarriedBuffer() {
 void TestStoreRecordCountAtLoadOffset() {
   enum class Variant {
     Counted, SameWord, WideStore, RuntimeIndex, RuntimeTarget, ShiftedStore, EarlierStore, AddressStore,
-    BaseStore, Load
+    BaseStore, VectorOffset, ScalarOffset, Load
   };
   const auto make = [](Variant variant) {
     auto fixture = std::make_unique<Fixture>();
@@ -8714,6 +8714,11 @@ void TestStoreRecordCountAtLoadOffset() {
           variant == Variant::ShiftedStore ? 12u : 16u);
     store(f.Buffer({shifted(0u - 16u), stride, rows, Value(0x16204u)}), Value(0u),
           variant == Variant::EarlierStore ? 124u : 120u);
+    if (variant == Variant::VectorOffset || variant == Variant::ScalarOffset)
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {header(), Value(0u), variant == Variant::VectorOffset ? lane : Value(0u),
+              variant == Variant::ScalarOffset ? rows : Value(0u), Value(7u), Value(true)},
+             memory(112u, 0x22u));
     const auto pair = f.Emit(ValueOpcode::CompositeConstructU32x2, {Value(1u), Value(2u)});
     f.Emit(ValueOpcode::StoreBufferU32x2,
            {header(), Value(0u), Value(0u), Value(0u), pair, Value(true)},
@@ -8768,7 +8773,8 @@ void TestStoreRecordCountAtLoadOffset() {
         "load with a loaded record count left the GPU-selected path");
   for (const auto variant : {Variant::SameWord, Variant::WideStore, Variant::RuntimeIndex,
                              Variant::RuntimeTarget, Variant::ShiftedStore, Variant::EarlierStore,
-                             Variant::AddressStore, Variant::BaseStore}) {
+                             Variant::AddressStore, Variant::BaseStore, Variant::VectorOffset,
+                             Variant::ScalarOffset}) {
     auto invalid = std::move(std::get<0>(make(variant)));
     CheckFatal([&] { invalid->PlanAndTrack(); },
                "pc=0x00000030 buffer descriptor is not a valid runtime value",

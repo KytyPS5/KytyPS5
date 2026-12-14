@@ -4308,12 +4308,13 @@ private:
 				    !EquivalentValue(m_program, base.index, table.index))
 					return false;
 				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
-				const bool  fixed = std::ranges::all_of(std::array {1u, 2u, 3u}, [&](uint32_t arg) {
+				const auto  zero   = [&](uint32_t arg) {
 					return inst.Arg(arg).Resolve() == Value(0u);
-				});
+				};
 				const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
-				return shift + memory.offset < begin + 4 &&
-				       (!fixed || begin < shift + ByteExtent(memory));
+				return !zero(2u) || !zero(3u) ||
+				       (shift + memory.offset < begin + 4 &&
+				        (!zero(1u) || begin < shift + ByteExtent(memory)));
 			});
 		});
 	}

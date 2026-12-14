@@ -248,8 +248,16 @@ if (NOT TARGET FFmpeg::ffmpeg)
 	add_library(FFmpeg::ffmpeg ALIAS ffmpeg)
 endif()
 
+# LibAtrac9 reads up to 18 bits for a fine coefficient, but ATRAC9 stores at most 16.
 file(GLOB LIBATRAC9_SOURCES LibAtrac9/C/src/*.c)
-add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES})
+list(FILTER LIBATRAC9_SOURCES EXCLUDE REGEX "/bit_allocation\\.c$")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS LibAtrac9/C/src/bit_allocation.c)
+file(READ LibAtrac9/C/src/bit_allocation.c LIBATRAC9_BIT_ALLOCATION)
+string(REPLACE "channel->Precisions[i] - 15;" "Min(channel->Precisions[i] - 15, 15);"
+	LIBATRAC9_BIT_ALLOCATION "${LIBATRAC9_BIT_ALLOCATION}")
+file(CONFIGURE OUTPUT libatrac9_bit_allocation.c CONTENT "${LIBATRAC9_BIT_ALLOCATION}" @ONLY)
+add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES}
+	"${CMAKE_CURRENT_BINARY_DIR}/libatrac9_bit_allocation.c")
 target_include_directories(LibAtrac9 PUBLIC LibAtrac9/C/src)
 if(MSVC)
 	target_compile_options(LibAtrac9 PRIVATE /W0)

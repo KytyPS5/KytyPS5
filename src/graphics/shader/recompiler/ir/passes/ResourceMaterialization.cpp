@@ -239,7 +239,13 @@ bool BufferWriteOverlaps(const BufferResource& resource, const DescriptorValue& 
 	});
 }
 
-bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferResource& resource) {
+bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferResource& resource,
+                             bool unproven_key) {
+	const auto unusable = [&](std::string_view message) {
+		if (!unproven_key) return SpecializationFail(message);
+		value.dwords.fill(0u);
+		return true;
+	};
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(value, descriptor)) return false;
 	const bool formatted_read = resource.formatted && resource.read && !resource.written;
@@ -250,6 +256,7 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 	}
 	if (descriptor.SwizzleEnabled() || descriptor.AddTid() ||
 	    descriptor.OutOfBounds() != (indexed ? 0u : 3u)) {
+		if (unproven_key) return unusable({});
 		return SpecializationFail(fmt::format(
 		    "indirect buffers require exact linear index or byte bounds: "
 		    "descriptor={:08x},{:08x},{:08x},{:08x} swizzle={} add_tid={} oob={} "
@@ -261,7 +268,7 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 	if (resource.formatted) {
 		const auto format = Format::GetFormatInfo(descriptor.Format());
 		if (!indexed || format.type == Format::ComponentType::Unknown)
-			return SpecializationFail("indirect formatted buffers require a supported indexed format");
+			return unusable("indirect formatted buffers require a supported indexed format");
 		if (!formatted_read) {
 			const bool scalar = resource.max_byte_extent == 4u &&
 			    (descriptor.Format() == Prospero::BufferFormat::k32UInt ||
@@ -273,7 +280,8 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 			const bool identity = rgba16 ? swizzle == DstSel(4, 5, 6, 7)
 			                             : (swizzle & ~DstSel(0, 1, 1, 1)) == DstSel(4);
 			if ((!scalar && !rgba16) || descriptor.Stride() != format.byte_size || !identity)
-				return SpecializationFail("indirect formatted stores require tight identity SInt8, UInt32 or RGBA16Float records");
+				return unusable("indirect formatted stores require tight identity SInt8, UInt32 or "
+				                "RGBA16Float records");
 		}
 		if (formatted_read &&
 		    (descriptor.Base48() == 0u || descriptor.Stride() == 0u || descriptor.NumRecords() == 0u)) {
@@ -286,11 +294,12 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		if (descriptor.Stride() < format.byte_size ||
 		    (descriptor.Stride() & (alignment - 1u)) != 0u ||
 		    (descriptor.Base48() & (alignment - 1u)) != 0u)
-			return SpecializationFail("indirect formatted buffers require aligned full-format records");
+			return unusable("indirect formatted buffers require aligned full-format records");
 	} else if ((!indexed && descriptor.Stride() != 1u) ||
 	           (indexed && resource.max_byte_extent != 1u &&
 	            (descriptor.Stride() < resource.max_byte_extent || (descriptor.Stride() & 3u) != 0u))) {
-		return SpecializationFail("indirect buffer stores require byte addressing or aligned records covering the write");
+		return unusable(
+		    "indirect buffer stores require byte addressing or aligned records covering the write");
 	}
 	return true;
 }
@@ -795,7 +804,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						            std::min<size_t>(read_dwords, heap_words.size() - table_word),
 						            candidate.dwords.begin());
 					}
-					if (!normalize(candidate))
+					if (!normalize(candidate,
+					               !indirect.table_maximum && indirect.key_count.IsEmpty()))
 						return normalization_failed(table_offset, word, step,
 						                            indirect.table_maximum ? "key" : "probe");
 					const auto ordinal = intern_candidate(candidate);
@@ -886,7 +896,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		} else if (!WalkedDescriptor(program, sources[entry], candidate)) {
 			return false;
 		}
-		if (!normalize(candidate))
+		if (!normalize(candidate, false))
 			return normalization_failed(table_offset, key, indirect.table_stride, "key");
 		uint32_t ordinal = 0;
 		if (entry == 0 && !byte_keys) {
@@ -1719,12 +1729,14 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				snapshot.buffers[i] = {.dword_count = 4u};
 				if (WalkedActive(program, base.source)) {
 					if (!MaterializeIndirectDescriptor(
-					        program, base.source, i, 4u, 4u, observed, snapshot,
-					        snapshot.buffers, specialization.buffers,
-					        [&](DescriptorValue& value) {
-						        return NormalizeIndirectBuffer(
-						            value, source->indirect_descriptor->indexed, base);
-					        }, &validate_buffer_keys))
+					        program, base.source, i, 4u, 4u, observed, snapshot, snapshot.buffers,
+					        specialization.buffers,
+					        [&](DescriptorValue& value, bool unproven_key) {
+						        return NormalizeIndirectBuffer(value,
+						                                       source->indirect_descriptor->indexed,
+						                                       base, unproven_key);
+					        },
+					        &validate_buffer_keys))
 						return resource_failed("buffer", i, base.source, snapshot.buffers.size());
 				}
 			} else if (!evaluate(base.source, snapshot.buffers[i])) {
@@ -1792,8 +1804,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			const auto& indirect = *source->indirect_descriptor;
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
 			if (!MaterializeIndirectDescriptor(
-			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
-			        specialization.images, [&](DescriptorValue& value) {
+			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot,
+			        snapshot.images, specialization.images, [&](DescriptorValue& value, bool) {
 				        // A broad heap also contains resources for other typed image operations.
 				        // A sample of a T# whose channels all select 0 reads 0 at any address.
 				        if (NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128) ||
@@ -1829,10 +1841,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			const auto* indirect = descriptor->indirect_descriptor ? &*descriptor->indirect_descriptor : nullptr;
 			if (indirect != nullptr && indirect->sources.empty()) {
 				snapshot.samplers[i] = {.dword_count = 4u};
-				if (WalkedActive(program, source) && !MaterializeIndirectDescriptor(
-				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
-				        specialization.samplers,
-				        [](DescriptorValue&) { return true; }))
+				if (WalkedActive(program, source) &&
+				    !MaterializeIndirectDescriptor(program, source, i, 4u, 4u, observed, snapshot,
+				                                   snapshot.samplers, specialization.samplers,
+				                                   [](DescriptorValue&, bool) { return true; }))
 					return resource_failed("sampler", i, source, snapshot.samplers.size());
 			} else {
 				if (indirect != nullptr) source = indirect->sources[0];

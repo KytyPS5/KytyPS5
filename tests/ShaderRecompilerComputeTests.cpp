@@ -15643,6 +15643,94 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckUnmappedColorMetadata() {
+    constexpr const char *name = "UnmappedColorMetadata";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t metadata_size = 0x48000;
+    constexpr uint64_t dcc_address = base + 0x3fc0000;
+    constexpr uint64_t tail_address = base + 0x4000000;
+    constexpr uint64_t allocation_size = 0x4010000;
+    constexpr uint64_t alignment = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                alignment, 0, &direct_offset) == 0,
+            "texture and metadata allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture and metadata mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      const ShaderTextureResource descriptor{{static_cast<uint32_t>(base >> 8u),
+          0xc4700000u, 0x021bc3bfu, 0x91b00facu, 0, 0x00700000u,
+          0x006b0000u | (static_cast<uint32_t>(dcc_address >> 8u) << 24u),
+          static_cast<uint32_t>(dcc_address >> 16u)}};
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      const auto check_opaque_black = [&](const char *stage) {
+        const auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        Require(name, stage,
+                binding.desc.info.metadata.range == GuestRange{dcc_address, metadata_size} &&
+                    cache.FindTexture(binding.image_id, binding.desc) != nullptr &&
+                    ReadCachedTexel(name, context, binding.image_id, {3839, 2159, 0}) ==
+                        std::vector<u32>{0, 0x3c000000u},
+                "the texture does not hold its opaque black clear");
+      };
+
+      WriteMetadata(context, dcc_address, metadata_size, 0x40404040u);
+      check_opaque_black("mapped metadata");
+      const auto [metadata, metadata_offset] =
+          context.GetBufferCache().ObtainBuffer(dcc_address, metadata_size, true);
+      metadata->Fill(metadata_offset, metadata_size, 0);
+      Require(name, "metadata tail unmap",
+              Libs::LibKernel::Memory::KernelMunmap(tail_address, alignment) == 0,
+              "metadata tail unmap failed");
+      Require(name, "GPU-written metadata",
+              context.GetBufferCache().IsRegionGpuModified(
+                  dcc_address, tail_address - dcc_address),
+              "the unmap read back the mapped part of the metadata");
+      check_opaque_black("partly unmapped GPU-written metadata");
+      check_opaque_black("partly unmapped metadata");
+      Require(name, "metadata unmap",
+              Libs::LibKernel::Memory::KernelMunmap(dcc_address, tail_address - dcc_address) == 0,
+              "metadata unmap failed");
+      check_opaque_black("unmapped metadata");
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, dcc_address - base);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, dcc_address - base) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture and metadata release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSampledDccClear() {
     constexpr const char *name = "SampledDccClear";
     constexpr uintptr_t base = 0x0000000205000000ull;
@@ -59541,6 +59629,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
+    vulkan.CheckUnmappedColorMetadata();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--compute-meta-clear-only") == 0) {
@@ -59552,6 +59641,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
+    vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
@@ -59887,6 +59977,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
+    vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();

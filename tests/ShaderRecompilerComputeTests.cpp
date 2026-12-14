@@ -33032,6 +33032,38 @@ TestCase VectorFloatSpecialOps() {
            O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
 }
 
+TestCase PackedNormOfNanIsZero() {
+  using O = ShaderOpcode;
+
+  constexpr u32 one = 0x3f800000u, minus_one = 0xbf800000u, quiet_nan = 0x7fc12345u,
+                signaling_nan = 0x7fa00000u, negative_nan = 0xffc00001u,
+                infinity = 0x7f800000u, minus_infinity = 0xff800000u;
+  constexpr std::array pairs = {
+      std::array{quiet_nan, one},          std::array{minus_one, quiet_nan},
+      std::array{signaling_nan, one},      std::array{negative_nan, quiet_nan},
+      std::array{infinity, minus_infinity}};
+  TestCase test;
+  test.name = "PackedNormOfNanIsZero";
+  for (u32 i = 0; i < pairs.size(); i++) {
+    for (u32 component = 0; component < 2u; component++) {
+      test.initial.push_back(pairs[i][component]);
+      AppendVMovU32(&test.code, 30, (i * 2u + component) * 4u);
+      AppendBufferLoadDword(&test.code, 1 + component, 30);
+    }
+    AppendVop3(&test.code, 0x368, 3, Vgpr(1), Vgpr(2));
+    AppendVop3(&test.code, 0x369, 4, Vgpr(1), Vgpr(2));
+    AppendStoreVgpr(&test.code, 3, i * 2u);
+    AppendStoreVgpr(&test.code, 4, i * 2u + 1u);
+  }
+  AppendEnd(&test.code);
+  test.expected = {0x7fff0000u, 0xffff0000u, 0x00008001u, 0x00000000u,
+                   0x7fff0000u, 0xffff0000u, 0x00000000u, 0x00000000u,
+                   0x80017fffu, 0x0000ffffu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_CVT_PKNORM_I16_F32,
+                  O::V_CVT_PKNORM_U16_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 TestCase MadMixF16LiteralHalfSourceUsesOpsel() {
   using O = ShaderOpcode;
 
@@ -50753,6 +50785,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
+  AddCase(PackedNormOfNanIsZero);
   AddCase(CubeIdCapturedNegationAndOutputScale);
   AddCase(MadMixF16LiteralHalfSourceUsesOpsel);
   AddCase(MadMixF16NegHiIsAbsAndNegIsIndependent);
@@ -59352,6 +59385,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, CubeIdCapturedNegationAndOutputScale());
     RunCase(&vulkan, VectorFloatSpecialOps());
+    RunCase(&vulkan, PackedNormOfNanIsZero());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--zero-stride-oob-only") == 0) {

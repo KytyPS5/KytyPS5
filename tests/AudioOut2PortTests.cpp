@@ -695,6 +695,79 @@ void TestPushConsumesPcm() {
 	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
+void TestAdvanceKeepsPortState() {
+	const auto         context = CreateContext(16);
+	const auto         port    = CreatePort(context, MakeParam());
+	std::vector<float> pcm(512 * 2);
+	const std::array   first_gain {0.5f, 0.25f};
+	const std::array   second_gain {1.0f, 0.75f};
+	const auto         set     = [&](float value, const std::array<float, 2>& gain) {
+		std::fill(pcm.begin(), pcm.end(), value);
+		SetPcm(port, pcm.data());
+		SetAttribute(port, 1, gain);
+	};
+	const auto advance = [&]() {
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	};
+	const auto push = [&]() {
+		CaptureOutputPcm(pcm.size() * sizeof(float));
+		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "context push failed");
+		return OutputPcm();
+	};
+	const auto check_gain = [](const std::array<float, 2>& gain, const char* message) {
+		std::lock_guard lock(g_device_mutex);
+		Check(g_output_gains.size() == 1 && g_output_gains[0] == gain, message);
+	};
+
+	set(0.25f, first_gain);
+	advance();
+	set(0.5f, second_gain);
+	auto output = push();
+	Check(output.size() == 1, "a push did not play its one reserved grain");
+	CheckSamples(output[0], {0.25f}, "PCM set after an advance replaced the advanced grain");
+	check_gain(first_gain, "a gain set after an advance changed the advanced grain");
+
+	advance();
+	set(0.75f, first_gain);
+	advance();
+	output = push();
+	Check(output.size() == 2, "a push did not play both reserved grains");
+	CheckSamples(output[0], {0.5f}, "the next advance lost the PCM set before it");
+	CheckSamples(output[1], {0.75f}, "the last reserved grain has the wrong PCM");
+
+	advance();
+	set(0.25f, first_gain);
+	advance();
+	set(-0.25f, second_gain);
+	output = push();
+	Check(output.size() == 2, "the silence before a later grain was dropped");
+	CheckSamples(output[0], {0.0f}, "a grain without PCM took the PCM of a later one");
+	CheckSamples(output[1], {0.25f}, "the reserved grains played out of order");
+	advance();
+	output = push();
+	Check(output.size() == 1, "PCM set after the last advance was lost");
+	CheckSamples(output[0], {-0.25f}, "PCM set after the last advance is wrong");
+
+	advance();
+	set(-0.5f, second_gain);
+	output = push();
+	Check(output.size() == 1, "PCM set between an advance and its push did not play");
+	CheckSamples(output[0], {-0.5f}, "PCM set between an advance and its push is wrong");
+	check_gain(second_gain, "PCM set after an advance played with the gain of the advance");
+
+	advance();
+	advance();
+	set(0.5f, first_gain);
+	output = push();
+	Check(output.size() == 2, "the silence before PCM set after the last advance was dropped");
+	CheckSamples(output[0], {0.0f}, "an earlier grain took the PCM set after the last advance");
+	CheckSamples(output[1], {0.5f}, "the last reserved grain lost the PCM set after it");
+
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2PortDestroy(port);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
 void TestQueueDrainsAtExactGrainRate() {
 	// Reserved grains wait for their push, which commits them all. Three 512-sample grains then
 	// play in exactly 32000 us.
@@ -989,6 +1062,63 @@ void TestBlockedPushOnlyHoldsItsContext() {
 	Check(LiveDeviceCount() == 1, "destroyed port or context kept its device");
 	CaptureOutputPcm(0);
 	AudioOut2::AudioOut2ContextDestroy(other);
+}
+
+void TestAdvanceKeepsObjectPosition() {
+	const auto context = CreateContext(4, 1);
+	auto       param   = MakeParam(0x100);
+	param.port_type    = 0x100;
+	const auto               object = CreatePort(context, param);
+	const std::vector<float> pcm(512, 0.5f);
+	for (const float x: {-1.0f, 1.0f}) {
+		SetAttribute(object, 3, std::array {x, 0.0f, 1.0f});
+		SetPcm(object, pcm.data());
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	}
+	CaptureOutputPcm(512 * 2 * sizeof(float));
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "context push failed");
+	const auto output = OutputPcm();
+	Check(output.size() == 2, "a push did not play both reserved object grains");
+	Check(LastSample(output[0], 2, 0) > 2 * LastSample(output[0], 2, 1),
+	      "an object position set after an advance moved the advanced grain");
+	Check(LastSample(output[1], 2, 1) > 2 * LastSample(output[1], 2, 0),
+	      "the last reserved object grain has the wrong position");
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2ContextDestroy(context);
+}
+
+void TestPushTakesOnlyItsGrains() {
+	const auto         context = CreateContext();
+	const auto         port    = CreatePort(context, MakeParam());
+	std::vector<float> pcm(512 * 2);
+	const auto         advance = [&](AudioOut2::AudioOut2PortHandle target, float value) {
+		std::fill(pcm.begin(), pcm.end(), value);
+		SetPcm(target, pcm.data());
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+	};
+	advance(port, 0.25f);
+	advance(port, 0.5f);
+	CaptureOutputPcm(pcm.size() * sizeof(float));
+	BlockOutputs();
+	std::thread pusher([&]() {
+		Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "blocked push failed");
+	});
+	WaitForBlockedOutput();
+	advance(CreatePort(context, MakeParam()), 0.75f);
+	ReleaseOutputs();
+	pusher.join();
+	auto output = OutputPcm();
+	Check(output.size() == 2, "a push took a grain that was reserved after it");
+	CheckSamples(output[0], {0.25f}, "the first reserved grain is wrong");
+	CheckSamples(output[1], {0.5f}, "the second reserved grain is wrong");
+
+	CaptureOutputPcm(pcm.size() * sizeof(float));
+	Check(AudioOut2::AudioOut2ContextPush(context, 1) == OK, "second push failed");
+	output = OutputPcm();
+	Check(output.size() == 1, "the grain of a new port was lost");
+	CheckSamples(output[0], {0.75f}, "the grain of a new port is wrong");
+	CaptureOutputPcm(0);
+	AudioOut2::AudioOut2ContextDestroy(context);
 }
 
 void TestSystemState() {
@@ -1371,6 +1501,7 @@ int main() {
 	TestAsynchronousDevicePushKeepsQueueBounded();
 	TestHandleWithoutPcmDoesNotBypassQueue();
 	TestPushConsumesPcm();
+	TestAdvanceKeepsPortState();
 	TestQueueDrainsAtExactGrainRate();
 	TestQueueLevelResults();
 	TestPcmCopiedBeforeScratchBufferReuse();
@@ -1379,6 +1510,8 @@ int main() {
 	TestObjectGainAndAmbisonics();
 	TestObjectBusRouting();
 	TestBlockedPushOnlyHoldsItsContext();
+	TestAdvanceKeepsObjectPosition();
+	TestPushTakesOnlyItsGrains();
 	TestSpatialLayouts();
 	TestHeadphoneRendering();
 	TestSpeakerArrayCoefficients();

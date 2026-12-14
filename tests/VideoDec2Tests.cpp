@@ -147,8 +147,9 @@ TEST(VideoDec2, FrameBufferSizeFollowsCodecAndBitDepth) {
 	EXPECT_EQ(FrameBufferSize(VP9, 2, 1088, &vp9_8bit), 3350528u);
 }
 
+using QueryCompute = int32_t(KYTY_SYSV_ABI*)(ComputeMemory*);
+
 TEST(VideoDec2, ComputeQueueTakesExactlyTheQueriedMemory) {
-	using QueryCompute  = int32_t(KYTY_SYSV_ABI*)(ComputeMemory*);
 	using AllocateQueue = int32_t(KYTY_SYSV_ABI*)(const ComputeConfig*, const ComputeMemory*, void**);
 
 	ComputeMemory memory;
@@ -163,6 +164,22 @@ TEST(VideoDec2, ComputeQueueTakesExactlyTheQueriedMemory) {
 	EXPECT_EQ(allocate(&config, &memory, &queue), 0);
 	memory.cpu_gpu_memory_size--;
 	EXPECT_EQ(allocate(&config, &memory, &queue), static_cast<int32_t>(0x811d0104));
+}
+
+TEST(VideoDec2, SmallVideoFitsTheFixedMemoryOfGhostOfYotei) {
+	constexpr size_t FRAME_POOL = 13u * 1024u * 1024u;
+	constexpr size_t GPU_POOL   = 9u * 1024u * 1024u;
+	constexpr size_t MIN_FRAMES = 4;
+
+	ComputeMemory compute;
+	ASSERT_EQ(Export<QueryCompute>("RnDibcGCPKw")(&compute), 0);
+	const DecoderConfig config {.codec_type = AVC, .profile = 100, .max_frame_width = 544, .max_frame_height = 304};
+	DecoderMemory       memory;
+	ASSERT_EQ(Export<Query>("qqMCwlULR+E")(&config, &memory), 0);
+
+	EXPECT_LE(compute.cpu_gpu_memory_size + memory.cpu_gpu_memory_size + MIN_FRAMES * memory.max_frame_buffer_size,
+	          FRAME_POOL);
+	EXPECT_LE(memory.gpu_memory_size, GPU_POOL);
 }
 
 // A 16x16 lossless HEVC Main10 frame with luma 0x123, Cb 0x234 and Cr 0x345.

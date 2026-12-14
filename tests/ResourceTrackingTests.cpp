@@ -9057,6 +9057,48 @@ void TestBufferSwizzleSpecialization() {
         "buffer swizzle change did not select a new specialization key");
 }
 
+void TestBufferIndexCheckSpecialization() {
+  Fixture fixture;
+  const auto handle = fixture.Buffer({fixture.UserData(0), fixture.UserData(1),
+                                      fixture.UserData(2), fixture.UserData(3)},
+                                     4);
+  MemoryInfo memory;
+  memory.kind = ResourceKind::Buffer;
+  fixture.Emit(ValueOpcode::LoadBufferU32,
+               {handle, fixture.UserData(4), Value(0u), Value(0u), Value(true)},
+               fixture.AddMemory(memory, 4));
+  fixture.PlanAndTrack();
+  const auto plan = ExtractResourcePlan(fixture.program);
+
+  struct Case {
+    uint32_t oob_select;
+    bool swizzle;
+    uint32_t stride;
+    uint32_t records;
+    bool checked;
+  };
+  constexpr uint32_t max_records = BufferResource::MaxIndexCheckedSize / 16u;
+  for (const auto [oob_select, swizzle, stride, records, checked] :
+       {Case{0, false, 16, 1, true}, Case{1, false, 16, 1, true},
+        Case{2, false, 16, 1, false}, Case{3, false, 16, 1, false},
+        Case{3, true, 16, 1, true}, Case{0, false, 0, 1, false},
+        Case{0, false, 16, max_records, true},
+        Case{0, false, 16, max_records + 1u, false},
+        Case{0, false, 16, UINT32_MAX, false}}) {
+    const std::array<uint32_t, 5> user_data{
+        0x1000u, stride << 16u | uint32_t{swizzle} << 31u, records,
+        Libs::Graphics::DstSel(4, 5, 6, 7) | 1u << 24u | oob_select << 28u, 0u};
+    const SrtRuntime runtime{.user_data = user_data};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization),
+          "strided buffer did not materialize");
+    Check(((specialization.buffers[0].packed_stride &
+            BufferResource::IndexCheckBit) != 0u) == checked,
+          "record index check does not follow OOB_SELECT and the buffer size");
+  }
+}
+
 enum class ConditionalBufferUse { Optional, Shared, Loop, Writable };
 
 ResourcePlan ConditionalBufferPlan(ConditionalBufferUse use) {
@@ -9712,6 +9754,7 @@ int main() {
     Run("DMA address materialization", TestDmaAddressMaterialization);
     Run("dynamic FLAT address", TestDynamicFlatAddressesUseDma);
     Run("buffer swizzle specialization", TestBufferSwizzleSpecialization);
+    Run("buffer index check specialization", TestBufferIndexCheckSpecialization);
     Run("conditional buffer materialization", TestConditionalBufferMaterialization);
     Run("guarded scalar descriptor reads", TestGuardedScalarDescriptorReads);
     Run("conservative buffer reachability", TestConservativeBufferReachability);

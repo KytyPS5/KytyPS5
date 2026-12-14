@@ -1748,6 +1748,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		} else if (!swizzle) {
 			packed_stride &= ~(3u << 16u);
 		}
+		if (descriptor.ChecksIndex() &&
+		    descriptor.GetSize() <= BufferResource::MaxIndexCheckedSize) {
+			packed_stride |= BufferResource::IndexCheckBit;
+		}
 		auto& buffer         = specialization.buffers[i];
 		buffer.packed_stride = packed_stride;
 		buffer.descriptor_format =

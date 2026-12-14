@@ -37199,6 +37199,110 @@ TestCase BufferStoreDwordIdxenUsesDescriptorStride() {
   return test;
 }
 
+TestCase BufferLoadIdxenWrappedIndex() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 20, 0x10000000u);
+  code.push_back(EncodeMubuf0(0x0cu, 0, true, false));
+  code.push_back(EncodeMubuf1(0, 0, 20));
+  AppendStoreVgpr(&code, 0, 0);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "BufferLoadIdxenWrappedIndex";
+  test.code = code;
+  test.initial = {0xdeadbeefu, 0u, 0u, 0u};
+  test.expected = {0u, 0u, 0u, 0u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.user_data = MakeStructuredStorageBufferData(16, 1);
+  test.has_user_data = true;
+  return test;
+}
+
+TestCase BufferLoadIdxenUncheckedIndexWraps(u32 oob_select, u32 num_records) {
+  auto test = BufferLoadIdxenWrappedIndex();
+  test.name = oob_select == 2   ? "BufferLoadIdxenWrappedIndexOobSelect2"
+              : oob_select == 3 ? "BufferLoadIdxenWrappedIndexOobSelect3Raw"
+                                : "BufferLoadIdxenWrappedIndexUnlimitedRecords";
+  test.expected = {0xdeadbeefu, 0u, 0u, 0u};
+  test.user_data = MakeStructuredStorageBufferData(16, num_records);
+  test.user_data[3] |= oob_select << 28u;
+  return test;
+}
+
+TestCase BufferStoreIdxenWrappedIndex(u32 soffset) {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendSMovLiteral(&code, 8, soffset);
+  AppendVMovLiteral(&code, 0, 0xabcdef01u);
+  AppendVMovLiteral(&code, 20, 0x10000000u);
+  code.push_back(EncodeMubuf0(0x1cu, 0, true, false));
+  code.push_back(EncodeMubuf1(0, 0, 20, 8));
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = soffset == 0 ? "BufferStoreIdxenWrappedIndex"
+                           : "BufferStoreIdxenWrappedIndexAndOffset";
+  test.code = code;
+  test.initial = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+  test.expected = test.initial;
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.user_data = MakeStructuredStorageBufferData(16, 1);
+  test.has_user_data = true;
+  return test;
+}
+
+TestCase BufferAtomicIdxenWrappedIndex() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovU32(&code, 0, 1);
+  AppendVMovLiteral(&code, 20, 0x10000000u);
+  code.push_back(EncodeMubuf0(0x32u, 0, true, false, true));
+  code.push_back(EncodeMubuf1(0, 0, 20));
+  AppendStoreVgpr(&code, 0, 1);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "BufferAtomicIdxenWrappedIndex";
+  test.code = code;
+  test.initial = {5u, 0x11111111u, 0x22222222u, 0x33333333u};
+  test.expected = {5u, 0u, 0x22222222u, 0x33333333u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_ATOMIC_ADD, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.user_data = MakeStructuredStorageBufferData(16, 1);
+  test.has_user_data = true;
+  return test;
+}
+
+TestCase BufferAtomicIdxenUsesDescriptorStride() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovU32(&code, 0, 1);
+  AppendVMovU32(&code, 20, 1);
+  code.push_back(EncodeMubuf0(0x32u, 0, true, false, true));
+  code.push_back(EncodeMubuf1(0, 0, 20));
+  AppendStoreVgpr(&code, 0, 1);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "BufferAtomicIdxenUsesDescriptorStride";
+  test.code = code;
+  test.initial = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u,
+                  10u, 0u, 0u, 0u};
+  test.expected = {0x11111111u, 10u, 0x33333333u, 0x44444444u,
+                   11u, 0u, 0u, 0u};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_ATOMIC_ADD, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.user_data = MakeStructuredStorageBufferData(16, 2);
+  test.has_user_data = true;
+  return test;
+}
+
 TestCase BufferStoreDwordAppliesHostOffset() {
   using O = ShaderOpcode;
 
@@ -50868,6 +50972,14 @@ std::vector<TestCase> MakeCases() {
   AddCase(BufferLoadDwordIdxenUsesDescriptorStride);
   AddCase(BufferStoreDwordIdxenUsesDescriptorStride);
   AddCase(BufferStoreDwordAppliesHostOffset);
+  AddCase(BufferLoadIdxenWrappedIndex);
+  cases.push_back(BufferLoadIdxenUncheckedIndexWraps(2, 1));
+  cases.push_back(BufferLoadIdxenUncheckedIndexWraps(3, 16));
+  cases.push_back(BufferLoadIdxenUncheckedIndexWraps(0, UINT32_MAX));
+  for (const u32 soffset : {0u, 0x10000000u})
+    cases.push_back(BufferStoreIdxenWrappedIndex(soffset));
+  AddCase(BufferAtomicIdxenWrappedIndex);
+  AddCase(BufferAtomicIdxenUsesDescriptorStride);
   for (const u32 wave : {32u, 64u}) {
     for (const bool robust : {false, true}) cases.push_back(BufferTailAccesses(wave, robust));
   }
@@ -58953,6 +59065,14 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, BufferLoadDwordx4SnapshotsOverlappingAddress());
     RunCase(&vulkan, BufferLoadDwordx4ZeroesOnlyOutOfBoundsTail());
     RunCase(&vulkan, BufferLoadDwordIdxenUsesDescriptorStride());
+    RunCase(&vulkan, BufferLoadIdxenWrappedIndex());
+    RunCase(&vulkan, BufferLoadIdxenUncheckedIndexWraps(2, 1));
+    RunCase(&vulkan, BufferLoadIdxenUncheckedIndexWraps(3, 16));
+    RunCase(&vulkan, BufferLoadIdxenUncheckedIndexWraps(0, UINT32_MAX));
+    for (const u32 soffset : {0u, 0x10000000u})
+      RunCase(&vulkan, BufferStoreIdxenWrappedIndex(soffset));
+    RunCase(&vulkan, BufferAtomicIdxenWrappedIndex());
+    RunCase(&vulkan, BufferAtomicIdxenUsesDescriptorStride());
     RunCase(&vulkan, BufferStoreFormatXAddTidUsesLaneIndex());
     RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
     return 0;

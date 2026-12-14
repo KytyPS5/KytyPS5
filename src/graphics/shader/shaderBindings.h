@@ -64,6 +64,9 @@ struct ShaderBufferResource {
 		return static_cast<Prospero::BufferFormat>(RawFormat());
 	}
 	[[nodiscard]] uint8_t OutOfBounds() const { return (fields[3] >> 28u) & 0x3u; }
+	[[nodiscard]] bool    ChecksIndex() const {
+		return Stride() != 0 && (OutOfBounds() < 2 || (OutOfBounds() == 3 && SwizzleEnabled()));
+	}
 	[[nodiscard]] uint8_t Type() const { return (fields[3] >> 30u) & 0x3u; }
 };
 

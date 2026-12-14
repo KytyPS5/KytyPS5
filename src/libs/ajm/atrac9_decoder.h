@@ -378,14 +378,18 @@ private:
 		return true;
 	}
 
-	int DecodeStream(void* handle, const uint8_t* input, uint8_t* output, int* bytes_used) {
+	int DecodeStream(void* handle, const uint8_t* input, int input_size, uint8_t* output,
+	                 int* bytes_used) {
 		switch (m_sample_encoding) {
 			case AjmSampleEncoding::S16:
-				return Atrac9Decode(handle, input, reinterpret_cast<int16_t*>(output), bytes_used, 0);
+				return Atrac9Decode(handle, input, input_size, reinterpret_cast<int16_t*>(output),
+				                    bytes_used, 0);
 			case AjmSampleEncoding::S32:
-				return Atrac9DecodeS32(handle, input, reinterpret_cast<int32_t*>(output), bytes_used, 0);
+				return Atrac9DecodeS32(handle, input, input_size,
+				                       reinterpret_cast<int32_t*>(output), bytes_used, 0);
 			case AjmSampleEncoding::Float:
-				return Atrac9DecodeF32(handle, input, reinterpret_cast<float*>(output), bytes_used, 0);
+				return Atrac9DecodeF32(handle, input, input_size, reinterpret_cast<float*>(output),
+				                       bytes_used, 0);
 			default:
 				EXIT("unsupported AJM PCM sample encoding %u\n",
 				     static_cast<uint32_t>(m_sample_encoding));
@@ -403,7 +407,9 @@ private:
 
 	int DecodeFrame(const uint8_t* input, int* bytes_used) {
 		if (m_streams.size() == 1) {
-			return DecodeStream(m_streams[0].handle.get(), input, m_pcm_buffer.data(), bytes_used);
+			return DecodeStream(m_streams[0].handle.get(), input,
+			                    static_cast<int>(m_superframe_bytes_remain), m_pcm_buffer.data(),
+			                    bytes_used);
 		}
 		const auto channels = m_streams.size();
 		const auto sample_bytes = AjmBytesPerSample(m_sample_encoding);
@@ -418,6 +424,7 @@ private:
 			}
 			int used = 0;
 			const int result = DecodeStream(stream.handle.get(), input + *bytes_used,
+			                                static_cast<int>(stream_size - stream.bytes_used),
 			                                m_stream_pcm.data(), &used);
 			if (result != 0) {
 				return result;

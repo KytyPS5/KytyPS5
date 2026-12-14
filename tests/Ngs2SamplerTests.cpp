@@ -484,6 +484,7 @@ void TestAtrac9Vibration() {
 		for (int frame = 0; frame < 4; ++frame) {
 			int used = 0;
 			Check(Atrac9DecodeF32(reference.get(), encoded.data() + offset,
+			                       static_cast<int>(encoded.size() - offset),
 			                       expected.data() + frame * 256 * channels, &used, 0) == 0 &&
 			          used == channels * ATRAC9_MONO_BLOCK.size(),
 			      "ATRAC9 reference decoding failed");
@@ -602,23 +603,23 @@ void TestAtrac9Discrete() {
 			      "ATRAC9 discrete mono reference initialization failed");
 			for (unsigned frame = 0; frame < 4; ++frame) {
 				int used = 0, result = -1;
-				std::array<uint8_t, 64> input {}; // LibAtrac9's bit reader peeks past the final byte.
-				std::copy(blocks[channel][frame].begin(), blocks[channel][frame].end(), input.begin());
+				const auto& input = blocks[channel][frame];
+				const auto  input_size = static_cast<int>(input.size());
 				switch (encoding) {
 					case AjmSampleEncoding::S16:
-						result = Atrac9Decode(reference.get(), input.data(),
+						result = Atrac9Decode(reference.get(), input.data(), input_size,
 						                      reinterpret_cast<int16_t*>(mono.data()), &used, 0);
 						break;
 					case AjmSampleEncoding::S32:
-						result = Atrac9DecodeS32(reference.get(), input.data(),
+						result = Atrac9DecodeS32(reference.get(), input.data(), input_size,
 						                         reinterpret_cast<int32_t*>(mono.data()), &used, 0);
 						break;
 					case AjmSampleEncoding::Float:
-						result = Atrac9DecodeF32(reference.get(), input.data(),
+						result = Atrac9DecodeF32(reference.get(), input.data(), input_size,
 						                         reinterpret_cast<float*>(mono.data()), &used, 0);
 						break;
 				}
-				Check(result == 0 && used == blocks[channel][frame].size(),
+				Check(result == 0 && used == input_size,
 				      "ATRAC9 discrete mono reference did not consume its exact frame");
 				for (unsigned sample = 0; sample < 256; ++sample) {
 					std::memcpy(expected.data() + (frame * 256 + sample) * row_bytes +

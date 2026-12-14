@@ -251,6 +251,7 @@ endif()
 # LibAtrac9 reads up to 18 bits for a fine coefficient, but ATRAC9 stores at most 16.
 file(GLOB LIBATRAC9_SOURCES LibAtrac9/C/src/*.c)
 list(FILTER LIBATRAC9_SOURCES EXCLUDE REGEX "/bit_allocation\\.c$")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS LibAtrac9/C/src/bit_allocation.c)
 file(READ LibAtrac9/C/src/bit_allocation.c LIBATRAC9_BIT_ALLOCATION)
 string(REPLACE "channel->Precisions[i] - 15;" "Min(channel->Precisions[i] - 15, 15);"
 	LIBATRAC9_BIT_ALLOCATION "${LIBATRAC9_BIT_ALLOCATION}")

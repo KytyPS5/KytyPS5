@@ -243,6 +243,43 @@ void TestWatchAndUnwatch(uint64_t base = 0x0000000200010000ull) {
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 
+void TestGuestProtectionKeepsWatchers() {
+  using Mode = Common::VirtualMemory::Mode;
+  PageManager manager;
+  constexpr auto page_size = TRACKER_PAGE_SIZE;
+  constexpr auto region_size = TRACKER_REGION_SIZE;
+  auto *memory = Allocate(region_size * 2);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  const auto boundary = (base + region_size) & ~(region_size - 1);
+  const auto first = boundary - 2 * page_size;
+  const auto page = [&](uint64_t index) {
+    return reinterpret_cast<void *>(first + index * page_size);
+  };
+
+  manager.UpdatePageWatchers<true>(first + page_size, page_size * 2);
+  manager.UpdatePageWatchers<true, true>(first + page_size * 3, page_size);
+  g_protection_ranges.clear();
+  manager.SetGuestProtection(first, page_size * 5, Mode::ReadWrite);
+  Check(IsWritable(page(0)) && Protection(page(1)) == PAGE_READONLY &&
+            Protection(page(2)) == PAGE_READONLY && Protection(page(3)) == PAGE_NOACCESS &&
+            IsWritable(page(4)),
+        "a writable guest protection removed a page watcher");
+  Check(g_protection_ranges.size() == 5, "guest protection split a uniform range");
+
+  manager.SetGuestProtection(first, page_size * 5, Mode::Read);
+  Check(Protection(page(0)) == PAGE_READONLY && Protection(page(1)) == PAGE_READONLY &&
+            Protection(page(3)) == PAGE_NOACCESS && Protection(page(4)) == PAGE_READONLY,
+        "a read-only guest protection was not applied");
+  manager.SetGuestProtection(first, page_size * 5, Mode::NoAccess);
+  Check(Protection(page(0)) == PAGE_NOACCESS && Protection(page(1)) == PAGE_NOACCESS &&
+            Protection(page(4)) == PAGE_NOACCESS,
+        "a watcher made an inaccessible guest page readable");
+
+  manager.UpdatePageWatchers<false>(first + page_size, page_size * 2);
+  manager.UpdatePageWatchers<false, true>(first + page_size * 3, page_size);
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
 void TestSharedWatcherCounts() {
   PageManager manager;
   constexpr auto page_size = TRACKER_PAGE_SIZE;
@@ -694,6 +731,7 @@ int main(int argc, char **argv) {
   }
   TestWatchAndUnwatch();
   TestWatchAndUnwatch(Libs::LibKernel::Memory::kExtendedMemoryBase);
+  TestGuestProtectionKeepsWatchers();
   TestSharedWatcherCounts();
   TestCrossRegionRange();
   TestBatchedWatcherRanges();

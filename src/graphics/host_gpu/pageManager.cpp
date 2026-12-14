@@ -81,14 +81,18 @@ struct PageManager::Impl {
 		uint8_t write_watchers  = 0;
 		uint8_t access_watchers = 0;
 
-		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
+		[[nodiscard]] Common::VirtualMemory::Mode
+		Perms(Common::VirtualMemory::Mode guest =
+		          Common::VirtualMemory::Mode::ReadWrite) const noexcept {
+			using Common::VirtualMemory::Mode;
 			if (access_watchers != 0) {
-				return Common::VirtualMemory::Mode::NoAccess;
+				return Mode::NoAccess;
 			}
 			if (write_watchers != 0) {
-				return Common::VirtualMemory::Mode::Read;
+				return static_cast<Mode>(static_cast<uint32_t>(guest) &
+				                         ~static_cast<uint32_t>(Mode::Write));
 			}
-			return Common::VirtualMemory::Mode::ReadWrite;
+			return guest;
 		}
 
 		template <int delta, bool is_read>
@@ -263,6 +267,27 @@ struct PageManager::Impl {
 		}
 	}
 
+	void SetGuestProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) {
+		ValidateRange(vaddr, size);
+		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+		for (auto base = Common::AlignDown(begin, REGION_SIZE); base < end; base += REGION_SIZE) {
+			auto*      region = GetOrCreateRegion(base);
+			const auto last   = (std::min(end, base + REGION_SIZE) - base) / PAGE_SIZE;
+			auto       first  = (std::max(begin, base) - base) / PAGE_SIZE;
+			SpinGuard  lock(region->lock);
+			while (first < last) {
+				const auto perms = region->pages[first].Perms(mode);
+				auto       next  = first + 1;
+				while (next < last && region->pages[next].Perms(mode) == perms) {
+					++next;
+				}
+				Protect(base + first * PAGE_SIZE, (next - first) * PAGE_SIZE, perms);
+				first = next;
+			}
+		}
+	}
+
 	std::unique_ptr<std::atomic<Region*>[]> regions;
 	std::vector<std::unique_ptr<Region>>    region_storage;
 	std::mutex                              region_mutex;
@@ -307,5 +332,10 @@ template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, Reg
 template void PageManager::UpdatePageWatchersForRegion<true, false>(uint64_t, RegionBits&);
 template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, RegionBits&);
 template void PageManager::UpdatePageWatchersForRegion<false, false>(uint64_t, RegionBits&);
+
+void PageManager::SetGuestProtection(uint64_t vaddr, uint64_t size,
+                                     Common::VirtualMemory::Mode mode) {
+	m_impl->SetGuestProtection(vaddr, size, mode);
+}
 
 } // namespace Libs::Graphics

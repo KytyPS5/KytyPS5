@@ -62,6 +62,9 @@ public:
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	void ProtectMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) {
+		m_page_manager.SetGuestProtection(vaddr, size, mode);
+	}
 	void               PrepareBda();
 	void               RunGarbageCollector();
 

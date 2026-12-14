@@ -107,6 +107,14 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 	GetGpuResources().UnmapMemory(vaddr, size);
 }
 
+static bool ProtectHostRange(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return ProtectGuestHostMemory(vaddr, size, mode);
+	}
+	GetGpuResources().ProtectMemory(vaddr, size, mode);
+	return true;
+}
+
 static bool DecodeMemoryProtection(int prot, VirtualMemory::Mode* mode) {
 	EXIT_IF(mode == nullptr);
 
@@ -2977,14 +2985,14 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 	// Reserved ranges and holes have nothing to protect.
 	std::vector<VirtualRanges::Range> ranges;
 	g_virtual_ranges->QueryFragments(aligned_addr, aligned_len, &ranges);
-	std::lock_guard state(g_memory_state_mutex);
 	for (const auto& range: ranges) {
 		if (!IsCommittedRangeType(range.type)) continue;
-		if (!g_guest_address_space->Protect(range.start, range.size, mode)) {
+		if (!ProtectHostRange(range.start, range.size, mode)) {
 			EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
 			     " prot=0x%08x\n",
 			     range.start, range.size, prot);
 		}
+		std::lock_guard state(g_memory_state_mutex);
 		g_virtual_ranges->Protect(range.start, range.size, prot);
 	}
 	return OK;

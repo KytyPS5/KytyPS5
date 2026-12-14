@@ -52656,7 +52656,8 @@ void CheckEmbeddedFetchVertexOffset() {
 
   const auto Compile = [&](const char *name, const std::vector<u32> &code,
                            u32 slot10, ShaderType stage = ShaderType::Vertex,
-                           Prospero::BufferFormat format = Prospero::BufferFormat::k32_32_32_32Float) {
+                           Prospero::BufferFormat format = Prospero::BufferFormat::k32_32_32_32Float,
+                           bool constant = false) {
     std::array<u32, 11> user_data{};
     user_data[10] = slot10;
     ShaderVertexInputInfo vertex{};
@@ -52669,7 +52670,7 @@ void CheckEmbeddedFetchVertexOffset() {
     vertex.fetch_attrib_reg = 2;
     vertex.resources_num = 1;
     vertex.resources[0].fields[3] =
-        BufferFormat(format) << 12u | DstSel(4, 5, 6, 7);
+        BufferFormat(format) << 12u | (constant ? DstSel(0, 0, 0, 1) : DstSel(4, 5, 6, 7));
     vertex.resources_dst[0].attr_id = 0;
     vertex.resources_dst[0].registers_num = 4;
 
@@ -52695,7 +52696,7 @@ void CheckEmbeddedFetchVertexOffset() {
     auto result = ShaderRecompiler::CompileProgram(
         std::move(translated), options, specialization);
     Require(name, "fetch rewrite",
-            result.program.info.vertex_fetch_components[0] == 4,
+            result.program.info.vertex_fetch_components[0] == (constant ? 0 : 4),
             "encoded fetch sequence was not recognized and rewritten");
     return CompiledShader{std::move(result.spirv), std::move(result.program),
                           std::move(resources), {}};
@@ -52829,11 +52830,17 @@ void CheckEmbeddedFetchVertexOffset() {
   }
 
   using Offsets = std::pair<int32_t, uint32_t>;
+  const auto constant = Compile("EmbeddedFetchConstant", MakeFetch({{18, 0}}), 7, ShaderType::Vertex,
+                                Prospero::BufferFormat::k32_32_32_32Float, true);
+  Require("EmbeddedFetchConstant", "vertex offset",
+          constant.program.info.vertex_offset_sgpr == 18 &&
+              ResolveBoth(constant, 5, 3, 4) == Offsets{12, 0},
+          "a fetch of constants lost the prolog's offset");
   Require("EmbeddedFetchVertexOffset", "indirect offsets",
           ResolveBoth(conflict, 0, 3, 4) == Offsets{3, 4} &&
               ResolveBoth(valid, 0, 3, 4) == Offsets{7, 4} &&
               ResolveBoth(ngg_instance, 0, 3, 4) == Offsets{3, 81} &&
-              ResolveBoth(valid, 0, 3, 4, false) == Offsets{0, 0},
+              ResolveBoth(conflict, 0, 3, 4, false) == Offsets{0, 0},
           "indirect packet offsets replaced a recognized prolog SGPR or "
           "reached a program that loads its own vertex data");
   std::printf("[host]    %-32s ok\n", "EmbeddedFetchVertexOffset");

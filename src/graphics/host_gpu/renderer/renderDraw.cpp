@@ -60,12 +60,11 @@ std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t                     ind
 	const auto& resources = *vs_input_info.stage.resources;
 	const auto  rewritten = std::ranges::any_of(program.info.vertex_fetch_components,
 	                                            [](uint8_t components) { return components != 0; });
-	if (!rewritten) {
-		return {static_cast<int32_t>(index_offset), 0};
-	}
-	const auto fetch_offset = [&](int32_t sgpr, uint32_t unrecognized) {
+	const auto  fetch_offset = [&](int32_t sgpr, uint32_t first) {
 		const auto index = static_cast<uint32_t>(sgpr) - program.user_data_base;
-		return index < resources.user_data.size() ? resources.user_data[index] : unrecognized;
+		return index < resources.user_data.size() ? resources.user_data[index]
+		       : rewritten                        ? first
+		                                          : 0u;
 	};
 	return {static_cast<int32_t>(index_offset + fetch_offset(program.info.vertex_offset_sgpr,
 	                                                         static_cast<uint32_t>(first_vertex))),

@@ -451,10 +451,56 @@ void Mp3ParseFrame() {
 	      "MP3 parse of a Layer II frame");
 }
 
+void At9LoudFrameKeepsTheSecondChannel() {
+	constexpr size_t   frame_size = 192, block_bits = 336;
+	constexpr uint32_t gradient_start = 20, gradient_end = 31, gradient_boundary = 4;
+	constexpr uint32_t five_bit_scale_factors = 0b0111, loud = 30, quiet = 7;
+	constexpr uint32_t coefficient = 0x4000;
+
+	std::vector<uint8_t> frame(frame_size);
+	size_t               position = 0;
+	const auto           put      = [&](uint32_t value, uint32_t bits) {
+		while (bits-- != 0) {
+			frame[position / 8] |= ((value >> bits) & 1u) << (7 - position % 8);
+			position++;
+		}
+	};
+	for (uint32_t channel = 0; channel < 2; channel++) {
+		position = channel * block_bits;
+		put(0, 9);
+		put(gradient_start, 6);
+		put(gradient_end - 1, 6);
+		put(0, 10);
+		put(gradient_boundary, 4);
+		put(0, 1);
+		put(five_bit_scale_factors, 4);
+		put(loud, 5);
+		for (uint32_t unit = 1; unit < 10; unit++) {
+			put(quiet, 5);
+		}
+		put(channel * coefficient, 16);
+	}
+
+	AjmAt9Decoder                      decoder(2, 48000, AjmSampleEncoding::S16, 0);
+	const AjmDecAt9InitializeParameters parameters {{0xfe, 0x72, 0x17, 0xe0}, 0};
+	Check(decoder.Initialize(&parameters, sizeof(parameters)).result == OK, "initialize ATRAC9");
+	std::array<int16_t, 2 * 256> output {};
+	const auto result = decoder.Decode(frame.data(), frame.size(), output.data(), sizeof(output),
+	                                   false, nullptr);
+	Check(result.result == OK && result.frames == 1 && result.input_consumed == frame_size,
+	      "a loud ATRAC9 frame did not decode");
+	int peak[2] {};
+	for (size_t i = 0; i < output.size(); i++) {
+		peak[i % 2] = std::max(peak[i % 2], std::abs(int {output[i]}));
+	}
+	Check(peak[0] == 0 && peak[1] != 0, "a loud first channel displaced the second");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
 	Mp3ParseFrame();
+	At9LoudFrameKeepsTheSecondChannel();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);
 	SmallOutputs(packet, 312);

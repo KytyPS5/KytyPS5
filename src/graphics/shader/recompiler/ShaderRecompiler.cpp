@@ -642,9 +642,19 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	IR::PruneMovRelCandidates(ir.blocks);
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
 	simplify();
+	LowerTessellationMemory(ir, options);
+	std::string cfg_dump;
+	if (options.dump_ir) {
+		cfg_dump = CFG::GraphToString(cfg);
+		LOGF("ShaderRecompiler %s native IR before resource tracking:\n%s", stage,
+		     MakeIrDump(cfg_dump, ir).c_str());
+	}
+	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
-		// S_GETPC_B64 is the one legitimate source of a guest address here.
+		// S_GETPC_B64 is the one legitimate source of a guest address here. Resource tracking
+		// flattens host-planned reads, so after it only an address that was never consumed by
+		// such a read still reaches a side effect.
 		std::unordered_set<uint32_t> getpc_offsets;
 		for (const auto& inst: decoded.instructions)
 			if (inst.opcode == Decoder::Opcode::S_GETPC_B64)
@@ -654,14 +664,6 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 				EXIT_NOT_IMPLEMENTED(inst.GetOpcode() == IR::ValueOpcode::GetShaderBase &&
 				                     !IsNativePcRead(inst, getpc_offsets));
 	}
-	LowerTessellationMemory(ir, options);
-	std::string cfg_dump;
-	if (options.dump_ir) {
-		cfg_dump = CFG::GraphToString(cfg);
-		LOGF("ShaderRecompiler %s native IR before resource tracking:\n%s", stage,
-		     MakeIrDump(cfg_dump, ir).c_str());
-	}
-	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {

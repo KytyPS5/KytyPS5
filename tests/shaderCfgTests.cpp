@@ -7985,6 +7985,75 @@ void TestFunctionTableSingleTargetAndEmpty() {
         "table callee did not link after its code became readable");
 }
 
+// A linked shader may read an embedded constant through S_GETPC_B64 and store the loaded
+// word. Only the address itself must stay inside host-planned reads.
+void TestLinkedShaderEmbeddedConstantRead() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe00b0000ull;
+  constexpr uint64_t callee = base + 0x100;
+  const uint32_t shader[] = {
+      EncodeVop1(0x02, 4, 256),            // v_readfirstlane_b32 s4, v0
+      EncodeSop2(0x1e, 4, 4, 132),         // s_lshl_b32 s4, s4, 4
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, // s_buffer_load_dwordx2 s[14:15], s[0:3], s4
+      EncodeSop1(0x21, 14, 14),            // s_swappc_b64 s[14:15], s[14:15]
+      EncodeSop1(0x1f, 0, 0),              // s_getpc_b64 s[0:1]
+      EncodeSMovB32(3, 255), 0x12345678u,  // s_mov_b32 s3, literal
+      EncodeSmem0(0x00, 2, 0),
+      (125u << 25u) | 4u, // s_load_dword s2, s[0:1], offset:4 (the literal above)
+      EncodeVop1(0x01, 1, 2),             // v_mov_b32 v1, s2
+      EncodeMubuf0(0x1c, 0, false),
+      EncodeMubuf1(1, 1, 0), // buffer_store_dword v1, v0, s[4:7]
+      EncodeSopp(0x01),
+  };
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+    uint64_t end = base + 0x110;
+  } memory;
+  memory.words[0] = static_cast<uint32_t>(callee);
+  memory.words[1] = static_cast<uint32_t>(callee >> 32u);
+  memory.words[7] = 0x12345678u;
+  memory.words[0x40] = EncodeSMovB32(5, 255);
+  memory.words[0x41] = 0x11111111u;
+  memory.words[0x42] = EncodeSop1(0x21, 125, 14);
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address > m.end || out.size_bytes() > m.end - address) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = static_cast<uint32_t>(base);
+  user_data[1] = static_cast<uint32_t>(base >> 32u);
+  user_data[2] = 16;
+  user_data[3] = 3u << 28u;
+  user_data[4] = static_cast<uint32_t>(base + 0x200u);
+  user_data[5] = static_cast<uint32_t>((base + 0x200u) >> 32u);
+  user_data[6] = 0x100;
+  user_data[7] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.function_table_calls = true;
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data,
+                         .shader_base = base,
+                         .userdata = &memory,
+                         .read_specialization_memory = read};
+  auto source = PrepareShaderSource(shader, options);
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(linked.has_swap_pc && source.calls.size() == 1,
+        "linked embedded-constant shader did not link");
+  auto translated = TranslateProgram(linked, options);
+  bool stored = false;
+  for (auto* block : translated.program.blocks)
+    for (const auto& inst : *block)
+      stored |= inst.GetOpcode() == IR::ValueOpcode::StoreBufferU32;
+  Check(stored, "linked embedded-constant store was not translated");
+  bool planned = false;
+  for (const auto& memory : translated.program.memory_info)
+    planned |= memory.kind == IR::ResourceKind::ScalarAddress && memory.planning_only;
+  Check(planned, "linked embedded-constant read was not host-planned");
+}
+
 void TestFusedShaderHandoffPreservesRegisters() {
   using namespace ShaderRecompiler;
   uint32_t front[] = {
@@ -14146,6 +14215,7 @@ int main() {
   TestFunctionTableChunkBoundary();
   TestFunctionTableNonPowerOfTwoStrideRejected();
   TestFunctionTableSingleTargetAndEmpty();
+  TestLinkedShaderEmbeddedConstantRead();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();

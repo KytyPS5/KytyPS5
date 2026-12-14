@@ -8674,6 +8674,108 @@ void TestLoopExitAtomicBindsCarriedBuffer() {
   }
 }
 
+void TestStoreRecordCountAtLoadOffset() {
+  enum class Variant {
+    Counted, SameWord, WideStore, RuntimeIndex, RuntimeTarget, ShiftedStore, EarlierStore, AddressStore,
+    BaseStore, Load
+  };
+  const auto make = [](Variant variant) {
+    auto fixture = std::make_unique<Fixture>();
+    auto &f = *fixture;
+    const auto base = f.UserData(0);
+    const auto stride = f.UserData(1);
+    const auto rows = f.UserData(6);
+    const auto shifted = [&](uint32_t bytes) {
+      return f.Emit(ValueOpcode::IAdd32, {base, Value(bytes)});
+    };
+    const auto header = [&] { return f.Buffer({base, stride, rows, Value(0x16204u)}); };
+    const auto memory = [&](uint32_t offset, uint32_t pc, uint32_t dwords = 1u, bool idxen = false) {
+      return f.AddMemory({.kind = ResourceKind::Buffer, .offset = offset, .data_dwords = dwords,
+                          .idxen = idxen}, pc);
+    };
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto load = [&](uint32_t offset, uint32_t pc) {
+      return f.Emit(ValueOpcode::LoadBufferU32,
+                    {header(), Value(0u), Value(0u), Value(0u), Value(true)}, memory(offset, pc));
+    };
+    const auto count = load(108u, 0x10u);
+    const auto low = variant == Variant::BaseStore
+        ? f.Emit(ValueOpcode::ReadFirstLane, {load(0u, 0x18u), Value(true)})
+        : shifted(variant == Variant::RuntimeTarget ? 64u : 256u);
+    const auto store = [&](Value buffer, Value index, uint32_t offset) {
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {buffer, index, Value(0u), Value(0u), Value(7u), Value(true)},
+             memory(offset, 0x20u, 1u, index == lane));
+    };
+    store(header(), Value(0u),
+          variant == Variant::SameWord ? 108u : variant == Variant::BaseStore ? 0u : 112u);
+    store(header(), lane, variant == Variant::RuntimeIndex ? 108u : 112u);
+    store(f.Buffer({shifted(96u), stride, rows, Value(0x16204u)}), Value(0u),
+          variant == Variant::ShiftedStore ? 12u : 16u);
+    store(f.Buffer({shifted(0u - 16u), stride, rows, Value(0x16204u)}), Value(0u),
+          variant == Variant::EarlierStore ? 124u : 120u);
+    const auto pair = f.Emit(ValueOpcode::CompositeConstructU32x2, {Value(1u), Value(2u)});
+    f.Emit(ValueOpcode::StoreBufferU32x2,
+           {header(), Value(0u), Value(0u), Value(0u), pair, Value(true)},
+           memory(variant == Variant::WideStore ? 104u : 100u, 0x24u, 2u));
+    if (variant == Variant::AddressStore)
+      f.Emit(ValueOpcode::StoreAddressU32,
+             {f.Address(f.UserData(4), f.UserData(5)), Value(0u), Value(0u), Value(9u), Value(true)},
+             f.AddMemory({.kind = ResourceKind::Flat, .address_is_full = true}, 0x28u));
+    const auto records = f.Emit(ValueOpcode::ReadFirstLane, {count, Value(true)});
+    const auto target = f.Buffer({low, f.UserData(3), records, Value(0x16204u)});
+    const auto flags = memory(0u, 0x30u, 1u, true);
+    if (variant == Variant::Load)
+      f.Emit(ValueOpcode::LoadBufferU32, {target, lane, Value(0u), Value(0u), Value(true)}, flags);
+    else
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {target, lane, Value(0u), Value(0u), Value(7u), Value(true)}, flags);
+    return std::make_tuple(std::move(fixture), count, flags.index);
+  };
+  auto [fixture, count, target] = make(Variant::Counted);
+  fixture->PlanAndTrack();
+  const auto &program = fixture->program;
+  const auto resource = program.memory_info[target].resource;
+  Check(program.info.buffers.size() == 4u && resource == 3u && program.info.buffers[resource].written,
+        "store with a loaded record count was not bound");
+  Check(!ValidateRuntimeValue(program, count) &&
+            !ValidateRuntimeValue(program, count, RuntimeValueType::Integer),
+        "offset load became a host value outside a store descriptor");
+  const auto plan = ExtractResourcePlan(program);
+  struct Case {
+    uint32_t stride, rows, expected;
+  };
+  for (const auto [stride, rows, expected] : {Case{256u, 1u, 72u}, Case{112u, 1u, 72u}, Case{108u, 1u, 0u},
+                                              Case{108u, 2u, 0u}, Case{64u, 4u, 0u}, Case{256u, 0u, 0u}}) {
+    std::array<uint32_t, 7> user_data{0x1000u, stride << 16u, 0u, 32u << 16u, 0u, 0u, rows};
+    LinearTestMemory memory;
+    memory.words[108u / 4u] = 72u;
+    memory.watched_address = 0x1000u + 108u;
+    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                       .read_specialization_memory = ReadLinearTestMemory};
+    FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+              snapshot.buffers[resource].dwords[0] == 0x1100u &&
+              snapshot.buffers[resource].dwords[2] == expected &&
+              memory.watched_reads == (expected != 0u ? 1u : 0u),
+          "record count ignored the load offset or the stride bound");
+  }
+  auto load = std::move(std::get<0>(make(Variant::Load)));
+  load->PlanAndTrack();
+  Check(load->program.memory_info[target].kind == ResourceKind::IndirectBuffer,
+        "load with a loaded record count left the GPU-selected path");
+  for (const auto variant : {Variant::SameWord, Variant::WideStore, Variant::RuntimeIndex,
+                             Variant::RuntimeTarget, Variant::ShiftedStore, Variant::EarlierStore,
+                             Variant::AddressStore, Variant::BaseStore}) {
+    auto invalid = std::move(std::get<0>(make(variant)));
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x00000030 buffer descriptor is not a valid runtime value",
+               "descriptor word that the shader may overwrite was read on the host");
+  }
+}
+
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 void TestDescriptorBehindLongPhiChain() {
   // The descriptor word passes through far more loop phis than a 64 KiB stack
@@ -9703,6 +9805,7 @@ int main() {
     Run("runtime-rooted loop", TestLoopCycleEnteredThroughRuntimeValue);
     Run("invariant loop phi", TestInvariantLoopPhi);
     Run("loop-exit atomic binds carried buffer", TestLoopExitAtomicBindsCarriedBuffer);
+    Run("store record count at a load offset", TestStoreRecordCountAtLoadOffset);
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
     Run("descriptor behind a long phi chain", TestDescriptorBehindLongPhiChain);
 #endif

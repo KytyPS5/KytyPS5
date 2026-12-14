@@ -4292,6 +4292,46 @@ private:
 		return bound->source;
 	}
 
+	bool MayOverwrite(const Inst& load) const {
+		if (m_shader_writes == ShaderWrites::Address) return true;
+		AffineOffset table;
+		if (!MatchAffineOffset(load.Arg(0).ResolveInstruction()->Arg(0), {}, table)) return true;
+		const int64_t begin = m_program.memory_info[load.Flags<MemoryFlags>().index].offset;
+		return std::ranges::any_of(m_program.blocks, [&](const Block* block) {
+			return std::ranges::any_of(*block, [&](const Inst& inst) {
+				const auto access = BufferAccessOf(inst.GetOpcode());
+				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
+				const auto*  handle = inst.Arg(0).ResolveInstruction();
+				AffineOffset base;
+				if (handle == nullptr || !MatchAffineOffset(handle->Arg(0), {}, base) ||
+				    base.stride != table.stride ||
+				    !EquivalentValue(m_program, base.index, table.index))
+					return false;
+				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+				const bool  fixed = std::ranges::all_of(std::array {1u, 2u, 3u}, [&](uint32_t arg) {
+					return inst.Arg(arg).Resolve() == Value(0u);
+				});
+				const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
+				return shift + memory.offset < begin + 4 &&
+				       (!fixed || begin < shift + ByteExtent(memory));
+			});
+		});
+	}
+
+	uint32_t OffsetLoadSource(const Inst& handle, uint32_t base_reg, uint32_t pc) {
+		DescriptorSource descriptor;
+		MakeSource(handle, 4u, base_reg, descriptor, pc);
+		std::vector<const Inst*> loads;
+		for (uint32_t word = 0; word < 4u; ++word) {
+			if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], RuntimeValueType::Any,
+			                          &loads))
+				return UINT32_MAX;
+		}
+		const bool stale =
+		    std::ranges::any_of(loads, [&](const Inst* load) { return MayOverwrite(*load); });
+		return stale ? UINT32_MAX : InternSource(descriptor);
+	}
+
 	uint32_t AddBuffer(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc) {
 		for (uint32_t i = 0; i < m_info.buffers.size(); i++) {
 			if (m_info.buffers[i].source == source) {
@@ -4486,6 +4526,8 @@ private:
 					return;
 				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
+				if (source == UINT32_MAX)
+					source = OffsetLoadSource(*handle, memory.resource * 4u, flags.pc);
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "

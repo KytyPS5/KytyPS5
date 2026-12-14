@@ -1121,6 +1121,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			                            !image.IsBufferModified() && !image.IsCpuDirty();
 			// 2D-array attachment views select 2D layers or, of a volume, depth slices.
 			if (m_graphics.conditional_rendering_enabled &&
+			    LibKernel::Memory::IsBacked(viewed.address, viewed.size) &&
 			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
 			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
 			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
@@ -1170,12 +1171,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	}
 	for (uint32_t slice = 0; slice < count; slice++) {
 		const auto address = run(slice);
-		uint8_t code = 0;
-		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
-			EXIT("TextureCache: failed to read color metadata backing\n");
-		}
+		uint8_t        code    = 0;
 		vk::ClearValue clear {};
-		if (!DecodeColorClear(desc, code, clear.color)) {
+		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code)) ||
+		    !DecodeColorClear(desc, code, clear.color)) {
 			continue;
 		}
 		std::array<uint8_t, MetadataBlockSize> block;
@@ -1184,10 +1183,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		bool uniform = true;
 		for (uint64_t offset = 0; uniform && offset < mip.size; offset += block.size()) {
 			const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
-			if (!LibKernel::Memory::TryReadBacking(address + offset, block.data(), size)) {
-				EXIT("TextureCache: failed to read color metadata slice\n");
-			}
-			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
+			uniform = LibKernel::Memory::TryReadBacking(address + offset, block.data(), size) &&
+			          std::memcmp(block.data(), codes.data(), size) == 0;
 		}
 		if (!uniform) {
 			continue;

@@ -4294,8 +4294,9 @@ private:
 
 	bool MayOverwrite(const Inst& load) const {
 		if (m_shader_writes == ShaderWrites::Address) return true;
+		const auto&  source = *load.Arg(0).ResolveInstruction();
 		AffineOffset table;
-		if (!MatchAffineOffset(load.Arg(0).ResolveInstruction()->Arg(0), {}, table)) return true;
+		if (!MatchAffineOffset(source.Arg(0), {}, table)) return true;
 		const int64_t begin = m_program.memory_info[load.Flags<MemoryFlags>().index].offset;
 		return std::ranges::any_of(m_program.blocks, [&](const Block* block) {
 			return std::ranges::any_of(*block, [&](const Inst& inst) {
@@ -4303,18 +4304,19 @@ private:
 				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
 				const auto*  handle = inst.Arg(0).ResolveInstruction();
 				AffineOffset base;
-				if (handle == nullptr || !MatchAffineOffset(handle->Arg(0), {}, base) ||
-				    base.stride != table.stride ||
-				    !EquivalentValue(m_program, base.index, table.index))
-					return false;
+				if (handle == nullptr || !MatchAffineOffset(handle->Arg(0), {}, base)) return true;
+				if (!EquivalentValue(m_program, base.index, table.index)) return false;
 				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
 				const auto  zero   = [&](uint32_t arg) {
 					return inst.Arg(arg).Resolve() == Value(0u);
 				};
+				const bool same_layout =
+				    EquivalentValue(m_program, handle->Arg(1), source.Arg(1)) &&
+				    EquivalentValue(m_program, handle->Arg(3), source.Arg(3));
 				const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
-				return !zero(2u) || !zero(3u) ||
+				return base.stride != table.stride || !zero(2u) || !zero(3u) ||
 				       (shift + memory.offset < begin + 4 &&
-				        (!zero(1u) || begin < shift + ByteExtent(memory)));
+				        (!zero(1u) || !same_layout || begin < shift + ByteExtent(memory)));
 			});
 		});
 	}
@@ -4328,8 +4330,9 @@ private:
 			                          &loads))
 				return UINT32_MAX;
 		}
-		const bool stale =
-		    std::ranges::any_of(loads, [&](const Inst* load) { return MayOverwrite(*load); });
+		const bool stale = std::ranges::any_of(loads, [&](const Inst* load) {
+			return load->Arg(4).Resolve() != Value(true) || MayOverwrite(*load);
+		});
 		return stale ? UINT32_MAX : InternSource(descriptor);
 	}
 

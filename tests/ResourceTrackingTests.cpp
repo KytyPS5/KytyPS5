@@ -8677,7 +8677,8 @@ void TestLoopExitAtomicBindsCarriedBuffer() {
 void TestStoreRecordCountAtLoadOffset() {
   enum class Variant {
     Counted, SameWord, WideStore, RuntimeIndex, RuntimeTarget, ShiftedStore, EarlierStore, AddressStore,
-    BaseStore, VectorOffset, ScalarOffset, Load
+    BaseStore, RuntimeBase, ScaledBase, VectorOffset, ScalarOffset, OtherStride, OtherFormat,
+    MaskedLoad, Load
   };
   const auto make = [](Variant variant) {
     auto fixture = std::make_unique<Fixture>();
@@ -8695,8 +8696,10 @@ void TestStoreRecordCountAtLoadOffset() {
     };
     const auto lane = f.Emit(ValueOpcode::LaneId);
     const auto load = [&](uint32_t offset, uint32_t pc) {
+      const auto exec = variant == Variant::MaskedLoad
+          ? f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)}) : Value(true);
       return f.Emit(ValueOpcode::LoadBufferU32,
-                    {header(), Value(0u), Value(0u), Value(0u), Value(true)}, memory(offset, pc));
+                    {header(), Value(0u), Value(0u), Value(0u), exec}, memory(offset, pc));
     };
     const auto count = load(108u, 0x10u);
     const auto low = variant == Variant::BaseStore
@@ -8714,11 +8717,22 @@ void TestStoreRecordCountAtLoadOffset() {
           variant == Variant::ShiftedStore ? 12u : 16u);
     store(f.Buffer({shifted(0u - 16u), stride, rows, Value(0x16204u)}), Value(0u),
           variant == Variant::EarlierStore ? 124u : 120u);
+    store(f.Buffer({f.UserData(5), stride, rows, Value(0x16204u)}), lane, 0u);
+    if (variant == Variant::RuntimeBase || variant == Variant::ScaledBase)
+      store(f.Buffer({variant == Variant::RuntimeBase
+                          ? f.Emit(ValueOpcode::IAdd32, {base, f.UserData(5)})
+                          : f.Emit(ValueOpcode::ShiftLeftLogical32, {base, Value(1u)}),
+                      stride, rows, Value(0x16204u)}),
+            Value(0u), 112u);
     if (variant == Variant::VectorOffset || variant == Variant::ScalarOffset)
       f.Emit(ValueOpcode::StoreBufferU32,
              {header(), Value(0u), variant == Variant::VectorOffset ? lane : Value(0u),
               variant == Variant::ScalarOffset ? rows : Value(0u), Value(7u), Value(true)},
              memory(112u, 0x22u));
+    if (variant == Variant::OtherStride || variant == Variant::OtherFormat)
+      store(f.Buffer({base, variant == Variant::OtherStride ? f.UserData(3) : stride, rows,
+                      variant == Variant::OtherFormat ? f.UserData(4) : Value(0x16204u)}),
+            Value(0u), 12u);
     const auto pair = f.Emit(ValueOpcode::CompositeConstructU32x2, {Value(1u), Value(2u)});
     f.Emit(ValueOpcode::StoreBufferU32x2,
            {header(), Value(0u), Value(0u), Value(0u), pair, Value(true)},
@@ -8741,7 +8755,7 @@ void TestStoreRecordCountAtLoadOffset() {
   fixture->PlanAndTrack();
   const auto &program = fixture->program;
   const auto resource = program.memory_info[target].resource;
-  Check(program.info.buffers.size() == 4u && resource == 3u && program.info.buffers[resource].written,
+  Check(program.info.buffers.size() == 5u && resource == 4u && program.info.buffers[resource].written,
         "store with a loaded record count was not bound");
   Check(!ValidateRuntimeValue(program, count) &&
             !ValidateRuntimeValue(program, count, RuntimeValueType::Integer),
@@ -8752,7 +8766,7 @@ void TestStoreRecordCountAtLoadOffset() {
   };
   for (const auto [stride, rows, expected] : {Case{256u, 1u, 72u}, Case{112u, 1u, 72u}, Case{108u, 1u, 0u},
                                               Case{108u, 2u, 0u}, Case{64u, 4u, 0u}, Case{256u, 0u, 0u}}) {
-    std::array<uint32_t, 7> user_data{0x1000u, stride << 16u, 0u, 32u << 16u, 0u, 0u, rows};
+    std::array<uint32_t, 7> user_data{0x1000u, stride << 16u, 0u, 32u << 16u, 0u, 0x2000u, rows};
     LinearTestMemory memory;
     memory.words[108u / 4u] = 72u;
     memory.watched_address = 0x1000u + 108u;
@@ -8773,8 +8787,9 @@ void TestStoreRecordCountAtLoadOffset() {
         "load with a loaded record count left the GPU-selected path");
   for (const auto variant : {Variant::SameWord, Variant::WideStore, Variant::RuntimeIndex,
                              Variant::RuntimeTarget, Variant::ShiftedStore, Variant::EarlierStore,
-                             Variant::AddressStore, Variant::BaseStore, Variant::VectorOffset,
-                             Variant::ScalarOffset}) {
+                             Variant::AddressStore, Variant::BaseStore, Variant::RuntimeBase,
+                             Variant::ScaledBase, Variant::VectorOffset, Variant::ScalarOffset,
+                             Variant::OtherStride, Variant::OtherFormat, Variant::MaskedLoad}) {
     auto invalid = std::move(std::get<0>(make(variant)));
     CheckFatal([&] { invalid->PlanAndTrack(); },
                "pc=0x00000030 buffer descriptor is not a valid runtime value",

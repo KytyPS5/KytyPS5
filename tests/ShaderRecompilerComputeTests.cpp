@@ -12451,7 +12451,7 @@ public:
       Libs::LibKernel::Memory::InstallGpuResources(nullptr);
       Require(name, "guest store after an eviction",
               !TextureCacheTestAccess::Contains(textures, evicted) && store_waited &&
-                  store_faults < 16 && landed == std::array{guest_value, image_value} &&
+                  store_faults > 0 && store_faults < 16 && landed == std::array{guest_value, image_value} &&
                   !TextureCacheTestAccess::WriteBacksPending(textures),
               "the write-back of an evicted image replaced a later guest store");
       context.UnmapMemory(base, allocation_size);

@@ -15743,6 +15743,40 @@ public:
       Require(name, "possible guest write",
               find(BindingType::Texture, reduced) == restored && holds(restored, large),
               "a possible guest write discarded the contents of the image");
+      for (const bool block : {false, true}) {
+        if (large.depth != 1)
+          break;
+        const uint64_t address = base + (block ? 0x50800u : 0x40800u);
+        const auto describe = [&](vk::Format format, Prospero::BufferFormat guest_format,
+                                  vk::Extent3D extent) {
+          auto desc = MakeLinearDesc(address, 0, format, guest_format,
+                                     Prospero::ImageType::kColor2D, extent, 1, 8, 1);
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          return desc;
+        };
+        auto wide = describe(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt,
+                             {512, 1, 1});
+        const auto source = cache.FindImage(wide);
+        (void)cache.FindTexture(source, wide);
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), source,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        cache.InvalidateMemory(address - sizeof(u32), sizeof(u32));
+        const std::vector<u32> stored{0x11111111u, 0x22222222u};
+        LibKernel::Memory::WriteBacking(address, stored.data(), 2 * sizeof(u32));
+        auto narrow = block ? describe(vk::Format::eBc1RgbaUnormBlock,
+                                       Prospero::BufferFormat::kBc1UNorm, {2000, 4, 1})
+                            : describe(wide.info.pixel_format, wide.info.guest_format,
+                                       {500, 1, 1});
+        const auto replacement = cache.FindImage(narrow);
+        (void)cache.FindTexture(replacement, narrow);
+        auto first = ReadCachedTexel(name, context, replacement, {},
+                                     block ? vk::Extent3D{4, 4, 1} : vk::Extent3D{1, 1, 1});
+        first.resize(stored.size());
+        Require(name, block ? "guest write beside a block alias" : "guest write to an edge page",
+                !TextureCacheTestAccess::Contains(cache, source) && first == stored,
+                "a replaced image overwrote a guest write to its untracked edge page");
+      }
       for (const bool integer : {false, true}) {
         if (large.depth == 1)
           break;

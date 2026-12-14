@@ -451,10 +451,29 @@ void Mp3ParseFrame() {
 	      "MP3 parse of a Layer II frame");
 }
 
+void BytesAfterAnAt9FrameAreIgnored() {
+	const auto decode = [](uint8_t following) {
+		AjmAt9Decoder                       decoder(1, 48000, AjmSampleEncoding::S16, 0);
+		const AjmDecAt9InitializeParameters parameters {{0xfe, 0x70, 0x00, 0x20}, 0};
+		Check(decoder.Initialize(&parameters, sizeof(parameters)).result == OK,
+		      "initialize ATRAC9 with 2-byte frames");
+		std::array<uint8_t, 1024> input;
+		input.fill(following);
+		input[0] = input[1] = 0;
+		std::array<int16_t, 256> output {};
+		return decoder.Decode(input.data(), 2, output.data(), sizeof(output), false, nullptr);
+	};
+	const auto zeros = decode(0x00);
+	const auto ones  = decode(0xff);
+	Check(zeros.result == ones.result && zeros.internal_result == ones.internal_result,
+	      "bytes after the input changed an ATRAC9 frame");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
 	Mp3ParseFrame();
+	BytesAfterAnAt9FrameAreIgnored();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);
 	SmallOutputs(packet, 312);

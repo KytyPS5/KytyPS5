@@ -26,6 +26,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -96,7 +97,34 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 		case vk::Format::eR32Sfloat:
 		case vk::Format::eR32G32Sfloat:
 		case vk::Format::eR32G32B32A32Sfloat:
-		case vk::Format::eB10G11R11UfloatPack32: break;
+		case vk::Format::eB10G11R11UfloatPack32:
+		case vk::Format::eR8Snorm:
+		case vk::Format::eR8G8Snorm:
+		case vk::Format::eR8G8B8A8Snorm:
+		case vk::Format::eB8G8R8A8Snorm:
+		case vk::Format::eA2B10G10R10SnormPack32:
+		case vk::Format::eR16Snorm:
+		case vk::Format::eR16G16Snorm:
+		case vk::Format::eR16G16B16A16Snorm:
+		case vk::Format::eR8Uint:
+		case vk::Format::eR8G8Uint:
+		case vk::Format::eR8G8B8A8Uint:
+		case vk::Format::eA2B10G10R10UintPack32:
+		case vk::Format::eR16Uint:
+		case vk::Format::eR16G16Uint:
+		case vk::Format::eR16G16B16A16Uint:
+		case vk::Format::eR32Uint:
+		case vk::Format::eR32G32Uint:
+		case vk::Format::eR32G32B32A32Uint:
+		case vk::Format::eR8Sint:
+		case vk::Format::eR8G8Sint:
+		case vk::Format::eR8G8B8A8Sint:
+		case vk::Format::eR16Sint:
+		case vk::Format::eR16G16Sint:
+		case vk::Format::eR16G16B16A16Sint:
+		case vk::Format::eR32Sint:
+		case vk::Format::eR32G32Sint:
+		case vk::Format::eR32G32B32A32Sint: break;
 		default: return false;
 	}
 	const float          rgb   = (code & 0x80u) != 0 ? 1.0f : 0.0f;
@@ -115,6 +143,7 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 	switch (format) {
 		case vk::Format::eB8G8R8A8Unorm:
 		case vk::Format::eB8G8R8A8Srgb:
+		case vk::Format::eB8G8R8A8Snorm:
 		case vk::Format::eA2R10G10B10UnormPack32:
 		case vk::Format::eA1R5G5B5UnormPack16:
 		case vk::Format::eR5G6B5UnormPack16: std::swap(channels[0], channels[2]); break;
@@ -124,6 +153,15 @@ constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 		default: break;
 	}
 	clear.float32 = channels;
+	const std::string_view numeric = vk::componentNumericFormat(format, 0);
+	if (numeric == "UINT" || numeric == "SINT") {
+		for (uint8_t i = 0; i < components; i++) {
+			const auto component  = vk::packed(format) != 0 ? components - 1 - i : i;
+			const auto value_bits = vk::componentBits(format, static_cast<uint8_t>(component)) -
+			                        (numeric == "SINT" ? 1u : 0u);
+			clear.uint32[i]       = channels[i] != 0.0f ? UINT32_MAX >> (32u - value_bits) : 0u;
+		}
+	}
 	return true;
 }
 

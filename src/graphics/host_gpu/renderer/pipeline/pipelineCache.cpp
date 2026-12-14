@@ -596,12 +596,15 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 	}
 	const auto& db = sh.db_shader_control;
+	const auto  stencil_export =
+	    ResolveStencilExport(context, command.GetGraphics().stencil_export_enabled);
 	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
 	const bool pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
-	     db.shader_execute_on_noop || sh.AlphaToMask());
+	     stencil_export != ShaderStencilExport::None || db.shader_execute_on_noop ||
+	     sh.AlphaToMask());
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
@@ -697,6 +700,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		pixel_info.ps_stencil_export   = stencil_export;
+		pixel_info.ps_early_z =
+		    pixel_info.ps_early_z && stencil_export == ShaderStencilExport::None;
 		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;

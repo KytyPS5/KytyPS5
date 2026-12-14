@@ -197,6 +197,11 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 		    input_info.pixel->ps_sample_mask_export_enable) {
 			AddOutput(info, StageOutputKind::SampleMask, 0, 0, "gl_SampleMask");
 		}
+		if (program.stage == ShaderType::Pixel && (export_info.en & 0x2u) != 0 &&
+		    !export_info.compr &&
+		    input_info.pixel->ps_stencil_export != ShaderStencilExport::None) {
+			AddOutput(info, StageOutputKind::StencilRef, 0, 0, "gl_FragStencilRef");
+		}
 		return;
 	}
 	if (export_info.en == 0) {

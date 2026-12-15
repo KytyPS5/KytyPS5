@@ -135,8 +135,11 @@ int main(int argc, char** argv) {
 	if (!ok) {
 		// PackArchive deletes the partial archive on failure, but that delete can itself fail.
 		std::error_code remains_error;
-		const bool remains = fs::exists(archive, remains_error) && !remains_error;
-		if (remains) {
+		const bool remains = fs::exists(archive, remains_error);
+		if (remains_error) {
+			::fprintf(stderr, "kyty-pack: FAILED - could not confirm whether %s remains; check it before retrying\n",
+			          argv[2]);
+		} else if (remains) {
 			::fprintf(stderr, "kyty-pack: FAILED - %s remains; remove it before retrying\n", argv[2]);
 		} else {
 			::fprintf(stderr, "kyty-pack: FAILED - no archive was left behind\n");

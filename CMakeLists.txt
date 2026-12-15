@@ -487,7 +487,7 @@ target_include_directories(page_manager_tests PRIVATE ${inc_headers})
 # kyty-pack: CLI wrapper over Common::PackArchive so a game tree can be packed
 # into a bootable .zar without the launcher GUI (headless boards have no Qt).
 add_executable(kyty-pack EXCLUDE_FROM_ALL
-	"${KYTY_SOURCE_DIR}/tools/kyty-pack.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/tools/kyty-pack.cpp"
 )
 target_link_libraries(kyty-pack common ZArchive::zarchive)
 target_include_directories(kyty-pack PRIVATE ${inc_headers})

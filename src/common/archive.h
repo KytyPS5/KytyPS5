@@ -52,6 +52,17 @@ private:
                                const std::filesystem::path& archive,
                                const std::function<bool(uint64_t done, uint64_t total)>& progress);
 
+enum class PackFileAction { Include, Skip, Error };
+
+// Same traversal and archive format, but into a caller-owned sink. feed must write every byte and
+// return false on failure. filter runs on each file entry; Error aborts the pack. The caller
+// owns the output file and any cleanup.
+[[nodiscard]] bool PackArchive(
+    const std::filesystem::path& directory,
+    const std::function<bool(const void* data, uint32_t size)>& feed,
+    const std::function<PackFileAction(const std::filesystem::path& path)>& filter,
+    const std::function<bool(uint64_t done, uint64_t total)>& progress);
+
 } // namespace Common
 
 #endif /* KYTY_COMMON_ARCHIVE_H_ */

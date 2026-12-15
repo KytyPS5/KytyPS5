@@ -690,7 +690,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_draw    = true;
 		}
 	}
-	const bool   mesh_layer_window = mesh_active && vertex_info[0].mesh.layer_window != 0;
+	bool         mesh_layer_window = mesh_active && vertex_info[0].mesh.layer_window != 0;
 	ShaderParams pixel_params;
 	if (pixel_active) {
 		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
@@ -801,20 +801,42 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
-	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
-	    mesh_active, object_primitive_id, last_stage.user_clip_planes, mesh_layer_window);
-	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
-		for (const auto& output: pixel_module.info.info.outputs) {
-			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
-			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
-				state.mrt_mask |= 1u << output.location;
+	const auto compile_stages = [&] {
+		auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
+		    mesh_active, object_primitive_id, last_stage.user_clip_planes, mesh_layer_window);
+		if (pixel_active) {
+			const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
+			for (const auto& output: pixel_module.info.info.outputs) {
+				if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
+				    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
+					state.mrt_mask |= 1u << output.location;
+				}
+			}
+			state.mrt_mask &= color_output_mask;
+		}
+		const ShaderModule* first_module = nullptr;
+		for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
+			const auto* module = GetProgram(vertex_params[i], vertex_info[i], push_data);
+			if (i == 0) {
+				first_module = module;
 			}
 		}
-		state.mrt_mask &= color_output_mask;
-	}
-	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		return first_module;
+	};
+	const auto* mesh_module = compile_stages();
+	if (mesh_layer_window && mesh_module != nullptr &&
+	    ShaderRecompiler::IR::WritesGuestMemory(mesh_module->info)) {
+		static std::atomic_bool warned = false;
+		if (!warned.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: drawing a layered mesh shader that writes memory in one pass; layers at "
+			    "or above maxMeshOutputLayers are undefined (shader 0x{:016x}).\n",
+			    vertex_params[0].hash));
+		}
+		vertex_info[0].mesh.layer_window = 0;
+		pixel_info.mesh_layer_window     = false;
+		mesh_layer_window                = false;
+		compile_stages();
 	}
 }
 

@@ -4051,9 +4051,12 @@ void TestPixelAncillaryLayerInput() {
       RecompileForTest(shader, options, PushData::GraphicsWindow(true, false, 0, true));
   CheckSpirvBinaryValidates(windowed.spirv);
   const auto layer_base = "vsharp %uint_0 %uint_" + std::to_string(PushData::MeshLayerBaseDword);
-  Check(SpirvSourceHasInstructionUsing(DisassembleSpirvBinary(windowed.spirv), "OpAccessChain",
-                                       layer_base.c_str()) &&
-            !SpirvSourceHasInstructionUsing(source, "OpAccessChain", layer_base.c_str()),
+  const auto windowed_source = DisassembleSpirvBinary(windowed.spirv);
+  Check(SpirvSourceHasInstructionUsing(windowed_source, "OpAccessChain", layer_base.c_str()) &&
+            !SpirvSourceHasInstructionUsing(source, "OpAccessChain", layer_base.c_str()) &&
+            CountSourceOccurrences(windowed_source, "OpIAdd ") ==
+                CountSourceOccurrences(source, "OpIAdd ") +
+                    CountSourceOccurrences(windowed_source, "OpLoad %int %gl_Layer"),
         "pixel layer read lost the base of its mesh layer window");
   pixel.mesh_layer_window = false;
 
@@ -7781,6 +7784,23 @@ void TestMeshExportStorage() {
             PushData::GraphicsWindow(true, true, 0, true).end == PushData::MeshLayerBaseDword &&
             PushData::MeshLayerBaseDword < PushData::ObjectIdDword,
         "mesh layer base and object ID need separate push constants");
+  ShaderRecompiler::IR::CompiledShaderInfo replay;
+  replay.info.buffers.push_back({.read = true});
+  replay.info.images.push_back({.read = true});
+  const bool read_only_replays = !ShaderRecompiler::IR::WritesGuestMemory(replay);
+  replay.info.images.back().atomic = true;
+  const bool image_atomic_blocks = ShaderRecompiler::IR::WritesGuestMemory(replay);
+  replay.info.images.back().atomic  = false;
+  replay.info.buffers.back().written = true;
+  const bool buffer_store_blocks = ShaderRecompiler::IR::WritesGuestMemory(replay);
+  replay.info.buffers.back().written = false;
+  replay.info.uses_gds               = true;
+  const bool gds_blocks              = ShaderRecompiler::IR::WritesGuestMemory(replay);
+  replay.info.uses_gds               = false;
+  replay.has_address_writes          = true;
+  Check(read_only_replays && image_atomic_blocks && buffer_store_blocks && gds_blocks &&
+            ShaderRecompiler::IR::WritesGuestMemory(replay),
+        "a mesh shader that writes guest memory must not be replayed per layer window");
   for (const auto [subgroup_size, push_data_start, split] : cases) {
     mesh.host_subgroup_size = subgroup_size;
     options.back_code = split ? std::span{back} : std::span<const uint32_t>{};
@@ -7863,17 +7883,22 @@ void TestMeshExportStorage() {
     Check(private_bytes == (4u * 16u + 4u + 4u * 4u) * (64u / subgroup_size),
           "mesh vertex and primitive exports lost their separate logical-lane storage");
     mesh.layer_window = 8;
-    const auto windowed = DisassembleSpirvBinary(
+    const auto windowed_result =
         RecompileForTest(split ? std::span{front} : std::span<const uint32_t>{monolithic}, options,
-                         {.begin = push_data_start, .end = PushData::MeshLayerBaseDword}).spirv);
+                         {.begin = std::min(push_data_start, PushData::MeshLayerBaseDword),
+                          .end   = PushData::MeshLayerBaseDword});
     mesh.layer_window = 0;
+    CheckSpirvBinaryValidates(windowed_result.spirv);
+    const auto windowed = DisassembleSpirvBinary(windowed_result.spirv);
     const auto layer_base = "vsharp %uint_0 %uint_" + std::to_string(PushData::MeshLayerBaseDword);
     const auto half_count = 64u / subgroup_size;
     Check(CountSourceOccurrences(windowed, layer_base.c_str()) == half_count &&
               !SpirvSourceHasInstructionUsing(source, "OpAccessChain", layer_base.c_str()) &&
               SpirvSourceHasInstructionUsing(windowed, "OpUGreaterThanEqual", "%uint_8") &&
               CountSourceOccurrences(windowed, "OpLogicalOr ") ==
-                  CountSourceOccurrences(source, "OpLogicalOr ") + half_count,
+                  CountSourceOccurrences(source, "OpLogicalOr ") + half_count &&
+              CountSourceOccurrences(windowed, "OpISub ") ==
+                  CountSourceOccurrences(source, "OpISub ") + half_count,
           "mesh primitives outside the layer window were not culled");
   }
 }

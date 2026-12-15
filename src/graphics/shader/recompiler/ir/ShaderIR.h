@@ -705,6 +705,23 @@ struct CompiledShaderInfo {
 	Bindings   bindings;
 };
 
+[[nodiscard]] inline bool WritesGuestMemory(const CompiledShaderInfo& compiled) {
+	if (compiled.has_address_writes || compiled.info.uses_gds) {
+		return true;
+	}
+	for (const auto& buffer: compiled.info.buffers) {
+		if (buffer.written || buffer.atomic) {
+			return true;
+		}
+	}
+	for (const auto& image: compiled.info.images) {
+		if (image.written || image.atomic) {
+			return true;
+		}
+	}
+	return false;
+}
+
 struct UniformFillPlan {
 	UniformFill          fill;
 	std::array<Value, 4> values;

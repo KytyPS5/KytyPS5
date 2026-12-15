@@ -38,6 +38,12 @@ bool PackArchive(const std::filesystem::path& directory, const std::filesystem::
 		if (error) {
 			break;
 		}
+		// The archive is created before the walk. A directory symlink in the tree can lead back
+		// into the output directory, so skip the output file by identity rather than by path.
+		std::error_code equivalent_error;
+		if (is_file && fs::equivalent(it->path(), archive, equivalent_error)) {
+			continue;
+		}
 		entries.push_back({it->path(), size, is_file});
 		total += size;
 	}

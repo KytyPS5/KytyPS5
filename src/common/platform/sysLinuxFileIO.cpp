@@ -8,6 +8,7 @@
 
 #include <cerrno>
 #include <dirent.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <sys/stat.h>
 #include <system_error>
@@ -73,6 +74,21 @@ sys_file_t* SysFileOpenW(const std::filesystem::path& file_name) {
 
 sys_file_t* SysFileOpenRw(const std::filesystem::path& file_name) {
 	return OpenHostFile(file_name, "r+");
+}
+
+sys_file_t* SysFileOpenDir(const std::filesystem::path& file_name) {
+	// O_DIRECTORY keeps a regular file from being taken as the directory handle, and the open
+	// descriptor keeps the timestamps readable after the pathname is replaced.
+	int fd = open(get_internal_name(file_name).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return nullptr;
+	}
+	FILE* f = fdopen(fd, "r");
+	if (f == nullptr) {
+		close(fd);
+		return nullptr;
+	}
+	return new sys_file_t {f};
 }
 
 void SysFileClose(sys_file_t* f) {
@@ -242,6 +258,32 @@ void SysFileGetDents(const std::filesystem::path& path, std::vector<sys_dir_entr
 		out.push_back(r);
 	}
 
+	closedir(dir);
+}
+
+// Enumerate the directory the open descriptor already refers to, so a pathname that was
+// replaced after the open does not change the listing.
+void SysFileGetDents(sys_file_t& f, std::vector<sys_dir_entry_t>& out) {
+	const int fd = dup(fileno(f.f));
+	if (fd < 0) {
+		return;
+	}
+	DIR* dir = fdopendir(fd);
+	if (dir == nullptr) {
+		close(fd);
+		return;
+	}
+	for (const dirent* entry = readdir(dir); entry != nullptr; entry = readdir(dir)) {
+		sys_dir_entry_t r {};
+		r.name = entry->d_name;
+		if (entry->d_type == DT_UNKNOWN) {
+			struct stat s {};
+			r.is_file = 0 == fstatat(dirfd(dir), r.name.c_str(), &s, AT_SYMLINK_NOFOLLOW) && S_ISREG(s.st_mode);
+		} else {
+			r.is_file = entry->d_type != DT_DIR;
+		}
+		out.push_back(r);
+	}
 	closedir(dir);
 }
 

@@ -304,8 +304,10 @@ uint32_t SpirvInstructionOpcodeCount(const std::vector<uint32_t> &binary,
   return count;
 }
 
+constexpr uint32_t AnyOperandWord = 0;
+
 uint32_t SpirvUsesOfResults(const std::vector<uint32_t> &binary, uint32_t producer,
-                            uint32_t consumer) {
+                            uint32_t consumer, uint32_t operand_word = AnyOperandWord) {
   std::unordered_set<uint32_t> results;
   uint32_t uses = 0;
   for (size_t i = 5; i < binary.size();) {
@@ -314,10 +316,13 @@ uint32_t SpirvUsesOfResults(const std::vector<uint32_t> &binary, uint32_t produc
     if (word_count == 0 || i + word_count > binary.size()) {
       return uses;
     }
-    if (op == consumer &&
-        std::any_of(binary.begin() + static_cast<std::ptrdiff_t>(i + 1),
-                    binary.begin() + static_cast<std::ptrdiff_t>(i + word_count),
-                    [&](uint32_t word) { return results.contains(word); })) {
+    const bool used =
+        operand_word == AnyOperandWord
+            ? std::any_of(binary.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                          binary.begin() + static_cast<std::ptrdiff_t>(i + word_count),
+                          [&](uint32_t word) { return results.contains(word); })
+            : operand_word < word_count && results.contains(binary[i + operand_word]);
+    if (op == consumer && used) {
       uses++;
     }
     if (op == producer && word_count > 2) {
@@ -7926,15 +7931,20 @@ void TestMeshExportStorage() {
           "mesh primitives outside the layer window were not culled");
     Check(windowed_result.program.bindings.UsesPushData() == layout.UsesPushData(),
           "the layer window moved the mesh shader's user data between push data and spill");
-    const auto added_uses = [&](spv::Op producer, spv::Op consumer) {
-      return SpirvUsesOfResults(windowed_result.spirv, producer, consumer) ==
-             SpirvUsesOfResults(binary, producer, consumer) + half_count;
+    constexpr uint32_t SelectConditionWord = 3;
+    constexpr uint32_t SelectFalseWord     = 5;
+    const auto added_uses = [&](spv::Op producer, spv::Op consumer,
+                                uint32_t operand_word = AnyOperandWord) {
+      return SpirvUsesOfResults(windowed_result.spirv, producer, consumer, operand_word) ==
+             SpirvUsesOfResults(binary, producer, consumer, operand_word) + half_count;
     };
     Check(added_uses(spv::OpISub, spv::OpUGreaterThanEqual) &&
-              added_uses(spv::OpISub, spv::OpSelect) && added_uses(spv::OpLogicalOr, spv::OpStore) &&
-              added_uses(spv::OpSelect, spv::OpStore),
-          "the window-relative Layer must feed the bounds test and the stored Layer, and the "
-          "combined cull flag must be stored");
+              added_uses(spv::OpUGreaterThanEqual, spv::OpLogicalOr) &&
+              added_uses(spv::OpUGreaterThanEqual, spv::OpSelect, SelectConditionWord) &&
+              added_uses(spv::OpISub, spv::OpSelect, SelectFalseWord) &&
+              added_uses(spv::OpLogicalOr, spv::OpStore) && added_uses(spv::OpSelect, spv::OpStore),
+          "the bounds test must join the cull flag and choose between 0 and the window-relative "
+          "Layer, and both results must be stored");
   }
 }
 

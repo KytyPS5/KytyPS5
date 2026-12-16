@@ -68,7 +68,13 @@ bool PackArchiveImpl(const std::filesystem::path& directory, const PackFeed& fee
 	for (size_t index = 0; ok && sink.ok && index < entries.size(); index++) {
 		const auto& entry = entries[index];
 		const auto  name  = PathToGenericString(entry.path.lexically_relative(directory));
-		File        input;
+		// ZArchive treats backslashes as path separators. A backslash in a POSIX file name
+		// would silently change the stored member path, so refuse such a tree.
+		if (name.find('\\') != std::string::npos) {
+			ok = false;
+			break;
+		}
+		File input;
 		if (entry.is_file) {
 			if (!writer.StartNewFile(name.c_str()) || !input.Open(entry.path, File::Mode::Read)) {
 				ok = false;

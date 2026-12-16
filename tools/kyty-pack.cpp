@@ -71,13 +71,16 @@ bool CreatePackOutput(const std::filesystem::path& archive, PackOutput* out, std
 	const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_WRONLY | _O_BINARY);
 	if (fd < 0) {
 		CloseHandle(handle);
+		::DeleteFileW(archive.c_str());
 		*why = "cannot adopt the file handle";
 		return false;
 	}
 	std::FILE* stream = _fdopen(fd, "wb");
 	if (stream == nullptr) {
+		const int saved = errno;
 		_close(fd);
-		*why = std::strerror(errno);
+		::DeleteFileW(archive.c_str());
+		*why = std::strerror(saved);
 		return false;
 	}
 	out->stream = stream;
@@ -122,6 +125,7 @@ bool CreatePackOutput(const std::filesystem::path& archive, PackOutput* out, std
 	std::FILE* stream = ::fdopen(fd, "wb");
 	if (stream == nullptr) {
 		const int saved = errno;
+		::unlinkat(dir_fd, name.c_str(), 0);
 		::close(fd);
 		::close(dir_fd);
 		*why = std::strerror(saved);

@@ -8,7 +8,7 @@
 namespace Libs::Graphics {
 
 // Queries no dump has read yet; past them a draw counts one sample.
-constexpr uint32_t QUERY_COUNT = 16384;
+constexpr uint32_t QUERY_COUNT = OCCLUSION_QUERY_COUNT;
 
 OcclusionQueries::OcclusionQueries(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_scheduler(scheduler) {
@@ -32,8 +32,8 @@ OcclusionQueries::~OcclusionQueries() {
 	}
 }
 
-int32_t OcclusionQueries::BeginQuery(vk::CommandBuffer command) {
-	if (m_begun - m_read == QUERY_COUNT) {
+int32_t OcclusionQueries::BeginQuery(vk::CommandBuffer command, uint32_t draw_queries) {
+	if (!OcclusionQueriesFit(m_begun, m_read, draw_queries)) {
 		m_uncounted++;
 		return -1;
 	}

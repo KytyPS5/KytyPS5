@@ -69,6 +69,11 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto bits  = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, TypeI32(state), value, variable);
 		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+		if (kind == IR::StageInputKind::Layer && state.input_info.pixel->mesh_layer_window) {
+			return EmitAddU32(
+			    state, bits,
+			    EmitPushDataLoad(state, ConstantU32(state, IR::PushData::MeshLayerBaseDword)));
+		}
 		return bits;
 	}
 	if (kind == IR::StageInputKind::FragCoord || kind == IR::StageInputKind::TessCoord) {

@@ -47,9 +47,19 @@ void TestCounters() {
 	WriteZPassCounters(results.data() + 1, 150, false);
 	CHECK(Passed(results) == 8);
 }
+
+void TestDrawReservesAllItsQueries() {
+	CHECK(OcclusionQueriesFit(0, 0, OCCLUSION_QUERY_COUNT));
+	CHECK(!OcclusionQueriesFit(1, 0, OCCLUSION_QUERY_COUNT));
+	CHECK(OcclusionQueriesFit(OCCLUSION_QUERY_COUNT - 1, 0, 1));
+	CHECK(!OcclusionQueriesFit(OCCLUSION_QUERY_COUNT - 1, 0, 2));
+	CHECK(OcclusionQueriesFit(OCCLUSION_QUERY_COUNT + 5, 10, 5));
+	CHECK(!OcclusionQueriesFit(OCCLUSION_QUERY_COUNT + 5, 10, 6));
+}
 } // namespace
 
 int main() {
 	TestCounters();
+	TestDrawReservesAllItsQueries();
 	std::puts("Occlusion query tests passed");
 }

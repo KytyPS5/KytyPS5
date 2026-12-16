@@ -226,24 +226,37 @@ void EmitMeshEntryPoint(EmitterState& state) {
 			}
 			const auto null_bit =
 			    EmitBinaryU32(state, spv::OpBitwiseAnd, packed, ConstantU32(state, 0x80000000u));
-			const auto culled = state.builder.AllocateId();
+			auto culled = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), culled, null_bit,
 			                          ConstantU32(state, 0));
-			state.builder.AddFunction(spv::OpStore,
-			                          MeshElement(state, state.mesh_cull, spv::StorageClassOutput,
-			                                      TypeBool(state), index),
-			                          culled);
 			for (const auto& output: state.outputs) {
 				if (output.kind != IR::StageOutputKind::Layer) {
 					continue;
 				}
-				const auto layer = MeshLoad(state, output.mesh_data_variable,
-				                            spv::StorageClassWorkgroup, TypeU32(state),
-				                            vertex[state.input_info.vertex->mesh.provoking_vertex]);
+				auto layer = MeshLoad(state, output.mesh_data_variable, spv::StorageClassWorkgroup,
+				                      TypeU32(state),
+				                      vertex[state.input_info.vertex->mesh.provoking_vertex]);
+				if (const auto window = state.input_info.vertex->mesh.layer_window; window != 0) {
+					layer = EmitBinaryU32(
+					    state, spv::OpISub, layer,
+					    EmitPushDataLoad(state,
+					                     ConstantU32(state, IR::PushData::MeshLayerBaseDword)));
+					const auto outside = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state),
+					                            layer, ConstantU32(state, window));
+					culled = Binary(state, spv::OpLogicalOr, TypeBool(state), culled, outside);
+					const auto inside = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpSelect, TypeU32(state), inside, outside,
+					                          ConstantU32(state, 0), layer);
+					layer = inside;
+				}
 				const auto pointer = MeshElement(state, output.variable_id, spv::StorageClassOutput,
 				                                 TypeU32(state), index);
 				state.builder.AddFunction(spv::OpStore, pointer, layer);
 			}
+			state.builder.AddFunction(spv::OpStore,
+			                          MeshElement(state, state.mesh_cull, spv::StorageClassOutput,
+			                                      TypeBool(state), index),
+			                          culled);
 		});
 	}
 	state.lane_half = 0;

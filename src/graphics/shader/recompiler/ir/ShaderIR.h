@@ -386,6 +386,7 @@ struct PushData {
 	// opposite end so both stages can use their draw data in the same pipeline.
 	static constexpr uint32_t UserClipPlaneDword = MeshDrawDwordCount;
 	static constexpr uint32_t ObjectIdDword      = DwordCount - 1;
+	static constexpr uint32_t MeshLayerBaseDword = ObjectIdDword - 1;
 
 	// The dwords [begin, end) no stage has taken. The pixel stage takes the end, so where the
 	// other stages start does not depend on its size.
@@ -400,9 +401,12 @@ struct PushData {
 	};
 
 	[[nodiscard]] static constexpr Window GraphicsWindow(bool mesh, bool object_id,
-	                                                     uint32_t user_clip_planes = 0) {
+	                                                     uint32_t user_clip_planes  = 0,
+	                                                     bool     mesh_layer_window = false) {
 		Window window {.begin = mesh ? MeshDrawDwordCount : 0u,
-		               .end = object_id ? ObjectIdDword : DwordCount};
+		               .end   = mesh_layer_window ? MeshLayerBaseDword
+		                        : object_id       ? ObjectIdDword
+		                                          : DwordCount};
 		if (user_clip_planes != 0) {
 			window.begin = UserClipPlaneDword + 4u * std::bit_width(user_clip_planes);
 		}
@@ -700,6 +704,23 @@ struct CompiledShaderInfo {
 	ShaderInfo info;
 	Bindings   bindings;
 };
+
+[[nodiscard]] inline bool WritesGuestMemory(const CompiledShaderInfo& compiled) {
+	if (compiled.has_address_writes || compiled.info.uses_gds) {
+		return true;
+	}
+	for (const auto& buffer: compiled.info.buffers) {
+		if (buffer.written || buffer.atomic) {
+			return true;
+		}
+	}
+	for (const auto& image: compiled.info.images) {
+		if (image.written || image.atomic) {
+			return true;
+		}
+	}
+	return false;
+}
 
 struct UniformFillPlan {
 	UniformFill          fill;

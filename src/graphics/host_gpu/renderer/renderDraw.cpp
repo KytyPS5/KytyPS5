@@ -1255,7 +1255,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
 		}
 	};
-	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	const int32_t occlusion_query = occlusion_queries.Begin(
+	    vk_buffer, std::max<uint32_t>(1, static_cast<uint32_t>(layer_windows.size())));
 	if (mesh_active) {
 		draw_mesh();
 	} else if (args_buffer.first == nullptr) {
@@ -1271,7 +1272,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	for (uint32_t i = 1; i < layer_windows.size(); i++) {
 		push_layer_base(i * mesh.layer_window);
 		buffer.BeginRendering(layer_windows[i]);
-		const int32_t window_query = occlusion_queries.Begin(vk_buffer);
+		const int32_t window_query = occlusion_query < 0 ? -1 : occlusion_queries.Begin(vk_buffer);
 		draw_mesh();
 		occlusion_queries.End(vk_buffer, window_query);
 	}

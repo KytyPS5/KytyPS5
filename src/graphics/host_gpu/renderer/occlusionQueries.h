@@ -16,6 +16,11 @@ struct GraphicContext;
 // 16 bytes apart; bit 63 marks a written counter. A query's samples are the sum of end - begin.
 constexpr uint32_t OCCLUSION_QUERY_DBS   = 16;
 constexpr uint64_t OCCLUSION_QUERY_READY = 1ull << 63u;
+constexpr uint32_t OCCLUSION_QUERY_COUNT = 16384;
+
+[[nodiscard]] constexpr bool OcclusionQueriesFit(uint64_t begun, uint64_t read, uint32_t count) {
+	return begun - read + count <= OCCLUSION_QUERY_COUNT;
+}
 
 // A dump of the running count, all of it in DB 0. A begin also clears its end counters.
 inline void WriteZPassCounters(volatile uint64_t* results, uint64_t samples, bool begin) {
@@ -38,8 +43,8 @@ public:
 	[[nodiscard]] bool Enabled() const { return m_pool != nullptr; }
 
 	// In the draw's rendering: the query that counts its samples, or -1.
-	[[nodiscard]] int32_t Begin(vk::CommandBuffer command) {
-		return m_open == 0 ? -1 : BeginQuery(command);
+	[[nodiscard]] int32_t Begin(vk::CommandBuffer command, uint32_t draw_queries = 1) {
+		return m_open == 0 ? -1 : BeginQuery(command, draw_queries);
 	}
 	void End(vk::CommandBuffer command, int32_t query) const {
 		if (query >= 0) {
@@ -64,7 +69,7 @@ private:
 		uint64_t uncounted;
 	};
 
-	int32_t BeginQuery(vk::CommandBuffer command);
+	int32_t BeginQuery(vk::CommandBuffer command, uint32_t draw_queries);
 	void    PublishDumps();
 
 	CommandScheduler&        m_scheduler;

@@ -1635,8 +1635,8 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	    capture_indirect_reads || capture_control_reads || !plan.source_reads.empty();
 	if ((capture_indirect_reads || !plan.source_reads.empty()) && program.has_address_writes) {
 		// Captured reads are planned before the dispatch, but a global store can still change
-		// them. The plan cannot be completed until that store lands, so the pipeline skips this
-		// dispatch and retries instead of terminating emulation.
+		// them. The plan stays incomplete; a call-linked caller is treated as unsupported rather
+		// than retrying a skip that could never clear.
 		plan.resource_tracking_complete = false;
 	}
 	DerivePlanState(plan);
@@ -1647,12 +1647,7 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                           bool* retry) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) {
-		// A table-linked call adds captured reads, so an incomplete plan can come from a global
-		// store into the table. Skip this dispatch; the next refresh re-reads it and re-links.
-		if (retry != nullptr && !program.call_table_reads.empty()) *retry = true;
-		return false;
-	}
+	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};

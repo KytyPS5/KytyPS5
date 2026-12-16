@@ -341,6 +341,10 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	source.table_reads.clear();
 	std::vector<uint32_t> flat;
 	const bool walked = IR::WalkSrt(source.call_targets, runtime, flat, &reads);
+	// A call resolved from a function table also depends on the descriptor reads this walk made;
+	// keep them with the table ranges so a write overlapping either rejects the dispatch.
+	if (std::ranges::any_of(source.calls, [](const auto& call) { return call.table.has_value(); }))
+		source.table_reads = reads;
 	const auto read_memory = [&](uint64_t address, std::span<uint32_t> words) {
 		if (runtime.read_specialization_memory == nullptr ||
 		    !runtime.read_specialization_memory(runtime.userdata, address, words)) return false;
@@ -360,8 +364,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			// Read every entry of the function table; each distinct target becomes a callee.
 			std::array<uint32_t, 4> descriptor {};
 			for (uint32_t i = 0; i < 4u; ++i) {
-				if (!walked || !IR::WalkedValue(source.call_targets, site.table->descriptor[i], descriptor[i]))
-					EXIT("shader call at pc 0x%08x has an unavailable function table", pc);
+				if (!walked || !IR::WalkedValue(source.call_targets, site.table->descriptor[i], descriptor[i])) {
+					LOGF("shader call at pc 0x%08x has an unavailable function table; skipping the dispatch\n",
+					     pc);
+					source.unlinkable_call_pc = pc;
+					return source.decoded;
+				}
 			}
 			// V# layout: base[47:0] in dwords 0-1, stride in dword 1 [29:16], num_records in dword 2.
 			// Scalar buffer loads count records in bytes when the stride is zero.
@@ -531,8 +539,13 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		if (!inserted) return &function;
 		for (uint32_t index = 0;;) {
 			std::array<uint32_t, Decoder::MaxInstructionRawWords> words {};
-			EXIT_IF(index > UINT32_MAX / sizeof(uint32_t) - words.size() ||
-			        address > UINT64_MAX - (uint64_t {index} + words.size()) * sizeof(uint32_t));
+			if (index > UINT32_MAX / sizeof(uint32_t) - words.size() ||
+			    address > UINT64_MAX - (uint64_t {index} + words.size()) * sizeof(uint32_t)) {
+				LOGF("shader call at pc 0x%08x has an out-of-range leaf address; skipping the dispatch\n",
+				     call.pc);
+				functions.erase(entry);
+				return nullptr;
+			}
 			uint32_t count = 1;
 			Decoder::Instruction inst;
 			for (;;) {
@@ -543,16 +556,40 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 					return nullptr;
 				}
 				inst = {};
-				Decoder::DecodeInstruction(words, 0u, inst);
+				const bool invalid =
+				    !Decoder::TryDecodeInstruction(words, 0u, inst) ||
+				    inst.opcode == Decoder::Opcode::UNSUPPORTED ||
+				    inst.opcode == Decoder::Opcode::UNKNOWN ||
+				    inst.opcode == Decoder::Opcode::COUNT ||
+				    inst.family == Decoder::Family::EXP ||
+				    inst.family == Decoder::Family::VINTRP ||
+				    inst.opcode == Decoder::Opcode::V_INTERP_P1_F32 ||
+				    inst.opcode == Decoder::Opcode::V_INTERP_P2_F32 ||
+				    inst.opcode == Decoder::Opcode::V_INTERP_MOV_F32 ||
+				    inst.opcode == Decoder::Opcode::V_INTERP_P1LL_F16 ||
+				    inst.opcode == Decoder::Opcode::V_INTERP_P2_F16 ||
+				    (inst.opcode == Decoder::Opcode::S_GETREG_B32 &&
+				     inst.src0.value != 0x1818u && inst.src0.value != 0x0a18u);
+				if (invalid) {
+					LOGF("shader call at pc 0x%08x has an invalid leaf instruction at 0x%08x; "
+					     "skipping the dispatch\n", call.pc, address + uint64_t {index} * sizeof(uint32_t));
+					functions.erase(entry);
+					return nullptr;
+				}
 				if (inst.word_count <= count) break;
 				count = inst.word_count;
 			}
 			inst.pc = index * sizeof(uint32_t);
 			if (Decoder::IsDirectBranch(inst.opcode)) inst.branch_target += inst.pc;
 			index += inst.word_count;
-			EXIT_NOT_IMPLEMENTED(inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
-			                     inst.opcode == Decoder::Opcode::S_GETPC_B64 ||
-			                     inst.opcode == Decoder::Opcode::S_ENDPGM);
+			if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
+			    inst.opcode == Decoder::Opcode::S_GETPC_B64 ||
+			    inst.opcode == Decoder::Opcode::S_ENDPGM) {
+				LOGF("shader call at pc 0x%08x reaches a non-leaf instruction at 0x%08x; "
+				     "skipping the dispatch\n", call.pc, address + inst.pc);
+				functions.erase(entry);
+				return nullptr;
+			}
 			function.push_back(inst);
 			if (inst.opcode == Decoder::Opcode::S_SETPC_B64) break;
 		}
@@ -562,32 +599,53 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		return function.back().pc + function.back().word_count * static_cast<uint32_t>(sizeof(uint32_t));
 	};
 	// Appends the leaf at `address` at function_pc; its return branches to return_pc.
-	const auto append_body = [&](const ShaderSource::Call& site, uint64_t address, uint32_t return_pc) {
+	const auto append_body = [&](const ShaderSource::Call& site, uint64_t address,
+	                             uint32_t return_pc) -> std::optional<uint32_t> {
 		const auto& call     = source.decoded.instructions[site.instruction];
 		const auto* loaded   = load(site, address);
-		EXIT_IF(loaded == nullptr);
+		if (loaded == nullptr) return std::nullopt;
 		const auto&    function      = *loaded;
 		const uint32_t function_size = byte_size(function);
-		EXIT_IF(function_pc > UINT32_MAX - function_size);
+		if (function_pc > UINT32_MAX - function_size) {
+			LOGF("shader call at pc 0x%08x leaf code does not fit; skipping the dispatch\n", call.pc);
+			return std::nullopt;
+		}
 		const auto function_offset = static_cast<uint32_t>(linked.code.size());
 		const auto body_pc         = function_pc;
 		// Copy the leaf, rebasing its pcs and branches to function_pc. The leaf must not write the
 		// return-address pair or any register the caller still needs after the call.
 		for (auto inst: function) {
-			EXIT_IF(CFG::MayWriteScalarRegister(inst, call.dst.reg, source.wave_size) ||
-			        CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u, source.wave_size));
+			if (CFG::MayWriteScalarRegister(inst, call.dst.reg, source.wave_size) ||
+			    CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u, source.wave_size)) {
+				LOGF("shader call at pc 0x%08x leaf code writes its return pair; skipping the dispatch\n",
+				     call.pc);
+				return std::nullopt;
+			}
 			for (uint32_t code = 0; code < site.preserved_registers.size(); ++code) {
 				if (site.preserved_registers[code] &&
-				    CFG::MayWriteScalarRegister(inst, code, source.wave_size))
-					EXIT("shader call at pc 0x%08x clobbers scalar target dependency s%u", call.pc, code);
+				    CFG::MayWriteScalarRegister(inst, code, source.wave_size)) {
+					LOGF("shader call at pc 0x%08x leaf code clobbers scalar target dependency s%u; "
+					     "skipping the dispatch\n", call.pc, code);
+					return std::nullopt;
+				}
 			}
 			linked.code.insert(linked.code.end(), inst.raw, inst.raw + inst.word_count);
 			if (inst.opcode == Decoder::Opcode::S_SETPC_B64) {
-				EXIT_NOT_IMPLEMENTED(inst.src0.kind != Decoder::OperandKind::Sgpr || inst.src0.reg != call.dst.reg);
+				if (inst.src0.kind != Decoder::OperandKind::Sgpr || inst.src0.reg != call.dst.reg) {
+					LOGF("shader call at pc 0x%08x leaf code returns through another register; "
+					     "skipping the dispatch\n", call.pc);
+					return std::nullopt;
+				}
 				inst.opcode = Decoder::Opcode::S_BRANCH;
 				inst.branch_target = return_pc;
 			} else if (Decoder::IsDirectBranch(inst.opcode)) {
-				EXIT_IF(inst.branch_target >= function_size);
+				const bool instruction_start = std::ranges::any_of(
+				    function, [&](const auto& candidate) { return candidate.pc == inst.branch_target; });
+				if (inst.branch_target >= function_size || !instruction_start) {
+					LOGF("shader call at pc 0x%08x leaf code branches to a non-instruction at 0x%08x; "
+					     "skipping the dispatch\n", call.pc, inst.branch_target);
+					return std::nullopt;
+				}
 				inst.branch_target += function_pc;
 			}
 			inst.pc += function_pc;
@@ -604,11 +662,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		// A table with one live entry always selects that callee, so link it like a plain call.
 		if (!site.table || site.table_targets.size() == 1u) {
 			const auto address = site.table ? site.table_targets.front() & ~uint64_t {3} : site.address;
-			if (load(site, address) == nullptr) {
+			const auto body    = append_body(site, address, return_pc);
+			if (!body) {
 				source.unlinkable_call_pc = call.pc;
 				return source.decoded;
 			}
-			linked.decoded.instructions[site.instruction].branch_target = append_body(site, address, return_pc);
+			linked.decoded.instructions[site.instruction].branch_target = *body;
 			continue;
 		}
 		// Dispatcher, appended after the caller, followed by one body per target:
@@ -683,7 +742,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		function_pc = end_pc + 4u;
 		for (size_t k = 0; k < targets.size(); ++k) {
 			const auto return_to = chain_pc + static_cast<uint32_t>(k) * EntryBytes + 28u; // the s_mov
-			EXIT_IF(append_body(site, targets[k] & ~uint64_t {3}, return_to) != body_pcs[k]);
+			const auto body      = append_body(site, targets[k] & ~uint64_t {3}, return_to);
+			if (!body) {
+				source.unlinkable_call_pc = call.pc;
+				return source.decoded;
+			}
+			EXIT_IF(*body != body_pcs[k]);
 		}
 		// The native call jumps to the dispatcher instead.
 		const auto jump = EncodeUncheckedBranch(SoppBranch);

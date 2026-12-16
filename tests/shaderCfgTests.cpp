@@ -7580,8 +7580,9 @@ void TestMemoryFedScalarLeafCall() {
     (void)TranslateProgram(RefreshShaderSource(escaping_source, runtime), options);
   }, "saved native return PC escaped into GPU data");
   memory.words[96] = EncodeSMovB32(14, 129);
-  ExpectFatal([&] { (void)RefreshShaderSource(source, runtime); },
-              "leaf clobbering its return pair was linked");
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.unlinkable_call_pc != UINT32_MAX,
+        "leaf clobbering its return pair was linked");
   // AND_B64 must replace the preceding high-half definition.
   const uint32_t high_writer[] = {
       EncodeSMovB32(15, 129), EncodeSop2(0x0f, 14, 128, 128),

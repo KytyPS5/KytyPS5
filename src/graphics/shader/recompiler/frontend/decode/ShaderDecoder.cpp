@@ -14,6 +14,9 @@
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
 namespace {
 
+thread_local bool g_checked_decode        = false;
+thread_local bool g_checked_decode_failed = false;
+
 bool HasLiteral(const Instruction& inst) {
 	return inst.src0.kind == OperandKind::LiteralConstant ||
 	       inst.src1.kind == OperandKind::LiteralConstant ||
@@ -248,7 +251,13 @@ void DecodeScalarSource(uint32_t code, uint32_t pc, Operand& operand) {
 		case 252u: operand.kind = OperandKind::ExecZ; return;
 		case 253u: operand.kind = OperandKind::Scc; return;
 		case 255u: operand.kind = OperandKind::LiteralConstant; return;
-		default: EXIT("unsupported scalar source operand 0x%08x at pc 0x%08x", code, pc);
+		default:
+			if (g_checked_decode) {
+				g_checked_decode_failed = true;
+				operand                 = {};
+				return;
+			}
+			EXIT("unsupported scalar source operand 0x%08x at pc 0x%08x", code, pc);
 	}
 }
 
@@ -268,7 +277,13 @@ void DecodeScalarDestination(uint32_t code, uint32_t pc, Operand& operand) {
 		case 125u: operand.kind = OperandKind::Null; return;
 		case 126u: operand.kind = OperandKind::ExecLo; return;
 		case 127u: operand.kind = OperandKind::ExecHi; return;
-		default: EXIT("unsupported scalar destination operand 0x%08x at pc 0x%08x", code, pc);
+		default:
+			if (g_checked_decode) {
+				g_checked_decode_failed = true;
+				operand                 = {};
+				return;
+			}
+			EXIT("unsupported scalar destination operand 0x%08x at pc 0x%08x", code, pc);
 	}
 }
 
@@ -340,7 +355,9 @@ Family GetInstructionFamily(uint32_t word) {
 	}
 }
 
-void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Instruction& inst) {
+namespace {
+
+void DecodeInstructionByFamily(std::span<const uint32_t> code, uint32_t word_index, Instruction& inst) {
 	const uint32_t pc = word_index * sizeof(uint32_t);
 	switch (GetInstructionFamily(code[word_index])) {
 		case Family::SOP1: DecodeSop1(pc, code, word_index, inst); return;
@@ -362,8 +379,28 @@ void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Inst
 		case Family::MIMG: DecodeMimg(pc, code, word_index, inst); return;
 		case Family::EXP: DecodeExp(pc, code, word_index, inst); return;
 		default:
+			if (g_checked_decode) {
+				g_checked_decode_failed = true;
+				return;
+			}
 			EXIT("unknown RDNA2 instruction family at pc 0x%08x, raw=0x%08x", pc, code[word_index]);
 	}
+}
+
+} // namespace
+
+void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Instruction& inst) {
+	DecodeInstructionByFamily(code, word_index, inst);
+}
+
+bool TryDecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Instruction& inst) {
+	if (word_index >= code.size()) return false;
+	const bool previous     = g_checked_decode;
+	g_checked_decode        = true;
+	g_checked_decode_failed = false;
+	DecodeInstructionByFamily(code, word_index, inst);
+	g_checked_decode = previous;
+	return !g_checked_decode_failed;
 }
 
 Program DecodeFrontProgram(std::span<const uint32_t> front) {

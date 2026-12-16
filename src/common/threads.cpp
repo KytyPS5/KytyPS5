@@ -340,8 +340,10 @@ void RunWithStack(size_t stack_bytes, thread_func_t func, void* arg) {
 	size_t     size = std::max<size_t>(stack_bytes, PTHREAD_STACK_MIN);
 	size            = (size + page - 1u) / page * page;
 	pthread_attr_t attr;
-	EXIT_IF(::pthread_attr_init(&attr) != 0);
-	EXIT_IF(::pthread_attr_setstacksize(&attr, size) != 0);
+	const int init_result = ::pthread_attr_init(&attr);
+	const int size_result = ::pthread_attr_setstacksize(&attr, size);
+	EXIT_IF(init_result != 0);
+	EXIT_IF(size_result != 0);
 	pthread_t thread {};
 	// Linux and macOS map thread stacks lazily, so a large size reserves address space only.
 	const int result = ::pthread_create(
@@ -355,7 +357,8 @@ void RunWithStack(size_t stack_bytes, thread_func_t func, void* arg) {
 	::pthread_attr_destroy(&attr);
 	EXIT_IF(result != 0);
 	// The caller blocks until the work is done, so `context` can live on its stack.
-	EXIT_IF(::pthread_join(thread, nullptr) != 0);
+	const int join_result = ::pthread_join(thread, nullptr);
+	EXIT_IF(join_result != 0);
 #endif
 }
 } // namespace Common

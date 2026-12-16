@@ -365,6 +365,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			// uploaded after the pipeline was built) can become linkable later.
 			source_changed = cached.RefreshCallSource(runtime);
 			if (cached.skip_dispatch) return nullptr;
+			if (!source_changed && !cached.resource_plan.resource_tracking_complete &&
+			    !cached.resource_plan.call_table_reads.empty()) {
+				if (!cached.unplannable_logged) {
+					PipelineCacheLog("!!! COMPUTE DISPATCH SKIP !!! shader=0x{:016x} "
+					                 "reason=linked caller has address writes; rendering is incomplete",
+					                 params.hash);
+					cached.unplannable_logged = true;
+				}
+				return nullptr;
+			}
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			// A shader the SRT walker could not resolve at all is permanently unsupported.
@@ -444,7 +454,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (entry->second.call_source != nullptr)
 			entry->second.resource_plan.call_table_reads = entry->second.call_source->table_reads;
 		auto& program = entry->second;
-		bool  retry   = false;
+		if (!program.resource_plan.resource_tracking_complete &&
+		    !program.resource_plan.call_table_reads.empty()) {
+			PipelineCacheLog("!!! COMPUTE DISPATCH SKIP !!! shader=0x{:016x} "
+			                 "reason=linked caller has address writes; rendering is incomplete",
+			                 params.hash);
+			program.unplannable_logged = true;
+			return nullptr;
+		}
+		bool retry = false;
 		if (!ShaderRecompiler::IR::MaterializeResources(program.resource_plan, runtime,
 		                                                program.resources, program.specialization,
 		                                                &retry)) {
@@ -456,6 +474,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		entry->second.resource_plan = ExtractPlanOnLargeStack(translated);
 		if (entry->second.call_source != nullptr)
 			entry->second.resource_plan.call_table_reads = entry->second.call_source->table_reads;
+		if (!entry->second.resource_plan.resource_tracking_complete &&
+		    !entry->second.resource_plan.call_table_reads.empty()) {
+			entry->second.skip_dispatch = true;
+			return nullptr;
+		}
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}

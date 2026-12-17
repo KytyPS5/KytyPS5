@@ -526,6 +526,25 @@ void TestPosixRename(const std::filesystem::path &root) {
         "POSIX rename of a missing file reports ENOENT");
 }
 
+void TestPosixMlock() {
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  const auto* lock = symbols.Find(
+      {"mTBZfEal2Bw", "Posix", "libkernel", Loader::SymbolType::Func});
+  const auto* unlock = symbols.Find(
+      {"OG4RsDwLguo", "Posix", "libkernel", Loader::SymbolType::Func});
+  Check(lock != nullptr && unlock != nullptr,
+        "POSIX mlock and munlock exports resolve");
+  const auto mlock_fn =
+      reinterpret_cast<int (KYTY_SYSV_ABI *)(const void*, size_t)>(lock->vaddr);
+  const auto munlock_fn =
+      reinterpret_cast<int (KYTY_SYSV_ABI *)(const void*, size_t)>(unlock->vaddr);
+  std::array<uint8_t, 64> buffer {};
+  Check(mlock_fn(buffer.data(), buffer.size()) == 0 && mlock_fn(nullptr, 0) == 0 &&
+            munlock_fn(buffer.data(), buffer.size()) == 0 && munlock_fn(nullptr, 0) == 0,
+        "POSIX mlock and munlock succeed on resident guest memory");
+}
+
 void TestRandomDevices() {
   namespace Net = Libs::Network::Net;
   for (const auto* path : {"/dev/urandom", "/dev/random"}) {
@@ -3253,6 +3272,7 @@ int main(int argc, char** argv) {
   CheckSaveRename(temporary.Path(), "first-save");
   CheckSaveRename(temporary.Path(), "replacement-save");
   TestPosixRename(temporary.Path());
+  TestPosixMlock();
   CheckSocketWakeup();
   FileSystem::Shutdown();
   CheckEtherAddressFormatting();

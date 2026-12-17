@@ -2339,6 +2339,14 @@ public:
   [[nodiscard]] bool RasterizationSupported() const {
     return m_rasterization_supported;
   }
+  [[nodiscard]] bool FragmentQuadSupported() const {
+    vk::PhysicalDeviceSubgroupProperties subgroup{};
+    vk::PhysicalDeviceProperties2 properties{};
+    properties.pNext = &subgroup;
+    m_physical_device.getProperties2(&properties);
+    return bool(subgroup.supportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
+           bool(subgroup.supportedStages & vk::ShaderStageFlagBits::eFragment);
+  }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
   [[nodiscard]] u32 SkippedCaseCount() const { return m_skipped_cases; }
   [[nodiscard]] GraphicContext &RuntimeContext() {
@@ -25838,7 +25846,9 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
 }
 
 void RunGraphicsCase(VulkanHarness *vulkan, const GraphicsCase &test) {
-  if (vulkan != nullptr && !vulkan->RasterizationSupported()) {
+  const bool needs_quad = test.profile->fragment_quad_operations;
+  if (vulkan != nullptr && (!vulkan->RasterizationSupported() ||
+                            (needs_quad && !vulkan->FragmentQuadSupported()))) {
     vulkan->SkipRasterizationCases(1);
     return;
   }

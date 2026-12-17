@@ -44414,6 +44414,66 @@ GraphicsCase GraphicsWave32ExecSccFollowsKeptLanes() {
   return test;
 }
 
+GraphicsCase GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter() {
+  using O = ShaderOpcode;
+  constexpr u32 kExecLo = 126;
+  constexpr u32 kSavedExec = 2;
+  constexpr u32 kCheckBit = 3;
+  constexpr u32 kPassedChecks = 4;
+  constexpr u32 kField = 6;
+  constexpr u32 kSixteenZeroBits = 7;
+  constexpr u32 kSixteenOneBits = 8;
+  constexpr u32 kFifthQuadBits = 10;
+  constexpr u32 kAbsentLane = 16;
+  constexpr u32 kAbsentLaneField = 0x00050000u;
+  constexpr u32 kShiftedToAbsentLane = 64;
+  constexpr u32 kShift = 2;
+  constexpr u32 kAllPassed = 0x42fe0000u;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(kSavedExec, kExecLo));
+  AppendSMovLiteral(&code, kField, kAbsentLaneField);
+  AppendSMovLiteral(&code, kSixteenZeroBits, 0xffff0000u);
+  AppendSMovLiteral(&code, kSixteenOneBits, 0x0000ffffu);
+  code.push_back(EncodeSMovB32(kSixteenOneBits + 1, InlineU32(0)));
+  AppendSMovLiteral(&code, kFifthQuadBits, 0x00010000u);
+  code.push_back(EncodeSMovB32(kFifthQuadBits + 1, InlineU32(0)));
+  code.push_back(EncodeSMovB32(kPassedChecks, InlineU32(0)));
+  const std::vector<u32> writers = {
+      EncodeSop2(0x2c, kExecLo, InlineU32(0), InlineU32(kAbsentLane)),
+      EncodeSop2(0x27, kExecLo, InlineU32(kAbsentLane), kField),
+      EncodeSop1(0x0d, kExecLo, kSixteenZeroBits),
+      EncodeSop1(0x10, kExecLo, kSixteenOneBits),
+      EncodeSop2(0x23, kExecLo, InlineU32(kShiftedToAbsentLane), InlineU32(kShift)),
+      EncodeSop1(0x2d, kExecLo, kFifthQuadBits),
+      EncodeSop2(0x29, kExecLo, InlineU32(kAbsentLane), kField),
+  };
+  for (u32 check = 0; check < writers.size(); check++) {
+    code.push_back(writers[check]);
+    code.push_back(EncodeSop2(0x0a, kCheckBit, InlineU32(0), InlineU32(1u << check)));
+    code.push_back(EncodeSMovB32(kExecLo, kSavedExec));
+    code.push_back(EncodeSop2(0x10, kPassedChecks, kPassedChecks, kCheckBit));
+  }
+  code.push_back(EncodeVop1(0x01, 4, kPassedChecks));
+  code.push_back(EncodeVop1(0x06, 4, Vgpr(4)));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = 32;
+  test.expected_pixel = {0, 0, 0, 0, kAllPassed, kAllPassed, kAllPassed, kAllPassed};
+  test.opcodes = {O::S_MOV_B32, O::S_ABSDIFF_I32, O::S_BFE_U32, O::S_BCNT0_I32_B32,
+                  O::S_BCNT1_I32_B64, O::S_ASHR_I64, O::S_QUADMASK_B64, O::S_BFE_U64,
+                  O::S_CSELECT_B32, O::S_OR_B32, O::V_MOV_B32, O::V_CVT_F32_U32, O::EXP,
+                  O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDirectSgprPushConstantExport() {
   using O = ShaderOpcode;
 
@@ -45291,6 +45351,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsDsOrderedCountSkipsHelperLanes(),
       GraphicsWave32HelperWaterfallEnds(),
       GraphicsWave32ExecSccFollowsKeptLanes(),
+      GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter(),
       GraphicsDirectSgprPushConstantExport(),
       GraphicsInlineSrtScalarPromotionExport(),
       GraphicsNullVmExportDiscardsInactiveExec(),
@@ -51295,6 +51356,7 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
     RunGraphicsCase(&vulkan, GraphicsWave32HelperWaterfallEnds());
     RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanes());
+    RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {

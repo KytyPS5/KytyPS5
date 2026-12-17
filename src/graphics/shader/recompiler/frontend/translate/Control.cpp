@@ -138,8 +138,9 @@ void Translator::SUBB_U32(const Decoder::Instruction& inst, bool vector, bool re
 void Translator::S_ABSDIFF_I32(const Decoder::Instruction& inst) {
 	const auto difference = ir.ISub(ReadU32(inst.src0), ReadU32(inst.src1));
 	const auto result     = IR::U32(ir.Emit(IR::ValueOpcode::IAbs32, {difference}));
-	WriteOperand(DestinationOperand(inst), result);
-	ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+	const auto destination = DestinationOperand(inst);
+	WriteOperand(destination, result);
+	ir.SetScc(WrittenScc(destination, ir.INotEqual(result, IR::U32(IR::Value(0u)))));
 }
 
 void Translator::S_ADD_SUB_I32(const Decoder::Instruction& inst, bool subtract) {

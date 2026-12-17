@@ -185,7 +185,9 @@ void Translator::S_ASHR_I64(const Decoder::Instruction& inst) {
 	const auto result =
 	    ir.Emit(IR::ValueOpcode::ShiftRightArithmetic64, {source, ReadU32(inst.src1)});
 	WriteOperand(inst.dst, result);
-	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+	ir.SetScc(WrittenScc(
+	    inst.dst, IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})),
+	    true));
 }
 
 void Translator::ComposedIntegerBinary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
@@ -392,8 +394,11 @@ void Translator::S_QUADMASK_B64(const Decoder::Instruction& inst) {
 	const auto quads  = ir.BitwiseOr(
 	    compact(source[0]), ir.ShiftLeftLogical(compact(source[1]), IR::U32(IR::Value(8u))));
 	const auto result = ir.ConstructU64(quads, IR::U32(IR::Value(0u)));
-	WriteOperand(DestinationOperand(inst), result);
-	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+	const auto destination = DestinationOperand(inst);
+	WriteOperand(destination, result);
+	ir.SetScc(WrittenScc(
+	    destination,
+	    IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})), true));
 }
 
 void Translator::BFM_B32(const Decoder::Instruction& inst) {
@@ -430,8 +435,9 @@ void Translator::S_BFE_U32(const Decoder::Instruction& inst, bool sign) {
 	const auto opcode =
 	    sign ? IR::ValueOpcode::BitFieldSExtract : IR::ValueOpcode::BitFieldUExtract;
 	const auto result = IR::U32(ir.Emit(opcode, {source, offset, count}));
-	WriteOperand(DestinationOperand(inst), result);
-	ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+	const auto destination = DestinationOperand(inst);
+	WriteOperand(destination, result);
+	ir.SetScc(WrittenScc(destination, ir.INotEqual(result, IR::U32(IR::Value(0u)))));
 }
 
 void Translator::S_BFE_U64(const Decoder::Instruction& inst) {
@@ -448,8 +454,11 @@ void Translator::S_BFE_U64(const Decoder::Instruction& inst) {
 	const auto mask    = ir.ConstructU64(RightMask32(low_count), RightMask32(high_count));
 	const auto shifted = IR::U64(ir.Emit(IR::ValueOpcode::ShiftRightLogical64, {source, offset}));
 	const auto result  = ir.Emit(IR::ValueOpcode::BitwiseAnd64, {shifted, mask});
-	WriteOperand(DestinationOperand(inst), result);
-	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+	const auto destination = DestinationOperand(inst);
+	WriteOperand(destination, result);
+	ir.SetScc(WrittenScc(
+	    destination,
+	    IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})), true));
 }
 
 void Translator::V_BFE_U32(const Decoder::Instruction& inst, bool sign) {

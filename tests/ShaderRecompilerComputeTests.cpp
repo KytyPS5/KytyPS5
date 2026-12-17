@@ -44474,6 +44474,44 @@ GraphicsCase GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter() {
   return test;
 }
 
+GraphicsCase GraphicsExecHiWriteKeepsHelperLanes(u32 wave_size) {
+  using O = ShaderOpcode;
+  constexpr u32 kExecLo = 126;
+  constexpr u32 kExecHi = 127;
+  constexpr u32 kSum = 0x41e00000u; // 28.0f: 7 from each lane of the quad
+
+  // Enables the quad's helper lanes through EXEC_LO (the stored word keeps only the live lane),
+  // writes EXEC_HI, writes 7 to v5, then adds v5 of the four lanes of the quad with quad
+  // permutes. Writing EXEC_HI must not rebuild the per-lane EXEC of lanes 0-31 from the stored
+  // EXEC_LO, which leaves the helpers out.
+  std::vector<u32> code;
+  AppendVMovU32(&code, 5, 0);
+  AppendVMovU32(&code, 6, 0);
+  code.push_back(EncodeSMovB32(kExecLo, InlineU32(15)));
+  code.push_back(EncodeSMovB32(kExecHi, InlineU32(0)));
+  AppendVMovU32(&code, 5, 7);
+  for (u32 lane = 0; lane < 4; lane++) {
+    code.push_back(EncodeVop2(0x25, 6, 250, 6));
+    code.push_back(EncodeVop2Dpp(5, lane * 0x55u));
+  }
+  code.push_back(EncodeVop1(0x06, 4, Vgpr(6)));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = wave_size == 32 ? "GraphicsWave32ExecHiWriteKeepsHelperLanes"
+                              : "GraphicsWave64ExecHiWriteKeepsHelperLanes";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = wave_size;
+  test.expected_pixel = {0, 0, 0, 0, kSum, kSum, kSum, kSum};
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CVT_F32_U32, O::EXP,
+                  O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDirectSgprPushConstantExport() {
   using O = ShaderOpcode;
 
@@ -45352,6 +45390,8 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsWave32HelperWaterfallEnds(),
       GraphicsWave32ExecSccFollowsKeptLanes(),
       GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter(),
+      GraphicsExecHiWriteKeepsHelperLanes(32),
+      GraphicsExecHiWriteKeepsHelperLanes(64),
       GraphicsDirectSgprPushConstantExport(),
       GraphicsInlineSrtScalarPromotionExport(),
       GraphicsNullVmExportDiscardsInactiveExec(),
@@ -51357,6 +51397,8 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsWave32HelperWaterfallEnds());
     RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanes());
     RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter());
+    RunGraphicsCase(&vulkan, GraphicsExecHiWriteKeepsHelperLanes(32));
+    RunGraphicsCase(&vulkan, GraphicsExecHiWriteKeepsHelperLanes(64));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {

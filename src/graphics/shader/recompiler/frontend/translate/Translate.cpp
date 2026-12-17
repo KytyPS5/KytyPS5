@@ -374,13 +374,16 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 			break;
 		case Decoder::OperandKind::M0: ir.SetM0(IR::U32(value)); break;
 		case Decoder::OperandKind::ExecLo: {
-			// The per-lane EXEC takes the written word as is (pixel helpers stay enabled).
-			ir.SetExec(ThreadBit({value, ir.GetExecHi()}));
+			// The per-lane EXEC takes the written word as is (pixel helpers stay enabled), in that word's
+			// lanes only (HalfThreadBit).
+			ir.SetExec(HalfThreadBit(false, IR::U32(value)));
 			ir.SetExecLo(ir.BitwiseAnd(IR::U32(value), PresentMask()[0]));
 			break;
 		}
 		case Decoder::OperandKind::ExecHi: {
-			ir.SetExec(ThreadBit({ir.GetExecLo(), value}));
+			if (program.wave_size == 64u) {
+				ir.SetExec(HalfThreadBit(true, IR::U32(value)));
+			}
 			ir.SetExecHi(ir.BitwiseAnd(IR::U32(value), PresentMask()[1]));
 			break;
 		}
@@ -641,6 +644,23 @@ IR::U1 Translator::ThreadBit(const std::array<IR::U32, 2>& mask) {
 	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
 	return ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
 	                    IR::U32(IR::Value(0u)));
+}
+
+// A write to one EXEC word sets the per-lane EXEC of that word's lanes only. The other half keeps its
+// own: its stored word leaves the pixel helpers out (PresentMask), so rebuilding that half from it
+// would disable them. Wave32 has no lane in EXEC_HI.
+IR::U1 Translator::HalfThreadBit(bool high, IR::U32 word) {
+	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
+	const auto set  = ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
+	                               IR::U32(IR::Value(0u)));
+	if (program.wave_size != 64u) {
+		return high ? ir.GetExec() : set;
+	}
+	const auto low     = ir.ULessThan(lane, IR::U32(IR::Value(32u)));
+	const auto in_half = high ? ir.LogicalNot(low) : low;
+	return ir.LogicalOr(ir.LogicalAnd(in_half, set),
+	                    ir.LogicalAnd(ir.LogicalNot(in_half), ir.GetExec()));
 }
 
 IR::U32 Translator::ConditionBit(const Decoder::Operand& operand) {

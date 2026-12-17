@@ -173,8 +173,8 @@ thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
 class RuntimeValidator {
 public:
 	explicit RuntimeValidator(const ResourcePlan& program, RuntimeValueType type,
-	                          bool                      wave_uniform = false,
-	                          std::vector<const Inst*>* host_loads   = nullptr)
+	                          bool                   wave_uniform = false,
+	                          std::vector<HostLoad>* host_loads   = nullptr)
 	    : m_program(program), m_type(type), m_wave_uniform(wave_uniform), m_host_loads(host_loads) {
 	}
 
@@ -303,8 +303,10 @@ private:
 			}
 			const auto active_mask = m_active_mask;
 			m_active_mask          = inst->Arg(1).Resolve();
-			const bool valid       = Validate(inst->Arg(0));
-			m_active_mask          = active_mask;
+			m_lane_masks.push_back(m_active_mask);
+			const bool valid = Validate(inst->Arg(0));
+			m_lane_masks.pop_back();
+			m_active_mask = active_mask;
 			return finish(valid);
 		}
 		if (op == ValueOpcode::GetSrtResource) {
@@ -325,7 +327,7 @@ private:
 			}
 			if (op == ValueOpcode::LoadBufferU32) {
 				if (m_host_loads != nullptr) {
-					m_host_loads->push_back(inst);
+					m_host_loads->push_back({inst, m_lane_masks});
 				} else if (m_program.memory_info[inst->Flags<MemoryFlags>().index].offset != 0u) {
 					return finish(false);
 				}
@@ -366,8 +368,9 @@ private:
 	const ResourcePlan&             m_program;
 	RuntimeValueType                m_type;
 	bool                            m_wave_uniform;
-	std::vector<const Inst*>*       m_host_loads;
+	std::vector<HostLoad>*          m_host_loads;
 	Value                           m_active_mask;
+	std::vector<Value>              m_lane_masks;
 	std::unordered_set<const Inst*> m_visiting;
 	std::unordered_set<const Inst*> m_validated_dependencies;
 	std::unordered_set<const Inst*> m_validated_uniform;
@@ -1529,7 +1532,7 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
 }
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type,
-                          std::vector<const Inst*>* host_loads) {
+                          std::vector<HostLoad>* host_loads) {
 	return RuntimeValidator(program, type, false, host_loads).Run(value);
 }
 

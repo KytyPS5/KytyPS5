@@ -63,9 +63,14 @@ private:
 
 enum class RuntimeValueType { Any, Integer, ImmutableInteger };
 
+struct HostLoad {
+	const Inst*        load = nullptr;
+	std::vector<Value> lane_masks;
+};
+
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
-                          RuntimeValueType          type       = RuntimeValueType::Any,
-                          std::vector<const Inst*>* host_loads = nullptr);
+                          RuntimeValueType       type       = RuntimeValueType::Any,
+                          std::vector<HostLoad>* host_loads = nullptr);
 // Uniform across a compute wave, including values derived from its workgroup ID.
 // This does not imply that the host can evaluate the value.
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);

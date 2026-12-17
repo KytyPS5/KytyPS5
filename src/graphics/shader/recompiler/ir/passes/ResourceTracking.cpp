@@ -4356,17 +4356,24 @@ private:
 		});
 	}
 
-	uint32_t OffsetLoadSource(const Inst& handle, uint32_t base_reg, uint32_t pc) {
+	uint32_t OffsetLoadSource(const Inst& access, const Inst& handle, uint32_t base_reg,
+	                          uint32_t pc) {
 		DescriptorSource descriptor;
 		MakeSource(handle, 4u, base_reg, descriptor, pc);
-		std::vector<const Inst*> loads;
+		std::vector<HostLoad> loads;
 		for (uint32_t word = 0; word < 4u; ++word) {
 			if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], RuntimeValueType::Any,
 			                          &loads))
 				return UINT32_MAX;
 		}
-		const bool stale = std::ranges::any_of(loads, [&](const Inst* load) {
-			return load->Arg(4).Resolve() != Value(true) || MayOverwrite(*load);
+		const auto last  = access.Arg(access.NumArgs() - 1u).Resolve();
+		const auto mask  = last.GetType() == Type::U1 ? last : Value(true);
+		const bool stale = std::ranges::any_of(loads, [&](const HostLoad& host) {
+			return !Implies(mask, host.load->Arg(4)) ||
+			       std::ranges::any_of(
+			           host.lane_masks,
+			           [&](Value lane_mask) { return !Implies(mask, lane_mask); }) ||
+			       MayOverwrite(*host.load);
 		});
 		return stale ? UINT32_MAX : InternSource(descriptor);
 	}
@@ -4566,7 +4573,7 @@ private:
 				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
 				if (source == UINT32_MAX)
-					source = OffsetLoadSource(*handle, memory.resource * 4u, flags.pc);
+					source = OffsetLoadSource(inst, *handle, memory.resource * 4u, flags.pc);
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "

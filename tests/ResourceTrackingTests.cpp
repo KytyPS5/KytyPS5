@@ -8678,7 +8678,7 @@ void TestStoreRecordCountAtLoadOffset() {
   enum class Variant {
     Counted, SameWord, WideStore, RuntimeIndex, RuntimeTarget, ShiftedStore, EarlierStore, AddressStore,
     BaseStore, RuntimeBase, ScaledBase, SubtractedBase, WideBase, SelectedBase, LaneBase, MaskedLane,
-    VectorOffset, ScalarOffset, OtherStride, OtherFormat, MaskedLoad, Load
+    VectorOffset, ScalarOffset, OtherStride, OtherFormat, MaskedLoad, LaneLoad, LaneLoadWiderStore, LaneNarrowStore, LaneSelect, NestedLane, Load
   };
   const auto make = [](Variant variant) {
     auto fixture = std::make_unique<Fixture>();
@@ -8695,9 +8695,15 @@ void TestStoreRecordCountAtLoadOffset() {
                           .idxen = idxen}, pc);
     };
     const auto lane = f.Emit(ValueOpcode::LaneId);
+    const bool lane_load = variant == Variant::LaneLoad || variant == Variant::LaneLoadWiderStore ||
+                           variant == Variant::LaneNarrowStore || variant == Variant::LaneSelect ||
+                           variant == Variant::NestedLane;
+    const auto first = lane_load ? f.Emit(ValueOpcode::ULessThan32, {lane, Value(1u)}) : Value(true);
+    const auto filled = f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)});
     const auto load = [&](uint32_t offset, uint32_t pc) {
       const auto exec = variant == Variant::MaskedLoad
-          ? f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)}) : Value(true);
+          ? f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)})
+          : variant == Variant::LaneSelect || variant == Variant::NestedLane ? filled : first;
       return f.Emit(ValueOpcode::LoadBufferU32,
                     {header(), Value(0u), Value(0u), Value(0u), exec}, memory(offset, pc));
     };
@@ -8764,49 +8770,65 @@ void TestStoreRecordCountAtLoadOffset() {
       f.Emit(ValueOpcode::StoreAddressU32,
              {f.Address(f.UserData(4), f.UserData(5)), Value(0u), Value(0u), Value(9u), Value(true)},
              f.AddMemory({.kind = ResourceKind::Flat, .address_is_full = true}, 0x28u));
-    const auto records = f.Emit(ValueOpcode::ReadFirstLane, {count, Value(true)});
+    const auto records = f.Emit(
+        ValueOpcode::ReadFirstLane,
+        {lane_load ? f.Emit(ValueOpcode::SelectU32,
+                            {first,
+                             variant == Variant::NestedLane
+                                 ? f.Emit(ValueOpcode::ReadFirstLane, {count, filled})
+                                 : count,
+                             Value(0u)})
+                   : count,
+         first});
     const auto target = f.Buffer({low, f.UserData(3), records, Value(0x16204u)});
     const auto flags = memory(0u, 0x30u, 1u, true);
     if (variant == Variant::Load)
       f.Emit(ValueOpcode::LoadBufferU32, {target, lane, Value(0u), Value(0u), Value(true)}, flags);
     else
       f.Emit(ValueOpcode::StoreBufferU32,
-             {target, lane, Value(0u), Value(0u), Value(7u), Value(true)}, flags);
+             {target, lane, Value(0u), Value(0u), Value(7u),
+              variant == Variant::LaneLoad          ? first
+              : variant == Variant::LaneNarrowStore ? f.Emit(ValueOpcode::LogicalAnd, {first, filled})
+              : variant == Variant::LaneSelect || variant == Variant::NestedLane ? filled
+                                                    : Value(true)},
+             flags);
     return std::make_tuple(std::move(fixture), count, flags.index);
   };
-  auto [fixture, count, target] = make(Variant::Counted);
-  fixture->PlanAndTrack();
-  const auto &program = fixture->program;
-  const auto resource = program.memory_info[target].resource;
-  Check(program.info.buffers.size() == 5u && resource == 4u && program.info.buffers[resource].written,
-        "store with a loaded record count was not bound");
-  Check(!ValidateRuntimeValue(program, count) &&
-            !ValidateRuntimeValue(program, count, RuntimeValueType::Integer),
-        "offset load became a host value outside a store descriptor");
-  const auto plan = ExtractResourcePlan(program);
-  struct Case {
-    uint32_t stride, rows, expected;
-  };
-  for (const auto [stride, rows, expected] : {Case{256u, 1u, 72u}, Case{112u, 1u, 72u}, Case{108u, 1u, 0u},
-                                              Case{108u, 2u, 0u}, Case{64u, 4u, 0u}, Case{256u, 0u, 0u}}) {
-    std::array<uint32_t, 7> user_data{0x1000u, stride << 16u, 0u, 32u << 16u, 0u, 0x2000u, rows};
-    LinearTestMemory memory;
-    memory.words[108u / 4u] = 72u;
-    memory.watched_address = 0x1000u + 108u;
-    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
-                       .read_specialization_memory = ReadLinearTestMemory};
-    FakeGuestMemory fake(ReadLinearTestMemory, &memory);
-    ResourceSnapshot snapshot;
-    ResourceSpecialization specialization;
-    Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
-              snapshot.buffers[resource].dwords[0] == 0x1100u &&
-              snapshot.buffers[resource].dwords[2] == expected &&
-              memory.watched_reads == (expected != 0u ? 1u : 0u),
-          "record count ignored the load offset or the stride bound");
+  for (const auto bound : {Variant::Counted, Variant::LaneLoad, Variant::LaneNarrowStore}) {
+    auto [fixture, count, target] = make(bound);
+    fixture->PlanAndTrack();
+    const auto &program = fixture->program;
+    const auto resource = program.memory_info[target].resource;
+    Check(program.info.buffers.size() == 5u && resource == 4u && program.info.buffers[resource].written,
+          "store with a loaded record count was not bound");
+    Check(!ValidateRuntimeValue(program, count) &&
+              !ValidateRuntimeValue(program, count, RuntimeValueType::Integer),
+          "offset load became a host value outside a store descriptor");
+    const auto plan = ExtractResourcePlan(program);
+    struct Case {
+      uint32_t stride, rows, expected;
+    };
+    for (const auto [stride, rows, expected] : {Case{256u, 1u, 72u}, Case{112u, 1u, 72u}, Case{108u, 1u, 0u},
+                                                Case{108u, 2u, 0u}, Case{64u, 4u, 0u}, Case{256u, 0u, 0u}}) {
+      std::array<uint32_t, 7> user_data{0x1000u, stride << 16u, 0u, 32u << 16u, 0u, 0x2000u, rows};
+      LinearTestMemory memory;
+      memory.words[108u / 4u] = 72u;
+      memory.watched_address = 0x1000u + 108u;
+      SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = ReadLinearTestMemory};
+      FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+      ResourceSnapshot snapshot;
+      ResourceSpecialization specialization;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                snapshot.buffers[resource].dwords[0] == 0x1100u &&
+                snapshot.buffers[resource].dwords[2] == expected &&
+                memory.watched_reads == (expected != 0u ? 1u : 0u),
+            "record count ignored the load offset or the stride bound");
+    }
   }
-  auto load = std::move(std::get<0>(make(Variant::Load)));
+  auto [load, load_count, load_target] = make(Variant::Load);
   load->PlanAndTrack();
-  Check(load->program.memory_info[target].kind == ResourceKind::IndirectBuffer,
+  Check(load->program.memory_info[load_target].kind == ResourceKind::IndirectBuffer,
         "load with a loaded record count left the GPU-selected path");
   for (const auto variant : {Variant::SameWord, Variant::WideStore, Variant::RuntimeIndex,
                              Variant::RuntimeTarget, Variant::ShiftedStore, Variant::EarlierStore,
@@ -8814,7 +8836,8 @@ void TestStoreRecordCountAtLoadOffset() {
                              Variant::ScaledBase, Variant::SubtractedBase, Variant::WideBase,
                              Variant::SelectedBase, Variant::LaneBase, Variant::MaskedLane,
                              Variant::VectorOffset, Variant::ScalarOffset, Variant::OtherStride,
-                             Variant::OtherFormat, Variant::MaskedLoad}) {
+                             Variant::OtherFormat, Variant::MaskedLoad, Variant::LaneLoadWiderStore,
+                             Variant::LaneSelect, Variant::NestedLane}) {
     auto invalid = std::move(std::get<0>(make(variant)));
     CheckFatal([&] { invalid->PlanAndTrack(); },
                "pc=0x00000030 buffer descriptor is not a valid runtime value",

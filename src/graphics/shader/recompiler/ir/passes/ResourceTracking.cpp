@@ -4292,6 +4292,92 @@ private:
 		return bound->source;
 	}
 
+	static std::vector<Value> AddressTerms(Value value) {
+		constexpr auto numbers =
+		    Type::U16 | Type::U32 | Type::U64 | Type::F16 | Type::F32 | Type::F64;
+		std::vector<Value>              terms;
+		std::vector<Value>              pending {value};
+		std::unordered_set<const Inst*> visited;
+		while (!pending.empty()) {
+			const auto term = pending.back().Resolve();
+			pending.pop_back();
+			const auto* inst = term.TryInstruction();
+			if (inst == nullptr || !TypesOverlap(term.GetType(), numbers) ||
+			    !visited.insert(inst).second)
+				continue;
+			terms.push_back(term);
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
+				pending.push_back(inst->Arg(arg));
+		}
+		return terms;
+	}
+
+	bool ShareAddressTerm(Value left, Value right) const {
+		const auto terms = AddressTerms(left);
+		return std::ranges::any_of(AddressTerms(right), [&](Value term) {
+			return std::ranges::any_of(
+			    terms, [&](Value other) { return EquivalentValue(m_program, term, other); });
+		});
+	}
+
+	bool MayOverwrite(const Inst& load) const {
+		if (m_shader_writes == ShaderWrites::Address) return true;
+		const auto&  source = *load.Arg(0).ResolveInstruction();
+		AffineOffset table;
+		if (!MatchAffineOffset(source.Arg(0), {}, table)) return true;
+		const int64_t begin = m_program.memory_info[load.Flags<MemoryFlags>().index].offset;
+		return std::ranges::any_of(m_program.blocks, [&](const Block* block) {
+			return std::ranges::any_of(*block, [&](const Inst& inst) {
+				const auto access = BufferAccessOf(inst.GetOpcode());
+				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
+				const auto* handle = inst.Arg(0).ResolveInstruction();
+				if (handle == nullptr) return true;
+				auto        address = handle->Arg(0);
+				const auto* lane    = address.Resolve().TryInstruction();
+				if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
+				    Implies(inst.Arg(inst.NumArgs() - 1u), lane->Arg(1)))
+					address = ActiveValue(lane->Arg(0), lane->Arg(1));
+				AffineOffset base;
+				if (!MatchAffineOffset(address, {}, base)) return true;
+				if (!EquivalentValue(m_program, base.index, table.index))
+					return ShareAddressTerm(base.index, table.index);
+				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+				const auto  zero   = [&](uint32_t arg) {
+					return inst.Arg(arg).Resolve() == Value(0u);
+				};
+				const bool same_layout =
+				    EquivalentValue(m_program, handle->Arg(1), source.Arg(1)) &&
+				    EquivalentValue(m_program, handle->Arg(3), source.Arg(3));
+				const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
+				return base.stride != table.stride || !zero(2u) || !zero(3u) ||
+				       (shift + memory.offset < begin + 4 &&
+				        (!zero(1u) || !same_layout || begin < shift + ByteExtent(memory)));
+			});
+		});
+	}
+
+	uint32_t OffsetLoadSource(const Inst& access, const Inst& handle, uint32_t base_reg,
+	                          uint32_t pc) {
+		DescriptorSource descriptor;
+		MakeSource(handle, 4u, base_reg, descriptor, pc);
+		std::vector<HostLoad> loads;
+		for (uint32_t word = 0; word < 4u; ++word) {
+			if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], RuntimeValueType::Any,
+			                          &loads))
+				return UINT32_MAX;
+		}
+		const auto last  = access.Arg(access.NumArgs() - 1u).Resolve();
+		const auto mask  = last.GetType() == Type::U1 ? last : Value(true);
+		const bool stale = std::ranges::any_of(loads, [&](const HostLoad& host) {
+			return !Implies(mask, host.load->Arg(4)) ||
+			       std::ranges::any_of(
+			           host.lane_masks,
+			           [&](Value lane_mask) { return !Implies(mask, lane_mask); }) ||
+			       MayOverwrite(*host.load);
+		});
+		return stale ? UINT32_MAX : InternSource(descriptor);
+	}
+
 	uint32_t AddBuffer(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc) {
 		for (uint32_t i = 0; i < m_info.buffers.size(); i++) {
 			if (m_info.buffers[i].source == source) {
@@ -4486,6 +4572,8 @@ private:
 					return;
 				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
+				if (source == UINT32_MAX)
+					source = OffsetLoadSource(inst, *handle, memory.resource * 4u, flags.pc);
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "

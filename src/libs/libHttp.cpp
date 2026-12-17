@@ -437,6 +437,7 @@ static int KYTY_SYSV_ABI HttpUriBuild(char* out, size_t* require, size_t prepare
 LIB_DEFINE(InitNet_1_Http) {
 	LIB_FUNC("A9cVMUtEp4Y", Http::HttpInit);
 	LIB_FUNC("Ik-KpLTlf7Q", Http::HttpTerm);
+	LIB_FUNC("16sMmVuOvgU", Http::HttpGetMemoryPoolStats);
 	LIB_FUNC("0gYjPTR-6cY", Http::HttpCreateTemplate);
 	LIB_FUNC("4I8vEpuEhZ8", Http::HttpDeleteTemplate);
 	LIB_FUNC("s2-NPIvz+iA", Http::HttpSetNonblock);

@@ -126,6 +126,7 @@ public:
 
 	Id   HttpInit(int memid, Id ssl_ctx_id, uint64_t pool_size);
 	bool HttpTerm(Id http_ctx_id);
+	int  HttpGetMemoryPoolStats(Id http_ctx_id, Net::NetMemoryPoolStats* stats);
 	Id   HttpCreateTemplate(Id http_ctx_id, const char* user_agent, int http_ver,
 	                        bool is_auto_proxy_conf);
 	bool HttpDeleteTemplate(Id tmpl_id);
@@ -490,6 +491,22 @@ bool Network::HttpTerm(Id http_ctx_id) {
 	}
 
 	return false;
+}
+
+int Network::HttpGetMemoryPoolStats(Id http_ctx_id, Net::NetMemoryPoolStats* stats) {
+	if (stats == nullptr) {
+		return HTTP_ERROR_INVALID_VALUE;
+	}
+	*stats = {};
+	Common::LockGuard lock(m_mutex);
+	if (http_ctx_id.GetType() != Id::Type::Http || http_ctx_id.GetId() < 0 ||
+	    http_ctx_id.GetId() >= HTTP_MAX || !m_http[http_ctx_id.GetId()].used) {
+		return HTTP_ERROR_INVALID_ID;
+	}
+
+	// Requests use host storage, not allocations from the library pool.
+	stats->pool_size = m_http[http_ctx_id.GetId()].size;
+	return OK;
 }
 
 Network::Id Network::HttpCreateTemplate(Id http_ctx_id, const char* user_agent, int http_ver,
@@ -2906,6 +2923,13 @@ int KYTY_SYSV_ABI HttpTerm(int http_ctx_id) {
 	}
 
 	return OK;
+}
+
+int KYTY_SYSV_ABI HttpGetMemoryPoolStats(int http_ctx_id, Net::NetMemoryPoolStats* stats) {
+	PRINT_NAME();
+
+	EXIT_IF(g_net == nullptr);
+	return g_net->HttpGetMemoryPoolStats(Network::Id(http_ctx_id), stats);
 }
 
 int KYTY_SYSV_ABI HttpCreateTemplate(int http_ctx_id, const char* user_agent, int http_ver,

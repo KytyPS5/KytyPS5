@@ -119,6 +119,23 @@ std::array<IR::U32, 2> Translator::BallotMask(IR::U1 value) {
 	        program.wave_size == 64u ? ir.CompositeExtract(mask, 1) : IR::U32(IR::Value(0u))};
 }
 
+// The lanes this invocation's host subgroup really has: a written EXEC word keeps only those
+// (pixel EXEC words also leave the helpers out, as the initial words do).
+// The guest may enable every lane of its wave (S_MOV_B64 EXEC, -1, S_OR_SAVEEXEC with -1), but
+// a lane the host does not run never clears its bit, and a waterfall loop waiting for EXEC to
+// empty would spin forever (GT7's tessellation vertex shaders on a 32-lane host).
+std::array<IR::U32, 2> Translator::PresentMask() {
+	const bool    wave64 = program.wave_size == 64u;
+	const IR::U32 unmasked(IR::Value(0xffffffffu));
+	if (!wave64 && program.stage == ShaderType::Compute) {
+		return {unmasked, unmasked};
+	}
+	const auto mask = program.stage == ShaderType::Pixel
+	                      ? ir.Emit(IR::ValueOpcode::LiveMask)
+	                      : ir.Emit(IR::ValueOpcode::Ballot, {IR::Value(true)});
+	return {ir.CompositeExtract(mask, 0), wave64 ? ir.CompositeExtract(mask, 1) : unmasked};
+}
+
 std::array<IR::U32, 2> Translator::ExecMask() {
 	return {ir.GetExecLo(), program.wave_size == 64u ? ir.GetExecHi() : IR::U32(IR::Value(0u))};
 }
@@ -345,14 +362,20 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 			ir.SetVcc(ThreadBit({ir.GetVccLo(), value}));
 			break;
 		case Decoder::OperandKind::M0: ir.SetM0(IR::U32(value)); break;
-		case Decoder::OperandKind::ExecLo:
-			ir.SetExecLo(IR::U32(value));
-			ir.SetExec(ThreadBit({value, ir.GetExecHi()}));
+		case Decoder::OperandKind::ExecLo: {
+			// The per-lane EXEC takes the written word as is (pixel helpers stay enabled), in that word's
+			// lanes only (HalfThreadBit).
+			ir.SetExec(HalfThreadBit(false, IR::U32(value)));
+			ir.SetExecLo(ir.BitwiseAnd(IR::U32(value), PresentMask()[0]));
 			break;
-		case Decoder::OperandKind::ExecHi:
-			ir.SetExecHi(IR::U32(value));
-			ir.SetExec(ThreadBit({ir.GetExecLo(), value}));
+		}
+		case Decoder::OperandKind::ExecHi: {
+			if (program.wave_size == 64u) {
+				ir.SetExec(HalfThreadBit(true, IR::U32(value)));
+			}
+			ir.SetExecHi(ir.BitwiseAnd(IR::U32(value), PresentMask()[1]));
 			break;
+		}
 		case Decoder::OperandKind::Scc:
 			ir.SetScc(ir.INotEqual(value, IR::U32(IR::Value(0u))));
 			break;
@@ -589,11 +612,13 @@ void Translator::WriteU32Pair(const Decoder::Operand&       operand,
 		return;
 	}
 	switch (operand.kind) {
-		case Decoder::OperandKind::ExecLo:
+		case Decoder::OperandKind::ExecLo: {
+			const auto present = PresentMask();
 			ir.SetExec(ThreadBit(value));
-			ir.SetExecLo(value[0]);
-			ir.SetExecHi(value[1]);
+			ir.SetExecLo(ir.BitwiseAnd(value[0], present[0]));
+			ir.SetExecHi(ir.BitwiseAnd(value[1], present[1]));
 			return;
+		}
 		case Decoder::OperandKind::VccLo:
 			ir.SetVcc(ThreadBit(value));
 			ir.SetVccLo(value[0]);
@@ -614,6 +639,23 @@ IR::U1 Translator::ThreadBit(const std::array<IR::U32, 2>& mask) {
 	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
 	return ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
 	                    IR::U32(IR::Value(0u)));
+}
+
+// A write to one EXEC word sets the per-lane EXEC of that word's lanes only. The other half keeps its
+// own: its stored word leaves the pixel helpers out (PresentMask), so rebuilding that half from it
+// would disable them. Wave32 has no lane in EXEC_HI.
+IR::U1 Translator::HalfThreadBit(bool high, IR::U32 word) {
+	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
+	const auto set  = ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
+	                               IR::U32(IR::Value(0u)));
+	if (program.wave_size != 64u) {
+		return high ? ir.GetExec() : set;
+	}
+	const auto low     = ir.ULessThan(lane, IR::U32(IR::Value(32u)));
+	const auto in_half = high ? ir.LogicalNot(low) : low;
+	return ir.LogicalOr(ir.LogicalAnd(in_half, set),
+	                    ir.LogicalAnd(ir.LogicalNot(in_half), ir.GetExec()));
 }
 
 IR::U32 Translator::ConditionBit(const Decoder::Operand& operand) {
@@ -701,9 +743,12 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 		}
 		case Decoder::OperandKind::ExecLo:
 		case Decoder::OperandKind::ExecHi: {
+			// The per-lane EXEC takes the value as is; the words keep only the lanes the host
+			// runs (S_ORN2_SAVEEXEC, S_U64_MASK to EXEC and the like can set every bit).
+			const auto present = PresentMask();
 			ir.SetExec(value);
-			ir.SetExecLo(mask[0]);
-			ir.SetExecHi(mask[1]);
+			ir.SetExecLo(ir.BitwiseAnd(mask[0], present[0]));
+			ir.SetExecHi(ir.BitwiseAnd(mask[1], present[1]));
 			return;
 		}
 		case Decoder::OperandKind::VccLo:
@@ -725,6 +770,21 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 			WriteRawU32(operand, mask[0]);
 			WriteRawU32(OffsetOperand(operand, 1), mask[1]);
 			return;
+	}
+}
+
+// SCC of a scalar result just written to `operand` (`result_scc`: the result is not zero). EXEC
+// keeps only the lanes the host runs (PresentMask), so after a write to EXEC, SCC comes from the
+// words EXEC now holds: a result whose bits are all for lanes the host does not run leaves EXEC
+// empty, and SCC must agree with S_CBRANCH_EXECZ instead of taking the path for active lanes.
+IR::U1 Translator::WrittenScc(const Decoder::Operand& operand, IR::U1 result_scc, bool write_64) {
+	const auto zero = IR::U32(IR::Value(0u));
+	switch (operand.kind) {
+		case Decoder::OperandKind::ExecLo:
+			return ir.INotEqual(
+			    write_64 ? ir.BitwiseOr(ir.GetExecLo(), ir.GetExecHi()) : ir.GetExecLo(), zero);
+		case Decoder::OperandKind::ExecHi: return ir.INotEqual(ir.GetExecHi(), zero);
+		default: return result_scc;
 	}
 }
 

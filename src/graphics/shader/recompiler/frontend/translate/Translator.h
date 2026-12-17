@@ -49,12 +49,14 @@ private:
 	Decoder::Operand PlainOperand(const Decoder::Operand& operand);
 	std::array<IR::U32, 2> BallotMask(IR::U1 value);
 	std::array<IR::U32, 2> ExecMask();
+	std::array<IR::U32, 2> PresentMask();
 	std::array<IR::U32, 2> VectorMask(IR::U1 value);
 	IR::U32                ReadRawU32(const Decoder::Operand& operand);
 	IR::U32                ReadScalarCode(uint32_t code);
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
+	IR::U1                 HalfThreadBit(bool high, IR::U32 word);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);
@@ -78,6 +80,7 @@ private:
 	void    WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	                  const std::array<IR::U32, 2>& mask, bool write_64 = false);
 	void    WriteVectorMask(const Decoder::Operand& operand, IR::U1 value);
+	IR::U1  WrittenScc(const Decoder::Operand& operand, IR::U1 result_scc, bool write_64 = false);
 
 	IR::MemoryFlags AddMemoryInfo(const IR::MemoryInfo& memory, uint32_t pc);
 	IR::ExportFlags AddExportInfo(const Decoder::Instruction& inst);

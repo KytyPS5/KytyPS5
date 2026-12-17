@@ -300,8 +300,12 @@ void TestOperandMutationLifecycle() {
   auto *source = definition.TryInstruction();
   const auto inserted = fixture.Emit(ValueOpcode::BitFieldInsert,
       {definition, definition, Value(4u), Value(4u)});
-  Check(source->UseCount() == 2, "inline operands lost distinct reverse-use indices");
-  inserted.TryInstruction()->SetArg(1, Value(3u));
+  auto *consumer = inserted.TryInstruction();
+  Check(source->Uses() == std::vector<Use>({{consumer, 0}, {consumer, 1}}),
+        "inline operands lost distinct reverse-use indices");
+  consumer->SetArg(0, definition);
+  Check(source->UseCount() == 2, "re-setting an operand to its value duplicated its use");
+  consumer->SetArg(1, Value(3u));
   Check(source->UseCount() == 1, "inline operand mutation did not detach its old use");
   source->ReplaceUsesWith(Value(0xaau));
   uint32_t result = 0;
@@ -347,6 +351,35 @@ void TestOperandMutationLifecycle() {
   Check(source->UseCount() == 0 && phi.NumPhiBlocks() == 0 && phi.NumArgs() == 1 &&
             EvaluateSrtValue(fixture.program, {}, sum, result) && result == 11,
         "Phi replacement retained incoming uses or changed the consumer value");
+}
+
+void TestReplacementKeepsUseOrder() {
+  Fixture fixture(2);
+  const auto base = fixture.Emit(ValueOpcode::IAdd32, {Value(1u), Value(2u)});
+  auto *before = fixture.Emit(ValueOpcode::IAdd32, {base, Value(3u)}).TryInstruction();
+  auto *identity = fixture.Emit(ValueOpcode::Identity, {base}).TryInstruction();
+  auto *pair = fixture.Emit(ValueOpcode::IAdd32, {Value(identity), Value(identity)}).TryInstruction();
+  auto *after = fixture.Emit(ValueOpcode::IAdd32, {Value(4u), base}).TryInstruction();
+  auto &large = fixture.program.value_storage.emplace_back(ValueOpcode::GetImageResource);
+  const auto last = large.NumArgs() - 1;
+  large.SetArg(last, Value(identity));
+  identity->ReplaceUsesWith(base, false);
+  Check(!identity->HasUses() && identity->NumArgs() == 0 && pair->Arg(0) == base &&
+            pair->Arg(1) == base && large.Arg(last) == base &&
+            base.TryInstruction()->Uses() ==
+                std::vector<Use>({{before, 0}, {after, 1}, {pair, 0}, {pair, 1}, {&large, last}}),
+        "identity removal lost or reordered the uses of its argument");
+
+  auto &phi = fixture.BlockAt(1).AppendNewInst(ValueOpcode::Phi);
+  phi.SetFlags(Type::U32);
+  phi.AddPhiOperand(&fixture.BlockAt(0), Value(after));
+  phi.AddPhiOperand(&fixture.BlockAt(1), Value(&phi));
+  auto *user = fixture.Emit(ValueOpcode::IAdd32, {Value(&phi), Value(&phi)}, 0, 1).TryInstruction();
+  phi.ReplaceUsesWith(Value(after));
+  Check(phi.GetOpcode() == ValueOpcode::Identity && phi.Arg(0) == Value(after) && !phi.HasUses() &&
+            user->Arg(0) == Value(after) && user->Arg(1) == Value(after) &&
+            after->Uses() == std::vector<Use>({{user, 0}, {user, 1}, {&phi, 0}}),
+        "self-referencing Phi replacement kept a use of itself or reordered the moved uses");
 }
 
 void TestControlDependentStandaloneLoadStaysTyped() {
@@ -515,19 +548,51 @@ void TestFloatComparisonDescriptorInputs() {
   }
 }
 
+void TestSignedConversionDescriptorInputs() {
+  // 3.75 and -3.75 truncate, the largest float below 2^31 converts exactly, 2^31 and +inf
+  // saturate up, -2^31 and -1e10 saturate down, and -0.0, a denormal and both NaNs read zero.
+  constexpr std::array<std::pair<uint32_t, uint32_t>, 11> inputs = {{
+      {0x40700000u, 3u},          {0xc0700000u, 0xfffffffdu}, {0x4effffffu, 0x7fffff80u},
+      {0x4f000000u, 0x7fffffffu}, {0x7f800000u, 0x7fffffffu}, {0xcf000000u, 0x80000000u},
+      {0xd01502f9u, 0x80000000u}, {0x80000000u, 0u},          {0x00000001u, 0u},
+      {0x7fc00000u, 0u},          {0xffc00000u, 0u}}};
+  Fixture fixture;
+  const auto user = fixture.Emit(
+      ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(2))});
+  const auto converted = fixture.Emit(
+      ValueOpcode::ConvertS32F32, {fixture.Emit(ValueOpcode::BitCastF32U32, {user})});
+  Check(ValidateRuntimeValue(fixture.program, converted),
+        "signed float conversion was rejected as a runtime value");
+  fixture.program.descriptor_sources.push_back(
+      {.dwords = {converted}, .dword_count = 1});
+
+  auto plan = ExtractResourcePlan(fixture.program);
+  for (const auto [bits, expected] : inputs) {
+    const std::array user_data{bits};
+    DescriptorValue result;
+    Check(EvaluateSource(plan, {.user_data = user_data}, 0, result) &&
+              result.dwords[0] == expected,
+          "descriptor signed conversion disagrees with the native conversion");
+  }
+}
+
 void TestSharedIntegerRuntimeDependencies() {
   Fixture fixture;
   const auto lane = fixture.Emit(ValueOpcode::LaneId);
   const auto active =
       fixture.Emit(ValueOpcode::IEqual32, {lane, Value(0u)});
-  auto inactive = lane;
-  for (uint32_t level = 0; level < 36; level++) {
-    const auto left =
-        fixture.Emit(ValueOpcode::IAdd32, {inactive, Value(1u)});
-    const auto right =
-        fixture.Emit(ValueOpcode::IMul32, {inactive, Value(3u)});
-    inactive = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
-  }
+  const auto shared = [&](Value value) {
+    for (uint32_t level = 0; level < 36; level++) {
+      const auto left = fixture.Emit(ValueOpcode::IAdd32, {value, Value(1u)});
+      const auto right = fixture.Emit(ValueOpcode::IMul32, {value, Value(3u)});
+      value = fixture.Emit(ValueOpcode::BitwiseXor32, {left, right});
+    }
+    return value;
+  };
+  Check(ValidateRuntimeValue(fixture.program, shared(Value(42u)),
+                             RuntimeValueType::Integer),
+        "shared uniform integer dependencies were rejected");
+  const auto inactive = shared(lane);
   const auto selected = fixture.Emit(
       ValueOpcode::SelectU32, {active, Value(42u), inactive});
   const auto first =
@@ -555,6 +620,14 @@ void TestSharedIntegerRuntimeDependencies() {
   selected.ResolveInstruction()->SetArg(2, mixed);
   Check(!ValidateRuntimeValue(fixture.program, first, RuntimeValueType::Integer),
         "shared integer dependencies hid a floating-point sibling");
+
+  const auto condition = fixture.Emit(ValueOpcode::IEqual32, {Value(0u), Value(1u)});
+  const auto cyclic = fixture.Emit(ValueOpcode::SelectU32, {condition, Value(1u), Value(0u)});
+  const auto masked = fixture.Emit(ValueOpcode::ReadFirstLane, {cyclic, condition});
+  cyclic.Instruction()->SetArg(2, masked);
+  Check(ValidateRuntimeValue(fixture.program, masked) &&
+            !ValidateRuntimeValue(fixture.program, fixture.Emit(ValueOpcode::IAdd32, {masked, cyclic})),
+        "a completed masked lane read hid a cycle in an unmasked use");
 }
 
 void TestConstantBufferBounds() {
@@ -634,7 +707,8 @@ void TestCompleteWaveReduction() {
     Shift, FetchInactive, BoundControl, Dpp8, MoveExec, UpdateExec,
     Previous, DppSource, CrossExec, CrossRow, CrossSelectorLow,
     CrossSelectorHigh, CrossFetch, CrossBound, CrossSource, FinalExec,
-    Endpoint, EndpointSource, CrossBlock, WrongOperation
+    Endpoint, EndpointSource, CrossBlock, WrongOperation, MixedJoin, MixedRows,
+    Or, Add, SignedMin, SignedMax, And, Xor
   };
   for (const auto test : {Case::Masked, Case::ScalarExec, Case::Wave32,
        Case::Wave32Rows, Case::Wave32Maximum, Case::RowMask, Case::BankMask,
@@ -643,7 +717,8 @@ void TestCompleteWaveReduction() {
        Case::CrossExec, Case::CrossRow, Case::CrossSelectorLow,
        Case::CrossSelectorHigh, Case::CrossFetch, Case::CrossBound,
        Case::CrossSource, Case::FinalExec, Case::Endpoint, Case::EndpointSource,
-       Case::CrossBlock, Case::WrongOperation}) {
+       Case::CrossBlock, Case::WrongOperation, Case::MixedJoin, Case::MixedRows,
+       Case::Or, Case::Add, Case::SignedMin, Case::SignedMax, Case::And, Case::Xor}) {
     Fixture fixture(test == Case::CrossBlock ? 2 : 1);
     const auto source = fixture.Emit(ValueOpcode::LaneId);
     const auto mask = fixture.Emit(ValueOpcode::ULessThan32, {source, Value(19u)});
@@ -659,14 +734,27 @@ void TestCompleteWaveReduction() {
       enabled = fixture.Emit(ValueOpcode::INotEqual32,
           {fixture.Emit(ValueOpcode::BitwiseAnd32, {shifted, Value(1u)}), Value(0u)});
     }
-    // A UMax scan seeds lanes outside EXEC with zero.
-    const bool maximum = test == Case::Wave32Maximum;
-    const uint32_t neutral = maximum ? 0u : UINT32_MAX;
+    // Scans seed lanes outside EXEC with their operation's identity.
+    const auto [operation, neutral] = [&]() -> std::pair<ValueOpcode, uint32_t> {
+      switch (test) {
+        case Case::Wave32Maximum: return {ValueOpcode::UMax32, 0u};
+        case Case::Or: return {ValueOpcode::BitwiseOr32, 0u};
+        case Case::Add: return {ValueOpcode::IAdd32, 0u};
+        case Case::SignedMin: return {ValueOpcode::SMin32, INT32_MAX};
+        case Case::SignedMax: return {ValueOpcode::SMax32, 0x80000000u};
+        case Case::And: return {ValueOpcode::BitwiseAnd32, UINT32_MAX};
+        case Case::Xor: return {ValueOpcode::BitwiseXor32, 0u};
+        case Case::WrongOperation: return {ValueOpcode::ISub32, UINT32_MAX};
+        default: return {ValueOpcode::UMin32, UINT32_MAX};
+      }
+    }();
+    // Mixed cases scan rows with UMin but join the rows (MixedRows) or only combine the
+    // endpoints (MixedJoin) with IAdd.
+    const auto join = test == Case::MixedRows ? ValueOpcode::IAdd32 : operation;
+    const auto last = test == Case::MixedJoin ? ValueOpcode::IAdd32 : join;
     const auto seed = fixture.Emit(ValueOpcode::SelectU32, {mask, source, Value(neutral)});
     auto prefix = fixture.Emit(ValueOpcode::SelectU32, {enabled, seed, source});
     Value preserved;
-    auto operation = maximum ? ValueOpcode::UMax32 : ValueOpcode::UMin32;
-    if (test == Case::WrongOperation) operation = ValueOpcode::BitwiseOr32;
     for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
       DppMoveFlags flags{.control = 0x110u + shift};
       if (shift == 2) {
@@ -698,12 +786,13 @@ void TestCompleteWaveReduction() {
         .x16 = test != Case::CrossRow, .fetch_inactive = test == Case::CrossFetch,
         .bound_control = test != Case::CrossBound});
     const auto cross_write = fixture.Emit(ValueOpcode::SelectU32, {enabled, cross, source});
-    const auto combined = fixture.Emit(operation, {prefix, cross_write});
+    const auto combined = fixture.Emit(join, {prefix, cross_write});
     const auto final = fixture.Emit(ValueOpcode::SelectU32,
         {test == Case::FinalExec ? mask : enabled, combined, prefix});
     const uint32_t result_block = test == Case::CrossBlock ? 1u : 0u;
     // Wave32 reads each half's row endpoint from the scan itself.
-    const bool rows = test == Case::Wave32Rows || test == Case::ScalarExec || maximum;
+    const bool rows = test == Case::Wave32Rows || test == Case::ScalarExec ||
+                      test == Case::Wave32Maximum;
     const auto endpoints = rows ? prefix : final;
     uint32_t low_lane = test == Case::Endpoint ? 30u : 31u;
     if (rows) low_lane = 15u;
@@ -712,7 +801,7 @@ void TestCompleteWaveReduction() {
     const auto high = fixture.Emit(ValueOpcode::ReadLane,
         {test == Case::EndpointSource ? prefix : endpoints, Value(rows ? 31u : 63u)}, 0,
         result_block);
-    const auto result = fixture.Emit(operation, {high, low}, 0, result_block);
+    const auto result = fixture.Emit(last, {high, low}, 0, result_block);
     const auto use = fixture.Emit(ValueOpcode::ReferenceU32, {result}, 0, result_block);
     using Terminator = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind;
     fixture.BlockAt(result_block).terminator.kind = Terminator::Return;
@@ -721,18 +810,20 @@ void TestCompleteWaveReduction() {
       fixture.BlockAt().terminator.kind = Terminator::Branch;
       fixture.BlockAt().terminator.true_block = &fixture.BlockAt(1);
     }
-    ValidateProgram(fixture.program, true);
+    ValidateProgram(fixture.program);
     // The pipeline folds full-EXEC predicates to true before eliminating reads.
     const uint32_t wave_size = test == Case::Wave32 || rows ? 32u : 64u;
     ConstantPropagationPass(fixture.program.blocks, wave_size);
     const auto stats = EliminateReadLane(fixture.program, wave_size);
-    const bool matches = test == Case::Masked || rows;
+    // Each case that sets an operation other than UMin, except WrongOperation, matches.
+    const bool matches = test == Case::Masked || rows ||
+                         (operation != ValueOpcode::UMin32 && test != Case::WrongOperation);
     Check(stats.rewritten_reductions == (matches ? 1u : 0u) && stats.rewritten_reads == 0,
           ("wave reduction proof failed case " + std::to_string(static_cast<unsigned>(test))).c_str());
     if (matches) {
       const auto *reduction = use.Instruction()->Arg(0).ResolveInstruction();
-      Check(reduction->GetOpcode() ==
-                    (maximum ? ValueOpcode::SubgroupUMaxU32 : ValueOpcode::SubgroupUMinU32) &&
+      Check(reduction->GetOpcode() == ValueOpcode::SubgroupReduceU32 &&
+                reduction->Flags<ValueOpcode>() == operation &&
                 reduction->Arg(0).Resolve() == seed.Resolve(),
             "wave reduction changed the neutral-masked input");
       RemoveIdentities(fixture.program);
@@ -746,11 +837,31 @@ void TestCompleteWaveReduction() {
       }
       Check(updates == 2 && preserved.Instruction()->Arg(0).Instruction()->HasUses(),
             "wave reduction destroyed an independently consumed prefix or kept its dead suffix");
-      ValidateProgram(fixture.program, true);
+      ValidateProgram(fixture.program);
     } else {
       Check(use.Instruction()->Arg(0).Resolve() == result,
             "rejected wave reduction proof changed its original result");
     }
+  }
+}
+
+void TestSignedMinDescriptorInputs() {
+  Fixture fixture;
+  const auto user = fixture.Emit(ValueOpcode::GetUserData,
+                                 {Value(static_cast<ScalarReg>(2))});
+  const auto low = fixture.Emit(ValueOpcode::SMin32, {user, Value(2u)});
+  fixture.program.descriptor_sources.push_back(
+      {.dwords = {low}, .dword_count = 1});
+
+  auto plan = ExtractResourcePlan(fixture.program);
+  for (const auto [input, expected] :
+       std::array<std::pair<uint32_t, uint32_t>, 2>{
+           {{7u, 2u}, {0xfffffffdu, 0xfffffffdu}}}) {
+    const std::array user_data{input};
+    DescriptorValue result;
+    Check(EvaluateSource(plan, {.user_data = user_data}, 0, result) &&
+              result.dwords[0] == expected,
+          "descriptor signed minimum compared unsigned");
   }
 }
 
@@ -807,7 +918,7 @@ void TestControlFlowValueSurvivesReadLaneFolding() {
 
   Check(entry_info.condition == Value(true),
         "folded branch condition did not survive identity removal");
-  ValidateProgram(fixture.program, true);
+  ValidateProgram(fixture.program);
 }
 
 void TestDeadPhiCyclesAndPlanningRoots() {
@@ -859,17 +970,11 @@ void TestUndefinedRuntimeValueFails() {
 
 namespace Common {
 
-int DbgExitIfHandler(const char *, const char *, int) { return 1; }
+void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 
-int DbgExitHandler(const char *, int, std::string_view text) {
+void DbgExitHandler(const char *, int, std::string_view text) {
   throw std::runtime_error(std::string(text));
 }
-
-int DbgExitHandler(const char *, int, fmt::text_style, std::string_view text) {
-  throw std::runtime_error(std::string(text));
-}
-
-void DbgExit(int) { std::abort(); }
 
 } // namespace Common
 
@@ -884,10 +989,13 @@ int main() {
     TestCarryAndBitFields();
     TestInvariantAndDivergentPhi();
     TestOperandMutationLifecycle();
+    TestReplacementKeepsUseOrder();
     TestControlDependentStandaloneLoadStaysTyped();
     TestRuntime64BitDescriptorOps();
     TestUniformFirstLaneSamplerLod();
     TestFloatComparisonDescriptorInputs();
+    TestSignedConversionDescriptorInputs();
+    TestSignedMinDescriptorInputs();
     TestSharedIntegerRuntimeDependencies();
     TestConstantBufferBounds();
     TestReadLaneElimination();

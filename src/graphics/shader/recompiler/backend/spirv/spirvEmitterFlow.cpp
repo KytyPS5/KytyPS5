@@ -63,7 +63,8 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	}
 	if (kind == IR::StageInputKind::VertexIndex || kind == IR::StageInputKind::InstanceIndex ||
 	    kind == IR::StageInputKind::InvocationId || kind == IR::StageInputKind::PrimitiveId ||
-	    kind == IR::StageInputKind::Layer || kind == IR::StageInputKind::SampleId) {
+	    kind == IR::StageInputKind::Layer || kind == IR::StageInputKind::SampleId ||
+	    kind == IR::StageInputKind::BaseVertex || kind == IR::StageInputKind::BaseInstance) {
 		const auto value = state.builder.AllocateId();
 		const auto bits  = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, TypeI32(state), value, variable);
@@ -571,8 +572,12 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto data = ctx.Arg(inst, 0);
 		if (exp.kind == IR::ExportTargetKind::Primitive) {
 			if (state.program.stage == ShaderType::Mesh) {
-				state.builder.AddFunction(spv::OpStore, MeshPrimitivePointer(state),
-				                          ExportRawComponent(ctx, data, 0));
+				for (uint32_t component = 0; component < state.mesh_primitive_data.size(); ++component) {
+					if (state.mesh_primitive_data[component] && (exp.en & (1u << component))) {
+						state.builder.AddFunction(spv::OpStore, MeshPrimitivePointer(state, component),
+						                          ExportRawComponent(ctx, data, component));
+					}
+				}
 			}
 			return;
 		}
@@ -777,10 +782,21 @@ uint32_t EmitLaneId(EmitterState& state) {
 uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state  = ctx.state;
 	const auto index  = inst.Arg(0).U32();
-	if (state.program.stage != ShaderType::Mesh || index >= IR::PushData::MeshDrawDwordCount) {
+	const auto count  = state.mesh_payload != 0 ? IR::PushData::MeshTaskPayloadDwordCount
+	                                            : IR::PushData::MeshDrawDwordCount;
+	if (state.program.stage != ShaderType::Mesh || index >= count) {
 		ctx.Fail(inst, "invalid mesh draw parameter");
 	}
-	return EmitPushDataLoad(state, ConstantU32(state, index));
+	if (state.mesh_payload == 0) {
+		return EmitPushDataLoad(state, ConstantU32(state, index));
+	}
+	const auto pointer = state.builder.AllocateId();
+	const auto value   = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassTaskPayloadWorkgroupEXT),
+	    pointer, state.mesh_payload, ConstantU32(state, index));
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+	return value;
 }
 
 uint32_t EmitGetUserData(EmitterState& state, IR::ScalarReg reg) {
@@ -886,26 +902,32 @@ uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 }
 
-template <spv::Op Reduce, auto Combine>
-static uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
+uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	using Op = IR::ValueOpcode;
+	const auto [reduce, combine] =
+	    [&]() -> std::pair<spv::Op, uint32_t (*)(EmitterState&, uint32_t, uint32_t)> {
+		switch (inst.Flags<Op>()) {
+			case Op::IAdd32: return {spv::OpGroupNonUniformIAdd, EmitIAdd32};
+			case Op::SMin32: return {spv::OpGroupNonUniformSMin, EmitSMin32};
+			case Op::SMax32: return {spv::OpGroupNonUniformSMax, EmitSMax32};
+			case Op::UMin32: return {spv::OpGroupNonUniformUMin, EmitUMin32};
+			case Op::UMax32: return {spv::OpGroupNonUniformUMax, EmitUMax32};
+			case Op::BitwiseAnd32: return {spv::OpGroupNonUniformBitwiseAnd, EmitBitwiseAnd32};
+			case Op::BitwiseOr32: return {spv::OpGroupNonUniformBitwiseOr, EmitBitwiseOr32};
+			case Op::BitwiseXor32: return {spv::OpGroupNonUniformBitwiseXor, EmitBitwiseXor32};
+			default: ctx.Fail(inst, "has an unsupported reduction");
+		}
+	}();
 	auto& state = ctx.state;
-	auto value = ctx.Arg(inst, 0);
+	auto  value = ctx.Arg(inst, 0);
 	if (ctx.other_half != nullptr) {
-		value = Combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
+		value = combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
 	const auto result = state.builder.AllocateId();
-	state.builder.AddFunction(Reduce, TypeU32(state), result,
+	state.builder.AddFunction(reduce, TypeU32(state), result,
 	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
 	                          value);
 	return result;
-}
-
-uint32_t EmitSubgroupUMinU32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return EmitSubgroupReduceU32<spv::OpGroupNonUniformUMin, EmitUMin32>(ctx, inst);
-}
-
-uint32_t EmitSubgroupUMaxU32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return EmitSubgroupReduceU32<spv::OpGroupNonUniformUMax, EmitUMax32>(ctx, inst);
 }
 
 uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -987,10 +1009,18 @@ uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.RequireCapability(spv::CapabilityShaderClockKHR);
 	const auto clock =
 	    Unary(state, spv::OpReadClockKHR, TypeU64(state), ConstantU32(state, spv::ScopeDevice));
-	// S_MEMREALTIME counts at 100 MHz. Shift the host clock by the most bits that keep its tick at
-	// most 15000 ps (2/3 of 100 MHz): 1 GHz shifts by 3 to 125 MHz; 100 MHz and slower stay.
-	const uint32_t shift = std::bit_width(7500u / period);
-	return EmitShiftRightLogical64(ctx, clock, IR::Value(shift));
+	// S_MEMREALTIME counts at 100 MHz. Divide the host clock by its rate over 100 MHz, rounded:
+	// 1 GHz by 10; under 150 MHz stays. The high word of clock * ceil(2^64 / divisor) is the
+	// quotient or one above it, without a 64-bit division.
+	const uint32_t divisor = (10000u + period / 2u) / period;
+	if (divisor <= 1u) {
+		return clock;
+	}
+	const auto u64     = TypeU64(state);
+	const auto pair    = state.builder.Type(spv::OpTypeStruct, u64, u64);
+	const auto magic   = ConstantU64(state, ~uint64_t {0} / divisor + 1u);
+	const auto product = Binary(state, spv::OpUMulExtended, pair, clock, magic);
+	return EmitNative<spv::OpCompositeExtract, IR::Type::U64>(state, product, 1u);
 }
 
 void EmitUnreachable(ValueEmitContext& ctx, const IR::Inst& inst) {

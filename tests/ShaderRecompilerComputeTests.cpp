@@ -50307,9 +50307,10 @@ GraphicsCase GraphicsDsOrderedCountSkipsHelperLanes() {
   return test;
 }
 
-GraphicsCase GraphicsDppQuadPermReadsHelperLanes() {
+GraphicsCase GraphicsDppQuadPermReadsHelperLanes(bool bound_mov) {
   using O = ShaderOpcode;
   constexpr u32 DppOperand = 250;
+  constexpr u32 NegativeOne = 243;
   constexpr u32 BoundCtrl = 1u << 19u;
   constexpr u32 QuadLane0 = 0x00;
   constexpr u32 QuadLane1 = 0x55;
@@ -50320,8 +50321,9 @@ GraphicsCase GraphicsDppQuadPermReadsHelperLanes() {
   code.push_back(EncodeVintrp(0x01, 2, 0, 0, 1));
   code.push_back(EncodeVop1(0x0c, 2, Vgpr(2)));
   code.push_back(EncodeVop1(0x05, 2, Vgpr(2)));
+  if (!bound_mov) code.push_back(EncodeVop1(0x01, 3, NegativeOne));
   code.push_back(EncodeVop1(0x01, 3, DppOperand));
-  code.push_back(EncodeVop1Dpp(2, QuadLane0) | BoundCtrl);
+  code.push_back(EncodeVop1Dpp(2, QuadLane0) | (bound_mov ? BoundCtrl : 0u));
   code.push_back(EncodeVop2(0x04, 4, DppOperand, 3));
   code.push_back(EncodeVop2Dpp(2, QuadLane1) | BoundCtrl);
   code.push_back(EncodeExp0(0x00, 0xf));
@@ -50329,7 +50331,7 @@ GraphicsCase GraphicsDppQuadPermReadsHelperLanes() {
   AppendEnd(&code);
 
   GraphicsCase test;
-  test.name = "GraphicsDppQuadPermReadsHelperLanes";
+  test.name = bound_mov ? "GraphicsDppQuadPermReadsHelperLanes" : "GraphicsDppQuadPermWritesFromHelperLanes";
   test.fragment_code = std::move(code);
   CoverOnePixelOfQuad(&test);
   test.vertices[2] = 0x00000000u;
@@ -58641,7 +58643,8 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(false));
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(true));
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
-    RunGraphicsCase(&vulkan, GraphicsDppQuadPermReadsHelperLanes());
+    RunGraphicsCase(&vulkan, GraphicsDppQuadPermReadsHelperLanes(true));
+    RunGraphicsCase(&vulkan, GraphicsDppQuadPermReadsHelperLanes(false));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {

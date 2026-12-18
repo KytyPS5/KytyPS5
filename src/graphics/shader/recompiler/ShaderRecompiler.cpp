@@ -711,4 +711,38 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	return result;
 }
 
+void DescribeFatalShader(const FatalShader&                                shader,
+                         const std::function<void(std::string_view text)>& write) {
+	write(fmt::format("--- Shader ---\nShaderRecompiler {} decoded RDNA2: hash=0x{:016x}\n",
+	                  StageName(shader.stage), shader.hash));
+	if (shader.code.empty()) {
+		return;
+	}
+	Decoder::Program decoded;
+	if (!shader.back_code.empty() || shader.stage == ShaderType::Local) {
+		decoded = Decoder::DecodeFrontProgram(shader.code);
+	} else {
+		Decoder::DecodeProgram(shader.code, decoded);
+	}
+	write(Decoder::ProgramToString(decoded));
+	if (!shader.back_code.empty()) {
+		Decoder::Program back;
+		Decoder::DecodeProgram(shader.back_code, back);
+		const auto back_pc = static_cast<uint32_t>(decoded.code.size() * sizeof(uint32_t));
+		for (auto& inst: back.instructions) {
+			inst.pc += back_pc;
+			inst.branch_target += back_pc;
+		}
+		write("back half:\n" + Decoder::ProgramToString(back));
+	}
+}
+
+static void DescribeFatalShaderContext(const void* context) {
+	DescribeFatalShader(*static_cast<const FatalShader*>(context),
+	                    [](std::string_view text) { Log::WriteToConsoleAndLog(text); });
+}
+
+FatalShaderScope::FatalShaderScope(const FatalShader& shader)
+    : m_shader(shader), m_context(DescribeFatalShaderContext, &m_shader) {}
+
 } // namespace Libs::Graphics::ShaderRecompiler

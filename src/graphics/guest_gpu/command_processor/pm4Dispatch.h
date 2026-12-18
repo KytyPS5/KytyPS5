@@ -25,6 +25,7 @@ extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>  g_cp_op_custom_func;
 // Draw, state and command-buffer control packets keep the draw window; every other packet may
 // write guest memory or tell the guest CPU that earlier work ran.
 extern const std::array<bool, 256>                        g_cp_op_keeps_draw_window;
+extern const std::array<bool, 256>                        g_cp_op_keeps_label_write;
 
 uint32_t HwShSetPsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
 uint32_t HwShSetGsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);

@@ -240,6 +240,13 @@ void CommandProcessor::WaitForRewind(bool valid) {
 	}
 }
 
+void CommandProcessor::RememberLabelWrite(uint64_t address, const void* value, uint64_t size) {
+	if (size <= sizeof(m_label_write.value)) {
+		m_label_write = {address, size};
+		std::memcpy(&m_label_write.value, value, size);
+	}
+}
+
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
 	switch (func) {
 		case 0: return true;
@@ -262,6 +269,14 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	const auto offset = reinterpret_cast<uint64_t>(addr) - m_label_write.address;
+	if (offset < m_label_write.size && sizeof(T) <= m_label_write.size - offset) {
+		const auto own_value = static_cast<T>(m_label_write.value >> (offset * 8u));
+		if (TestWaitRegMemValue(own_value, ref, mask, func)) {
+			return;
+		}
+	}
+	m_label_write = {};
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
 		SuspendPm4();
 	}
@@ -304,6 +319,9 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	if (!write_one_address) {
+		RememberLabelWrite(dst, src, uint64_t {dw_num} * sizeof(uint32_t));
+	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -557,6 +575,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		~ExecutionScope() { g_current_execution = nullptr; }
 	} execution_scope(execution);
 
+	m_label_write = {};
 	ProcessPm4(execution);
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
 	                                        : Pm4ProcessResult::Blocked;
@@ -633,6 +652,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
+		}
+		if (!g_cp_op_keeps_label_write[opcode]) {
+			m_label_write = {};
 		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
@@ -885,6 +907,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
+	m_label_write = {};
 	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
 }
 
@@ -954,6 +977,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
+		RememberLabelWrite(vaddr, value, size);
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {

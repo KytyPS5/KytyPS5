@@ -795,13 +795,7 @@ static void DispatchPendingSignals(Pthread thread, RunHandler run_handler) {
 			}
 		}
 		g_guest_signals_blocked = false;
-		for (int signum = 0; !pending && signum < static_cast<int>(std::size(g_exception_handlers));
-		     signum++) {
-			if (PthreadTakePendingSignal(thread, signum)) {
-				PthreadQueuePendingSignal(thread, signum);
-				pending = true;
-			}
-		}
+		pending                 = pending || PthreadHasAnyPendingSignal(thread);
 	}
 }
 
@@ -1108,6 +1102,7 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 	auto* handler = reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum]);
 	if (handler != nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const auto guest_thread_id        = PthreadGetGuestThreadId(thread);
 		const auto target_thread_id       = PthreadGetHostThreadId(thread);
 		auto*      nt_queue_apc_thread_ex = GetNtQueueApcThreadEx();
 		if (target_thread_id == 0 || nt_queue_apc_thread_ex == nullptr) {
@@ -1122,7 +1117,7 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 				return KERNEL_ERROR_ESRCH;
 			}
 		}
-		if (!PthreadQueuePendingSignal(thread, signum)) {
+		if (!PthreadQueuePendingSignal(thread, signum, guest_thread_id)) {
 			if (target_thread != nullptr) {
 				CloseHandle(target_thread);
 			}
@@ -1174,7 +1169,7 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 			return KERNEL_ERROR_EINVAL;
 		}
 
-		if (!PthreadQueuePendingSignal(thread, signum)) {
+		if (!PthreadQueuePendingSignal(thread, signum, PthreadGetGuestThreadId(thread))) {
 			return KERNEL_ERROR_ESRCH;
 		}
 		if (!PthreadKillHost(thread, Common::HostException::GuestSignalDispatchSignal())) {

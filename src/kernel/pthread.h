@@ -110,8 +110,9 @@ void KYTY_SYSV_ABI    PthreadYield();
 int KYTY_SYSV_ABI     PthreadGetthreadid();
 int KYTY_SYSV_ABI     PthreadGetaffinity(Pthread thread, KernelCpumask* mask);
 uint64_t              PthreadGetHostThreadId(Pthread thread);
+int                   PthreadGetGuestThreadId(Pthread thread);
 void                  PthreadWakeForSignal(Pthread thread);
-bool                  PthreadQueuePendingSignal(Pthread thread, int signum);
+bool                  PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id);
 bool                  PthreadHasPendingSignal(Pthread thread, int signum);
 bool                  PthreadTakePendingSignal(Pthread thread, int signum);
 bool                  PthreadHasAnyPendingSignal(Pthread thread);
@@ -131,36 +132,18 @@ bool PthreadKillHost(Pthread thread, int host_signal);
 int PthreadGetPriorityForKernel(Pthread thread);
 int PthreadGetCurrentPriorityForKernel();
 
-struct InterruptedWait {
-	void (*leave)(void* wait);
-	void* wait;
-};
-
-inline thread_local InterruptedWait* g_interrupted_wait = nullptr;
-
 class GuestSignalBlock {
 public:
 	GuestSignalBlock(): m_blocked(BlockGuestSignals()) {}
 	~GuestSignalBlock() { RestoreGuestSignals(m_blocked); }
 
-	template <typename Unlock, typename Lock, typename Leave>
-	void RunPending(Unlock unlock, Lock lock, Leave leave) const {
-		if (!m_blocked && PthreadHasAnyPendingSignal(PthreadSelfOrNull())) {
-			unlock();
-			auto leave_locked = [&] {
-				lock();
-				leave();
-				unlock();
-			};
-			InterruptedWait wait {
-			    [](void* function) { (*static_cast<decltype(leave_locked)*>(function))(); },
-			    &leave_locked};
-			g_interrupted_wait = &wait;
-			RestoreGuestSignals(false);
-			g_interrupted_wait = nullptr;
-			BlockGuestSignals();
-			lock();
-		}
+	[[nodiscard]] bool Pending() const {
+		return !m_blocked && PthreadHasAnyPendingSignal(PthreadSelfOrNull());
+	}
+
+	void RunPending() const {
+		RestoreGuestSignals(m_blocked);
+		BlockGuestSignals();
 	}
 
 	KYTY_CLASS_NO_COPY(GuestSignalBlock);

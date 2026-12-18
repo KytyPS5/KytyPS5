@@ -395,7 +395,7 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic<PthreadState> state {PthreadState::Retired};
-	uint64_t              host_thread_id;
+	std::atomic<uint64_t>     host_thread_id;
 	uintptr_t             guest_host_rbx;
 	uintptr_t             guest_host_rsp;
 	uintptr_t             guest_host_rbp;
@@ -406,6 +406,19 @@ struct PthreadPrivate {
 	uintptr_t guest_host_gs8;
 	uintptr_t guest_host_gs10;
 #endif
+};
+
+class NativeThreadLock {
+public:
+	explicit NativeThreadLock(Pthread thread): m_lock(thread->native_mutex) {}
+
+	KYTY_CLASS_NO_COPY(NativeThreadLock);
+
+	void unlock() { m_lock.unlock(); }
+
+private:
+	GuestSignalBlock             m_block;
+	std::unique_lock<std::mutex> m_lock;
 };
 
 static PthreadAttrPrivate* GetPthreadAttrValue(const PthreadAttr* attr, const char* func_name) {
@@ -1251,22 +1264,8 @@ static void NativeMutexRemoveWaiter(PthreadMutexPrivate* mutex,
 	}
 }
 
-static void NativeMutexPassOn(PthreadMutexPrivate* mutex) {
-	if (auto* waiter = mutex->first_waiter) {
-		NativeMutexRemoveWaiter(mutex, waiter);
-		// Transfer ownership in FIFO order before waking the selected waiter.
-		mutex->owner = waiter->thread;
-		mutex->count = 1;
-		waiter->cv.notify_one();
-	} else {
-		mutex->owner = nullptr;
-		mutex->count = 0;
-	}
-}
-
-static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_us) {
-	EXIT_IF(mutex == nullptr);
-
+static int NativeMutexLockOnce(PthreadMutexPrivate*                  mutex,
+                               std::chrono::steady_clock::time_point deadline) {
 	auto* self = g_pthread_self;
 	EXIT_NOT_IMPLEMENTED(self == nullptr);
 
@@ -1289,7 +1288,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		mutex->count = 1;
 		return OK;
 	}
-	if (timeout_us != nullptr && *timeout_us == 0) {
+	if (std::chrono::steady_clock::now() >= deadline) {
 		return ETIMEDOUT;
 	}
 
@@ -1305,11 +1304,7 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		mutex->first_waiter = &waiter;
 	}
 	mutex->last_waiter = &waiter;
-	const auto deadline = timeout_us != nullptr
-	                          ? std::chrono::steady_clock::now() +
-	                                std::chrono::microseconds(*timeout_us)
-	                          : std::chrono::steady_clock::time_point::max();
-	int result = OK;
+	int result         = OK;
 	while (mutex->owner != self) {
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		if (auto* hook = g_test_mutex_wait_hook.load()) {
@@ -1324,17 +1319,27 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		}
 		waiter.cv.wait_until(lock, std::min(deadline, now +
 		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
-		block.RunPending([&lock] { lock.unlock(); }, [&lock] { lock.lock(); },
-		                 [mutex, self, &waiter] {
-			                 if (mutex->owner == self) {
-				                 NativeMutexPassOn(mutex);
-			                 } else {
-				                 NativeMutexRemoveWaiter(mutex, &waiter);
-			                 }
-		                 });
+		if (mutex->owner != self && block.Pending()) {
+			NativeMutexRemoveWaiter(mutex, &waiter);
+			result = EINTR;
+			break;
+		}
 	}
 	lock.unlock();
 	pthread_setcancelstate(previous_cancel_state, nullptr);
+	return result;
+}
+
+static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_us) {
+	EXIT_IF(mutex == nullptr);
+
+	const auto deadline = timeout_us != nullptr ? std::chrono::steady_clock::now() +
+	                                                  std::chrono::microseconds(*timeout_us)
+	                                            : std::chrono::steady_clock::time_point::max();
+	int        result   = EINTR;
+	while (result == EINTR) {
+		result = NativeMutexLockOnce(mutex, deadline);
+	}
 	return result;
 }
 
@@ -1390,7 +1395,16 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
 		return OK;
 	}
 
-	NativeMutexPassOn(mutex);
+	if (auto* waiter = mutex->first_waiter) {
+		NativeMutexRemoveWaiter(mutex, waiter);
+		// Transfer ownership in FIFO order before waking the selected waiter.
+		mutex->owner = waiter->thread;
+		mutex->count = 1;
+		waiter->cv.notify_one();
+	} else {
+		mutex->owner = nullptr;
+		mutex->count = 0;
+	}
 
 	return OK;
 }
@@ -2432,8 +2446,12 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 		} else {
 			rwlock->cv.wait_for(lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
 		}
-		block.RunPending([&lock] { lock.unlock(); }, [&lock] { lock.lock(); },
-		                 unregister_writer_wait);
+		if (block.Pending()) {
+			unregister_writer_wait();
+			lock.unlock();
+			block.RunPending();
+			lock.lock();
+		}
 	}
 }
 
@@ -2914,7 +2932,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	if (usec == 0) {
 		result = ETIMEDOUT;
 	} else {
-		while (!ready()) {
+		bool interrupted = false;
+		while (!ready() && !interrupted) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= deadline) {
 				break;
@@ -2926,12 +2945,10 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			                            : std::chrono::steady_clock::duration(
 			                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
 			thread->cond_cv.wait_for(cond_lock, poll);
-			block->RunPending([&cond_lock] { cond_lock.unlock(); },
-			                  [&cond_lock] { cond_lock.lock(); },
-			                  [cond_value, thread] { CondRemoveWaiter(cond_value, thread); });
+			interrupted = block->Pending();
 		}
 
-		result = (ready() ? OK : ETIMEDOUT);
+		result = (ready() || interrupted ? OK : ETIMEDOUT);
 	}
 	CondRemoveWaiter(cond_value, thread);
 	cond_lock.unlock();
@@ -2998,7 +3015,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
-	while (!ready()) {
+	bool interrupted = false;
+	while (!ready() && !interrupted) {
 		const auto now = std::chrono::steady_clock::now();
 		if (now >= deadline) {
 			break;
@@ -3010,11 +3028,10 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		                            : std::chrono::steady_clock::duration(
 		                                  std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
 		thread->cond_cv.wait_for(cond_lock, poll);
-		block->RunPending([&cond_lock] { cond_lock.unlock(); }, [&cond_lock] { cond_lock.lock(); },
-		                  [cond_value, thread] { CondRemoveWaiter(cond_value, thread); });
+		interrupted = block->Pending();
 	}
 
-	result = (ready() ? OK : ETIMEDOUT);
+	result = (ready() || interrupted ? OK : ETIMEDOUT);
 	CondRemoveWaiter(cond_value, thread);
 	cond_lock.unlock();
 	block.reset();
@@ -3072,10 +3089,8 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
-	while (!ready()) {
+	while (!ready() && !block->Pending()) {
 		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
-		block->RunPending([&cond_lock] { cond_lock.unlock(); }, [&cond_lock] { cond_lock.lock(); },
-		                  [cond_value, thread] { CondRemoveWaiter(cond_value, thread); });
 	}
 	CondRemoveWaiter(cond_value, thread);
 	cond_lock.unlock();
@@ -3104,7 +3119,15 @@ Pthread PthreadSelfOrNull() {
 }
 
 uint64_t PthreadGetHostThreadId(Pthread thread) {
-	return thread != nullptr ? thread->host_thread_id : 0;
+	return thread != nullptr ? thread->host_thread_id.load() : 0;
+}
+
+int PthreadGetGuestThreadId(Pthread thread) {
+	if (thread == nullptr) {
+		return 0;
+	}
+	NativeThreadLock lock(thread);
+	return thread->guest.thread_id;
 }
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -3113,7 +3136,7 @@ bool PthreadKillHost(Pthread thread, int host_signal) {
 	if (thread == nullptr) {
 		return false;
 	}
-	std::lock_guard lock(thread->native_mutex);
+	NativeThreadLock lock(thread);
 	if (thread->state != PthreadState::Running) {
 		return false;
 	}
@@ -3122,17 +3145,21 @@ bool PthreadKillHost(Pthread thread, int host_signal) {
 }
 #endif
 
-bool PthreadQueuePendingSignal(Pthread thread, int signum) {
+bool PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id) {
 	if (thread == nullptr || signum < 0 || signum >= 64) {
 		return false;
 	}
 
 	const auto mask = 1ull << static_cast<uint32_t>(signum);
-	thread->pending_signal_mask.fetch_or(mask);
-	if (thread->state != PthreadState::Running) {
-		thread->pending_signal_mask.fetch_and(~mask);
+	if (thread == g_pthread_self) {
+		thread->pending_signal_mask.fetch_or(mask);
+		return true;
+	}
+	NativeThreadLock lock(thread);
+	if (thread->state != PthreadState::Running || thread->guest.thread_id != guest_thread_id) {
 		return false;
 	}
+	thread->pending_signal_mask.fetch_or(mask);
 	return true;
 }
 
@@ -3216,7 +3243,7 @@ static void CleanupThread(void* arg) {
 
 	// Guest signal handlers stop here: they would run on freed TLS.
 	{
-		std::lock_guard lock(thread->native_mutex);
+		NativeThreadLock lock(thread);
 		thread->state = PthreadState::Exiting;
 	}
 	Loader::RuntimeLinker::DeleteThreadTls();
@@ -3299,7 +3326,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 	PRINT_NAME_ENABLE(false);
 
 	auto* created_thread = pthread_pool->Create();
-	std::unique_lock native_lock(created_thread->native_mutex);
+	NativeThreadLock native_lock(created_thread);
 	*thread = created_thread;
 
 	if (created_thread->attr != nullptr) {
@@ -3328,6 +3355,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->entry           = entry;
 		created_thread->arg             = arg;
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
+		created_thread->host_thread_id  = 0;
 		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
@@ -3392,12 +3420,14 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 	if (!joining.owns_lock()) {
 		return KERNEL_ERROR_EOPNOTSUPP;
 	}
-	std::unique_lock native_lock(thread->native_mutex);
-	if (thread->state == PthreadState::Retired) {
-		return KERNEL_ERROR_ESRCH;
+	pthread_t native_thread {};
+	{
+		NativeThreadLock lock(thread);
+		if (thread->state == PthreadState::Retired) {
+			return KERNEL_ERROR_ESRCH;
+		}
+		native_thread = thread->p;
 	}
-	const auto native_thread = thread->p;
-	native_lock.unlock();
 
 	int result = pthread_join(native_thread, value);
 
@@ -3429,7 +3459,7 @@ int KYTY_SYSV_ABI PthreadCancel(Pthread thread) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	std::lock_guard lock(thread->native_mutex);
+	NativeThreadLock lock(thread);
 	if (thread->state != PthreadState::Running) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -3553,7 +3583,7 @@ int KYTY_SYSV_ABI PthreadSetprio(Pthread thread, int prio) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	std::lock_guard lock(thread->native_mutex);
+	NativeThreadLock lock(thread);
 	if (thread->state != PthreadState::Running) {
 		return KERNEL_ERROR_ESRCH;
 	}
@@ -3594,10 +3624,6 @@ void KYTY_SYSV_ABI PthreadTestcancel() {
 
 void KYTY_SYSV_ABI PthreadExit(void* value) {
 	PRINT_NAME();
-
-	if (auto* wait = std::exchange(g_interrupted_wait, nullptr)) {
-		wait->leave(wait->wait);
-	}
 
 #if defined(__x86_64__) || defined(_M_X64)
 	if (g_guest_entry_return_rsp != 0) {
@@ -4058,8 +4084,11 @@ int KYTY_SYSV_ABI pthread_once(void* once_control, void(KYTY_SYSV_ABI* init_rout
 					while (once->state == PTHREAD_ONCE_WAIT) {
 						g_pthread_once_cv.wait_for(
 						    lock, std::chrono::microseconds(LibKernel::SIGNAL_APC_POLL_MICROS));
-						block.RunPending([&lock] { lock.unlock(); }, [&lock] { lock.lock(); },
-						                 [] {});
+						if (block.Pending()) {
+							lock.unlock();
+							block.RunPending();
+							lock.lock();
+						}
 					}
 					break;
 				default: return POSIX_EINVAL;

@@ -174,6 +174,57 @@ GamepadTouchPadState                         g_gamepad_touchpad;
 std::mutex                                   g_touchpad_mutex;
 std::unordered_map<int, std::array<bool, 2>> g_pad_trigger_pressed;
 
+constexpr uint64_t PAD_QUIT_HOLD_MS = 1000;
+
+class PadChord {
+public:
+	PadChord(uint32_t buttons, uint64_t hold_ms): m_buttons(buttons), m_hold_ms(hold_ms) {}
+
+	bool Update(uint32_t held, uint64_t now_ms) {
+		if (m_buttons == 0 || (held & m_buttons) != m_buttons) {
+			m_held  = false;
+			m_fired = false;
+			return false;
+		}
+		if (!m_held) {
+			m_held     = true;
+			m_start_ms = now_ms;
+		}
+		if (m_fired || now_ms - m_start_ms < m_hold_ms) {
+			return false;
+		}
+		m_fired = true;
+		return true;
+	}
+
+	[[nodiscard]] int Wait(uint64_t now_ms) const {
+		if (!m_held || m_fired) {
+			return -1;
+		}
+		const uint64_t due = m_start_ms + m_hold_ms;
+		return now_ms < due ? static_cast<int>(due - now_ms) : 0;
+	}
+
+private:
+	uint32_t m_buttons  = 0;
+	uint64_t m_hold_ms  = 0;
+	uint64_t m_start_ms = 0;
+	bool     m_held     = false;
+	bool     m_fired    = false;
+};
+
+struct PadShortcuts {
+	uint32_t held = 0;
+	PadChord quit;
+	PadChord fullscreen;
+};
+
+static_assert(SDL_GAMEPAD_BUTTON_COUNT <= 32);
+
+uint32_t                              g_quit_chord       = 0;
+uint32_t                              g_fullscreen_chord = 0;
+std::unordered_map<int, PadShortcuts> g_pad_shortcuts;
+
 constexpr float TOUCHPAD_SWIPE_MS      = 200.0f;
 constexpr int   TOUCHPAD_SWIPE_POLL_MS = 8;
 
@@ -215,6 +266,33 @@ bool Conflicts(const Binding& first, const Binding& second) {
 	return first.control == second.control ||
 	       (first.key != SDLK_UNKNOWN && first.key == second.key) ||
 	       (first.mouse_button != 0 && first.mouse_button == second.mouse_button);
+}
+
+uint32_t PadChordFromName(std::string_view name) {
+	uint32_t buttons = 0;
+	for (;;) {
+		const auto split  = name.find('+');
+		const auto button = name.substr(0, split);
+		const auto source =
+		    std::find_if(PAD_SOURCES.begin(), PAD_SOURCES.end(),
+		                 [button](const auto& item) { return item.name == button; });
+		if (source == PAD_SOURCES.end() || source->button < 0) {
+			return 0;
+		}
+		buttons |= 1u << static_cast<uint32_t>(source->button);
+		if (split == std::string_view::npos) {
+			return buttons;
+		}
+		name.remove_prefix(split + 1);
+	}
+}
+
+uint32_t ConfigPadChord(const std::string& name) {
+	const uint32_t buttons = PadChordFromName(name);
+	if (buttons == 0) {
+		EXIT("Invalid gamepad shortcut: %s\n", name.c_str());
+	}
+	return buttons;
 }
 
 class InputMap {
@@ -697,6 +775,15 @@ int PollGamepadTouchPad(uint64_t now_ms) {
 } // namespace
 
 void HostInputPadButton(int id, int button, bool down) {
+	if ((g_quit_chord != 0 || g_fullscreen_chord != 0) && button >= 0 &&
+	    button < SDL_GAMEPAD_BUTTON_COUNT) {
+		auto& pad = g_pad_shortcuts
+		                .try_emplace(id, PadShortcuts {0, PadChord(g_quit_chord, PAD_QUIT_HOLD_MS),
+		                                               PadChord(g_fullscreen_chord, 0)})
+		                .first->second;
+		const uint32_t bit = 1u << static_cast<uint32_t>(button);
+		pad.held           = down ? pad.held | bit : pad.held & ~bit;
+	}
 	const auto  source = InputMap::SourceFromButton(button);
 	const auto& map    = GetInputMap();
 	ApplyPadControl(id, map.PadControl(source), source, down);
@@ -725,6 +812,7 @@ void HostInputPadTrigger(int id, bool left, int value) {
 
 void HostInputDisconnectGamepad(int id) {
 	g_pad_trigger_pressed.erase(id);
+	g_pad_shortcuts.erase(id);
 	HostInputDisconnectGamepadTouchPad(id);
 }
 
@@ -736,6 +824,10 @@ void HostInputRemapGamepad(int id) {
 
 void HostInputInit(SDL_Window* window) {
 	GetInputMap();
+	if (Config::GamepadShortcutsEnabled()) {
+		g_quit_chord       = ConfigPadChord(Config::GetGamepadQuitChord());
+		g_fullscreen_chord = ConfigPadChord(Config::GetGamepadFullscreenChord());
+	}
 	g_mouse_window = window;
 	if (Config::HideCursorEnabled()) {
 		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
@@ -744,6 +836,9 @@ void HostInputInit(SDL_Window* window) {
 
 void HostInputShutdown() {
 	g_pad_trigger_pressed.clear();
+	g_pad_shortcuts.clear();
+	g_quit_chord       = 0;
+	g_fullscreen_chord = 0;
 	HostInputSetTouchPadMode(false);
 	int gamepad_touch_id = -1;
 	{
@@ -1022,6 +1117,11 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	if (const int swipe_timeout = PollTouchPadSwipe(SDL_GetTicks()); swipe_timeout >= 0) {
 		timeout = timeout < 0 ? swipe_timeout : std::min(timeout, swipe_timeout);
 	}
+	for (const auto& [id, pad]: g_pad_shortcuts) {
+		if (const int quit_timeout = pad.quit.Wait(SDL_GetTicks()); quit_timeout >= 0) {
+			timeout = timeout < 0 ? quit_timeout : std::min(timeout, quit_timeout);
+		}
+	}
 	timeout              = timeout < 0 ? max_wait_ms : std::min(timeout, max_wait_ms);
 	const bool has_event = SDL_WaitEventTimeout(event, timeout);
 
@@ -1043,6 +1143,21 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		CenterMouseStick();
 	}
 	return has_event;
+}
+
+HostInputShortcut HostInputPollPadShortcut() {
+	const auto now_ms   = SDL_GetTicks();
+	auto       shortcut = HostInputShortcut::None;
+	for (auto& [id, pad]: g_pad_shortcuts) {
+		const bool quit       = pad.quit.Update(pad.held, now_ms);
+		const bool fullscreen = pad.fullscreen.Update(pad.held, now_ms);
+		if (quit) {
+			shortcut = HostInputShortcut::Quit;
+		} else if (fullscreen && shortcut == HostInputShortcut::None) {
+			shortcut = HostInputShortcut::ToggleFullscreen;
+		}
+	}
+	return shortcut;
 }
 
 } // namespace Libs::Graphics

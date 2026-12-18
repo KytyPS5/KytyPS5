@@ -271,6 +271,88 @@ void TestDisabledMappingTabs() {
 	          mapped.PadControl(south) == ControlFromName("Circle"),
 	      "explicit mappings no longer override defaults");
 }
+void TestPadChordHoldAndEdge() {
+	const uint32_t guide_south = PadChordFromName("Guide+South");
+	Check(guide_south == ((1u << SDL_GAMEPAD_BUTTON_GUIDE) | (1u << SDL_GAMEPAD_BUTTON_SOUTH)),
+	      "a chord name did not select its buttons");
+	Check(PadChordFromName("Back+Start+DpadUp") ==
+	          ((1u << SDL_GAMEPAD_BUTTON_BACK) | (1u << SDL_GAMEPAD_BUTTON_START) |
+	           (1u << SDL_GAMEPAD_BUTTON_DPAD_UP)),
+	      "a custom chord did not select its buttons");
+	Check(PadChordFromName("") == 0 && PadChordFromName("Guide+") == 0 &&
+	          PadChordFromName("Guide+Cross") == 0 && PadChordFromName("Guide+LeftTrigger") == 0,
+	      "an invalid chord name was accepted");
+
+	PadChord quit(guide_south, 1000);
+	Check(!quit.Update(1u << SDL_GAMEPAD_BUTTON_GUIDE, 0) && quit.Wait(0) == -1,
+	      "a partial chord started the hold");
+	Check(!quit.Update(guide_south, 100) && quit.Wait(600) == 500, "the hold did not start");
+	Check(!quit.Update(guide_south, 1099), "the chord fired before 1 s");
+	Check(quit.Update(guide_south | (1u << SDL_GAMEPAD_BUTTON_NORTH), 1100),
+	      "the chord did not fire after 1 s with an extra button held");
+	Check(!quit.Update(guide_south, 5000) && quit.Wait(5000) == -1, "a held chord fired twice");
+	Check(!quit.Update(0, 5100) && !quit.Update(guide_south, 5200) &&
+	          !quit.Update(1u << SDL_GAMEPAD_BUTTON_SOUTH, 6000) && !quit.Update(guide_south, 6100) &&
+	          !quit.Update(guide_south, 7099) && quit.Update(guide_south, 7100),
+	      "releasing before 1 s did not restart the hold");
+
+	PadChord fullscreen(guide_south, 0);
+	Check(fullscreen.Update(guide_south, 0) && !fullscreen.Update(guide_south, 10) &&
+	          !fullscreen.Update(1u << SDL_GAMEPAD_BUTTON_GUIDE, 20) &&
+	          fullscreen.Update(guide_south, 30),
+	      "the toggle chord did not fire once per press");
+}
+
+void TestPadShortcuts() {
+	Config::ConfigOptions options;
+	options.gamepad_shortcuts_enabled = true;
+	options.gamepad_fullscreen_chord  = "Back+Start";
+	Config::Load(options);
+	{
+		Inputs inputs;
+		now = 1000;
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "quit fired on press instead of after 1 s");
+		Check(WaitAt(1400) == 600, "the window loop would not wake when the quit hold ends");
+		now = 1999;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None, "quit fired before 1 s");
+		now = 2000;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::Quit, "quit did not fire after 1 s");
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None, "quit fired twice");
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_GUIDE, false);
+
+		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_BACK, true);
+		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::ToggleFullscreen,
+		      "the custom fullscreen chord did not fire on press");
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "the fullscreen chord repeated while held");
+		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, false);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "releasing the fullscreen chord fired it");
+		HostInputDisconnectGamepad(2);
+		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "disconnect retained held chord buttons");
+	}
+
+	options.gamepad_shortcuts_enabled = false;
+	Config::Load(options);
+	{
+		Inputs inputs;
+		now = 1000;
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, true);
+		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_START, true);
+		now = 3000;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "a disabled shortcut fired");
+	}
+}
 } // namespace
 
 int main() {
@@ -287,6 +369,8 @@ int main() {
 	TestRemapReleasesHeldInput();
 	TestTouchPadSwipes();
 	TestDisabledMappingTabs();
+	TestPadChordHoldAndEdge();
+	TestPadShortcuts();
 	Config::Shutdown();
 	return 0;
 }

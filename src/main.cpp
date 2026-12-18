@@ -48,6 +48,9 @@ static void PrintUsage() {
 	::printf(
 	    "  --gpu <index>                        Vulkan physical device index. Default: auto.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
+	::printf("  --gamepad-shortcuts                  Quit and fullscreen gamepad chords. Default: off.\n");
+	::printf("  --gamepad-quit <Button+Button>       Quit after holding 1 s. Default: Guide+South.\n");
+	::printf("  --gamepad-fullscreen <Button+Button> Toggle fullscreen. Default: Guide+North.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
 	::printf(
 	    "  --hide-cursor                        Hide the cursor after 2 s idle. Default: off.\n");
@@ -196,6 +199,7 @@ struct Flag {
 static constexpr Flag FLAGS[] = {
     {"--rd", &ConfigOptions::renderdoc_enabled},
     {"--fullscreen", &ConfigOptions::fullscreen_enabled},
+    {"--gamepad-shortcuts", &ConfigOptions::gamepad_shortcuts_enabled},
     {"--audio-3d", &ConfigOptions::audio_3d_enabled},
     {"--hdr", &ConfigOptions::hdr_enabled},
     {"--hide-cursor", &ConfigOptions::hide_cursor_enabled},
@@ -355,6 +359,10 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid user ID: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--gamepad-quit") {
+			options.config.gamepad_quit_chord = value;
+		} else if (arg == "--gamepad-fullscreen") {
+			options.config.gamepad_fullscreen_chord = value;
 		} else if (arg == "--mic") {
 			options.config.audio_input_device = value;
 		} else if (arg == "--audio-output") {

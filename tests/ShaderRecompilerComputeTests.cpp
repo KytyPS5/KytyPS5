@@ -47938,6 +47938,142 @@ void CheckGuardedRecordImageTable(VulkanHarness &vulkan) {
   }
 }
 
+void CheckIndirectImageQueryLodSamplers() {
+  using namespace ShaderRecompiler::IR;
+  constexpr const char *name = "IndirectImageQueryLodSamplers";
+  CompiledShader compiled;
+  auto &program = compiled.program;
+  program.stage = ShaderType::Compute;
+  program.wave_size = 32;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.shader_info_complete = true;
+  program.block_storage.push_back(std::make_unique<Block>());
+  auto *block = program.block_storage.back().get();
+  program.blocks.push_back(block);
+
+  auto &key = block->AppendNewInst(ValueOpcode::LaneId);
+  auto &image = block->AppendNewInst(ValueOpcode::GetImageResource,
+                                     {Value(&key), Value(0u), Value(0u), Value(0u),
+                                      Value(0u), Value(0u), Value(0u), Value(0u)});
+  image.SetFlags<uint32_t>(0u);
+  auto &sampler = block->AppendNewInst(ValueOpcode::GetSamplerResource,
+                                       {Value(0u), Value(0u), Value(0u), Value(0u)});
+  sampler.SetFlags<uint32_t>(0u);
+  auto &address = block->AppendNewInst(
+      ValueOpcode::MakeImageAddress,
+      {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u)});
+  MemoryInfo memory{};
+  memory.kind = ResourceKind::Image;
+  memory.resource = 0;
+  memory.sampler = 0;
+  memory.dmask = 0xf;
+  memory.image_sample_flags = ShaderRecompiler::Decoder::ImageSampleFlagLod;
+  memory.image_dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  memory.image_address_components = 3;
+  program.memory_info.push_back(memory);
+  const MemoryFlags memory_flags{0u, 0x10f0u};
+  uint64_t memory_flag_bits = 0;
+  std::memcpy(&memory_flag_bits, &memory_flags, sizeof(memory_flags));
+  auto &lod = block->AppendNewInst(
+      ValueOpcode::ImageQueryLod,
+      {Value(&image), Value(&sampler), Value(&address), Value(true)}, memory_flag_bits);
+  auto &lod_x = block->AppendNewInst(ValueOpcode::CompositeExtractU32x4,
+                                     {Value(&lod), Value(0u)});
+  block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&lod_x)});
+
+  program.descriptor_sources.resize(2);
+  program.descriptor_sources[0].dword_count = 8;
+  program.descriptor_sources[0].indirect_descriptor =
+      DescriptorSource::IndirectDescriptor{
+          .selector = DescriptorSource::IndirectDescriptor::SelectorRead{
+              .source = 0, .stride = 224, .offset = 12},
+          .table_source = 0, .table_stride = 32};
+  program.descriptor_sources[1].dword_count = 4;
+
+  ImageResource root{};
+  root.source = 0;
+  root.first_use_pc = 0x10f0u;
+  root.resource_class = ImageResourceClass::Sampled;
+  root.numeric_class = Prospero::TextureNumericClass::Float;
+  root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  root.read = true;
+  root.indirect_root = 0;
+  root.indirect_mapping_offset = 0;
+  root.indirect_search_iterations = std::bit_width(2u);
+  root.indirect_resources = {0u, 1u};
+  auto candidate = root;
+  candidate.numeric_class = Prospero::TextureNumericClass::Uint;
+  candidate.indirect_search_iterations = 0;
+  candidate.indirect_resources.clear();
+  program.info.images = {root, candidate};
+
+  SamplerResource sampler_root{};
+  sampler_root.source = 1;
+  sampler_root.first_use_pc = 0x10f0u;
+  sampler_root.snapshot_index = 0;
+  sampler_root.force_point_filtering = false;
+  sampler_root.integer_border = false;
+  SamplerResource integer_sampler = sampler_root;
+  integer_sampler.force_point_filtering = true;
+  integer_sampler.integer_border = true;
+  program.info.samplers = {sampler_root, integer_sampler};
+  program.info.sampled_pairs.push_back({0u, 0u, 0x10f0u});
+
+  ShaderComputeInputInfo compute{};
+  program.shader_info_complete = false;
+  CollectShaderInfo(program, {.compute = &compute});
+  auto spirv = ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute});
+  ValidateSpirv(name, spirv);
+  std::vector<u32> queried;
+  std::map<u32, std::span<const u32>> types;
+  std::map<u32, std::span<const u32>> values;
+  for (size_t offset = 5; offset < spirv.size();) {
+    const auto words = std::span<const u32>(spirv).subspan(offset, spirv[offset] >> 16u);
+    switch (static_cast<spv::Op>(words[0] & 0xffffu)) {
+      case spv::OpTypeInt:
+      case spv::OpTypeFloat:
+      case spv::OpTypeImage:
+      case spv::OpTypeSampledImage: types[words[1]] = words; break;
+      case spv::OpConstant:
+      case spv::OpLoad:
+      case spv::OpAccessChain:
+      case spv::OpSampledImage: values[words[2]] = words; break;
+      case spv::OpImageQueryLod: queried.push_back(words[3]); break;
+      default: break;
+    }
+    offset += words.size();
+  }
+  const auto Follow = [&](const std::map<u32, std::span<const u32>> &definitions, u32 id,
+                          spv::Op opcode, size_t operand) {
+    const auto found = definitions.find(id);
+    Require(name, "operand definition",
+            found != definitions.end() && (found->second[0] & 0xffffu) == opcode,
+            "a level query operand has an unexpected definition");
+    return found->second[operand];
+  };
+  std::map<bool, u32> sampler_of_class;
+  for (const auto sampled : queried) {
+    const auto sampled_type = Follow(values, sampled, spv::OpSampledImage, 1);
+    const auto image_type = Follow(types, sampled_type, spv::OpTypeSampledImage, 2);
+    const auto texel_type = Follow(types, image_type, spv::OpTypeImage, 2);
+    const bool integer = (types.at(texel_type)[0] & 0xffffu) == spv::OpTypeInt;
+    const auto sampler = Follow(values, sampled, spv::OpSampledImage, 4);
+    const auto pointer = Follow(values, sampler, spv::OpLoad, 3);
+    const auto index = Follow(values, pointer, spv::OpAccessChain, 4);
+    sampler_of_class[integer] = Follow(values, index, spv::OpConstant, 3);
+  }
+  Require(name, "two typed queries", queried.size() == 2u && sampler_of_class.size() == 2u,
+          "indirect query lod did not emit one query per numeric class");
+  Require(name, "float candidate sampler", sampler_of_class.at(false) == 0u,
+          "the float candidate does not query the level with the float sampler");
+  Require(name, "integer candidate sampler", sampler_of_class.at(true) == 1u,
+          "the integer candidate does not query the level with the integer sampler");
+  std::printf("[host]    %-28s ok\n", name);
+}
+
 void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
   constexpr const char *name = "IndirectImageKeySwitch";
   constexpr uint32_t mapping_capacity = 1793u;
@@ -48441,7 +48577,7 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
   address.SetArg(0, Value(&query_lod));
   const auto access_position = std::ranges::find_if(*block, [&](const Inst &inst) { return &inst == access; });
   auto &query = *block->PrependNewInst(access_position, ValueOpcode::ImageQueryDimensions,
-      {Value(&image), Value(&address)}, memory_flag_bits);
+      {Value(&image), Value(&address), access->Arg(access->NumArgs() - 1u)}, memory_flag_bits);
   access->ReplaceUsesWith(Value(&query), false);
   store.Invalidate();
   auto &query_offset = block->AppendNewInst(ValueOpcode::IMul32, {Value(&key), Value(16u)});
@@ -59640,6 +59776,7 @@ int main(int argc, char **argv) {
     CheckInclusiveGuardImageTable(vulkan);
     CheckNestedPointerImageTable(vulkan);
     CheckGuardedRecordImageTable(vulkan);
+    CheckIndirectImageQueryLodSamplers();
     CheckIndirectImageKeySwitch(vulkan);
     vulkan.CheckResidentImageHeap();
     CheckFiniteFirstLaneImageChoice(vulkan);
@@ -59838,6 +59975,7 @@ int main(int argc, char **argv) {
   CheckInclusiveGuardImageTable(vulkan);
   CheckNestedPointerImageTable(vulkan);
   CheckGuardedRecordImageTable(vulkan);
+  CheckIndirectImageQueryLodSamplers();
   CheckIndirectImageKeySwitch(vulkan);
   vulkan.CheckResidentImageHeap();
   CheckDynamicSampleOffsets(vulkan, 32u);

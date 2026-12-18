@@ -500,10 +500,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    vk::PhysicalDeviceProperties2, vk::PhysicalDeviceFloatControlsProperties,
 	    vk::PhysicalDeviceRobustness2PropertiesEXT, vk::PhysicalDeviceVulkan11Properties,
 	    vk::PhysicalDeviceSubgroupSizeControlProperties, vk::PhysicalDevicePushDescriptorProperties,
-	    vk::PhysicalDeviceMeshShaderPropertiesEXT>
+	    vk::PhysicalDeviceDriverProperties, vk::PhysicalDeviceMeshShaderPropertiesEXT>
 	    properties;
 	auto& [properties2, float_controls, robustness2_props, properties11, subgroup_control,
-	       push_descriptor, mesh_properties] = properties;
+	       push_descriptor, driver, mesh_properties] = properties;
 	if (!graphics.mesh_shader_enabled) {
 		properties.unlink<vk::PhysicalDeviceMeshShaderPropertiesEXT>();
 	}
@@ -512,7 +512,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.physical_device_properties = properties2.properties;
 	graphics.max_push_descriptors       = push_descriptor.maxPushDescriptors;
 	graphics.mesh_shader_properties     = mesh_properties;
-	LOGF("Select device: %s\n", graphics.physical_device_properties.deviceName.data());
+
+	const auto api = graphics.physical_device_properties.apiVersion;
+	LOGF("Select device: %s\nDevice driver: %s %s, Vulkan %u.%u.%u\n",
+	     graphics.physical_device_properties.deviceName.data(), driver.driverName.data(),
+	     driver.driverInfo.data(), VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api),
+	     VK_VERSION_PATCH(api));
 
 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;
 	graphics.subgroup_size     = properties11.subgroupSize;

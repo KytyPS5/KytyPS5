@@ -250,6 +250,22 @@ TEST(Log, FileGetsPlainTextAndTheConsoleGetsEachLineOnce) {
 	    testing::ExitedWithCode(0), "");
 }
 
+TEST(StringUtils, JoinArgumentsQuotesEmptyArgumentsAndArgumentsWithSpaces) {
+	EXPECT_EQ(Common::JoinArguments({}, "--user-name"), "");
+	EXPECT_EQ(Common::JoinArguments({"--game", "D:/My Games/Demon's Souls", "--playgo-hack", "",
+	                                 "a\tb"},
+	                                "--user-name"),
+	          "--game \"D:/My Games/Demon's Souls\" --playgo-hack \"\" \"a\tb\"");
+}
+
+TEST(StringUtils, JoinArgumentsHidesTheValueAfterTheHiddenOption) {
+	EXPECT_EQ(Common::JoinArguments({"--user-name", "Player One", "--redzone"}, "--user-name"),
+	          "--user-name <hidden> --redzone");
+	EXPECT_EQ(Common::JoinArguments({"--redzone", "--user-name"}, "--user-name"),
+	          "--redzone --user-name");
+	EXPECT_EQ(Common::JoinArguments({"Player One"}, "--user-name"), "\"Player One\"");
+}
+
 TEST(StringUtils, PathRoundTripsUtf8) {
 	constexpr std::string_view Utf8 = "dir/\xc3\xa9-\xe6\x97\xa5.bin";
 	EXPECT_EQ(Common::PathToString(Common::PathFromUtf8(Utf8)), Utf8);

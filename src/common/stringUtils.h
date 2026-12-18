@@ -42,6 +42,24 @@ inline bool EqualNoCase(std::string_view lhs, std::string_view rhs) {
 	return true;
 }
 
+inline std::string JoinArguments(const std::vector<std::string>& arguments,
+                                 std::string_view                hidden_value_option) {
+	std::string text;
+	for (size_t i = 0; i < arguments.size(); i++) {
+		if (!text.empty()) {
+			text += ' ';
+		}
+		const auto& argument = arguments[i];
+		if (i != 0 && arguments[i - 1] == hidden_value_option) {
+			text += "<hidden>";
+			continue;
+		}
+		const bool quote = argument.empty() || argument.find_first_of(" \t") != std::string::npos;
+		text += quote ? '"' + argument + '"' : argument;
+	}
+	return text;
+}
+
 inline std::string ToLower(std::string_view text) {
 	std::string ret(text);
 	std::transform(ret.begin(), ret.end(), ret.begin(),

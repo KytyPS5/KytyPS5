@@ -22,6 +22,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #ifdef __linux__
 #include <sched.h>
@@ -254,7 +255,13 @@ TEST(Assert, FatalReportNamesTheGameOnceItIsKnown) {
 	const auto dir = std::filesystem::temp_directory_path() / "kyty_fatal_report_game_test";
 	std::error_code ec;
 	std::filesystem::remove_all(dir, ec);
-	for (const bool known: {false, true}) {
+	const std::string                         cut_title = std::string(255, 'a') + "\xc3\xa9";
+	const std::pair<std::string, std::string> cases[]   = {
+	    {"", ""},
+	    {"PPSA01341, 01.000.000, Demon's Souls", "\nGame: PPSA01341, 01.000.000, Demon's Souls\n"},
+	    {cut_title, "\nGame: " + std::string(255, 'a') + "\n"},
+	};
+	for (const auto& game_case: cases) {
 		EXPECT_EXIT(
 		    {
 			    std::filesystem::create_directories(dir);
@@ -265,18 +272,19 @@ TEST(Assert, FatalReportNamesTheGameOnceItIsKnown) {
 			    options.printf_output_file = dir / "log.txt";
 			    Config::Load(options);
 			    Log::Initialize();
-			    if (known) {
-				    Common::SetDbgReportGame("Demon's Souls, PPSA01341, 01.000.000");
+			    if (!game_case.first.empty()) {
+				    Common::SetDbgReportGame(game_case.first);
 			    }
 			    EXIT("stop\n");
 		    },
 		    testing::ExitedWithCode(FATAL_EXIT_STATUS), "");
 		const auto log = ReadAll(dir / "log.txt");
 		EXPECT_TRUE(log.starts_with("--- Build ---\n")) << log;
-		EXPECT_EQ(log.find("\nGame: Demon's Souls, PPSA01341, 01.000.000\n--- Error ---\nstop\n in ") !=
-		              std::string::npos,
-		          known)
-		    << log;
+		if (game_case.second.empty()) {
+			EXPECT_EQ(log.find("Game: "), std::string::npos) << log;
+		} else {
+			EXPECT_NE(log.find(game_case.second + "--- Error ---\nstop\n in "), std::string::npos) << log;
+		}
 		EXPECT_NE(log.find("--- Error ---\nstop\n in "), std::string::npos) << log;
 		EXPECT_EQ(ReadAll(dir / "console.txt"), log);
 		std::filesystem::remove_all(dir, ec);

@@ -15,8 +15,16 @@ namespace Common {
 static std::array<char, 256> g_game {};
 static std::atomic<size_t>   g_game_size {0};
 
+static constexpr unsigned char Utf8ContinuationMask = 0xc0u;
+static constexpr unsigned char Utf8ContinuationByte = 0x80u;
+
 void SetDbgReportGame(std::string_view game) {
-	const auto size = std::min(game.size(), g_game.size());
+	auto size = std::min(game.size(), g_game.size());
+	while (size > 0 && size < game.size() &&
+	       (static_cast<unsigned char>(game[size]) & Utf8ContinuationMask) ==
+	           Utf8ContinuationByte) {
+		--size;
+	}
 	std::copy_n(game.data(), size, g_game.data());
 	g_game_size.store(size, std::memory_order_release);
 }

@@ -170,7 +170,7 @@ void Run(const RunOptions& options) {
 	Loader::SystemContentParamSfoGetString("TITLE", &title);
 	Loader::SystemContentParamSfoGetString("APP_VER", &version);
 	std::string game;
-	for (const auto& part: {title, title_id, version}) {
+	for (const auto& part: {title_id, version, title}) {
 		if (!part.empty()) {
 			game += game.empty() ? part : ", " + part;
 		}

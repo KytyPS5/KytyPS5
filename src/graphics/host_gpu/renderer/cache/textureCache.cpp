@@ -448,6 +448,9 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 void TextureCache::RefreshCopySource(ImageId id) {
 	auto& image = m_slot_images[id];
 	RefreshImage(id);
+	for (const auto stencil_id: image.stencil_ids) {
+		RefreshImage(stencil_id);
+	}
 	if (image.IsDefinitelyCpuDirty()) {
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
 	}
@@ -568,7 +571,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		                                    destination.info.resources.layers};
 		stencil_id = AssociateStencil(destination_id, destination.info.stencil);
 		m_slot_images[stencil_id].MarkBufferModified();
-		InitializeImage(stencil_id);
+		RefreshImage(stencil_id);
 	}
 	const bool source_depth = source.info.IsDepth();
 	const bool dest_depth   = destination.info.IsDepth();
@@ -969,12 +972,14 @@ bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId reti
 	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
 	    replacement.resources.Contains(retired.info.resources) || replacement.samples != 1 ||
 	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
-	    HasGpuModifiedStencil(retired) ||
-	    (retired.IsGpuModified() && (retired.info.HasStencil() || !retired.SafeToDownload() ||
-	                                 !BcAlias::Publish(*this, retired)))) {
+	    (retired.IsGpuModified() &&
+	     (!retired.SafeToDownload() || !BcAlias::Publish(*this, retired)))) {
 		return false;
 	}
 	InitializeImage(replacement_id);
+	if (HasGpuModifiedStencil(retired)) {
+		CopyImage(replacement_id, retired_id);
+	}
 	FreeImage(retired_id);
 	return true;
 }

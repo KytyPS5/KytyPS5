@@ -232,7 +232,14 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 }
 
 bool TextureCache::ReleaseIdleImages(GuestRange requested) {
-	if (!m_scheduler.Active() || m_gc_tick == 0) {
+	if (!m_scheduler.Active() || CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!m_lock.HeldByCurrentThread()) {
+		lock.lock();
+	}
+	if (m_gc_tick == 0) {
 		return false;
 	}
 	std::vector<ImageId> candidates;
@@ -264,6 +271,9 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		released_size += image->AccountedSize();
 		released.push_back(id);
 		FreeImage(id);
+	}
+	if (lock.owns_lock()) {
+		lock.unlock();
 	}
 	if (released.empty()) {
 		return false;

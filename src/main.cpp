@@ -489,6 +489,8 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
+	options.arguments.assign(argv + 1, argv + argc);
+
 	Run(options);
 
 	return 0;

@@ -197,6 +197,10 @@ bool GraphicsDebugDumpEnabled() {
 	return g_config->graphics_debug_dump_enabled;
 }
 
+bool DeviceLossReportEnabled() {
+	return g_config->device_loss_report_enabled;
+}
+
 LogDirection GetPrintfDirection() {
 	return g_config->printf_direction;
 }

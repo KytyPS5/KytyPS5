@@ -163,6 +163,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	if (result != vk::Result::eSuccess) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("vmaCreateImage failed: {}\n", vk::to_string(result)));
+		NotifyIfDeviceLost(result, "vmaCreateImage");
 		LogMemoryBudget();
 		return false;
 	}

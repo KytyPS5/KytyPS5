@@ -57,6 +57,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(shader_log_folder);
 	KYTY_CFG_SET(command_buffer_dump_enabled);
 	KYTY_CFG_SET(command_buffer_dump_folder);
+	KYTY_CFG_SET(device_loss_report_enabled);
 	KYTY_CFG_SET(printf_direction);
 	KYTY_CFG_SET(printf_output_file);
 	KYTY_CFG_SET(profiler_enabled);
@@ -125,6 +126,7 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(shader_log_folder);
 	KYTY_CFG_GET(command_buffer_dump_enabled);
 	KYTY_CFG_GET(command_buffer_dump_folder);
+	KYTY_CFG_GET(device_loss_report_enabled);
 	KYTY_CFG_GET(printf_direction);
 	KYTY_CFG_GET(printf_output_file);
 	KYTY_CFG_GET(profiler_enabled);

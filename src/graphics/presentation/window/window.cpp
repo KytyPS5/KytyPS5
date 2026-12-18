@@ -516,6 +516,11 @@ void WindowContext::ProcessEvent(double time_s) {
 			default: break;
 		}
 	}
+	if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+	    event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+		HostInputPadShortcutButton(static_cast<int>(event->gbutton.which), event->gbutton.button,
+		                           event->gbutton.down);
+	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
 	}

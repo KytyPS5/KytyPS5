@@ -311,8 +311,8 @@ void TestPadShortcuts() {
 	{
 		Inputs inputs;
 		now = 1000;
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
 		      "quit fired on press instead of after 1 s");
 		Check(WaitAt(1400) == 600, "the window loop would not wake when the quit hold ends");
@@ -321,20 +321,41 @@ void TestPadShortcuts() {
 		now = 2000;
 		Check(HostInputPollPadShortcut() == HostInputShortcut::Quit, "quit did not fire after 1 s");
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None, "quit fired twice");
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_GUIDE, false);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, false);
+
+		now = 3000;
+		HostInputPadShortcutButton(3, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadShortcutButton(3, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		HostInputPadButton(3, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "quit fired on press instead of after 1 s");
+		now = 3500;
+		HostInputPadShortcutButton(3, SDL_GAMEPAD_BUTTON_SOUTH, false);
+		now = 4100;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "a release that did not reach the guest left the quit hold running");
+		HostInputPadButton(3, SDL_GAMEPAD_BUTTON_SOUTH, false);
+		HostInputPadShortcutButton(3, SDL_GAMEPAD_BUTTON_GUIDE, false);
 
 		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_BACK, true);
 		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "guest forwarding alone started a chord");
+		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, false);
+		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_BACK, false);
+
+		HostInputPadShortcutButton(2, SDL_GAMEPAD_BUTTON_BACK, true);
+		HostInputPadShortcutButton(2, SDL_GAMEPAD_BUTTON_START, true);
 		Check(HostInputPollPadShortcut() == HostInputShortcut::ToggleFullscreen,
 		      "the custom fullscreen chord did not fire on press");
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
 		      "the fullscreen chord repeated while held");
-		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, false);
+		HostInputPadShortcutButton(2, SDL_GAMEPAD_BUTTON_START, false);
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
 		      "releasing the fullscreen chord fired it");
 		HostInputDisconnectGamepad(2);
-		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, true);
+		HostInputPadShortcutButton(2, SDL_GAMEPAD_BUTTON_START, true);
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
 		      "disconnect retained held chord buttons");
 	}
@@ -344,10 +365,10 @@ void TestPadShortcuts() {
 	{
 		Inputs inputs;
 		now = 1000;
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_BACK, true);
-		HostInputPadButton(1, SDL_GAMEPAD_BUTTON_START, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_BACK, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_START, true);
 		now = 3000;
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
 		      "a disabled shortcut fired");

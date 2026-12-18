@@ -774,7 +774,7 @@ int PollGamepadTouchPad(uint64_t now_ms) {
 
 } // namespace
 
-void HostInputPadButton(int id, int button, bool down) {
+void HostInputPadShortcutButton(int id, int button, bool down) {
 	if ((g_quit_chord != 0 || g_fullscreen_chord != 0) && button >= 0 &&
 	    button < SDL_GAMEPAD_BUTTON_COUNT) {
 		auto& pad = g_pad_shortcuts
@@ -784,6 +784,9 @@ void HostInputPadButton(int id, int button, bool down) {
 		const uint32_t bit = 1u << static_cast<uint32_t>(button);
 		pad.held           = down ? pad.held | bit : pad.held & ~bit;
 	}
+}
+
+void HostInputPadButton(int id, int button, bool down) {
 	const auto  source = InputMap::SourceFromButton(button);
 	const auto& map    = GetInputMap();
 	ApplyPadControl(id, map.PadControl(source), source, down);

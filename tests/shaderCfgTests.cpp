@@ -13686,6 +13686,20 @@ void TestFatalStopDescribesTheDecodedShader() {
             "--- Shader ---\nShaderRecompiler CS decoded RDNA2: "
             "hash=0x0000000000000001\n",
         "fatal stop without shader code wrote a listing");
+
+  const uint32_t front[] = {EncodeSop1(0x20, 0, 6)};
+  const uint32_t back[] = {EncodeSop1(0x1f, 0, 0), EncodeSopp(0x01)};
+  Decoder::Program back_decoded;
+  Decoder::DecodeProgram(back, back_decoded);
+  const auto split = ShaderRecompiler::DescribeFatalShader({.stage = ShaderType::Vertex,
+                                                            .hash = 2u,
+                                                            .code = front,
+                                                            .back_code = back});
+  Check(split == "--- Shader ---\nShaderRecompiler VS decoded RDNA2: "
+                 "hash=0x0000000000000002\n" +
+                     Decoder::ProgramToString(Decoder::DecodeFrontProgram(front)) +
+                     "back half:\n" + Decoder::ProgramToString(back_decoded),
+        "fatal stop did not list both halves of a split shader with S_GETPC_B64");
 }
 
 #include "ShaderRayTracingTests.inc"

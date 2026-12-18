@@ -717,16 +717,19 @@ std::string DescribeFatalShader(const FatalShader& shader) {
 	if (shader.code.empty()) {
 		return text;
 	}
-	Decoder::Program      decoded;
-	std::vector<uint32_t> joined_code;
-	if (!shader.back_code.empty()) {
-		decoded = DecodeFusedProgram(shader.code, shader.back_code, joined_code);
-	} else if (shader.stage == ShaderType::Local) {
+	Decoder::Program decoded;
+	if (!shader.back_code.empty() || shader.stage == ShaderType::Local) {
 		decoded = Decoder::DecodeFrontProgram(shader.code);
 	} else {
 		Decoder::DecodeProgram(shader.code, decoded);
 	}
-	return text + Decoder::ProgramToString(decoded);
+	text += Decoder::ProgramToString(decoded);
+	if (!shader.back_code.empty()) {
+		Decoder::Program back;
+		Decoder::DecodeProgram(shader.back_code, back);
+		text += "back half:\n" + Decoder::ProgramToString(back);
+	}
+	return text;
 }
 
 static std::string DescribeFatalShaderContext(const void* context) {

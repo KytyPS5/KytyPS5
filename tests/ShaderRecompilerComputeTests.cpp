@@ -2415,8 +2415,12 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
-  void CheckImageAllocationPressure() {
-    constexpr const char *name = "ImageAllocationPressure";
+  enum class PressuredAllocation { Image, Buffer, BufferUnderImageLock };
+
+  void CheckAllocationPressure(PressuredAllocation allocation_kind) {
+    const char *name = allocation_kind == PressuredAllocation::Image    ? "ImageAllocationPressure"
+                       : allocation_kind == PressuredAllocation::Buffer ? "BufferAllocationPressure"
+                                                                        : "UploadAllocationPressure";
     constexpr uintptr_t base = 0x0000000230000000ull;
     constexpr uint32_t width = 1024;
     constexpr uint32_t height = 2048;
@@ -2456,6 +2460,7 @@ public:
     Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
         &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
         "pressure test mapping failed");
+    std::memset(mapped, 0, size);
     std::vector<VmaAllocation> fillers;
     {
       RenderContext context(graphics);
@@ -2561,16 +2566,27 @@ public:
       scheduler.DeferPriorityOperation(
           [earlier_publication] { std::this_thread::sleep_for(earlier_publication); });
       desc.info.data.address += image_size;
-      const auto created = cache.FindImage(desc);
+      bool allocated = false;
+      if (allocation_kind == PressuredAllocation::Image) {
+        const auto created = cache.FindImage(desc);
+        allocated = created && cache.GetImage(created).backing.image != nullptr;
+      } else {
+        std::unique_lock<TrackingSpinLock> image_lock;
+        if (allocation_kind == PressuredAllocation::BufferUnderImageLock) {
+          image_lock = TextureCacheTestAccess::Lock(cache);
+        }
+        const auto [created, offset] =
+            context.GetBufferCache().ObtainBuffer(desc.info.data.address, image_size, false);
+        allocated = created != nullptr && created->Handle() != nullptr;
+      }
       uint32_t published = 0;
       LibKernel::Memory::TryReadBacking(base, &published, sizeof(published));
       uint32_t published_small = 0;
       LibKernel::Memory::TryReadBacking(base + small_offset, &published_small,
                                         sizeof(published_small));
       Require(name, "retired idle image",
-              created && cache.GetImage(created).backing.image != nullptr &&
-                  !TextureCacheTestAccess::Contains(cache, idle),
-              "the new image did not take the memory of the idle one");
+              allocated && !TextureCacheTestAccess::Contains(cache, idle),
+              "the new allocation did not take the memory of the idle image");
       Require(name, "published GPU write", published == written,
               "an image was released before its GPU write reached guest memory");
       Require(name, "retired small image", !TextureCacheTestAccess::Contains(cache, small_image),
@@ -59421,7 +59437,13 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-allocation-pressure-only") == 0) {
     VulkanHarness vulkan;
-    vulkan.CheckImageAllocationPressure();
+    vulkan.CheckAllocationPressure(VulkanHarness::PressuredAllocation::Image);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--buffer-allocation-pressure-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckAllocationPressure(VulkanHarness::PressuredAllocation::Buffer);
+    vulkan.CheckAllocationPressure(VulkanHarness::PressuredAllocation::BufferUnderImageLock);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-layout-only") == 0) {
@@ -60053,7 +60075,9 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamBufferRing();
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
-  vulkan.CheckImageAllocationPressure();
+  vulkan.CheckAllocationPressure(VulkanHarness::PressuredAllocation::Image);
+  vulkan.CheckAllocationPressure(VulkanHarness::PressuredAllocation::Buffer);
+  vulkan.CheckAllocationPressure(VulkanHarness::PressuredAllocation::BufferUnderImageLock);
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);

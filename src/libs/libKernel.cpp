@@ -2497,9 +2497,11 @@ static bool FiberCompareExchangeState(FiberObject* fiber, uint32_t expected, uin
 }
 
 static bool FiberClaimForReclaim(FiberObject* fiber, bool allow_terminated) {
+	const auto* context                = FiberGetThreadContext();
+	const bool  returns_on_this_thread = context != nullptr && context->returned_fiber == fiber;
 	for (;;) {
 		const auto state = FiberLoadState(fiber);
-		if (state == FIBER_STATE_RETURNING && fiber->self == fiber) {
+		if (state == FIBER_STATE_RETURNING && fiber->self == fiber && !returns_on_this_thread) {
 #if defined(__x86_64__) || defined(_M_X64)
 			asm volatile("pause");
 #endif
@@ -2819,11 +2821,11 @@ int32_t KYTY_SYSV_ABI FiberRun(FiberObject* fiber, uint64_t arg_on_run, uint64_t
 	const auto return_code  = context.entry_returned ? FIBER_ERROR_STATE : OK;
 	// Copy results before another thread can acquire and resume the fiber.
 	FiberCompleteSwitch(nullptr);
-	FiberSetThreadContext(nullptr);
 	if (context.entry_returned) {
 		FiberReleaseStack(returned_fiber);
 		FiberStoreState(returned_fiber, FIBER_STATE_TERMINATED);
 	}
+	FiberSetThreadContext(nullptr);
 	if (context.exit_thread) {
 		LibKernel::PthreadExit(context.exit_value);
 	}

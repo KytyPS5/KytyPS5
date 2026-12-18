@@ -470,6 +470,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode);
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
                              uint32_t scope);
 
+void EmitMemoryBarrier(EmitterState& state, spv::Scope scope, uint32_t semantics);
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
 
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,

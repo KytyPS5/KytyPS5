@@ -727,6 +727,11 @@ std::string DescribeFatalShader(const FatalShader& shader) {
 	if (!shader.back_code.empty()) {
 		Decoder::Program back;
 		Decoder::DecodeProgram(shader.back_code, back);
+		const auto back_pc = static_cast<uint32_t>(decoded.code.size() * sizeof(uint32_t));
+		for (auto& inst: back.instructions) {
+			inst.pc += back_pc;
+			inst.branch_target += back_pc;
+		}
 		text += "back half:\n" + Decoder::ProgramToString(back);
 	}
 	return text;

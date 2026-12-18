@@ -13691,6 +13691,10 @@ void TestFatalStopDescribesTheDecodedShader() {
   const uint32_t back[] = {EncodeSop1(0x1f, 0, 0), EncodeSopp(0x01)};
   Decoder::Program back_decoded;
   Decoder::DecodeProgram(back, back_decoded);
+  for (auto& inst: back_decoded.instructions) {
+    inst.pc += sizeof(front);
+    inst.branch_target += sizeof(front);
+  }
   const auto split = ShaderRecompiler::DescribeFatalShader({.stage = ShaderType::Vertex,
                                                             .hash = 2u,
                                                             .code = front,
@@ -13700,6 +13704,8 @@ void TestFatalStopDescribesTheDecodedShader() {
                      Decoder::ProgramToString(Decoder::DecodeFrontProgram(front)) +
                      "back half:\n" + Decoder::ProgramToString(back_decoded),
         "fatal stop did not list both halves of a split shader with S_GETPC_B64");
+  Check(split.find("back half:\n0x00000004: s_getpc_b64") != std::string::npos,
+        "fatal stop listed the back half at other PCs than the fused program uses");
 }
 
 #include "ShaderRayTracingTests.inc"

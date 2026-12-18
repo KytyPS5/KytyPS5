@@ -650,6 +650,16 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	return old;
 }
 
+void EmitMemoryBarrier(EmitterState& state, spv::Scope scope, uint32_t semantics) {
+	if (state.profile.fence_joins_workgroup) {
+		scope = spv::ScopeDevice;
+		semantics =
+		    spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask;
+	}
+	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, scope),
+	                          ConstantU32(state, semantics));
+}
+
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
 	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
 	const auto memory = [&] {
@@ -662,8 +672,7 @@ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
 			default: return spv::MemorySemanticsUniformMemoryMask;
 		}
 	}();
-	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, scope),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+	EmitMemoryBarrier(state, scope, spv::MemorySemanticsAcquireReleaseMask | memory);
 }
 
 namespace {

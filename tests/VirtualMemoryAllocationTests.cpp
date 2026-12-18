@@ -6394,6 +6394,9 @@ std::atomic<bool>            g_raised_signal_polls {false};
 std::atomic<int>             g_raised_signal_depth {0};
 std::atomic<int>             g_raised_signal_max_depth {0};
 std::atomic<int>             g_raised_signal_entries {0};
+std::atomic<uint64_t>        g_raised_signal_guest_ip {0};
+
+constexpr size_t GUEST_UCONTEXT_RIP_OFFSET = 0xa0;
 
 void* KYTY_SYSV_ABI RunSignalTarget(void* arg) {
 	auto& target = *static_cast<SignalTarget*>(arg);
@@ -6413,7 +6416,11 @@ void* KYTY_SYSV_ABI RunGuestSpinTarget(void* arg) {
 	return nullptr;
 }
 
-void KYTY_SYSV_ABI HoldRaisedSignal(int /*signum*/, void* /*context*/) {
+void KYTY_SYSV_ABI HoldRaisedSignal(int /*signum*/, void* context) {
+	uint64_t guest_ip = 0;
+	std::memcpy(&guest_ip, static_cast<const uint8_t*>(context) + GUEST_UCONTEXT_RIP_OFFSET,
+	            sizeof(guest_ip));
+	g_raised_signal_guest_ip = guest_ip;
 	const int depth = ++g_raised_signal_depth;
 	if (depth > g_raised_signal_max_depth) {
 		g_raised_signal_max_depth = depth;
@@ -6536,6 +6543,9 @@ void TestRaisedSignalInterruptsGuestCode() {
 	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
 	Check(test, on_target, "the handler ran on another thread than its target");
 	Check(test, held, "the guest code kept running while its handler held");
+	const auto guest_ip = g_raised_signal_guest_ip.load();
+	Check(test, guest_ip >= target.guest_code && guest_ip < target.guest_code + spin.size(),
+	      "the handler did not get the interrupted guest instruction");
 }
 
 void TestRaisedSignalLeavesTargetSleepIntact() {
@@ -6668,10 +6678,12 @@ void TestRaisedSignalRunsOnlyOnItsTarget() {
 	CheckOk(test, g_raised_without_self_result.load(), "raise exception from the target");
 	CheckOk(test, raise_exception(target.thread, 30), "raise exception");
 	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	const int entries_without_self = g_raised_signal_entries.load();
-	target.stop                    = true;
+	const int  entries_without_self = g_raised_signal_entries.load();
+	const bool pending_without_self = PthreadHasPendingSignal(target.thread, 30);
+	target.stop                     = true;
 	Check(test, entries_without_self == 0,
 	      "a raised signal ran on a thread that is not its target");
+	Check(test, pending_without_self, "a signal its target could not run was dropped");
 	Check(test, WaitUntil([] { return target.progress.load() == 2; }),
 	      "the target did not take its thread back");
 	CheckOk(test, raise_exception(target.thread, 30), "raise exception again");

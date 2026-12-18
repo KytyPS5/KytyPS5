@@ -1113,10 +1113,22 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 		if (target_thread_id == 0 || nt_queue_apc_thread_ex == nullptr) {
 			return KERNEL_ERROR_EINVAL;
 		}
+		const bool self          = thread == PthreadSelfOrNull();
+		HANDLE     target_thread = nullptr;
+		if (!self) {
+			target_thread =
+			    OpenThread(THREAD_SET_CONTEXT, FALSE, static_cast<DWORD>(target_thread_id));
+			if (target_thread == nullptr) {
+				return KERNEL_ERROR_ESRCH;
+			}
+		}
 		if (!PthreadQueuePendingSignal(thread, signum)) {
+			if (target_thread != nullptr) {
+				CloseHandle(target_thread);
+			}
 			return KERNEL_ERROR_ESRCH;
 		}
-		if (thread == PthreadSelfOrNull()) {
+		if (self) {
 			const auto return_address = reinterpret_cast<uint64_t>(__builtin_return_address(0));
 			DispatchPendingSignals(
 			    thread, [return_address](exception_handler_func_t handler, int raised) {
@@ -1124,13 +1136,6 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 				    handler(raised, &ctx);
 			    });
 			return OK;
-		}
-
-		HANDLE target_thread =
-		    OpenThread(THREAD_SET_CONTEXT, FALSE, static_cast<DWORD>(target_thread_id));
-		if (target_thread == nullptr) {
-			PthreadTakePendingSignal(thread, signum);
-			return KERNEL_ERROR_EINVAL;
 		}
 
 		KytyUserApcOption option {};
@@ -1141,12 +1146,11 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 		                           reinterpret_cast<void*>(static_cast<intptr_t>(signum)), nullptr);
 
 		if (status != 0) {
-			PthreadTakePendingSignal(thread, signum);
 			CloseHandle(target_thread);
 			LOGF("\t NtQueueApcThreadEx failed: target_os_thread=%" PRIu64 ", status=0x%016" PRIx64
 			     "\n",
 			     target_thread_id, status);
-			return KERNEL_ERROR_EINVAL;
+			return KERNEL_ERROR_ESRCH;
 		}
 
 		PthreadWakeForSignal(thread);
@@ -1174,9 +1178,8 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 			return KERNEL_ERROR_ESRCH;
 		}
 		if (!PthreadKillHost(thread, Common::HostException::GuestSignalDispatchSignal())) {
-			PthreadTakePendingSignal(thread, signum);
 			LOGF("\t pthread_kill failed for target thread\n");
-			return KERNEL_ERROR_EINVAL;
+			return KERNEL_ERROR_ESRCH;
 		}
 
 		WaitForSignalDispatch(thread, signum);

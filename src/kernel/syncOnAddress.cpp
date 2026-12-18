@@ -203,7 +203,8 @@ int WaitPortable(volatile T* address, T expected, const WaitDeadline& deadline) 
 		}
 
 		(void)waiter.condition.WaitFor(&entry->mutex, slice_micros);
-		block.RunPending([&entry] { entry->mutex.Unlock(); }, [&entry] { entry->mutex.Lock(); });
+		block.RunPending([&entry] { entry->mutex.Unlock(); }, [&entry] { entry->mutex.Lock(); },
+		                 [&entry, &waiter] { entry->waiters.remove(&waiter); });
 
 		if (deadline.finite && Clock::now() >= deadline.end && ReadWord(address) == expected &&
 		    !waiter.wake_requested) {

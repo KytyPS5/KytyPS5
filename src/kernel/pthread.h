@@ -131,16 +131,33 @@ bool PthreadKillHost(Pthread thread, int host_signal);
 int PthreadGetPriorityForKernel(Pthread thread);
 int PthreadGetCurrentPriorityForKernel();
 
+struct InterruptedWait {
+	void (*leave)(void* wait);
+	void* wait;
+};
+
+inline thread_local InterruptedWait* g_interrupted_wait = nullptr;
+
 class GuestSignalBlock {
 public:
 	GuestSignalBlock(): m_blocked(BlockGuestSignals()) {}
 	~GuestSignalBlock() { RestoreGuestSignals(m_blocked); }
 
-	template <typename Unlock, typename Lock>
-	void RunPending(Unlock unlock, Lock lock) const {
+	template <typename Unlock, typename Lock, typename Leave>
+	void RunPending(Unlock unlock, Lock lock, Leave leave) const {
 		if (!m_blocked && PthreadHasAnyPendingSignal(PthreadSelfOrNull())) {
 			unlock();
+			auto leave_locked = [&] {
+				lock();
+				leave();
+				unlock();
+			};
+			InterruptedWait wait {
+			    [](void* function) { (*static_cast<decltype(leave_locked)*>(function))(); },
+			    &leave_locked};
+			g_interrupted_wait = &wait;
 			RestoreGuestSignals(false);
+			g_interrupted_wait = nullptr;
 			BlockGuestSignals();
 			lock();
 		}

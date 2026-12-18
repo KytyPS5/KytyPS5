@@ -56,6 +56,7 @@ private:
 
 	int  TakeLocked(uint64_t bits, uint32_t mode, uint64_t* result);
 	void ReleaseAll(int error);
+	void LeaveLocked();
 
 	Common::Mutex        m_mutex;
 	Common::CondVar      m_last_waiter_left;
@@ -102,7 +103,7 @@ KernelEventFlagPrivate::~KernelEventFlagPrivate() {
 	ReleaseAll(KERNEL_ERROR_EACCES);
 	while (m_waiters != 0) {
 		m_last_waiter_left.WaitFor(&m_mutex, SIGNAL_APC_POLL_MICROS);
-		block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); });
+		block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); }, [] {});
 	}
 }
 
@@ -158,7 +159,11 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 			                        std::min(static_cast<uint32_t>((deadline - now + 999) / 1000),
 			                                 SIGNAL_APC_POLL_MICROS));
 		}
-		block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); });
+		block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); },
+		                 [this, &waiter] {
+			                 std::erase(m_queue, &waiter);
+			                 LeaveLocked();
+		                 });
 	}
 	if (!waiter.released) {
 		std::erase(m_queue, &waiter);
@@ -169,12 +174,16 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 		const uint64_t elapsed = (Common::SteadyNs() - start) / 1000;
 		*timeout = (elapsed < *timeout ? *timeout - static_cast<KernelUseconds>(elapsed) : 0);
 	}
-	if (--m_waiters == 0 && m_deleted) {
-		m_last_waiter_left.Signal();
-	}
+	LeaveLocked();
 
 	*result = waiter.result;
 	return waiter.error;
+}
+
+void KernelEventFlagPrivate::LeaveLocked() {
+	if (--m_waiters == 0 && m_deleted) {
+		m_last_waiter_left.Signal();
+	}
 }
 
 void KernelEventFlagPrivate::Set(uint64_t bits) {

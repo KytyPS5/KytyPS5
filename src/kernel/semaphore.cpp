@@ -227,7 +227,8 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 		waiter.cond_var.WaitFor(&m_mutex, infinitely
 		                                      ? SIGNAL_APC_POLL_MICROS
 		                                      : std::min(micros - elapsed, SIGNAL_APC_POLL_MICROS));
-		block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); });
+		block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); },
+		                 [this, &waiter] { RemoveWaiter(&waiter); });
 
 		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
 	}
@@ -413,7 +414,7 @@ public:
 			}
 
 			m_waiters--;
-			block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); });
+			block.RunPending([this] { m_mutex.Unlock(); }, [this] { m_mutex.Lock(); }, [] {});
 			elapsed = static_cast<uint32_t>(timer.GetTimeS() * 1000000.0);
 		}
 

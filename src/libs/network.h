@@ -128,6 +128,7 @@ using HttpsCallback = KYTY_SYSV_ABI int (*)(int, unsigned int, void* const*, int
 
 int KYTY_SYSV_ABI HttpInit(int memid, int ssl_ctx_id, uint64_t pool_size);
 int KYTY_SYSV_ABI HttpTerm(int http_ctx_id);
+int KYTY_SYSV_ABI HttpGetMemoryPoolStats(int http_ctx_id, Net::NetMemoryPoolStats* stats);
 int KYTY_SYSV_ABI HttpCreateTemplate(int http_ctx_id, const char* user_agent, int http_ver,
                                      int is_auto_proxy_conf);
 int KYTY_SYSV_ABI HttpDeleteTemplate(int tmpl_id);

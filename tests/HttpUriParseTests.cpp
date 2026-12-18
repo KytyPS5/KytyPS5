@@ -1,4 +1,5 @@
 #include "common/abi.h"
+#include "libs/errno.h"
 #include "libs/network.h"
 #include "loader/symbolDatabase.h"
 
@@ -44,6 +45,15 @@ using HttpUriParse = int(KYTY_SYSV_ABI *)(SceHttpUriElement *, const char *,
 
 using HttpUriBuild = int(KYTY_SYSV_ABI *)(char *, size_t *, size_t,
                                           const SceHttpUriElement *, uint32_t);
+
+struct HttpMemoryPoolStats {
+  uint64_t pool_size;
+  uint64_t max_inuse_size;
+  uint64_t current_inuse_size;
+  int32_t  reserved;
+};
+
+using HttpGetMemoryPoolStats = int(KYTY_SYSV_ABI *)(int, HttpMemoryPoolStats *);
 
 template <typename T>
 T GetHttpFunction(const Loader::SymbolDatabase &symbols, const char *nid) {
@@ -174,6 +184,23 @@ void TestTemplateWithoutUserAgent() {
   Shutdown();
 }
 
+void TestMemoryPoolStats(HttpGetMemoryPoolStats get_stats) {
+  using namespace Libs::Network;
+  Initialize();
+  const int pool = Net::NetPoolCreate("http", 0x10000, 0);
+  const int ssl = Ssl::SslInit(0x10000);
+  const int http = Http::HttpInit(pool, ssl, 0x12345);
+  HttpMemoryPoolStats stats {1, 2, 3, 4};
+  CHECK(http > 0 && get_stats(http, &stats) == 0 && stats.pool_size == 0x12345 &&
+        stats.max_inuse_size == 0 && stats.current_inuse_size == 0 &&
+        stats.reserved == 0);
+  CHECK(get_stats(http, nullptr) == HTTP_ERROR_INVALID_VALUE &&
+        get_stats(0, &stats) == HTTP_ERROR_INVALID_ID);
+  CHECK(Http::HttpTerm(http) == 0 &&
+        get_stats(http, &stats) == HTTP_ERROR_INVALID_ID);
+  Shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -189,5 +216,10 @@ int main() {
   TestEmptyUri(parse);
   TestPresentQuery(parse);
   TestTemplateWithoutUserAgent();
+  const auto get_stats = GetHttpFunction<HttpGetMemoryPoolStats>(symbols, "16sMmVuOvgU");
+  if (get_stats == nullptr) {
+    return 1;
+  }
+  TestMemoryPoolStats(get_stats);
   return failures == 0 ? 0 : 1;
 }

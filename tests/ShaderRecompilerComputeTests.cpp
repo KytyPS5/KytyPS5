@@ -47938,6 +47938,122 @@ void CheckGuardedRecordImageTable(VulkanHarness &vulkan) {
   }
 }
 
+void CheckIndirectImageQueryLodSamplers() {
+  using namespace ShaderRecompiler::IR;
+  constexpr const char *name = "IndirectImageQueryLodSamplers";
+  CompiledShader compiled;
+  auto &program = compiled.program;
+  program.stage = ShaderType::Compute;
+  program.wave_size = 32;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  program.shader_info_complete = true;
+  program.block_storage.push_back(std::make_unique<Block>());
+  auto *block = program.block_storage.back().get();
+  program.blocks.push_back(block);
+
+  auto &key = block->AppendNewInst(ValueOpcode::LaneId);
+  auto &image = block->AppendNewInst(ValueOpcode::GetImageResource,
+                                     {Value(&key), Value(0u), Value(0u), Value(0u),
+                                      Value(0u), Value(0u), Value(0u), Value(0u)});
+  image.SetFlags<uint32_t>(0u);
+  auto &sampler = block->AppendNewInst(ValueOpcode::GetSamplerResource,
+                                       {Value(0u), Value(0u), Value(0u), Value(0u)});
+  sampler.SetFlags<uint32_t>(0u);
+  auto &address = block->AppendNewInst(
+      ValueOpcode::MakeImageAddress,
+      {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+       Value(0u)});
+  MemoryInfo memory{};
+  memory.kind = ResourceKind::Image;
+  memory.resource = 0;
+  memory.sampler = 0;
+  memory.dmask = 0xf;
+  memory.image_sample_flags = ShaderRecompiler::Decoder::ImageSampleFlagLod;
+  memory.image_dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  memory.image_address_components = 3;
+  program.memory_info.push_back(memory);
+  const MemoryFlags memory_flags{0u, 0x10f0u};
+  uint64_t memory_flag_bits = 0;
+  std::memcpy(&memory_flag_bits, &memory_flags, sizeof(memory_flags));
+  auto &lod = block->AppendNewInst(
+      ValueOpcode::ImageQueryLod,
+      {Value(&image), Value(&sampler), Value(&address), Value(true)}, memory_flag_bits);
+  auto &lod_x = block->AppendNewInst(ValueOpcode::CompositeExtractU32x4,
+                                     {Value(&lod), Value(0u)});
+  block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&lod_x)});
+
+  program.descriptor_sources.resize(2);
+  program.descriptor_sources[0].dword_count = 8;
+  program.descriptor_sources[0].indirect_descriptor =
+      DescriptorSource::IndirectDescriptor{
+          .selector = DescriptorSource::IndirectDescriptor::SelectorRead{
+              .source = 0, .stride = 224, .offset = 12},
+          .table_source = 0, .table_stride = 32};
+  program.descriptor_sources[1].dword_count = 4;
+
+  ImageResource root{};
+  root.source = 0;
+  root.first_use_pc = 0x10f0u;
+  root.resource_class = ImageResourceClass::Sampled;
+  root.numeric_class = Prospero::TextureNumericClass::Float;
+  root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+  root.read = true;
+  root.indirect_root = 0;
+  root.indirect_mapping_offset = 0;
+  root.indirect_search_iterations = std::bit_width(2u);
+  root.indirect_resources = {0u, 1u};
+  auto candidate = root;
+  candidate.numeric_class = Prospero::TextureNumericClass::Uint;
+  candidate.indirect_search_iterations = 0;
+  candidate.indirect_resources.clear();
+  program.info.images = {root, candidate};
+
+  SamplerResource sampler_root{};
+  sampler_root.source = 1;
+  sampler_root.first_use_pc = 0x10f0u;
+  sampler_root.snapshot_index = 0;
+  sampler_root.force_point_filtering = false;
+  sampler_root.integer_border = false;
+  SamplerResource integer_sampler = sampler_root;
+  integer_sampler.force_point_filtering = true;
+  integer_sampler.integer_border = true;
+  program.info.samplers = {sampler_root, integer_sampler};
+  program.info.sampled_pairs.push_back({0u, 0u, 0x10f0u});
+
+  ShaderComputeInputInfo compute{};
+  program.shader_info_complete = false;
+  CollectShaderInfo(program, {.compute = &compute});
+  auto spirv = ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute});
+  ValidateSpirv(name, spirv);
+  u32 query_count = 0;
+  std::set<u32> query_sampled;
+  std::map<u32, u32> sampled_sampler;
+  for (size_t offset = 5; offset < spirv.size();) {
+    const auto words = std::span<const u32>(spirv).subspan(offset, spirv[offset] >> 16u);
+    const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
+    if (opcode == spv::OpSampledImage) sampled_sampler[words[2]] = words[4];
+    if (opcode == spv::OpImageQueryLod) {
+      ++query_count;
+      query_sampled.insert(words[3]);
+    }
+    offset += words.size();
+  }
+  Require(name, "two typed queries", query_count == 2u,
+          "indirect query lod did not emit one query per numeric class");
+  std::set<u32> used_samplers;
+  for (const auto sampled : query_sampled) {
+    const auto found = sampled_sampler.find(sampled);
+    Require(name, "sampled image operand", found != sampled_sampler.end(),
+            "OpImageQueryLod operand is not an OpSampledImage result");
+    used_samplers.insert(found->second);
+  }
+  Require(name, "one sampler variable per numeric class", used_samplers.size() == 2u,
+          "a float and an integer candidate query the level with one sampler");
+  std::printf("[host]    %-28s ok\n", name);
+}
+
 void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
   constexpr const char *name = "IndirectImageKeySwitch";
   constexpr uint32_t mapping_capacity = 1793u;
@@ -59640,6 +59756,7 @@ int main(int argc, char **argv) {
     CheckInclusiveGuardImageTable(vulkan);
     CheckNestedPointerImageTable(vulkan);
     CheckGuardedRecordImageTable(vulkan);
+    CheckIndirectImageQueryLodSamplers();
     CheckIndirectImageKeySwitch(vulkan);
     vulkan.CheckResidentImageHeap();
     CheckFiniteFirstLaneImageChoice(vulkan);
@@ -59838,6 +59955,7 @@ int main(int argc, char **argv) {
   CheckInclusiveGuardImageTable(vulkan);
   CheckNestedPointerImageTable(vulkan);
   CheckGuardedRecordImageTable(vulkan);
+  CheckIndirectImageQueryLodSamplers();
   CheckIndirectImageKeySwitch(vulkan);
   vulkan.CheckResidentImageHeap();
   CheckDynamicSampleOffsets(vulkan, 32u);

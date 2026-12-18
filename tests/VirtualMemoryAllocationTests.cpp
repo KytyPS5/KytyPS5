@@ -6697,6 +6697,9 @@ struct AbandonedWait {
 
 void KYTY_SYSV_ABI ExitInHandler(int /*signum*/, void* /*context*/) {
 	g_raised_signal_entered = true;
+	while (!g_raised_signal_release) {
+		std::this_thread::yield();
+	}
 	Libs::LibKernel::PthreadExit(nullptr);
 }
 
@@ -6725,7 +6728,7 @@ void StartAbandonedWait(const char* test, AbandonedWait& wait, void (*wait_funct
 	std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
-void AbandonWait(const char* test, void (*wait_function)()) {
+void AbandonWait(const char* test, void (*wait_function)(), void (*during_handler)() = nullptr) {
 	using namespace Libs::LibKernel;
 	const auto           raise_exception = RaisedSignalSetup(test);
 	static AbandonedWait wait;
@@ -6736,11 +6739,16 @@ void AbandonWait(const char* test, void (*wait_function)()) {
 	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(ExitInHandler)),
 	        "install exiting handler");
 	CheckOk(test, raise_exception(wait.target.thread, 30), "raise exception");
+	const bool entered = WaitUntil([] { return g_raised_signal_entered.load(); });
+	if (during_handler != nullptr) {
+		during_handler();
+	}
+	g_raised_signal_release = true;
 	CheckOk(test, PthreadJoin(wait.target.thread, nullptr), "PthreadJoin");
 	CheckOk(test, g_remove_exception_handler(30), "remove handler");
 	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(HoldRaisedSignal)),
 	        "install handler");
-	Check(test, g_raised_signal_entered && !wait.returned, "the handler did not end the thread");
+	Check(test, entered && !wait.returned, "the handler did not end the thread");
 }
 
 void CheckLiveWaiterWakes(const char* test, void (*wait_function)(), void (*wake)()) {
@@ -6772,6 +6780,9 @@ void TestExitInHandlerLeavesMutexWait() {
 	AbandonWait(test, [] { PthreadMutexLock(&g_abandoned_mutex); });
 	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
 	CheckOk(test, PthreadMutexTrylock(&g_abandoned_mutex), "lock after the exit of a waiter");
+	AbandonWait(test, [] { PthreadMutexLock(&g_abandoned_mutex); },
+	            [] { PthreadMutexUnlock(&g_abandoned_mutex); });
+	CheckOk(test, PthreadMutexTrylock(&g_abandoned_mutex), "lock after the exit of the next owner");
 	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
 }
 

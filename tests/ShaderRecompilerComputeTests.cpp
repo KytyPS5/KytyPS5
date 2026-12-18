@@ -8125,12 +8125,15 @@ public:
         stencil_retired.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
         stencil_retired.view_info.aspect = depth_stencil;
         stencil_retired.view_info.level_count = retired_levels;
+        std::memset(memory + stencil_plane_offset, 0x11, 0x100);
         const auto stencil_retired_id = texture_cache.FindImage(stencil_retired);
+        (void)texture_cache.FindDepthTarget(stencil_retired_id, stencil_retired);
         vk::ClearValue stencil_clear{};
         stencil_clear.depthStencil = vk::ClearDepthStencilValue{0.25f, 0x5a};
         TextureCacheTestAccess::ClearImage(
             texture_cache, scheduler.Current(), stencil_retired_id,
             {depth_stencil, 0, retired_levels, 0, 1}, stencil_clear);
+        texture_cache.MarkGpuWritten(stencil_retired_id);
         Require(name, "GPU-written stencil source",
                 texture_cache.GetImage(stencil_retired_id).SafeToDownload() &&
                     TextureCacheTestAccess::CanDownload(texture_cache,
@@ -8151,6 +8154,16 @@ public:
                     texture_cache.GetImage(stencil_retired_id).IsGpuModified(),
                 "a GPU-written stencil was retired through guest memory, which "
                 "holds only its depth");
+        texture_cache.InvalidateMemoryFromGPU(stencil_retired.info.data.address,
+                                              stencil_retired.info.data.size);
+        Require(name, "stencil source kept after a depth write",
+                !texture_cache.GetImage(stencil_retired_id).IsGpuModified() &&
+                    !TextureCacheTestAccess::RetireThroughGuestMemory(
+                        texture_cache, stencil_replacement_id,
+                        stencil_retired_id),
+                "a buffer write to the depth let the GPU-written stencil be "
+                "retired");
+        texture_cache.MarkGpuWritten(stencil_retired_id);
         TextureCacheTestAccess::DeleteImage(texture_cache, stencil_replacement_id);
         auto stencil_request = stencil_retired;
         stencil_request.info.data.size = 0;
@@ -8166,11 +8179,12 @@ public:
                     !TextureCacheTestAccess::Contains(texture_cache,
                                                       stencil_retired_id),
                 "the request with more layers kept the depth-stencil source");
+        (void)texture_cache.FindDepthTarget(stencil_copy_id, stencil_request);
         auto stencil_readback = CreateHostBuffer(
             name, 0x1000, vk::BufferUsageFlagBits::eTransferDst, {});
         vk::BufferImageCopy stencil_copy{};
         stencil_copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0,
-                                         1};
+                                         2};
         stencil_copy.imageExtent = {2, 1, 1};
         texture_cache.GetImage(stencil_copy_id)
             .Download({&stencil_copy, 1}, stencil_readback.buffer, 0,
@@ -8180,10 +8194,53 @@ public:
                         vk::AccessFlagBits::eTransferWrite);
         scheduler.Finish();
         const auto stencil_words = ReadBuffer(name, stencil_readback, 1);
+        DestroyBuffer(&stencil_readback);
         Require(name, "stencil source contents",
                 (stencil_words.at(0) & 0xffffu) == 0x5a5au,
-                "the replacement lost the GPU-written stencil");
+                "the bound replacement lost the GPU-written stencil");
+        Require(name, "stencil outside the source",
+                stencil_words.at(0) >> 16u == 0x1111u,
+                "the layer the source lacks does not hold the guest's stencil");
         TextureCacheTestAccess::DeleteImage(texture_cache, stencil_copy_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bdb000;
+        constexpr uint32_t written = 0xd4d4d4d4u;
+        std::memset(memory + offset, 0, 4 * sizeof(uint32_t));
+        auto queued = MakeLinearDesc(
+            base + offset, 3 * sizeof(uint32_t), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(uint32_t), 1);
+        queued.info.resources = {2, 1};
+        queued.info.mip_layout[0] = {0, 2 * sizeof(uint32_t), 2, 1};
+        queued.info.mip_layout[1] = {2 * sizeof(uint32_t), sizeof(uint32_t), 1, 1};
+        queued.view_info.level_count = 2;
+        const auto queued_id = texture_cache.FindImage(queued);
+        (void)texture_cache.FindTexture(queued_id, queued);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(written);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), queued_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 2, 0, 1}, clear);
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
+        TextureCacheTestAccess::TrackDownload(texture_cache, queued_id);
+        auto requested = queued;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, 2};
+        requested.info.mip_layout = {};
+        requested.info.UpdateSize();
+        requested.view_info.level_count = 1;
+        const auto requested_id = texture_cache.FindImage(requested);
+        texture_cache.ProcessDownloadImages();
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+        scheduler.Finish();
+        uint32_t guest = 0;
+        std::memcpy(&guest, memory + offset, sizeof(guest));
+        Require(name, "queued readback of a retired image",
+                !TextureCacheTestAccess::Contains(texture_cache, queued_id) &&
+                    guest == written,
+                "retiring an image dropped its queued write to guest memory");
+        TextureCacheTestAccess::DeleteImage(texture_cache, requested_id);
       }
       {
         constexpr uint64_t offset = 0x4bda000;

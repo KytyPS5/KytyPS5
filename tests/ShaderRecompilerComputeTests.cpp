@@ -8004,6 +8004,22 @@ public:
                     std::vector<u32>{0x55667788u},
                 "retiring the array lost GPU-written guest bytes");
       }
+      const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
+                                       vk::PipelineStageFlags source_stage,
+                                       vk::AccessFlags source_access) {
+        vk::BufferMemoryBarrier barrier{};
+        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
+        barrier.srcAccessMask = source_access;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = buffer;
+        barrier.offset = 0;
+        barrier.size = size;
+        scheduler.Current().Handle().pipelineBarrier(
+            source_stage, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+            &barrier, 0, nullptr);
+      };
       {
         constexpr uint64_t unsafe_offset = 0x4bd0000;
         constexpr uint64_t compressed_offset = 0x4be0000;
@@ -8050,7 +8066,10 @@ public:
         Require(name, "unsafe retired source kept",
                 !TextureCacheTestAccess::RetireThroughGuestMemory(
                     texture_cache, unsafe_replacement, retired_id) &&
-                    TextureCacheTestAccess::Contains(texture_cache, retired_id),
+                    TextureCacheTestAccess::Contains(texture_cache, retired_id) &&
+                    texture_cache.GetImage(retired_id).IsGpuModified() &&
+                    std::memcmp(memory + unsafe_offset, guest_bytes.data(),
+                                sizeof(guest_bytes)) == 0,
                 "an unsafe GPU-modified source was published");
         TextureCacheTestAccess::DeleteImage(texture_cache, unsafe_replacement);
         TextureCacheTestAccess::DeleteImage(texture_cache, retired_id);
@@ -8084,7 +8103,10 @@ public:
         Require(name, "compressed replacement kept the source",
                 !TextureCacheTestAccess::RetireThroughGuestMemory(
                     texture_cache, compressed_replacement_id, compressed_id) &&
-                    TextureCacheTestAccess::Contains(texture_cache, compressed_id),
+                    TextureCacheTestAccess::Contains(texture_cache, compressed_id) &&
+                    texture_cache.GetImage(compressed_id).IsGpuModified() &&
+                    std::memcmp(memory + compressed_offset, guest_bytes.data(),
+                                sizeof(guest_bytes)) == 0,
                 "a compressed replacement retired the source without a copy");
         TextureCacheTestAccess::DeleteImage(texture_cache, compressed_replacement_id);
         TextureCacheTestAccess::DeleteImage(texture_cache, compressed_id);
@@ -8125,11 +8147,74 @@ public:
                 !TextureCacheTestAccess::RetireThroughGuestMemory(
                     texture_cache, stencil_replacement_id, stencil_retired_id) &&
                     TextureCacheTestAccess::Contains(texture_cache,
-                                                     stencil_retired_id),
+                                                     stencil_retired_id) &&
+                    texture_cache.GetImage(stencil_retired_id).IsGpuModified(),
                 "a GPU-written stencil was retired through guest memory, which "
                 "holds only its depth");
         TextureCacheTestAccess::DeleteImage(texture_cache, stencil_replacement_id);
-        TextureCacheTestAccess::DeleteImage(texture_cache, stencil_retired_id);
+        auto stencil_request = stencil_retired;
+        stencil_request.info.data.size = 0;
+        stencil_request.info.resources = {1, 2};
+        stencil_request.info.stencil = {base + stencil_plane_offset, 4};
+        stencil_request.view_info.level_count = 1;
+        stencil_request.view_info.layer_count = 2;
+        stencil_request.view_info.type = vk::ImageViewType::e2DArray;
+        stencil_request.info.UpdateSize();
+        const auto stencil_copy_id = texture_cache.FindImage(stencil_request);
+        Require(name, "stencil source replaced",
+                stencil_copy_id != stencil_retired_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache,
+                                                      stencil_retired_id),
+                "the request with more layers kept the depth-stencil source");
+        auto stencil_readback = CreateHostBuffer(
+            name, 0x1000, vk::BufferUsageFlagBits::eTransferDst, {});
+        vk::BufferImageCopy stencil_copy{};
+        stencil_copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0,
+                                         1};
+        stencil_copy.imageExtent = {2, 1, 1};
+        texture_cache.GetImage(stencil_copy_id)
+            .Download({&stencil_copy, 1}, stencil_readback.buffer, 0,
+                      stencil_readback.size);
+        HostReadBarrier(stencil_readback.buffer, stencil_readback.size,
+                        vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto stencil_words = ReadBuffer(name, stencil_readback, 1);
+        Require(name, "stencil source contents",
+                (stencil_words.at(0) & 0xffffu) == 0x5a5au,
+                "the replacement lost the GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, stencil_copy_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bda000;
+        constexpr std::array<float, 4> depths{0.25f, 0.5f, 0.75f, 1.f};
+        std::memcpy(memory + offset, depths.data(), sizeof(depths));
+        auto cached = MakeLinearDesc(
+            base + offset, 3 * sizeof(float), vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(float), 1);
+        cached.type = BindingType::DepthTarget;
+        cached.info.resources = {2, 1};
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        cached.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        cached.view_info.level_count = 2;
+        const auto cached_id = texture_cache.FindImage(cached);
+        Require(name, "guest-current retire source",
+                !texture_cache.GetImage(cached_id).IsGpuModified(),
+                "the depth source was GPU-modified");
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, 2};
+        requested.info.UpdateSize();
+        const auto requested_id =
+            TextureCacheTestAccess::InsertImage(texture_cache, requested.info);
+        Require(name, "guest-current retirement",
+                TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, requested_id, cached_id) &&
+                    !TextureCacheTestAccess::Contains(texture_cache, cached_id),
+                "a guest-current source was not retired through guest memory");
+        TextureCacheTestAccess::DeleteImage(texture_cache, requested_id);
       }
       const auto linear_d32 = [](uint64_t address, uint64_t size,
                                  uint32_t levels, uint32_t layers) {
@@ -8645,22 +8730,6 @@ public:
                       vk::Extent3D{9, 1, 1},
               "a smaller render area replaced its compatible larger backing");
 
-      const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
-                                       vk::PipelineStageFlags source_stage,
-                                       vk::AccessFlags source_access) {
-        vk::BufferMemoryBarrier barrier{};
-        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
-        barrier.srcAccessMask = source_access;
-        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.buffer = buffer;
-        barrier.offset = 0;
-        barrier.size = size;
-        scheduler.Current().Handle().pipelineBarrier(
-            source_stage, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
-            &barrier, 0, nullptr);
-      };
       const auto TransferReadBarrier = [&](vk::Buffer buffer, uint64_t size) {
         vk::BufferMemoryBarrier barrier{};
         barrier.sType = vk::StructureType::eBufferMemoryBarrier;

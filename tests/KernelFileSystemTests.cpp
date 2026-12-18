@@ -401,7 +401,7 @@ void TestExitedThreadLifetime() {
   Check(PthreadCreate(&exiting, nullptr, ReturnFromGuestThread, nullptr, "Exiting") == OK,
         "create exiting guest thread");
   WaitForMutexTest([&] {
-    PthreadQueuePendingSignal(exiting, 30);
+    PthreadQueuePendingSignal(exiting, 30, PthreadGetGuestThreadId(exiting));
     return !PthreadTakePendingSignal(exiting, 30);
   });
   Check(PthreadJoin(exiting, nullptr) == OK && !PthreadHasPendingSignal(exiting, 30),

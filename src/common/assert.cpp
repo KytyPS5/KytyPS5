@@ -25,7 +25,9 @@ void SetDbgReportGame(std::string_view game) {
 	           Utf8ContinuationByte) {
 		--size;
 	}
-	std::copy_n(game.data(), size, g_game.data());
+	std::replace_copy_if(
+	    game.begin(), game.begin() + static_cast<std::ptrdiff_t>(size), g_game.begin(),
+	    [](char c) { return c == '\n' || c == '\r'; }, ' ');
 	g_game_size.store(size, std::memory_order_release);
 }
 

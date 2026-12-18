@@ -260,6 +260,7 @@ TEST(Assert, FatalReportNamesTheGameOnceItIsKnown) {
 	    {"", ""},
 	    {"PPSA01341, 01.000.000, Demon's Souls", "\nGame: PPSA01341, 01.000.000, Demon's Souls\n"},
 	    {cut_title, "\nGame: " + std::string(255, 'a') + "\n"},
+	    {"PPSA01341, 01.000.000, Two\r\nLines", "\nGame: PPSA01341, 01.000.000, Two  Lines\n"},
 	};
 	for (const auto& game_case: cases) {
 		EXPECT_EXIT(

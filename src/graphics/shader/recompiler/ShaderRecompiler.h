@@ -11,6 +11,7 @@
 
 #include <array>
 #include <bitset>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -90,7 +91,8 @@ struct FatalShader {
 	std::span<const uint32_t> back_code;
 };
 
-[[nodiscard]] std::string DescribeFatalShader(const FatalShader& shader);
+void DescribeFatalShader(const FatalShader&                                shader,
+                         const std::function<void(std::string_view text)>& write);
 
 class FatalShaderScope final {
 public:

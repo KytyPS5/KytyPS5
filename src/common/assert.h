@@ -13,7 +13,7 @@ namespace Common {
 [[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line);
 [[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line);
 
-using DbgReportContextWriter = std::string (*)(const void* context);
+using DbgReportContextWriter = void (*)(const void* context);
 
 class DbgReportContext final {
 public:

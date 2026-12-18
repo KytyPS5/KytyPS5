@@ -33,7 +33,7 @@ DbgReportContext::~DbgReportContext() {
 		}
 	} else if (const auto writer = std::exchange(g_context_writer, nullptr); writer != nullptr) {
 		g_pending_report = &report;
-		Log::WriteToConsoleAndLog(writer(g_context));
+		writer(g_context);
 		g_pending_report = nullptr;
 	}
 	Log::WriteToConsoleAndLog(report);

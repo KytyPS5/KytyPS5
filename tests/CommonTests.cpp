@@ -261,11 +261,12 @@ void LogFatalReportToFile(const std::filesystem::path& dir) {
 	Log::Initialize();
 }
 
-std::string WriteContext(const void* context) {
-	return *static_cast<const std::string*>(context);
+void WriteContext(const void* context) {
+	Log::WriteToConsoleAndLog(*static_cast<const std::string*>(context));
 }
 
-std::string FailToWriteContext(const void*) {
+void FailToWriteContext(const void*) {
+	Log::WriteToConsoleAndLog("context written before its failure\n");
 	EXIT("context failed\n");
 }
 
@@ -307,6 +308,7 @@ TEST(Assert, FatalReportKeepsTheErrorWhenItsContextFails) {
 	const auto log    = ReadAll(dir / "log.txt");
 	const auto stop   = log.find("--- Error ---\nstop\n in ");
 	const auto failed = log.find("--- Error ---\ncontext failed\n in ");
+	EXPECT_TRUE(log.starts_with("context written before its failure\n--- Build ---\n")) << log;
 	EXPECT_NE(stop, std::string::npos) << log;
 	EXPECT_NE(failed, std::string::npos) << log;
 	EXPECT_LT(stop, failed) << log;

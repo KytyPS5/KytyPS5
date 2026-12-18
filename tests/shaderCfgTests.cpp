@@ -13661,6 +13661,13 @@ void TestNewShaderRecompilerSpirvSizeBaselines() {
   CheckSpirvBlockSourceMapping(dispatcher_result);
 }
 
+std::vector<std::string> DescribeFatalShaderParts(const ShaderRecompiler::FatalShader &shader) {
+  std::vector<std::string> parts;
+  ShaderRecompiler::DescribeFatalShader(shader,
+                                        [&](std::string_view text) { parts.emplace_back(text); });
+  return parts;
+}
+
 void TestFatalStopDescribesTheDecodedShader() {
   namespace Decoder = ShaderRecompiler::Decoder;
 
@@ -13675,16 +13682,15 @@ void TestFatalStopDescribesTheDecodedShader() {
             listing.find("0x00000008: ") != std::string::npos,
         "fatal shader listing fixture did not decode two instructions");
 
-  const auto text = ShaderRecompiler::DescribeFatalShader(
-      {.stage = ShaderType::Pixel, .hash = 0x0123456789abcdefull, .code = shader});
-  Check(text == "--- Shader ---\nShaderRecompiler PS decoded RDNA2: "
-                "hash=0x0123456789abcdef\n" +
-                    listing,
-        "fatal stop did not describe the decoded shader with its stage and hash");
-  Check(ShaderRecompiler::DescribeFatalShader(
-            {.stage = ShaderType::Compute, .hash = 1u}) ==
-            "--- Shader ---\nShaderRecompiler CS decoded RDNA2: "
-            "hash=0x0000000000000001\n",
+  Check(DescribeFatalShaderParts(
+            {.stage = ShaderType::Pixel, .hash = 0x0123456789abcdefull, .code = shader}) ==
+            std::vector<std::string>{"--- Shader ---\nShaderRecompiler PS decoded RDNA2: "
+                                     "hash=0x0123456789abcdef\n",
+                                     listing},
+        "fatal stop did not describe the decoded shader with its stage and hash before decoding it");
+  Check(DescribeFatalShaderParts({.stage = ShaderType::Compute, .hash = 1u}) ==
+            std::vector<std::string>{"--- Shader ---\nShaderRecompiler CS decoded RDNA2: "
+                                     "hash=0x0000000000000001\n"},
         "fatal stop without shader code wrote a listing");
 
   const uint32_t front[] = {EncodeSop1(0x20, 0, 6)};
@@ -13695,16 +13701,16 @@ void TestFatalStopDescribesTheDecodedShader() {
     inst.pc += sizeof(front);
     inst.branch_target += sizeof(front);
   }
-  const auto split = ShaderRecompiler::DescribeFatalShader({.stage = ShaderType::Vertex,
-                                                            .hash = 2u,
-                                                            .code = front,
-                                                            .back_code = back});
-  Check(split == "--- Shader ---\nShaderRecompiler VS decoded RDNA2: "
-                 "hash=0x0000000000000002\n" +
-                     Decoder::ProgramToString(Decoder::DecodeFrontProgram(front)) +
-                     "back half:\n" + Decoder::ProgramToString(back_decoded),
+  const auto split = DescribeFatalShaderParts(
+      {.stage = ShaderType::Vertex, .hash = 2u, .code = front, .back_code = back});
+  Check(split == std::vector<std::string>{"--- Shader ---\nShaderRecompiler VS decoded RDNA2: "
+                                          "hash=0x0000000000000002\n",
+                                          Decoder::ProgramToString(
+                                              Decoder::DecodeFrontProgram(front)),
+                                          "back half:\n" +
+                                              Decoder::ProgramToString(back_decoded)},
         "fatal stop did not list both halves of a split shader with S_GETPC_B64");
-  Check(split.find("back half:\n0x00000004: s_getpc_b64") != std::string::npos,
+  Check(split.back().starts_with("back half:\n0x00000004: s_getpc_b64"),
         "fatal stop listed the back half at other PCs than the fused program uses");
 }
 

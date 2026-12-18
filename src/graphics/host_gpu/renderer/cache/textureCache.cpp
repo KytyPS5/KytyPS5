@@ -561,6 +561,15 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		}
 		return;
 	}
+	ImageId stencil_id {};
+	if (source.backing.format == destination.backing.format &&
+	    destination.info.HasSeparateStencil() && HasGpuModifiedStencil(source)) {
+		destination.stencil_subresources = {0, destination.info.resources.levels, 0,
+		                                    destination.info.resources.layers};
+		stencil_id = AssociateStencil(destination_id, destination.info.stencil);
+		m_slot_images[stencil_id].MarkBufferModified();
+		InitializeImage(stencil_id);
+	}
 	const bool source_depth = source.info.IsDepth();
 	const bool dest_depth   = destination.info.IsDepth();
 	const bool direct_copy =
@@ -585,6 +594,9 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 	}
 	destination.ClearBufferModified();
+	if (stencil_id) {
+		CommitGpuWrite(m_slot_images[stencil_id]);
+	}
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -957,6 +969,7 @@ bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId reti
 	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
 	    replacement.resources.Contains(retired.info.resources) || replacement.samples != 1 ||
 	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
+	    HasGpuModifiedStencil(retired) ||
 	    (retired.IsGpuModified() && (retired.info.HasStencil() || !retired.SafeToDownload() ||
 	                                 !BcAlias::Publish(*this, retired)))) {
 		return false;
@@ -1271,6 +1284,11 @@ ImageId TextureCache::FindStencilPlane(const Image& depth, GuestRange range) con
 		}
 	}
 	return {};
+}
+
+bool TextureCache::HasGpuModifiedStencil(const Image& depth) const {
+	return std::ranges::any_of(depth.stencil_ids,
+	                           [this](ImageId id) { return m_slot_images[id].IsGpuModified(); });
 }
 
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {

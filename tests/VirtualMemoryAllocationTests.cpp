@@ -5,8 +5,11 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "kernel/eventFlag.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "kernel/semaphore.h"
+#include "kernel/syncOnAddress.h"
 #include "libs/errno.h"
 #include "loader/elf.h"
 #include "loader/guestInstructionPatcher.h"
@@ -6678,6 +6681,168 @@ void TestRaisedSignalRunsOnlyOnItsTarget() {
 	      "the pending signal did not run once on its target");
 }
 
+Libs::LibKernel::PthreadMutex    g_abandoned_mutex      = nullptr;
+Libs::LibKernel::PthreadMutex    g_abandoned_cond_mutex = nullptr;
+Libs::LibKernel::PthreadCond     g_abandoned_cond       = nullptr;
+Libs::LibKernel::PthreadRwlock   g_abandoned_rwlock     = nullptr;
+Libs::LibKernel::EventFlag::KernelEventFlag g_abandoned_event_flag = nullptr;
+Libs::LibKernel::Semaphore::KernelSema      g_abandoned_sema       = nullptr;
+volatile uint64_t                g_abandoned_word       = 0;
+
+struct AbandonedWait {
+	SignalTarget target;
+	void (*wait)() = nullptr;
+	std::atomic<bool> returned {false};
+};
+
+void KYTY_SYSV_ABI ExitInHandler(int /*signum*/, void* /*context*/) {
+	g_raised_signal_entered = true;
+	Libs::LibKernel::PthreadExit(nullptr);
+}
+
+void* KYTY_SYSV_ABI RunAbandonedWait(void* arg) {
+	auto& wait           = *static_cast<AbandonedWait*>(arg);
+	wait.target.progress = 1;
+	wait.wait();
+	wait.returned = true;
+	return nullptr;
+}
+
+void StartAbandonedWait(const char* test, AbandonedWait& wait, void (*wait_function)()) {
+	using namespace Libs::LibKernel;
+	wait.wait            = wait_function;
+	wait.returned        = false;
+	wait.target.progress = 0;
+	PthreadAttr attr     = nullptr;
+	CheckOk(test, PthreadAttrInit(&attr), "PthreadAttrInit");
+	CheckOk(test, PthreadAttrSetstack(&attr, wait.target.stack.data(), wait.target.stack.size()),
+	        "PthreadAttrSetstack");
+	CheckOk(test, PthreadCreate(&wait.target.thread, &attr, RunAbandonedWait, &wait, "Waiter"),
+	        "PthreadCreate");
+	CheckOk(test, PthreadAttrDestroy(&attr), "PthreadAttrDestroy");
+	Check(test, WaitUntil([&wait] { return wait.target.progress.load() != 0; }),
+	      "the waiting thread did not start");
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+void AbandonWait(const char* test, void (*wait_function)()) {
+	using namespace Libs::LibKernel;
+	const auto           raise_exception = RaisedSignalSetup(test);
+	static AbandonedWait wait;
+	ResetRaisedSignal(false);
+	StartAbandonedWait(test, wait, wait_function);
+	Check(test, !wait.returned, "the thread did not wait");
+	CheckOk(test, g_remove_exception_handler(30), "remove handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(ExitInHandler)),
+	        "install exiting handler");
+	CheckOk(test, raise_exception(wait.target.thread, 30), "raise exception");
+	CheckOk(test, PthreadJoin(wait.target.thread, nullptr), "PthreadJoin");
+	CheckOk(test, g_remove_exception_handler(30), "remove handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(HoldRaisedSignal)),
+	        "install handler");
+	Check(test, g_raised_signal_entered && !wait.returned, "the handler did not end the thread");
+}
+
+void CheckLiveWaiterWakes(const char* test, void (*wait_function)(), void (*wake)()) {
+	static AbandonedWait live;
+	StartAbandonedWait(test, live, wait_function);
+	wake();
+	const bool woken = WaitUntil([] { return live.returned.load(); });
+	Check(test, woken, "the wake went to the thread that had exited");
+	CheckOk(test, Libs::LibKernel::PthreadJoin(live.target.thread, nullptr), "PthreadJoin");
+}
+
+void WaitOnAbandonedCond() {
+	using namespace Libs::LibKernel;
+	PthreadMutexLock(&g_abandoned_cond_mutex);
+	PthreadCondWait(&g_abandoned_cond, &g_abandoned_cond_mutex);
+	PthreadMutexUnlock(&g_abandoned_cond_mutex);
+}
+
+void WaitOnAbandonedWord() {
+	Libs::LibKernel::SyncOnAddress::Wait64(&g_abandoned_word, 0, nullptr);
+}
+
+void TestExitInHandlerLeavesMutexWait() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "ExitInHandlerLeavesMutexWait";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadMutexInit(&g_abandoned_mutex, nullptr, "Abandoned"), "PthreadMutexInit");
+	CheckOk(test, PthreadMutexLock(&g_abandoned_mutex), "PthreadMutexLock");
+	AbandonWait(test, [] { PthreadMutexLock(&g_abandoned_mutex); });
+	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
+	CheckOk(test, PthreadMutexTrylock(&g_abandoned_mutex), "lock after the exit of a waiter");
+	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
+}
+
+void TestExitInHandlerLeavesRwlockWait() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "ExitInHandlerLeavesRwlockWait";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadRwlockInit(&g_abandoned_rwlock, nullptr, "Abandoned"),
+	        "PthreadRwlockInit");
+	CheckOk(test, PthreadRwlockRdlock(&g_abandoned_rwlock), "PthreadRwlockRdlock");
+	AbandonWait(test, [] { PthreadRwlockWrlock(&g_abandoned_rwlock); });
+	CheckOk(test, PthreadRwlockUnlock(&g_abandoned_rwlock), "PthreadRwlockUnlock");
+	CheckOk(test, PthreadRwlockTimedrdlock(&g_abandoned_rwlock, 100000),
+	        "read lock after the exit of a waiting writer");
+	CheckOk(test, PthreadRwlockUnlock(&g_abandoned_rwlock), "PthreadRwlockUnlock");
+}
+
+void TestExitInHandlerLeavesCondWait() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "ExitInHandlerLeavesCondWait";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadCondInit(&g_abandoned_cond, nullptr, "Abandoned"), "PthreadCondInit");
+	CheckOk(test, PthreadMutexInit(&g_abandoned_cond_mutex, nullptr, "Abandoned"),
+	        "PthreadMutexInit");
+	AbandonWait(test, WaitOnAbandonedCond);
+	CheckLiveWaiterWakes(test, WaitOnAbandonedCond, [] { PthreadCondSignal(&g_abandoned_cond); });
+}
+
+void TestExitInHandlerLeavesEventFlagWait() {
+	using namespace Libs::LibKernel;
+	using namespace Libs::LibKernel::EventFlag;
+	constexpr const char* test             = "ExitInHandlerLeavesEventFlagWait";
+	constexpr uint32_t    single_fifo_attr = 0x11;
+	constexpr uint32_t    wait_and         = 0x01;
+	RaisedSignalSetup(test);
+	CheckOk(test,
+	        KernelCreateEventFlag(&g_abandoned_event_flag, "Abandoned", single_fifo_attr, 0, nullptr),
+	        "KernelCreateEventFlag");
+	AbandonWait(test, [] {
+		uint64_t result = 0;
+		KernelWaitEventFlag(g_abandoned_event_flag, 1, wait_and, &result, nullptr);
+	});
+	uint64_t result = 0;
+	Check(test,
+	      KernelPollEventFlag(g_abandoned_event_flag, 1, wait_and, &result) == KERNEL_ERROR_EBUSY,
+	      "the event flag still counts the thread that had exited");
+	CheckOk(test, KernelDeleteEventFlag(g_abandoned_event_flag), "KernelDeleteEventFlag");
+}
+
+void TestExitInHandlerLeavesSemaWait() {
+	using namespace Libs::LibKernel;
+	using namespace Libs::LibKernel::Semaphore;
+	constexpr const char* test      = "ExitInHandlerLeavesSemaWait";
+	constexpr uint32_t    fifo_attr = 1;
+	RaisedSignalSetup(test);
+	CheckOk(test, KernelCreateSema(&g_abandoned_sema, "Abandoned", fifo_attr, 0, 1, nullptr),
+	        "KernelCreateSema");
+	AbandonWait(test, [] { KernelWaitSema(g_abandoned_sema, 1, nullptr); });
+	CheckOk(test, KernelSignalSema(g_abandoned_sema, 1), "KernelSignalSema");
+	KernelUseconds timeout = 100000;
+	CheckOk(test, KernelWaitSema(g_abandoned_sema, 1, &timeout), "wait after the exit of a waiter");
+	CheckOk(test, KernelDeleteSema(g_abandoned_sema), "KernelDeleteSema");
+}
+
+void TestExitInHandlerLeavesAddressWait() {
+	constexpr const char* test = "ExitInHandlerLeavesAddressWait";
+	AbandonWait(test, WaitOnAbandonedWord);
+	CheckLiveWaiterWakes(test, WaitOnAbandonedWord,
+	                     [] { Libs::LibKernel::SyncOnAddress::Wake(&g_abandoned_word, 1); });
+}
+
 std::atomic<bool>             g_mutex_wait_held {false};
 std::atomic<bool>             g_mutex_wait_raised {false};
 Libs::LibKernel::PthreadMutex g_signal_mutex = nullptr;
@@ -7002,6 +7167,12 @@ int main(int argc, char** argv) {
 	RunTest(TestRaisedSignalRunsOutsideMutexLock);
 	RunTest(TestRaisedSignalRunsOutsideStaticObjectRegistry);
 	RunTest(TestRaisedSignalRefusalKeepsOtherPending);
+	RunTest(TestExitInHandlerLeavesMutexWait);
+	RunTest(TestExitInHandlerLeavesRwlockWait);
+	RunTest(TestExitInHandlerLeavesCondWait);
+	RunTest(TestExitInHandlerLeavesEventFlagWait);
+	RunTest(TestExitInHandlerLeavesSemaWait);
+	RunTest(TestExitInHandlerLeavesAddressWait);
 
 	if (g_failed_tests != 0) {
 		std::printf("VirtualMemoryAllocationTests: %d case(s) failed\n", g_failed_tests);

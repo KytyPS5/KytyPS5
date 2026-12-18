@@ -6394,10 +6394,11 @@ void TestFiberHostStack() {
 			std::this_thread::yield();
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(FiberTestClaimSettleMs));
-		Check(test, claim_result.load() == FiberTestClaimPending,
-		      "initialize claimed a returning fiber before it terminated");
+		const int32_t early_claim = claim_result.load();
 		store_state(FiberTestStateTerminated);
 		claimer.join();
+		Check(test, early_claim == FiberTestClaimPending,
+		      "initialize claimed a returning fiber before it terminated");
 		CheckOk(test, claim_result.load(), "initialize did not resume a terminated fiber");
 	}
 	{
@@ -6423,10 +6424,11 @@ void TestFiberHostStack() {
 		       std::chrono::steady_clock::now() < deadline) {
 			std::this_thread::yield();
 		}
-		Check(test, finalize_result.load(std::memory_order_acquire) == FiberErrorState,
-		      "finalizing a returning copy waited for a state only the original leaves");
+		const int32_t early_finalize = finalize_result.load(std::memory_order_acquire);
 		std::atomic_ref<uint32_t>(*state).store(FiberTestStateTerminated, std::memory_order_release);
 		finalizer.join();
+		Check(test, early_finalize == FiberErrorState,
+		      "finalizing a returning copy waited for a state only the original leaves");
 	}
 	{
 		Libs::LibKernel::Initialize();

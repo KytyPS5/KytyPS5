@@ -18,6 +18,8 @@ struct HostInputTouchPadVisualState {
 	uint64_t gesture        = 0;
 };
 
+enum class HostInputShortcut { None, Quit, ToggleFullscreen };
+
 void               HostInputInit(SDL_Window* window);
 void               HostInputShutdown();
 void               HostInputKey(int key_code, bool down);
@@ -25,6 +27,7 @@ void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);
+void               HostInputPadShortcutButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
 void               HostInputDisconnectGamepad(int id);
 void               HostInputRemapGamepad(int id);
@@ -37,6 +40,7 @@ void               HostInputDisconnectGamepadTouchPad(int id);
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
 void               HostInputToggleMouseToJoystick();
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
+[[nodiscard]] HostInputShortcut HostInputPollPadShortcut();
 
 } // namespace Libs::Graphics
 

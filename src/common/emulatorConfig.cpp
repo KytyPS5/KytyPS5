@@ -105,6 +105,18 @@ bool FullscreenEnabled() {
 	return g_config->fullscreen_enabled;
 }
 
+bool GamepadShortcutsEnabled() {
+	return g_config->gamepad_shortcuts_enabled;
+}
+
+const std::string& GetGamepadQuitChord() {
+	return g_config->gamepad_quit_chord;
+}
+
+const std::string& GetGamepadFullscreenChord() {
+	return g_config->gamepad_fullscreen_chord;
+}
+
 bool HdrEnabled() {
 	return g_config->hdr_enabled;
 }

@@ -115,6 +115,47 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	return EmitInputComponentU32(state, kind, component);
 }
 
+bool QuadPermReadsHelpers(const EmitterState& state, const IR::DppMoveFlags& flags) {
+	return state.profile.fragment_quad_operations && state.program.stage == ShaderType::Pixel &&
+	       !flags.dpp8 && flags.control <= 0xffu;
+}
+
+uint32_t EmitQuadPermRead(EmitterState& state, uint32_t value, uint32_t type, uint32_t control) {
+	constexpr uint32_t QuadLanes = 4;
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	uint32_t source = 0;
+	uint32_t result = 0;
+	for (uint32_t index = 0; index < QuadLanes; index++) {
+		bool used = false;
+		for (uint32_t lane = 0; lane < QuadLanes; lane++) {
+			used |= ((control >> (lane * 2u)) & 3u) == index;
+		}
+		if (!used) {
+			continue;
+		}
+		const auto broadcast = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, broadcast,
+		                          ConstantU32(state, spv::ScopeSubgroup), value,
+		                          ConstantU32(state, index));
+		if (result == 0) {
+			result = broadcast;
+			continue;
+		}
+		if (source == 0) {
+			const auto quad_lane =
+			    EmitAndConstant(state, EmitSubgroupLocalInvocationId(state), QuadLanes - 1u);
+			source = EmitNative<spv::OpBitFieldUExtract, IR::Type::U32>(
+			    state, ConstantU32(state, control),
+			    Binary(state, spv::OpShiftLeftLogical, TypeU32(state), quad_lane,
+			           ConstantU32(state, 1)),
+			    ConstantU32(state, 2));
+		}
+		result = Select(state, type, EmitCompareU32Constant(state, spv::OpIEqual, source, index),
+		                broadcast, result);
+	}
+	return result;
+}
+
 // Whether EXEC enables a source lane within the caller's 32-lane half.
 uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lane) {
 	auto&      state  = ctx.state;
@@ -150,6 +191,10 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 	                       flags.control != 0x110u;
 	if (flags.bound_control || (flags.fetch_inactive && !row_shift)) {
 		return writable;
+	}
+	if (!flags.fetch_inactive && QuadPermReadsHelpers(state, flags)) {
+		return Binary(state, spv::OpLogicalAnd, TypeBool(state), writable,
+		              EmitQuadPermRead(state, exec, TypeBool(state), flags.control));
 	}
 	// Without BOUND_CTRL, a vacated source or, without FI, an EXEC-disabled one disables the write.
 	const auto target = EmitDppTargetLane(state, flags);
@@ -785,6 +830,15 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
+	if (QuadPermReadsHelpers(state, flags)) {
+		const auto moved = EmitQuadPermRead(state, ctx.Arg(inst, 0), TypeU32(state), flags.control);
+		if (flags.fetch_inactive) {
+			return moved;
+		}
+		return Select(state, TypeU32(state),
+		              EmitQuadPermRead(state, ctx.Arg(inst, 1), TypeBool(state), flags.control),
+		              moved, ConstantU32(state, 0));
+	}
 	const auto target   = EmitDppTargetLane(state, flags);
 	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {

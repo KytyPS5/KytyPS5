@@ -24,6 +24,7 @@ struct Profile {
 	bool relaxed_float = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
+	bool fragment_quad_operations = false;
 };
 
 inline constexpr Profile DefaultProfile {};

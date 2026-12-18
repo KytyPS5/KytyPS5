@@ -516,6 +516,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 
 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;
 	graphics.subgroup_size     = properties11.subgroupSize;
+	graphics.fragment_quad_operations =
+	    (properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
+	    (properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
 	graphics.min_subgroup_size = subgroup_control.minSubgroupSize;
 	graphics.max_subgroup_size = subgroup_control.maxSubgroupSize;
 	graphics.compute_subgroup_size_control_enabled =

@@ -954,7 +954,7 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId retired_id) {
 	const auto& replacement = m_slot_images[replacement_id].info;
 	auto&       retired     = m_slot_images[retired_id];
-	if (replacement.type != retired.info.type ||
+	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
 	    replacement.resources.Contains(retired.info.resources) || replacement.samples != 1 ||
 	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
 	    (retired.IsGpuModified() && (retired.info.HasStencil() || !retired.SafeToDownload() ||

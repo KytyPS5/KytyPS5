@@ -50346,6 +50346,76 @@ GraphicsCase GraphicsDppQuadPermReadsHelperLanes(bool bound_mov) {
   return test;
 }
 
+GraphicsCase GraphicsDppQuadPermSelectsLane() {
+  using O = ShaderOpcode;
+  constexpr u32 DppOperand = 250;
+  constexpr u32 SourceLaneControl = 0x01;
+  constexpr u32 HelperLaneControl = 0x4a;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSop1(0x0a, 126, 126));
+  code.push_back(EncodeVintrp(0x00, 2, 0, 0, 0));
+  code.push_back(EncodeVintrp(0x01, 2, 0, 0, 1));
+  code.push_back(EncodeVop1(0x0c, 2, Vgpr(2)));
+  code.push_back(EncodeVop1(0x05, 2, Vgpr(2)));
+  code.push_back(EncodeVop1(0x01, 3, DppOperand));
+  code.push_back(EncodeVop1Dpp(2, SourceLaneControl));
+  code.push_back(EncodeVop1(0x01, 4, DppOperand));
+  code.push_back(EncodeVop1Dpp(3, HelperLaneControl));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsDppQuadPermSelectsLane";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.vertices[2] = 0x00000000u;
+  test.vertices[8] = 0x41400000u;
+  test.vertices[14] = 0x00000000u;
+  test.gds_initial.clear();
+  test.profile = &FragmentQuadProfile;
+  test.expected_pixel = {0, 0, 0, 0, 0xc0000000u, 0xc0000000u, 0xc0000000u,
+                         0xc0000000u};
+  test.opcodes = {O::S_WQM_B64,         O::V_INTERP_P1_F32, O::V_INTERP_P2_F32,
+                  O::V_CVT_RPI_I32_F32, O::V_CVT_F32_I32,   O::V_MOV_B32,
+                  O::V_MOV_B32,         O::EXP,             O::S_ENDPGM};
+  return test;
+}
+
+GraphicsCase GraphicsDpp8SelectorReadsEightLaneGroup() {
+  using O = ShaderOpcode;
+  constexpr u32 Dpp8Operand = 233;
+  constexpr u32 HelperLaneControl = 0x04;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSop1(0x0a, 126, 126));
+  code.push_back(EncodeVintrp(0x00, 2, 0, 0, 0));
+  code.push_back(EncodeVintrp(0x01, 2, 0, 0, 1));
+  code.push_back(EncodeVop1(0x0c, 2, Vgpr(2)));
+  code.push_back(EncodeVop1(0x05, 2, Vgpr(2)));
+  code.push_back(EncodeVop1(0x01, 3, Dpp8Operand));
+  code.push_back(EncodeVop1Dpp(2, HelperLaneControl, 0, 0));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(3, 3, 3, 3));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsDpp8SelectorReadsEightLaneGroup";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.vertices[2] = 0x00000000u;
+  test.vertices[8] = 0x41400000u;
+  test.vertices[14] = 0x00000000u;
+  test.gds_initial.clear();
+  test.profile = &FragmentQuadProfile;
+  test.expected_pixel = {0, 0, 0, 0, 0, 0, 0, 0};
+  test.opcodes = {O::S_WQM_B64,         O::V_INTERP_P1_F32, O::V_INTERP_P2_F32,
+                  O::V_CVT_RPI_I32_F32, O::V_CVT_F32_I32,   O::V_MOV_B32,
+                  O::EXP,               O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDirectSgprPushConstantExport() {
   using O = ShaderOpcode;
 
@@ -58645,6 +58715,8 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
     RunGraphicsCase(&vulkan, GraphicsDppQuadPermReadsHelperLanes(true));
     RunGraphicsCase(&vulkan, GraphicsDppQuadPermReadsHelperLanes(false));
+    RunGraphicsCase(&vulkan, GraphicsDppQuadPermSelectsLane());
+    RunGraphicsCase(&vulkan, GraphicsDpp8SelectorReadsEightLaneGroup());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {

@@ -2659,19 +2659,25 @@ static void FiberRestoreContext(FiberCpuContext* ctx, uint64_t ret) {
 	FiberRestoreContext(&ctx, 1);
 }
 
-[[noreturn]] static KYTY_SYSV_ABI void FiberStartTrampoline(FiberObject* fiber) {
-	FiberCompleteSwitch(fiber);
-
-	fiber->entry(fiber->arg_on_initialize, fiber->arg_on_run);
-
+[[noreturn]] static void FiberEnd(FiberThreadContext* context) {
+	auto* fiber = context->current_fiber;
 	FiberSetContextValid(fiber, false);
-	fiber->arg_on_return  = 0;
-	auto* context = FiberGetThreadContext();
+	fiber->arg_on_return    = 0;
 	context->returned_fiber = fiber;
 	context->entry_returned = true;
 	FiberStoreState(fiber, FIBER_STATE_RETURNING);
 
 	FiberRestoreContext(&context->cpu_context, 1);
+}
+
+[[noreturn]] static KYTY_SYSV_ABI void FiberStartTrampoline(FiberObject* fiber) {
+	FiberCompleteSwitch(fiber);
+
+	fiber->entry(fiber->arg_on_initialize, fiber->arg_on_run);
+
+	auto* context    = FiberGetThreadContext();
+	context->exiting = true;
+	FiberEnd(context);
 }
 
 int32_t KYTY_SYSV_ABI FiberInitialize(FiberObject* fiber, const char* name, FiberEntry entry,
@@ -2928,15 +2934,9 @@ void FiberExitThread(void* value, void (*run_destructors)()) {
 	if (context != nullptr) {
 		context->exiting = true;
 		run_destructors();
-		auto* fiber = context->current_fiber;
-		FiberSetContextValid(fiber, false);
-		fiber->arg_on_return    = 0;
-		context->returned_fiber = fiber;
-		context->entry_returned = true;
-		context->exit_thread    = true;
-		context->exit_value     = value;
-		FiberStoreState(fiber, FIBER_STATE_RETURNING);
-		FiberRestoreContext(&context->cpu_context, 1);
+		context->exit_thread = true;
+		context->exit_value  = value;
+		FiberEnd(context);
 	}
 }
 

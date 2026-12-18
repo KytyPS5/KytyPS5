@@ -48027,30 +48027,50 @@ void CheckIndirectImageQueryLodSamplers() {
   CollectShaderInfo(program, {.compute = &compute});
   auto spirv = ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute});
   ValidateSpirv(name, spirv);
-  u32 query_count = 0;
-  std::set<u32> query_sampled;
-  std::map<u32, u32> sampled_sampler;
+  std::vector<u32> queried;
+  std::map<u32, std::span<const u32>> types;
+  std::map<u32, std::span<const u32>> values;
   for (size_t offset = 5; offset < spirv.size();) {
     const auto words = std::span<const u32>(spirv).subspan(offset, spirv[offset] >> 16u);
-    const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-    if (opcode == spv::OpSampledImage) sampled_sampler[words[2]] = words[4];
-    if (opcode == spv::OpImageQueryLod) {
-      ++query_count;
-      query_sampled.insert(words[3]);
+    switch (static_cast<spv::Op>(words[0] & 0xffffu)) {
+      case spv::OpTypeInt:
+      case spv::OpTypeFloat:
+      case spv::OpTypeImage:
+      case spv::OpTypeSampledImage: types[words[1]] = words; break;
+      case spv::OpConstant:
+      case spv::OpLoad:
+      case spv::OpAccessChain:
+      case spv::OpSampledImage: values[words[2]] = words; break;
+      case spv::OpImageQueryLod: queried.push_back(words[3]); break;
+      default: break;
     }
     offset += words.size();
   }
-  Require(name, "two typed queries", query_count == 2u,
-          "indirect query lod did not emit one query per numeric class");
-  std::set<u32> used_samplers;
-  for (const auto sampled : query_sampled) {
-    const auto found = sampled_sampler.find(sampled);
-    Require(name, "sampled image operand", found != sampled_sampler.end(),
-            "OpImageQueryLod operand is not an OpSampledImage result");
-    used_samplers.insert(found->second);
+  const auto Follow = [&](const std::map<u32, std::span<const u32>> &definitions, u32 id,
+                          spv::Op opcode, size_t operand) {
+    const auto found = definitions.find(id);
+    Require(name, "operand definition",
+            found != definitions.end() && (found->second[0] & 0xffffu) == opcode,
+            "a level query operand has an unexpected definition");
+    return found->second[operand];
+  };
+  std::map<bool, u32> sampler_of_class;
+  for (const auto sampled : queried) {
+    const auto sampled_type = Follow(values, sampled, spv::OpSampledImage, 1);
+    const auto image_type = Follow(types, sampled_type, spv::OpTypeSampledImage, 2);
+    const auto texel_type = Follow(types, image_type, spv::OpTypeImage, 2);
+    const bool integer = (types.at(texel_type)[0] & 0xffffu) == spv::OpTypeInt;
+    const auto sampler = Follow(values, sampled, spv::OpSampledImage, 4);
+    const auto pointer = Follow(values, sampler, spv::OpLoad, 3);
+    const auto index = Follow(values, pointer, spv::OpAccessChain, 4);
+    sampler_of_class[integer] = Follow(values, index, spv::OpConstant, 3);
   }
-  Require(name, "one sampler variable per numeric class", used_samplers.size() == 2u,
-          "a float and an integer candidate query the level with one sampler");
+  Require(name, "two typed queries", queried.size() == 2u && sampler_of_class.size() == 2u,
+          "indirect query lod did not emit one query per numeric class");
+  Require(name, "float candidate sampler", sampler_of_class.at(false) == 0u,
+          "the float candidate does not query the level with the float sampler");
+  Require(name, "integer candidate sampler", sampler_of_class.at(true) == 1u,
+          "the integer candidate does not query the level with the integer sampler");
   std::printf("[host]    %-28s ok\n", name);
 }
 

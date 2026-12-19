@@ -52078,6 +52078,7 @@ enum class TessellationCarry {
   ScalarRead,
   ScalarWritten,
   BranchRead,
+  VccZeroRead,
   Uncarried,
   UnequalPoints,
   PrologueRead,
@@ -52096,6 +52097,7 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   constexpr u32 SavedMask = 40;
   constexpr u32 ClobberVgpr = 1;
   constexpr u32 VccCode = 106;
+  constexpr u32 VccHighCode = VccCode + 1;
   constexpr u32 ExecCode = 126;
   const bool unequal = mode == TessellationCarry::UnequalPoints;
   const bool carry = mode == TessellationCarry::Plain || mode == TessellationCarry::Predicated ||
@@ -52110,16 +52112,19 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
                        mode == TessellationCarry::PrologueNeighborRead || unequal;
   const bool scalar = mode == TessellationCarry::ScalarRead ||
                       mode == TessellationCarry::ScalarWritten ||
-                      mode == TessellationCarry::BranchRead;
+                      mode == TessellationCarry::BranchRead ||
+                      mode == TessellationCarry::VccZeroRead;
   const bool refused = mode == TessellationCarry::ScalarRead ||
                        mode == TessellationCarry::BranchRead ||
+                       mode == TessellationCarry::VccZeroRead ||
                        mode == TessellationCarry::Uncarried ||
                        mode == TessellationCarry::WideRead ||
                        mode == TessellationCarry::RelativeRead || unequal;
   constexpr u32 CarriedVgpr = 12;
   constexpr u32 CarriedOffset = 8;
   constexpr u32 CarriedValue = 0x3f800000u;
-  constexpr u32 LocalScalar = 100;
+  constexpr u32 VccZeroSource = 251;
+  const u32 LocalScalar = mode == TessellationCarry::VccZeroRead ? VccHighCode : 100;
   constexpr u32 ScalarCopy = 40;
   constexpr u32 SkipWrite = 1;
   constexpr u32 M0Code = 124;
@@ -52245,12 +52250,13 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
     if (mode == TessellationCarry::BranchRead) {
       control.push_back(EncodeSopp(0x05, SkipWrite));
     }
-    if (mode != TessellationCarry::ScalarRead) {
+    if (mode == TessellationCarry::ScalarWritten || mode == TessellationCarry::BranchRead) {
       control.push_back(EncodeSMovB32(LocalScalar, InlineU32(0)));
     }
     read_index = static_cast<u32>(control.size());
     read_operand = LocalScalar;
-    control.push_back(EncodeVop1(0x01, ScalarCopy, LocalScalar));
+    control.push_back(EncodeVop1(
+        0x01, ScalarCopy, mode == TessellationCarry::VccZeroRead ? VccZeroSource : LocalScalar));
   }
   // The game reuses previously written data VGPRs for CP0-only ring addresses.
   AppendVMovLiteral(&control, 4, 0x42280000u);
@@ -52708,6 +52714,8 @@ void CheckTessellationPrograms() {
                            TessellationCarry::ScalarWritten);
   CheckTessellationProgram("TessellationMergedHullBranchRead", 124, 128, 1, 2, 2, true,
                            TessellationCarry::BranchRead);
+  CheckTessellationProgram("TessellationMergedHullVccZeroRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::VccZeroRead);
   CheckTessellationProgram("TessellationMergedHullUncarried", 124, 128, 1, 2, 2, true,
                            TessellationCarry::Uncarried);
   CheckTessellationProgram("TessellationMergedHullPrologueRead", 124, 128, 1, 2, 2, true,

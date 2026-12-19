@@ -590,6 +590,9 @@ RegisterAccess AccessOf(const Decoder::Instruction& inst) {
 		uint32_t code = 0;
 		if (operand.kind == OperandKind::Vgpr) {
 			code = VgprCode + operand.reg;
+		} else if (operand.kind == OperandKind::VccZ) {
+			code  = VccCode;
+			count = LaneMaskDwords;
 		} else if (!CFG::ScalarOperandCode(operand, code)) {
 			return;
 		}

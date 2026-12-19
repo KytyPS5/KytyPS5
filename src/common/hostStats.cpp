@@ -4,6 +4,7 @@
 #include "common/timer.h"
 
 #include <algorithm>
+#include <array>
 #include <thread>
 #include <unordered_map>
 
@@ -58,9 +59,57 @@ uint64_t FileTimeTo100Ns(const FILETIME& time) {
 	return (static_cast<uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
 }
 
+std::string ThreadName(HANDLE thread) {
+	std::string name;
+	PWSTR       description = nullptr;
+	if (SUCCEEDED(GetThreadDescription(thread, &description))) {
+		std::array<char, 64> utf8 {};
+		if (WideCharToMultiByte(CP_UTF8, 0, description, -1, utf8.data(),
+		                        static_cast<int>(utf8.size()), nullptr, nullptr) != 0) {
+			name = utf8.data();
+		}
+		LocalFree(description);
+	}
+	return name;
+}
+
+void SampleThreads(HostStats& stats, Counters& now) {
+	using NtGetNextThread = LONG(NTAPI*)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE*);
+	static const auto next_thread = reinterpret_cast<NtGetNextThread>(
+	    GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtGetNextThread"));
+	if (next_thread == nullptr) {
+		return;
+	}
+	uint32_t count    = 0;
+	HANDLE   thread   = nullptr;
+	HANDLE   previous = nullptr;
+	while (next_thread(GetCurrentProcess(), previous, THREAD_QUERY_LIMITED_INFORMATION, 0, 0,
+	                   &thread) >= 0) {
+		if (previous != nullptr) {
+			CloseHandle(previous);
+		}
+		previous = thread;
+		count++;
+		FILETIME creation {};
+		FILETIME exit {};
+		FILETIME kernel {};
+		FILETIME user {};
+		if (GetThreadTimes(thread, &creation, &exit, &kernel, &user) != 0) {
+			now.threads[GetThreadId(thread)] = {
+			    (FileTimeTo100Ns(kernel) + FileTimeTo100Ns(user)) * 100u, ThreadName(thread)};
+		}
+	}
+	if (previous != nullptr) {
+		CloseHandle(previous);
+	}
+	stats.thread_count = count;
+}
+
 struct PlatformState {};
 
 void SamplePlatform(PlatformState& /*state*/, HostStats& stats, Counters& now) {
+	SampleThreads(stats, now);
+
 	const auto process = GetCurrentProcess();
 	FILETIME   creation {};
 	FILETIME   exit {};

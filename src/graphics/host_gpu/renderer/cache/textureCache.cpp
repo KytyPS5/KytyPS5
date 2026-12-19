@@ -890,6 +890,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		const bool other_extent =
 		    requested.extent != cached.info.extent && compatible_format &&
+		    requested.IsBlock() == cached.info.IsBlock() &&
 		    requested.resources == cached.info.resources &&
 		    (requested.IsVolume() || requested.data.size == cached.info.data.size);
 		const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||

@@ -21,7 +21,8 @@ struct RtcDateTime {
 	uint32_t microsecond;
 };
 
-constexpr int RTC_ERROR_INVALID_DAY = -2135621622;
+constexpr int RTC_ERROR_INVALID_POINTER = -2135621630;
+constexpr int RTC_ERROR_INVALID_DAY     = -2135621622;
 
 class Rtc: public testing::Test {
 protected:
@@ -65,6 +66,18 @@ TEST_F(Rtc, CalendarQueriesFollowTheGregorianCalendar) {
 	EXPECT_EQ(check_valid(&time), RTC_ERROR_INVALID_DAY);
 	time.day = 257;
 	EXPECT_EQ(check_valid(&time), RTC_ERROR_INVALID_DAY);
+}
+
+TEST_F(Rtc, CurrentTimeQueriesRejectNullOutputs) {
+	const auto current_tick  = Find<int(KYTY_SYSV_ABI*)(void*)>("18B2NS1y9UU");
+	const auto network_tick  = Find<int(KYTY_SYSV_ABI*)(void*)>("zO9UL3qIINQ");
+	const auto current_clock = Find<int(KYTY_SYSV_ABI*)(RtcDateTime*, int)>("8lfvnRMqwEM");
+	const auto local_clock   = Find<int(KYTY_SYSV_ABI*)(RtcDateTime*)>("ZPD1YOKI+Kw");
+
+	EXPECT_EQ(current_tick(nullptr), RTC_ERROR_INVALID_POINTER);
+	EXPECT_EQ(network_tick(nullptr), RTC_ERROR_INVALID_POINTER);
+	EXPECT_EQ(current_clock(nullptr, 0), RTC_ERROR_INVALID_POINTER);
+	EXPECT_EQ(local_clock(nullptr), RTC_ERROR_INVALID_POINTER);
 }
 
 std::tm LocalTime(std::time_t seconds) {

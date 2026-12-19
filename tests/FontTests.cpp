@@ -124,6 +124,26 @@ TEST(Font, GlyphRefersOutlineOnlyForOutlineGlyphs) {
 	EXPECT_EQ(refers_outline(&metrics), nullptr);
 }
 
+TEST(Font, NullHandleAndCharacterAreRejected) {
+	constexpr int FONT_ERROR_INVALID_PARAMETER   = static_cast<int>(0x80460002u);
+	constexpr int FONT_ERROR_INVALID_FONT_HANDLE = static_cast<int>(0x80460005u);
+
+	Loader::SymbolDatabase symbols;
+	Libs::InitFont_1(&symbols);
+	const auto find = [&](const char* nid) {
+		return symbols.FindByNid(nid, Loader::SymbolType::Func)->vaddr;
+	};
+	const auto close_font = reinterpret_cast<int(KYTY_SYSV_ABI*)(void*)>(find("vzHs3C8lWJk"));
+	const auto bidi_level =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(const void*, int*)>(find("6DFUkCwQLa8"));
+
+	EXPECT_EQ(close_font(nullptr), FONT_ERROR_INVALID_FONT_HANDLE);
+	int level = -1;
+	EXPECT_EQ(bidi_level(&level, nullptr), FONT_ERROR_INVALID_PARAMETER);
+	EXPECT_EQ(bidi_level(nullptr, &level), FONT_ERROR_INVALID_PARAMETER);
+	EXPECT_EQ(level, 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

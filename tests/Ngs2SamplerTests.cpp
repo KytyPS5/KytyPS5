@@ -1497,6 +1497,38 @@ void TestMasteringOutputRange() {
 	      "mastering voice did not play into render buffer 0");
 }
 
+// Port commands need a port of the voice's rack and matrix levels a matrix; a mastering voice has
+// neither. A failing command keeps every command of its call from applying.
+void TestVoiceCommandIndexes() {
+	MasteringRender m;
+	auto run = [](Ngs2VoiceInternal& voice, std::initializer_list<Ngs2VoiceCommand> commands) {
+		return Ngs2VoiceRunCommands(reinterpret_cast<uintptr_t>(&voice), std::data(commands),
+		                            commands.size());
+	};
+	Check(run(m.voice, {{6, 0, 1}}) == NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX &&
+	          run(m.voice, {{7, 0, 3}}) == NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX &&
+	          run(m.voice, {{5, 0, 0x11}}) == NGS2_ERROR_INVALID_VOICE_MATRIX_INDEX,
+	      "a port or matrix command on a mastering voice did not fail");
+	Ngs2VoiceMatrixLevelsParam matrix {{sizeof(Ngs2VoiceMatrixLevelsParam), 0, 1}};
+	Ngs2VoicePortVolumeParam   volume {{sizeof(Ngs2VoicePortVolumeParam), 0, 2}};
+	Ngs2VoicePortMatrixParam   port_matrix {{sizeof(Ngs2VoicePortMatrixParam), 0, 3}};
+	Ngs2VoicePatchParam        patch {{sizeof(Ngs2VoicePatchParam), 0, 5}};
+	const auto                 handle = reinterpret_cast<uintptr_t>(&m.voice);
+	Check(Ngs2VoiceControl(handle, &matrix.header) == NGS2_ERROR_INVALID_VOICE_MATRIX_INDEX &&
+	          Ngs2VoiceControl(handle, &volume.header) == NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX &&
+	          Ngs2VoiceControl(handle, &port_matrix.header) ==
+	              NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX &&
+	          Ngs2VoiceControl(handle, &patch.header) == NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX,
+	      "a matrix or port parameter on a mastering voice did not fail");
+	const auto past = static_cast<uint32_t>(m.source.ports.size()) << 24u;
+	Check(run(m.source, {{6, 0, 1, 0, {.f = 0.5f}}, {past | 6, 0, 1}}) ==
+	              NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX &&
+	          m.source.ports[0].volume == 1.0f,
+	      "a command applied although a later one failed");
+	Check(run(m.source, {{6, 0, 1, 0, {.f = 0.5f}}}) == OK && m.source.ports[0].volume == 0.5f,
+	      "a port volume command did not apply");
+}
+
 // A render checks the system handle, then the buffer array, then each buffer in index order, and
 // returns the first failure.
 void TestRenderBufferChecks() {
@@ -4299,6 +4331,7 @@ int main() {
 	TestMasteringUntypedConversions();
 	TestMasteringMatrixSpill();
 	TestMasteringOutputRange();
+	TestVoiceCommandIndexes();
 	TestRenderBufferChecks();
 	TestFailedRender();
 	TestRenderBufferWrites();

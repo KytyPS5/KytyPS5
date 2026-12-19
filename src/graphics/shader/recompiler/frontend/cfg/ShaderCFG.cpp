@@ -1206,17 +1206,20 @@ private:
 			}
 		}
 		if (m_failure != nullptr) return;
-		if (std::next(node->position) == target->position) {
-			Erase(node);
-			return;
-		}
 		auto* parent = node->parent;
 		if (Ordered(node, target)) {
-			auto* selection = Insert(parent, node->position, Kind::If);
-			selection->condition = Expression(ExprOp::Not, node->condition);
-			selection->children.splice(selection->children.end(), parent->children,
-			                           std::next(node->position), target->position);
-			Adopt(selection);
+			// Fallthrough skips selections only gotos enter, so the guard stops at those preceding
+			// the target. A later inward goto makes each one the complement of its rest guard, so Visit
+			// pairs them.
+			auto end = target->position;
+			while ((*std::prev(end))->kind == Kind::If && (*std::prev(end))->condition == 0) --end;
+			if (std::next(node->position) != end) {
+				auto* selection = Insert(parent, node->position, Kind::If);
+				selection->condition = Expression(ExprOp::Not, node->condition);
+				selection->children.splice(selection->children.end(), parent->children,
+				                           std::next(node->position), end);
+				Adopt(selection);
+			}
 		} else {
 			auto* loop = Insert(parent, node->position, Kind::Loop);
 			loop->condition = node->condition;

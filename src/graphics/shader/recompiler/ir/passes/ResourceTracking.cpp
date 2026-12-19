@@ -842,11 +842,15 @@ private:
 		    !ValidateRuntimeValue(m_program, inst->Arg(1))) {
 			return value;
 		}
-		if (!ValidateRuntimeValue(m_program, info.condition, m_shader_writes != ShaderWrites::None
-		        ? RuntimeValueType::ImmutableInteger : RuntimeValueType::Integer)) {
+		if (!ValidateRuntimeValue(m_program, info.Condition(),
+		                          m_shader_writes != ShaderWrites::None
+		                              ? RuntimeValueType::ImmutableInteger
+		                              : RuntimeValueType::Integer)) {
 			// A repeated test of the very same SSA value guarantees which arm reaches this use.
 			// Comparing addresses of separate loads would be unsound for a writable shader.
-			if (use == nullptr || !ValidateRuntimeValue(m_program, info.condition, RuntimeValueType::Integer)) return value;
+			if (use == nullptr ||
+			    !ValidateRuntimeValue(m_program, info.Condition(), RuntimeValueType::Integer))
+				return value;
 			const auto first = EdgeZeroTest(*ConditionalEdge(branch, targets[0]));
 			if (first.first.IsEmpty()) return value;
 			std::optional<bool> nonzero;
@@ -863,7 +867,7 @@ private:
 		// Retain a host expression; replacing the GPU Phi would break SSA dominance.
 		const auto true_arg = term.true_block == targets[0] ? 0u : 1u;
 		auto&      selected = m_program.value_storage.emplace_back(ValueOpcode::SelectU32);
-		selected.SetArg(0, info.condition);
+		selected.SetArg(0, info.Condition());
 		selected.SetArg(1, inst->Arg(true_arg));
 		selected.SetArg(2, inst->Arg(true_arg ^ 1u));
 		cached->second = Value(&selected);
@@ -1004,6 +1008,15 @@ private:
 					CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
 			}
 		}
+		// Flattening a read retargets the descriptor DWORDs that hold it.
+		std::unordered_multimap<const Inst*, Value*> read_dwords;
+		for (auto& [key, resolved]: m_resolved_handles) {
+			for (uint32_t word = 0; word < resolved.source.dword_count; ++word) {
+				auto& dword = resolved.source.dwords[word];
+				if (const auto* inst = dword.Resolve().TryInstruction(); inst != nullptr)
+					read_dwords.emplace(inst, &dword);
+			}
+		}
 		for (auto* read: m_scalar_reads) {
 			const auto flags = read->Flags<MemoryFlags>();
 			auto& memory = m_program.memory_info[flags.index];
@@ -1039,16 +1052,8 @@ private:
 			    {resource, Value(slot)}, read->Flags<uint64_t>()));
 			const auto uses = read->Uses();
 			for (const auto& use: uses) use.user->SetArg(use.operand, flat);
-			for (auto& entry: m_resolved_handles) {
-				auto& source = entry.second.source;
-				for (uint32_t word = 0; word < source.dword_count; ++word)
-					if (source.dwords[word].Resolve() == Value(read))
-						source.dwords[word] = flat;
-			}
-			for (auto* block: m_program.blocks) {
-				if (block->condition.Resolve() == Value(read)) block->condition = flat;
-				if (block->indirect_target.Resolve() == Value(read)) block->indirect_target = flat;
-			}
+			for (auto [dword, last] = read_dwords.equal_range(read); dword != last; ++dword)
+				*dword->second = flat;
 			if (keep) {
 				if (resolved->planning_handle.IsEmpty()) {
 					bool unchanged = true;
@@ -1351,7 +1356,7 @@ private:
 		if (term.kind != CFG::TerminatorKind::ConditionalBranch ||
 		    (term.true_block == to) == (term.false_block == to))
 			return {};
-		EdgePredicate edge {from->condition, term.true_block == to};
+		EdgePredicate edge {from->Condition(), term.true_block == to};
 		while (const auto* inst = edge.condition.Resolve().TryInstruction()) {
 			if (inst->GetOpcode() == ValueOpcode::LogicalNot) {
 				edge.positive = !edge.positive;
@@ -3983,7 +3988,7 @@ private:
 	bool ImpossibleSwitchEdge(const Block* from, const Block* to) const {
 		const auto& term = from->terminator;
 		if (term.kind != CFG::TerminatorKind::IndirectBranch || !term.indexed) return false;
-		const auto maximum = SelectorMaximum(from->indirect_target);
+		const auto maximum = SelectorMaximum(from->IndirectTarget());
 		bool found = false;
 		for (const auto& branch: term.cases) {
 			if (branch.target != to) continue;
@@ -4320,7 +4325,8 @@ private:
 		                           memory.kind == ResourceKind::ScalarBuffer;
 	}
 
-	uint32_t AddImage(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc) {
+	uint32_t AddImage(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc,
+	                  bool unread_or) {
 		const auto resource_class = ImageOpcodeInfoOf(op).resource_class;
 		const bool atomic64 = ImageOpcodeInfoOf(op).access == ImageAccess::Atomic &&
 		                      memory.data_bits == 64u;
@@ -4337,6 +4343,7 @@ private:
 			    image.depth_compare == depth && image.r128 == memory.image_r128 &&
 			    image.atomic64 == atomic64) {
 				image.cube |= memory.image_cube;
+				image.unread_or_only &= unread_or;
 				Merge(image, op, pc);
 				return i;
 			}
@@ -4354,6 +4361,7 @@ private:
 		image.r128           = memory.image_r128;
 		image.cube           = memory.image_cube;
 		image.atomic64       = atomic64;
+		image.unread_or_only = unread_or;
 		Merge(image, op, pc);
 		m_info.images.push_back(image);
 		return static_cast<uint32_t>(m_info.images.size() - 1);
@@ -4548,7 +4556,8 @@ private:
 			GetHandle(inst.Arg(0), ValueOpcode::GetImageResource, 8, flags.pc,
 			          memory.resource * 4u, handle, source);
 		}
-		resource = AddImage(source, memory, op, flags.pc);
+		resource = AddImage(source, memory, op, flags.pc,
+		                    op == ValueOpcode::ImageAtomicOr32 && !inst.HasUses());
 		if (resource == UINT32_MAX) {
 			Fail(flags.pc, "image resource limit exceeded");
 		}

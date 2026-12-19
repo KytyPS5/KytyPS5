@@ -1305,9 +1305,11 @@ int KYTY_SYSV_ABI FontOpenFontInstance(FontHandle font_handle, void* setup_font,
 int KYTY_SYSV_ABI FontCloseFont(FontHandle font_handle) {
 	PRINT_NAME();
 
-	auto* font = static_cast<FontState*>(font_handle);
-	delete font;
+	if (font_handle == nullptr) {
+		return FONT_ERROR_INVALID_FONT_HANDLE;
+	}
 
+	delete static_cast<FontState*>(font_handle);
 	return OK;
 }
 
@@ -1808,12 +1810,10 @@ FontTextCodes* KYTY_SYSV_ABI FontTextCodesStepBack(FontTextCodes* text_codes_ste
 int KYTY_SYSV_ABI FontCharacterGetBidiLevel(FontTextCharacter text_character, int* bidi_level) {
 	PRINT_NAME();
 
-	if (text_character == nullptr || bidi_level == nullptr) {
-		return -1;
+	if (bidi_level != nullptr) {
+		*bidi_level = 0;
 	}
-
-	*bidi_level = 0;
-	return OK;
+	return (text_character == nullptr || bidi_level == nullptr ? FONT_ERROR_INVALID_PARAMETER : OK);
 }
 
 uint32_t KYTY_SYSV_ABI FontCharacterLooksWhiteSpace(FontTextCharacter text_character) {

@@ -203,6 +203,7 @@ void ConfigurationItem::Update(bool reload_icon) {
 
 	setText(NameColumn, m_info->name);
 	setData(NameColumn, Qt::UserRole, m_info->pro_supported);
+	setData(NameColumn, Qt::UserRole + 1, m_info->vr_supported);
 	setText(SerialColumn, m_info->title_id);
 	setText(GameVersionColumn,
 	        m_info->gameVersion.isEmpty() ? QStringLiteral("\u2014") : m_info->gameVersion);

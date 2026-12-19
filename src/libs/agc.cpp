@@ -1592,8 +1592,6 @@ static constexpr int      AGC_DRIVER_ERROR_INVALID_VALUE    = static_cast<int>(0
 static constexpr int      AGC_DRIVER_ERROR_INVALID_ARGUMENT = static_cast<int>(0x8a6c0035u);
 static constexpr int      AGC_DRIVER_ERROR_FAILED           = static_cast<int>(0x8a6d0003u);
 static constexpr int      AGC_DRIVER_ERROR_EMPTY_SUBMIT     = static_cast<int>(0x8a6d0109u);
-static constexpr uint32_t WORKLOAD_ACTIVE_PACKET_SIZE_DW          = 18;
-static constexpr uint32_t WORKLOAD_COMPLETE_PACKET_SIZE_DW        = 12;
 static constexpr uint32_t WORKLOAD_STREAM_MIN_ID                  = 1;
 static constexpr uint32_t WORKLOAD_STREAM_MAX_ID                  = 31;
 static constexpr uint32_t WORKLOAD_ID_MAX                         = 63;
@@ -1601,6 +1599,9 @@ static constexpr uint32_t WORKLOAD_ACTIVE_COUNT_MAX               = 63;
 
 static std::mutex g_workload_stream_mutex;
 static uint32_t   g_workload_stream_mask = 0;
+
+// A workload block's ATOMIC_MEM targets its stream's slot.
+static std::array<uint64_t, WORKLOAD_STREAM_MAX_ID + 1> g_workload_stream_slots {};
 
 uint32_t KYTY_SYSV_ABI AgcDriverGetDefaultOwner() {
 	PRINT_NAME();
@@ -1910,6 +1911,17 @@ uint32_t* KYTY_SYSV_ABI AgcCbSetShRegistersDirect(CommandBuffer*                
 	return set_registers_direct(buf, regs, num_regs, Pm4::IT_SET_SH_REG);
 }
 
+uint32_t KYTY_SYSV_ABI AgcCbSetShRegistersDirectGetSize(uint32_t num_regs) {
+	PRINT_NAME();
+
+	AgcTrace("\t num_regs = %" PRIu32 "\n", num_regs);
+
+	// One three-dword packet per register when no offset is its predecessor + 1; consecutive
+	// offsets merge into one packet and take less. The 32-bit byte count wraps past 0x15555555
+	// registers.
+	return 12u * num_regs;
+}
+
 uint32_t* KYTY_SYSV_ABI AgcCbSetUcRegistersDirect(CommandBuffer*                 buf,
                                                   const volatile ShaderRegister* regs,
                                                   uint32_t                       num_regs) {
@@ -2055,11 +2067,30 @@ uint32_t* KYTY_SYSV_ABI AgcDcbResetQueue(CommandBuffer* buf, uint32_t op, uint32
 	return cmd;
 }
 
-uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadsActive(CommandBuffer* buf, uint32_t stream_id,
-                                                 const uint32_t* workload_ids,
-                                                 uint32_t        workload_count) {
-	PRINT_NAME();
+// Writes the ATOMIC_MEM of a workload block, which updates the stream's mask once memory confirms.
+// A DCB runs it on the PFP.
+static void write_workload_atomic(uint32_t* cmd, bool compute, uint32_t atomic, uint32_t stream_id,
+                                  uint64_t value) {
+	const auto slot = reinterpret_cast<uint64_t>(g_workload_stream_slots.data() + stream_id);
 
+	cmd[0] = KYTY_PM4(9, Pm4::IT_ATOMIC_MEM, 0u);
+	cmd[1] = atomic | 0x200u | (compute ? 0u : 0x40000000u);
+	cmd[2] = static_cast<uint32_t>(slot);
+	cmd[3] = static_cast<uint32_t>(slot >> 32u);
+	cmd[4] = static_cast<uint32_t>(value);
+	cmd[5] = static_cast<uint32_t>(value >> 32u);
+	cmd[6] = 0;
+	cmd[7] = 0;
+	cmd[8] = 0;
+}
+
+static bool is_workload_stream_registered(uint32_t stream_id) {
+	std::lock_guard lock(g_workload_stream_mutex);
+	return (g_workload_stream_mask & (1u << stream_id)) != 0;
+}
+
+static uint32_t* set_workloads_active(CommandBuffer* buf, bool compute, uint32_t stream_id,
+                                      const uint32_t* workload_ids, uint32_t workload_count) {
 	AgcTrace("\t stream_id      = %" PRIu32 "\n"
 	         "\t workload_ids   = 0x%016" PRIx64 "\n"
 	         "\t workload_count = %" PRIu32 "\n",
@@ -2067,7 +2098,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadsActive(CommandBuffer* buf, uint32_t st
 
 	if (buf == nullptr || workload_ids == nullptr || workload_count == 0 ||
 	    workload_count > WORKLOAD_ACTIVE_COUNT_MAX || stream_id < WORKLOAD_STREAM_MIN_ID ||
-	    stream_id > WORKLOAD_STREAM_MAX_ID) {
+	    stream_id > WORKLOAD_STREAM_MAX_ID || !is_workload_stream_registered(stream_id)) {
 		return nullptr;
 	}
 
@@ -2085,64 +2116,83 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadsActive(CommandBuffer* buf, uint32_t st
 		workload_mask |= workload_bit;
 	}
 
-	{
-		std::lock_guard lock(g_workload_stream_mutex);
-		if ((g_workload_stream_mask & (1u << stream_id)) == 0) {
-			return nullptr;
-		}
-	}
-
-	auto* cmd = buf->AllocateDW(WORKLOAD_ACTIVE_PACKET_SIZE_DW);
+	auto* cmd = buf->AllocateDW(Pm4::WORKLOAD_ACTIVE_PACKET_DW);
 	if (cmd == nullptr) {
 		return nullptr;
 	}
 
-	cmd[0] = KYTY_PM4(WORKLOAD_ACTIVE_PACKET_SIZE_DW, Pm4::IT_NOP, Pm4::R_ZERO);
-	std::memset(cmd + 1, 0,
-	            static_cast<size_t>(WORKLOAD_ACTIVE_PACKET_SIZE_DW - 1) * sizeof(uint32_t));
-	cmd[1] = stream_id;
-	cmd[2] = static_cast<uint32_t>(workload_mask & 0xffffffffu);
-	cmd[3] = static_cast<uint32_t>((workload_mask >> 32u) & 0xffffffffu);
+	const auto user_data_r = (compute ? 0u : 1u);
+
+	cmd[0] = KYTY_PM4(4, Pm4::IT_SET_UCONFIG_REG, user_data_r);
+	cmd[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
+	cmd[2] = Pm4::USERDATA_TAG_WORKLOAD_ACTIVE | stream_id;
+	cmd[3] = static_cast<uint32_t>(workload_mask);
+	// WRITE_DATA puts the mask's high dword into SQ_THREAD_TRACE_USERDATA_3.
+	cmd[4] = KYTY_PM4(5, Pm4::IT_WRITE_DATA, user_data_r);
+	cmd[5] = 0x06010000u;
+	cmd[6] = 0xc343u;
+	cmd[7] = 0;
+	cmd[8] = static_cast<uint32_t>(workload_mask >> 32u);
+	// The swap replaces the stream's mask.
+	write_workload_atomic(cmd + 9, compute, 0x67u, stream_id, workload_mask);
 
 	return cmd;
+}
+
+static uint32_t* set_workload_complete(CommandBuffer* buf, bool compute, uint32_t stream_id,
+                                       uint32_t workload_id) {
+	AgcTrace("\t stream_id   = %" PRIu32 "\n"
+	         "\t workload_id = %" PRIu32 "\n",
+	         stream_id, workload_id);
+
+	if (buf == nullptr || stream_id < WORKLOAD_STREAM_MIN_ID ||
+	    stream_id > WORKLOAD_STREAM_MAX_ID || workload_id > WORKLOAD_ID_MAX ||
+	    !is_workload_stream_registered(stream_id)) {
+		return nullptr;
+	}
+
+	auto* cmd = buf->AllocateDW(Pm4::WORKLOAD_COMPLETE_PACKET_DW);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+
+	cmd[0] = KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, compute ? 0u : 1u);
+	cmd[1] = Pm4::SQ_THREAD_TRACE_USERDATA_2;
+	cmd[2] = Pm4::USERDATA_TAG_WORKLOAD_COMPLETE | (workload_id << 5u) | stream_id;
+	// The AND clears the workload's bit from the stream's mask.
+	write_workload_atomic(cmd + 3, compute, 0x75u, stream_id, ~(1ull << workload_id));
+
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadsActive(CommandBuffer* buf, uint32_t stream_id,
+                                                 const uint32_t* workload_ids,
+                                                 uint32_t        workload_count) {
+	PRINT_NAME();
+
+	return set_workloads_active(buf, false, stream_id, workload_ids, workload_count);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadsActive(CommandBuffer* buf, uint32_t stream_id,
+                                                 const uint32_t* workload_ids,
+                                                 uint32_t        workload_count) {
+	PRINT_NAME();
+
+	return set_workloads_active(buf, true, stream_id, workload_ids, workload_count);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetWorkloadComplete(CommandBuffer* buf, uint32_t stream_id,
                                                   uint32_t workload_id) {
 	PRINT_NAME();
 
-	AgcTrace("\t stream_id   = %" PRIu32 "\n"
-	         "\t workload_id = %" PRIu32 "\n",
-	         stream_id, workload_id);
+	return set_workload_complete(buf, false, stream_id, workload_id);
+}
 
-	if (buf == nullptr || stream_id < WORKLOAD_STREAM_MIN_ID ||
-	    stream_id > WORKLOAD_STREAM_MAX_ID || workload_id > WORKLOAD_ID_MAX) {
-		return nullptr;
-	}
+uint32_t* KYTY_SYSV_ABI AgcAcbSetWorkloadComplete(CommandBuffer* buf, uint32_t stream_id,
+                                                  uint32_t workload_id) {
+	PRINT_NAME();
 
-	{
-		std::lock_guard lock(g_workload_stream_mutex);
-		if ((g_workload_stream_mask & (1u << stream_id)) == 0) {
-			return nullptr;
-		}
-	}
-
-	auto* cmd = buf->AllocateDW(WORKLOAD_COMPLETE_PACKET_SIZE_DW);
-	if (cmd == nullptr) {
-		return nullptr;
-	}
-
-	const uint64_t workload_clear_mask = ~(1ull << workload_id);
-
-	cmd[0] = KYTY_PM4(WORKLOAD_COMPLETE_PACKET_SIZE_DW, Pm4::IT_NOP, Pm4::R_ZERO);
-	std::memset(cmd + 1, 0,
-	            static_cast<size_t>(WORKLOAD_COMPLETE_PACKET_SIZE_DW - 1) * sizeof(uint32_t));
-	cmd[1] = stream_id;
-	cmd[2] = workload_id;
-	cmd[3] = static_cast<uint32_t>(workload_clear_mask & 0xffffffffu);
-	cmd[4] = static_cast<uint32_t>((workload_clear_mask >> 32u) & 0xffffffffu);
-
-	return cmd;
+	return set_workload_complete(buf, true, stream_id, workload_id);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetShRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
@@ -2162,6 +2212,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetShRegisterDirect(CommandBuffer* buf, ShaderRegi
 	cmd[2] = reg.value;
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbSetShRegisterDirectGetSize() {
+	return 3 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetCxRegisterDirect(CommandBuffer* buf, ShaderRegister reg) {
@@ -2206,6 +2260,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetUcRegisterDirect(CommandBuffer* buf, ShaderRegi
 	cmd[2] = reg.value;
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbSetUcRegisterDirectGetSize() {
+	return 3 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetCxRegistersIndirect(CommandBuffer*                 buf,
@@ -2305,6 +2363,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexSize(CommandBuffer* buf, uint8_t index_siz
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbSetIndexSizeGetSize() {
+	return 3 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexBuffer(CommandBuffer* buf, uint64_t index_addr) {
 	PRINT_NAME();
 
@@ -2324,6 +2386,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexBuffer(CommandBuffer* buf, uint64_t index_
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbSetIndexBufferGetSize() {
+	return 3 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexCount(CommandBuffer* buf, uint32_t index_count) {
 	PRINT_NAME();
 
@@ -2339,6 +2405,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetIndexCount(CommandBuffer* buf, uint32_t index_c
 	cmd[1] = std::max(index_count, 1u);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbSetIndexCountGetSize() {
+	return 2 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcDcbSetNumInstances(CommandBuffer* buf, uint32_t num_instances) {
@@ -2666,6 +2736,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t dat
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbDrawIndexIndirectGetSize() {
+	return 5 * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirect(CommandBuffer* buf, uint32_t data_offset_in_bytes,
                                            uint64_t modifier) {
 	PRINT_NAME();
@@ -2741,6 +2815,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirectMulti(CommandBuffer*       buf,
 	return cmd;
 }
 
+uint64_t KYTY_SYSV_ABI AgcDcbDrawIndirectMultiGetSize() {
+	return (10 + 2 * AGC_INTERNAL_DATA_PACKET_SIZE_DW) * sizeof(uint32_t);
+}
+
 uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMulti(CommandBuffer*       buf,
                                                      uint32_t             data_offset_in_bytes,
                                                      uint32_t             count_indirect,
@@ -2790,6 +2868,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMulti(CommandBuffer*       buf,
 	draw[9] = decode_draw_index_initiator(modifier);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMultiGetSize() {
+	return AgcDcbDrawIndirectMultiGetSize();
 }
 
 uint32_t KYTY_SYSV_ABI AgcDcbDrawIndirectGetSize() {
@@ -2866,6 +2948,14 @@ uint64_t KYTY_SYSV_ABI AgcDcbAtomicMemGetSize() {
 
 uint64_t KYTY_SYSV_ABI AgcAcbAtomicMemGetSize() {
 	return AgcDcbAtomicMemGetSize();
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbAtomicGdsGetSize() {
+	return 11 * sizeof(uint32_t);
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbAtomicGdsGetSize() {
+	return AgcDcbAtomicGdsGetSize();
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbEventWrite(CommandBuffer* buf, uint8_t event_type,
@@ -3029,8 +3119,9 @@ uint64_t KYTY_SYSV_ABI AgcAcbRewindGetSize() {
 	return AgcDcbRewindGetSize();
 }
 
-uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
-                                           uint8_t mailbox, uint8_t signal_type, uint8_t op) {
+// The begin tag has R = 0 on both queues; only a DCB's end marker has R = 1.
+static uint32_t* mem_semaphore(CommandBuffer* buf, const volatile void* address, uint8_t mailbox,
+                               uint8_t signal_type, uint8_t op, uint32_t end_r) {
 	EXIT_NOT_IMPLEMENTED(op != 6u && op != 7u);
 
 	auto* cmd =
@@ -3059,10 +3150,57 @@ uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile vo
 	semaphore[3] = (static_cast<uint32_t>(op) << 29u) | ((signal_type & 0x1u) << 20u) |
 	               ((mailbox & 0x1u) << 16u);
 	if (!signal) {
-		write_agc_internal_data_packet(semaphore + 4, AGC_MEM_SEMAPHORE_END_TAG, 0u);
+		write_agc_internal_data_packet(semaphore + 4, AGC_MEM_SEMAPHORE_END_TAG, end_r);
 	}
 
 	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
+                                           uint8_t mailbox, uint8_t signal_type, uint8_t op) {
+	return mem_semaphore(buf, address, mailbox, signal_type, op, 1u);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbMemSemaphore(CommandBuffer* buf, const volatile void* address,
+                                           uint8_t mailbox, uint8_t signal_type, uint8_t op) {
+	return mem_semaphore(buf, address, mailbox, signal_type, op, 0u);
+}
+
+static uint32_t* prime_utcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                             const volatile void* address, uint32_t num_4k_pages,
+                             uint32_t engine_pfp) {
+	auto* cmd = buf->AllocateDW(5);
+	if (cmd == nullptr) {
+		return nullptr;
+	}
+
+	const auto address_value = reinterpret_cast<uint64_t>(address);
+
+	cmd[0] = KYTY_PM4(5, Pm4::IT_PRIME_UTCL2, 0u);
+	cmd[1] = (perm & 0x7u) | ((mode & 0x1u) << 3u) | (engine_pfp << 30u);
+	cmd[2] = static_cast<uint32_t>(address_value) & 0xffffc000u;
+	cmd[3] = static_cast<uint32_t>(address_value >> 32u);
+	cmd[4] = num_4k_pages & 0x3fffu;
+
+	return cmd;
+}
+
+uint32_t* KYTY_SYSV_ABI AgcDcbPrimeUtcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                                         const volatile void* address, uint32_t num_4k_pages) {
+	return prime_utcl2(buf, perm, mode, address, num_4k_pages, 1u);
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbPrimeUtcl2GetSize() {
+	return 5 * sizeof(uint32_t);
+}
+
+uint32_t* KYTY_SYSV_ABI AgcAcbPrimeUtcl2(CommandBuffer* buf, uint8_t perm, uint8_t mode,
+                                         const volatile void* address, uint32_t num_4k_pages) {
+	return prime_utcl2(buf, perm, mode, address, num_4k_pages, 0u);
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbPrimeUtcl2GetSize() {
+	return AgcDcbPrimeUtcl2GetSize();
 }
 
 uint64_t KYTY_SYSV_ABI AgcAcbWaitOnAddressGetSize(uint8_t size) {
@@ -3112,6 +3250,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDmaData(CommandBuffer* buf, uint8_t dst, uint8_t d
 	         ((static_cast<uint32_t>(write_confirm) & 0x1u) << 31u);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbDmaDataGetSize() {
+	return 7 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbCopyData(CommandBuffer* buf, uint8_t dst, uint8_t dst_cache_policy,
@@ -3175,6 +3317,10 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDispatchIndirect(CommandBuffer*       buf,
 	cmd[3] = (modifier & 0xa038u) | 0x41u;
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcAcbDispatchIndirectGetSize() {
+	return 4 * sizeof(uint32_t);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbWriteData(CommandBuffer* buf, uint8_t dst, uint8_t cache_policy,
@@ -3683,6 +3829,10 @@ uint32_t* KYTY_SYSV_ABI AgcDcbGetLodStats(CommandBuffer* buf, uint8_t cache_poli
 	         ((reporting_interval_in_100k_clocks & 0xffu) << 2u);
 
 	return cmd;
+}
+
+uint64_t KYTY_SYSV_ABI AgcDcbGetLodStatsGetSize() {
+	return 5 * sizeof(uint32_t);
 }
 
 static uint32_t* get_agc_wait_packet(uint32_t* cmd) {

@@ -9,10 +9,14 @@ uvec3 block_extent() {
 	return uvec3(width, BLOCK_BYTES / (width * ELEMENT_BYTES), 1u);
 }
 uint block_offset(uvec3 p) {
-	uvec4 s = ELEMENT_BYTES == 1 ? uvec4(7, 7, 6, 6) :
-	          ELEMENT_BYTES == 2 ? uvec4(7, 6, 6, 5) :
-	          ELEMENT_BYTES == 4 ? uvec4(6, 6, 5, 5) :
-	          ELEMENT_BYTES == 8 ? uvec4(6, 5, 5, 4) : uvec4(5, 5, 4, 4);
+	uvec4 s;
+	switch (ELEMENT_BYTES) {
+	case 1: s = uvec4(7, 7, 6, 6); break;
+	case 2: s = uvec4(7, 6, 6, 5); break;
+	case 4: s = uvec4(6, 6, 5, 5); break;
+	case 8: s = uvec4(6, 5, 5, 4); break;
+	default: s = uvec4(5, 5, 4, 4); break;
+	}
 	uint delta = (((p.x >> s.x) & 1u) << 8) ^ (((p.y >> s.y) & 1u) << 9) ^
 	             (((p.x >> s.z) & 1u) << 10) ^ (((p.y >> s.w) & 1u) << 11);
 	return standard64_offset(p.xy) ^ delta;

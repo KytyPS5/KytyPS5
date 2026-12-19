@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
 
@@ -160,6 +161,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("vmaCreateImage failed: {}\n", vk::to_string(result)));
 		LogMemoryBudget();
 		return false;
 	}

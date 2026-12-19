@@ -122,8 +122,9 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	                          : vk::DescriptorSetLayoutCreateFlags {};
 	create.bindingCount = static_cast<uint32_t>(bindings.size());
 	create.pBindings    = bindings.data();
-	EXIT_IF(graphics.device.createDescriptorSetLayout(
-	            &create, nullptr, &pipeline.descriptor_set_layout) != vk::Result::eSuccess);
+	RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&create, nullptr,
+	                                                               &pipeline.descriptor_set_layout),
+	                     "vkCreateDescriptorSetLayout");
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
 	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
@@ -134,9 +135,9 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	pipeline_layout_info.pushConstantRangeCount = 1;
 	pipeline_layout_info.pPushConstantRanges    = &push_constants;
 
-	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
-	                                                          &pipeline.pipeline_layout) !=
-	                     vk::Result::eSuccess);
+	RequireVulkanSuccess(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
+	                                                          &pipeline.pipeline_layout),
+	                     "vkCreatePipelineLayout");
 }
 
 // Formats with a narrower host variant drop the components the shader does not read.
@@ -412,9 +413,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
-	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
-	                                                            nullptr, &pipeline.pipeline);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	RequireVulkanSuccess(graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
+	                                                             nullptr, &pipeline.pipeline),
+	                     "vkCreateGraphicsPipelines");
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -448,9 +449,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
-	const auto result =
-	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	RequireVulkanSuccess(
+	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline),
+	    "vkCreateComputePipelines");
 }
 
 } // namespace Libs::Graphics

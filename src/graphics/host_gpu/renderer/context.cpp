@@ -26,18 +26,12 @@ void CommandBuffer::Begin() {
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
-	auto result = buffer.begin(&begin_info);
-
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	RequireVulkanSuccess(buffer.begin(&begin_info), "vkBeginCommandBuffer");
 }
 
 void CommandBuffer::End() const {
 	EndRendering();
-	auto buffer = Handle();
-
-	auto result = buffer.end();
-
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	RequireVulkanSuccess(Handle().end(), "vkEndCommandBuffer");
 }
 
 void CommandBuffer::BeginRendering(const RenderState& state) const {

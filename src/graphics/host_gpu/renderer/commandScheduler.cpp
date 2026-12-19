@@ -18,8 +18,8 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
 	create.queueFamilyIndex = graphics.queue_family;
 	create.flags            = vk::CommandPoolCreateFlagBits::eTransient |
 	                          vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
-	const auto result       = graphics.device.createCommandPool(&create, nullptr, &m_pool);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || m_pool == nullptr);
+	RequireVulkanSuccess(graphics.device.createCommandPool(&create, nullptr, &m_pool),
+	                     "vkCreateCommandPool");
 }
 
 CommandScheduler::CommandPool::~CommandPool() {
@@ -35,8 +35,9 @@ size_t CommandScheduler::CommandPool::Grow() {
 	allocate.commandPool        = m_pool;
 	allocate.level              = vk::CommandBufferLevel::ePrimary;
 	allocate.commandBufferCount = static_cast<uint32_t>(GrowStep);
-	EXIT_IF(m_graphics.device.allocateCommandBuffers(&allocate, m_buffers.data() + first) !=
-	        vk::Result::eSuccess);
+	RequireVulkanSuccess(
+	    m_graphics.device.allocateCommandBuffers(&allocate, m_buffers.data() + first),
+	    "vkAllocateCommandBuffers");
 	return first;
 }
 

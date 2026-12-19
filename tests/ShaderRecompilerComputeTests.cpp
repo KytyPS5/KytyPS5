@@ -57519,6 +57519,21 @@ void CheckComputeDerivativesDevice() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+struct OwnLabelStream {
+  OwnLabelStream(std::span<const uint32_t> set, std::span<const uint32_t> rest) {
+    commands.assign(set.begin(), set.end());
+    commands.resize(commands.size() + (size_t{1} << 20u), 0x80000000u);
+    skip = commands.size();
+    commands.push_back(KYTY_PM4(static_cast<uint32_t>(rest.size()) + 1u, Pm4::IT_NOP, 0));
+    commands.insert(commands.end(), rest.begin(), rest.end());
+  }
+
+  void OpenRest() { std::atomic_ref(commands[skip]).store(0x80000000u); }
+
+  std::vector<uint32_t> commands;
+  size_t skip = 0;
+};
+
 // A flip block copies GPU-written storage images back, publishes the dumped
 // occlusion counters, then flips; a wait for a shown buffer names it by its
 // label and returns once its flip is presented, and a blank one waits for
@@ -57736,17 +57751,16 @@ void CheckPm4Flip() {
       const auto high = [](const void *value) {
         return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value) >> 32u);
       };
-      std::vector<uint32_t> stream{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
-                                   low(&own_label), high(&own_label), 1, 0};
-      stream.resize(stream.size() + (size_t{1} << 20u), 0x80000000u);
-      stream.insert(stream.end(), between.begin(), between.end());
+      const std::vector<uint32_t> set{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
+                                      low(&own_label), high(&own_label), 1, 0};
       const std::array<uint32_t, 14> check{
           KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), 0x113u, low(&own_label), high(&own_label), 1, 0,
           UINT32_MAX, UINT32_MAX, 0x19, KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
           low(&passed), high(&passed), 1};
-      stream.insert(stream.end(), check.begin(), check.end());
-      std::atomic<bool> reset{false};
-      bool was_reset = false;
+      std::vector<uint32_t> rest(between.begin(), between.end());
+      rest.insert(rest.end(), check.begin(), check.end());
+      OwnLabelStream stream(set, rest);
+      auto result = Pm4ProcessResult::Blocked;
       std::jthread other_agent([&] {
         while (own_label == 0) {
         }
@@ -57755,21 +57769,20 @@ void CheckPm4Flip() {
           gpu.SendCommandSync([&] {
             auto &scheduler = renderer.GetCommandScheduler();
             scheduler.Wait(scheduler.CurrentTick());
-            reset = true;
+            stream.OpenRest();
           });
         } else {
-          reset = true;
+          stream.OpenRest();
         }
       });
       gpu.SendCommandSync([&] {
         CommandProcessor processor(renderer, 0);
         processor.BufferInit();
         Pm4Execution execution;
-        (void)processor.Process(execution, stream);
-        was_reset = reset;
+        result = processor.Process(execution, stream.commands);
         processor.BufferFlush();
       });
-      if (was_reset) {
+      if (result == Pm4ProcessResult::Blocked || passed == 1) {
         return passed == 1;
       }
     }
@@ -58111,38 +58124,29 @@ void CheckPm4WaitAfterOwnLabelWrite(RenderContext &renderer) {
   const auto completes = [&](Pm4Execution &execution, Streams parts) {
     return finishes(execution, joined(parts));
   };
-  const Stream pause(size_t{1} << 20u, 0x80000000u);
   const auto completes_after_reset = [&](const Stream &set, const Stream &between,
                                          const Stream &own_wait) {
     for (int attempt = 0; attempt < 20; attempt++) {
       label = 0;
+      done = 0;
+      OwnLabelStream stream(set, joined({between, own_wait, own_wait}));
       std::atomic<bool> watching{false};
-      std::atomic<bool> reset{false};
       std::jthread other_agent([&] {
         watching = true;
         while (label == 0) {
         }
         label = 0;
-        reset = true;
+        stream.OpenRest();
       });
       while (!watching) {
       }
       Pm4Execution execution;
-      const bool completed = completes(execution, {set, pause, between, own_wait, own_wait});
-      if (reset) {
-        return completed;
+      const auto result = processor.Process(execution, stream.commands);
+      if (result == Pm4ProcessResult::Blocked || done == 7) {
+        return done == 7;
       }
     }
     Fail(name, "reset", "the other agent never reset the label before the waits");
-  };
-  const auto blocks_after_reset = [&](const Stream &set, const Stream &between,
-                                      const Stream &own_wait) {
-    for (int attempt = 0; attempt < 20; attempt++) {
-      if (!completes_after_reset(set, between, own_wait)) {
-        return true;
-      }
-    }
-    return false;
   };
 
   const Stream marker{0xc0027904u, 0x342u, 0xc8020002u, 0u};
@@ -58157,8 +58161,14 @@ void CheckPm4WaitAfterOwnLabelWrite(RenderContext &renderer) {
           completes_after_reset(write(&label, uint64_t{3} << 32u), marker, wait32(upper_half, 3)),
           "a 32-bit wait missed the upper half of the queue's own label write");
 
+  Require(name, "label written at a fixed address",
+          completes_after_reset({KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00110200u, low(&label),
+                                 high(&label), 0, 1},
+                                marker, wait32(&label, 1)),
+          "a wait missed the last value the queue wrote to a fixed address");
+
   Require(name, "half of a label",
-          blocks_after_reset(write32(&label, 1), marker, wait(&label, 1)),
+          !completes_after_reset(write32(&label, 1), marker, wait(&label, 1)),
           "a 64-bit wait passed on a label the queue wrote only half of");
   other = 1;
   const std::array others{
@@ -58168,7 +58178,7 @@ void CheckPm4WaitAfterOwnLabelWrite(RenderContext &renderer) {
       std::pair{"rewind", Stream{0xc0005900u, 0x80000000u}},
   };
   for (const auto &[step, packets] : others) {
-    Require(name, step, blocks_after_reset(write(&label, 1), packets, wait(&label, 1)),
+    Require(name, step, !completes_after_reset(write(&label, 1), packets, wait(&label, 1)),
             "a wait used a label write from before a packet that may order it with another agent");
   }
 

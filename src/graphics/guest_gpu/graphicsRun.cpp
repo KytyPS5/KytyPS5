@@ -327,9 +327,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		*output = src[i];
 		output += !write_one_address;
 	}
-	if (!write_one_address) {
-		RememberLabelWrite(dst, src, uint64_t {dw_num} * sizeof(uint32_t));
-	}
+	const uint32_t overwritten = write_one_address && dw_num != 0 ? dw_num - 1 : 0;
+	RememberLabelWrite(dst, src + overwritten, uint64_t {dw_num - overwritten} * sizeof(uint32_t));
 }
 
 void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes) {

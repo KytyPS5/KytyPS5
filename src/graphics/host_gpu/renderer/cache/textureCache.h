@@ -92,7 +92,7 @@ public:
 	// whether a download was recorded.
 	[[nodiscard]] bool WriteBackImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
-	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
+	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size, bool whole_pages = true);
 	void RunGarbageCollector();
 
 private:
@@ -261,7 +261,7 @@ private:
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
-	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool evicted = false);
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;
@@ -278,6 +278,7 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
+	std::atomic<uint64_t>                             m_write_back_count = 0;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;

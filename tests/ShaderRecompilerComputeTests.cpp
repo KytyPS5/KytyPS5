@@ -12362,10 +12362,13 @@ public:
         (void)textures.FindDepthTarget(id, desc);
         return id;
       };
-      const auto draw_and_evict = [&] {
+      const auto draw_and_evict = [&](bool guest_write = false) {
         const auto id = bind(base);
         Require(name, "consumed clear", textures.TouchMeta(htile, 0, false),
                 "the bound depth image has no clear state");
+        if (guest_write) {
+          textures.InvalidateMemory(base, sizeof(u32));
+        }
         TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 17, 0);
         textures.RunGarbageCollector();
         scheduler.Finish();
@@ -12382,6 +12385,16 @@ public:
       (void)bind(base);
       Require(name, "bind after an eviction", !textures.IsMetaCleared(htile, 0),
               "an evicted depth image came back cleared");
+      draw_and_evict();
+      textures.InvalidateMemoryFromGPU(base, depth_bytes);
+      textures.InvalidateMemory(base, sizeof(u32));
+      (void)bind(base);
+      Require(name, "bind after a depth write", !textures.IsMetaCleared(htile, 0),
+              "a write to the memory of an evicted depth image brought its clear back");
+      draw_and_evict(true);
+      (void)bind(base);
+      Require(name, "bind after a depth write and an eviction", !textures.IsMetaCleared(htile, 0),
+              "a depth image with newer guest bytes came back cleared");
       draw_and_evict();
       textures.InvalidateMemoryFromGPU(htile + htile_size / 2, sizeof(u32));
       (void)bind(base);

@@ -223,7 +223,7 @@ private:
 	void                      DeleteImage(ImageId id);
 	void                      FreeImage(ImageId id);
 	void                      KeepEvictedClear(ImageId id);
-	void                      EraseEvictedClears(uint64_t address, uint64_t size);
+	void                      EraseEvictedClears(const GuestRange& htile);
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -288,7 +288,7 @@ private:
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
-	std::vector<EvictedClear>                         m_evicted_clears;
+	std::map<uint64_t, EvictedClear>                  m_evicted_clears;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

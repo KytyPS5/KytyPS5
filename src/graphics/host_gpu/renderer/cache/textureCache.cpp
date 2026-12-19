@@ -38,7 +38,6 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
-constexpr size_t   MaxEvictedClears         = 64;
 
 // Hashes at most one tracker page of guest backing.
 [[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
@@ -239,9 +238,10 @@ void TextureCache::RegisterImage(ImageId id) {
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
-	std::erase_if(m_evicted_clears, [&](const EvictedClear& evicted) {
-		return Overlaps(evicted.htile, data) ||
-		       (evicted.depth != data && Overlaps(evicted.depth, data));
+	EraseEvictedClears(data);
+	std::erase_if(m_evicted_clears, [&](const auto& entry) {
+		const auto& depth = entry.second.depth;
+		return depth != data && Overlaps(depth, data);
 	});
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
@@ -309,8 +309,7 @@ void TextureCache::KeepEvictedClear(ImageId id) {
 	const auto& image    = m_slot_images[id];
 	const auto& htile    = image.info.metadata.range;
 	const auto  metadata = m_surface_metas.find(htile.address);
-	if (metadata == m_surface_metas.end() || metadata->second.owner != id || image.IsCpuDirty() ||
-	    image.IsBufferModified()) {
+	if (metadata == m_surface_metas.end() || metadata->second.owner != id) {
 		return;
 	}
 	bool aliased = false;
@@ -318,24 +317,27 @@ void TextureCache::KeepEvictedClear(ImageId id) {
 		aliased = true;
 		return true;
 	});
-	if (aliased) {
-		return;
+	if (!aliased) {
+		EraseEvictedClears(htile);
+		m_evicted_clears[htile.address] = {image.info.data, htile, metadata->second.clear_mask};
 	}
-	if (m_evicted_clears.size() == MaxEvictedClears) {
-		m_evicted_clears.erase(m_evicted_clears.begin());
-	}
-	m_evicted_clears.push_back({image.info.data, htile, metadata->second.clear_mask});
 }
 
-void TextureCache::EraseEvictedClears(uint64_t address, uint64_t size) {
-	std::erase_if(m_evicted_clears, [&](const EvictedClear& evicted) {
-		return Overlaps(evicted.htile, {address, size});
-	});
+void TextureCache::EraseEvictedClears(const GuestRange& htile) {
+	if (htile.size == 0) {
+		return;
+	}
+	const auto last  = m_evicted_clears.lower_bound(htile.End());
+	auto       first = m_evicted_clears.lower_bound(htile.address);
+	if (first != m_evicted_clears.begin() && std::prev(first)->second.htile.End() > htile.address) {
+		--first;
+	}
+	m_evicted_clears.erase(first, last);
 }
 
 void TextureCache::DropEvictedClears(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	EraseEvictedClears(address, size);
+	EraseEvictedClears({address, size});
 }
 
 void TextureCache::TouchImage(Image& image) {
@@ -1100,7 +1102,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile clear flag.
 		m_surface_metas.erase(range.address);
-		EraseEvictedClears(range.address, range.size);
+		EraseEvictedClears(range);
 		if (range.size == 0 || view.level_count != 1) {
 			return;
 		}
@@ -1611,13 +1613,13 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		}
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
-			for (const auto& evicted: m_evicted_clears) {
-				if (evicted.depth == image.info.data && evicted.htile == desc.info.metadata.range) {
-					metadata->second.clear_mask = evicted.clear_mask;
-				}
+			const auto evicted = m_evicted_clears.find(desc.info.metadata.range.address);
+			if (evicted != m_evicted_clears.end() && evicted->second.depth == image.info.data &&
+			    evicted->second.htile == desc.info.metadata.range) {
+				metadata->second.clear_mask = evicted->second.clear_mask;
 			}
 		}
-		EraseEvictedClears(desc.info.metadata.range.address, desc.info.metadata.range.size);
+		EraseEvictedClears(desc.info.metadata.range);
 		metadata->second.owner = id;
 	}
 	RefreshImage(id);
@@ -2024,7 +2026,7 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	EraseEvictedClears(address, size);
+	EraseEvictedClears({address, size});
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
 			return;
@@ -2103,7 +2105,7 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	EraseEvictedClears(address, size);
+	EraseEvictedClears({address, size});
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
@@ -2177,9 +2179,9 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
-	std::erase_if(m_evicted_clears, [&](const EvictedClear& evicted) {
-		return Overlaps(evicted.htile, {address, size}) || Overlaps(evicted.depth, {address, size});
-	});
+	EraseEvictedClears({address, size});
+	std::erase_if(m_evicted_clears,
+	              [&](const auto& entry) { return Overlaps(entry.second.depth, {address, size}); });
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	for (const auto id: deleted_images) {

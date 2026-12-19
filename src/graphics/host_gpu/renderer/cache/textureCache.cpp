@@ -1361,9 +1361,22 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
 		if (!result) {
+			const auto is_array_with_requested_base = [&](ImageId id) {
+				const auto& array = m_slot_images[id].info;
+				return array.resources.layers > desc.info.resources.layers &&
+				       desc.info.SubresourceOf(array) == ImageSubresource {0, 0};
+			};
+			Common::SmallVector<ImageId, 8> arrays_with_requested_base_first;
+			for (const bool has_requested_base: {true, false}) {
+				for (const auto id: candidates) {
+					if (is_array_with_requested_base(id) == has_requested_base) {
+						arrays_with_requested_base_first.push_back(id);
+					}
+				}
+			}
 			// Later candidates resolve against a view's container and keep its layout, so
 			// only a new view replaces the view's mip and layer.
-			for (const auto candidate: candidates) {
+			for (const auto candidate: arrays_with_requested_base_first) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 				if (overlap.image) {

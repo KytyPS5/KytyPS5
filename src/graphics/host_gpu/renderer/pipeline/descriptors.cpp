@@ -160,7 +160,13 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 		return descriptor.fields[4] == 0 && descriptor.fields[5] == 0 && descriptor.fields[6] == 0 &&
 		       descriptor.fields[7] == 0;
 	}
-	return descriptor.fields[4] == field4_expected && descriptor.fields[5] == field5_expected;
+	constexpr uint32_t array_pitch_mask  = 0xfu;
+	constexpr uint32_t min_lod_warn_mask = 0xfffu << 8u;
+	const uint32_t     field5_ignored =
+	    min_lod_warn_mask |
+	    (descriptor.Type() != Prospero::ImageType::kColor3D ? array_pitch_mask : 0u);
+	return descriptor.fields[4] == field4_expected &&
+	       (descriptor.fields[5] & ~field5_ignored) == field5_expected;
 }
 
 bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
@@ -170,15 +176,15 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	if (r128) {
 		return true;
 	}
-	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
-		return false;
-	}
 	// Bits 0-7 name the mip-stats counter. A clear COMPRESSION_EN disables the metadata and its
 	// settings.
 	const auto         metadata_control = descriptor.fields[6] & 0x00ffff00u;
 	constexpr uint32_t pipe_aligned     = 1u << 19u;
 	if (!descriptor.MetaCompress()) {
 		return true;
+	}
+	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
+		return false;
 	}
 	constexpr uint32_t htile_control = pipe_aligned | 1u << 21u;
 	const uint32_t expected_control  = htile_control | (descriptor.MsaaDepth() ? (1u << 10u) : 0u);
@@ -370,13 +376,11 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 	view.aspect      = vk::ImageAspectFlagBits::eColor;
 	view.base_level  = descriptor.BaseLevel();
 	view.level_count = view_levels;
-	if (descriptor.MinLod() > descriptor.LastLevel() * 256u) {
-		EXIT("texture minimum LOD exceeds last mip level: min_lod=%u last_level=%u\n",
-		     descriptor.MinLod(), descriptor.LastLevel());
-	}
 	const auto base_lod = view.base_level * 256u;
-	if (descriptor.MinLod() > base_lod) {
-		view.min_lod = descriptor.MinLod() - base_lod;
+	const auto last_lod = base_lod + (view_levels - 1u) * 256u;
+	const auto min_lod  = std::min<uint32_t>(descriptor.MinLod(), last_lod);
+	if (min_lod > base_lod) {
+		view.min_lod = min_lod - base_lod;
 	}
 	view.usage = storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled;
 	view.mapping =

@@ -736,16 +736,14 @@ RegisterAccess AccessOf(const Decoder::Instruction& inst) {
 	return access;
 }
 
-std::optional<LocalRegisterRead> FindLocalRead(const Decoder::Program&            local,
-                                               const Decoder::Program&            control,
-                                               const ShaderTessellationInputInfo& info) {
+std::optional<uint32_t> FindMergedHullJoin(const Decoder::Program& local,
+                                           const Decoder::Program& control) {
 	using namespace Decoder;
-	const auto& code    = local.instructions;
-	const auto  handoff = code.back().pc;
-	const auto  guard   = std::ranges::find_if(
+	const auto& code  = local.instructions;
+	const auto  guard = std::ranges::find_if(
 	    code, [](const Instruction& inst) { return IsDirectBranch(inst.opcode); });
 	if (guard == code.end() || guard->opcode != Opcode::S_CBRANCH_EXECZ ||
-	    guard->branch_target != handoff) {
+	    guard->branch_target != code.back().pc) {
 		return std::nullopt;
 	}
 	const auto prologue = local.code.first(guard->pc / WordBytes);
@@ -754,9 +752,18 @@ std::optional<LocalRegisterRead> FindLocalRead(const Decoder::Program&          
 	    !std::ranges::equal(prologue, control.code.first(prologue.size()))) {
 		return std::nullopt;
 	}
+	return guard->pc;
+}
+
+std::optional<LocalRegisterRead> FindLocalRead(const Decoder::Program&            local,
+                                               const Decoder::Program&            control,
+                                               const ShaderTessellationInputInfo& info) {
+	const auto join = FindMergedHullJoin(local, control);
+	if (!join) return std::nullopt;
+	const auto  handoff = local.instructions.back().pc;
 	RegisterSet tracked;
-	for (const auto& inst: code) {
-		if (inst.pc > guard->pc && inst.pc < handoff) tracked |= AccessOf(inst).writes;
+	for (const auto& inst: local.instructions) {
+		if (inst.pc > *join && inst.pc < handoff) tracked |= AccessOf(inst).writes;
 	}
 	if (info.input_control_points == info.output_control_points) {
 		for (const auto& carry: info.carried) {
@@ -775,7 +782,7 @@ std::optional<LocalRegisterRead> FindLocalRead(const Decoder::Program&          
 		auto state = exposed[block];
 		for (auto index = graph.blocks[block].inst_begin; index < graph.blocks[block].inst_end;
 		     index++) {
-			if (control.instructions[index].pc < join->pc) continue;
+			if (control.instructions[index].pc < *join) continue;
 			visit(index, state);
 			state &= ~accesses[index].writes;
 		}
@@ -801,7 +808,7 @@ std::optional<LocalRegisterRead> FindLocalRead(const Decoder::Program&          
 			for (uint32_t operand = 0; operand < hit.size() && !read; operand++) {
 				if (hit[operand])
 					read = LocalRegisterRead {operand,
-					                          control.instructions[index].pc - join->pc + handoff};
+					                          control.instructions[index].pc - *join + handoff};
 			}
 		});
 	}
@@ -865,6 +872,7 @@ void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<cons
 	Decoder::Program control_program;
 	Decoder::DecodeProgram(control, control_program);
 	ReflectTessellationLayout(local_program, true, info);
+	if (!FindMergedHullJoin(local_program, control_program)) info.carried.clear();
 	if (const auto read = FindLocalRead(local_program, control_program, info)) {
 		Decoder::Operand operand;
 		Decoder::DecodeScalarSource(read->operand, read->pc, operand);

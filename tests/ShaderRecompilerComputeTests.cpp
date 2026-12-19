@@ -52083,7 +52083,8 @@ enum class TessellationCarry {
   PrologueRead,
   WrappedOffset,
   WideRead,
-  RelativeRead
+  RelativeRead,
+  FusedStore
 };
 
 void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u32 domain = 1,
@@ -52099,7 +52100,8 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
                      mode == TessellationCarry::Clobbered ||
                      mode == TessellationCarry::Overwritten ||
                      mode == TessellationCarry::PrologueWritten ||
-                     mode == TessellationCarry::PrologueRead || unequal;
+                     mode == TessellationCarry::PrologueRead ||
+                     mode == TessellationCarry::FusedStore || unequal;
   const bool carried = mode == TessellationCarry::Plain || unequal;
   const bool scalar = mode == TessellationCarry::ScalarRead ||
                       mode == TessellationCarry::ScalarWritten ||
@@ -52673,6 +52675,8 @@ void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationCounterclockwiseQuads", 36, 128, 2, 3);
   CheckTessellationProgram("TessellationFractionalEvenQuads", 36, 128, 2, 2, 3);
   CheckTessellationProgram("TessellationMaskedControlPoint", 32, 256, 2);
+  CheckTessellationProgram("TessellationFusedStore", 124, 128, 1, 2, 2, false,
+                           TessellationCarry::FusedStore);
   CheckTessellationProgram("TessellationMergedHull", 124, 128, 1, 2, 2, true);
   CheckTessellationProgram("TessellationMergedHullQuads", 36, 128, 2, 2, 2, true);
   CheckTessellationProgram("TessellationMergedHullCarry", 124, 128, 1, 2, 2, true,

@@ -137,7 +137,7 @@ void WaitForMutexTest(Predicate ready) {
 
 int RunExitChild(const char *executable, const char *nid) {
 #if defined(_WIN32)
-  return static_cast<int>(_spawnl(_P_WAIT, executable, executable, "--exit-child", nid,
+  return static_cast<int>(_spawnl(_P_WAIT, executable, "KernelFileSystemTests", "--exit-child", nid,
                                   static_cast<char *>(nullptr)));
 #else
   const pid_t pid = fork();

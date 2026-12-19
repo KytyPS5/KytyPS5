@@ -9643,8 +9643,9 @@ public:
         const auto bc_image = texture_cache.FindImage(bc);
         (void)texture_cache.FindTexture(bc_image, bc);
         const auto raw_image = texture_cache.FindImage(raw);
-        const bool viewed = scenario == 3 && m_runtime_context.supports_block_texel_view;
-        const bool kept = scenario == 0 || scenario == 3;
+        const bool block_views = m_runtime_context.supports_block_texel_view;
+        const bool viewed = scenario == 3 && block_views;
+        const bool kept = scenario == 0 || scenario == 3 || (scenario == 2 && !block_views);
         Require(name, "raw block view of a BC image",
                 (raw_image == bc_image) == viewed &&
                     texture_cache.GetImage(bc_image).registered == kept,

@@ -37,6 +37,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -721,10 +722,6 @@ static SignalUcontext CreateCurrentGuestCallSignalUcontext(uint64_t rip) {
 	return ctx;
 }
 
-static bool IsGuestCodeAddress(uint64_t addr) {
-	return addr >= 0x0000000900000000ull && addr < 0x0000000980000000ull;
-}
-
 static bool IsAddressInRange(uint64_t addr, uint64_t base, uint64_t size) {
 	return size != 0 && addr >= base && addr < base + size;
 }
@@ -744,7 +741,7 @@ static uint64_t GetFallbackStackPointer(Pthread thread) {
 }
 
 static void SanitizeNonGuestSignalUcontext(SignalUcontext* ctx, Pthread thread) {
-	if (ctx == nullptr || IsGuestCodeAddress(ctx->uc_mcontext.mc_rip)) {
+	if (ctx == nullptr || Loader::IsGuestCodeAddress(ctx->uc_mcontext.mc_rip)) {
 		return;
 	}
 
@@ -774,6 +771,53 @@ static void SanitizeNonGuestSignalUcontext(SignalUcontext* ctx, Pthread thread) 
 	ctx->uc_mcontext.mc_r14 = 0;
 	ctx->uc_mcontext.mc_r15 = 0;
 	ctx->uc_mcontext.mc_rip = 0;
+}
+
+static thread_local bool g_guest_signals_blocked = false;
+
+template <typename RunHandler>
+static void DispatchPendingSignals(Pthread thread, RunHandler run_handler) {
+	if (g_guest_signals_blocked) {
+		return;
+	}
+	bool pending = true;
+	while (pending) {
+		g_guest_signals_blocked = true;
+		pending                 = false;
+		for (int signum = 0; signum < static_cast<int>(std::size(g_exception_handlers)); signum++) {
+			if (!PthreadTakePendingSignal(thread, signum)) {
+				continue;
+			}
+			pending = true;
+			if (auto* handler =
+			        reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum])) {
+				run_handler(handler, signum);
+			}
+		}
+		g_guest_signals_blocked = false;
+		pending                 = pending || PthreadHasAnyPendingSignal(thread);
+	}
+}
+
+bool BlockGuestSignals() {
+	return std::exchange(g_guest_signals_blocked, true);
+}
+
+[[gnu::noinline]] static void RunPendingGuestSignals(Pthread thread, uint64_t return_address) {
+	DispatchPendingSignals(thread,
+	                       [thread, return_address](exception_handler_func_t handler, int signum) {
+		                       auto ctx = CreateCurrentGuestCallSignalUcontext(return_address);
+		                       SanitizeNonGuestSignalUcontext(&ctx, thread);
+		                       handler(signum, &ctx);
+	                       });
+}
+
+void RestoreGuestSignals(bool blocked) {
+	g_guest_signals_blocked = blocked;
+	auto* thread            = PthreadSelfOrNull();
+	if (!blocked && PthreadHasAnyPendingSignal(thread)) {
+		RunPendingGuestSignals(thread, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	}
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -933,7 +977,7 @@ static void ApplySignalUcontextToHost(ucontext_t* dst_ctx, const SignalUcontext&
 static void HostSignalDispatchHandler(int /*host_signal*/, siginfo_t* /*info*/,
                                       void* native_context) {
 	Pthread current = PthreadSelfOrNull();
-	if (current == nullptr) {
+	if (current == nullptr || g_guest_signals_blocked) {
 		return;
 	}
 
@@ -946,8 +990,9 @@ static void HostSignalDispatchHandler(int /*host_signal*/, siginfo_t* /*info*/,
 
 		auto* handler = reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum]);
 		if (handler != nullptr) {
-			auto ctx = CreateSignalUcontextFromHost(host_ctx);
-			if (IsGuestCodeAddress(ctx.uc_mcontext.mc_rip)) {
+			g_guest_signals_blocked = true;
+			auto ctx                = CreateSignalUcontextFromHost(host_ctx);
+			if (Loader::IsGuestCodeAddress(ctx.uc_mcontext.mc_rip)) {
 				handler(signum, &ctx);
 				ApplySignalUcontextToHost(host_ctx, ctx);
 			} else {
@@ -955,6 +1000,7 @@ static void HostSignalDispatchHandler(int /*host_signal*/, siginfo_t* /*info*/,
 				SanitizeNonGuestSignalUcontext(&ctx, current);
 				handler(signum, &ctx);
 			}
+			g_guest_signals_blocked = false;
 		}
 		return;
 	}
@@ -998,30 +1044,23 @@ static NtQueueApcThreadExFunc GetNtQueueApcThreadEx() {
 	return nt_queue_apc_thread_ex;
 }
 
-static void SignalApcHandler(void* arg1, void* arg2, void* /*arg3*/, PCONTEXT context) {
-	auto*      thread = static_cast<Pthread>(arg1);
-	const auto signum = static_cast<int>(reinterpret_cast<intptr_t>(arg2));
-	if (!PthreadTakePendingSignal(thread, signum)) {
+static void SignalApcHandler(void* arg1, void* /*arg2*/, void* /*arg3*/, PCONTEXT context) {
+	auto* thread = static_cast<Pthread>(arg1);
+
+	PthreadSignalApcEnded(thread);
+	if (PthreadSelfOrNull() != thread) {
 		return;
 	}
-
-	auto* handler = reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum]);
-	if (handler != nullptr) {
+	DispatchPendingSignals(thread, [thread, context](exception_handler_func_t handler, int signum) {
 		auto ctx = CreateSignalUcontext(context);
-		if (!IsGuestCodeAddress(ctx.uc_mcontext.mc_rip)) {
+		if (Loader::IsGuestCodeAddress(ctx.uc_mcontext.mc_rip)) {
+			handler(signum, &ctx);
+			ApplySignalUcontext(context, ctx);
+		} else {
 			SanitizeNonGuestSignalUcontext(&ctx, thread);
-			std::thread([thread, signum, handler, ctx,
-			             tcb = Loader::RuntimeLinker::GetThreadTcb()]() mutable {
-				Loader::RuntimeLinker::SetThreadTcb(tcb);
-				auto* previous_self = PthreadSwapSelfForSignal(thread);
-				handler(signum, &ctx);
-				PthreadSwapSelfForSignal(previous_self);
-			}).detach();
-			return;
+			handler(signum, &ctx);
 		}
-		handler(signum, &ctx);
-		ApplySignalUcontext(context, ctx);
-	}
+	});
 }
 
 #endif
@@ -1067,42 +1106,55 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 	auto* handler = reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum]);
 	if (handler != nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		const auto guest_thread_id        = PthreadGetGuestThreadId(thread);
 		const auto target_thread_id       = PthreadGetHostThreadId(thread);
 		auto*      nt_queue_apc_thread_ex = GetNtQueueApcThreadEx();
-		if (target_thread_id == 0) {
+		if (target_thread_id == 0 || nt_queue_apc_thread_ex == nullptr) {
 			return KERNEL_ERROR_EINVAL;
 		}
-		if (target_thread_id == static_cast<uint64_t>(GetCurrentThreadId())) {
-			auto ctx = CreateCurrentGuestCallSignalUcontext(
-			    reinterpret_cast<uint64_t>(__builtin_return_address(0)));
-			handler(signum, &ctx);
+		const bool self          = thread == PthreadSelfOrNull();
+		HANDLE     target_thread = nullptr;
+		if (!self) {
+			target_thread =
+			    OpenThread(THREAD_SET_CONTEXT, FALSE, static_cast<DWORD>(target_thread_id));
+			if (target_thread == nullptr) {
+				return KERNEL_ERROR_ESRCH;
+			}
+		}
+		bool needs_apc = true;
+		if (!PthreadQueuePendingSignal(thread, signum, guest_thread_id, &needs_apc)) {
+			if (target_thread != nullptr) {
+				CloseHandle(target_thread);
+			}
+			return KERNEL_ERROR_ESRCH;
+		}
+		if (self) {
+			const auto return_address = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+			DispatchPendingSignals(
+			    thread, [return_address](exception_handler_func_t handler, int raised) {
+				    auto ctx = CreateCurrentGuestCallSignalUcontext(return_address);
+				    handler(raised, &ctx);
+			    });
 			return OK;
 		}
-		if (nt_queue_apc_thread_ex == nullptr) {
-			return KERNEL_ERROR_EINVAL;
-		}
 
-		HANDLE target_thread =
-		    OpenThread(THREAD_SET_CONTEXT, FALSE, static_cast<DWORD>(target_thread_id));
-		if (target_thread == nullptr) {
-			return KERNEL_ERROR_EINVAL;
-		}
-
-		PthreadQueuePendingSignal(thread, signum);
 		KytyUserApcOption option {};
 		option.UserApcFlags = KytyQueueUserApcFlagsSpecialUserApc;
 
 		const auto status =
-		    nt_queue_apc_thread_ex(target_thread, option, SignalApcHandler, thread,
-		                           reinterpret_cast<void*>(static_cast<intptr_t>(signum)), nullptr);
+		    needs_apc
+		        ? nt_queue_apc_thread_ex(target_thread, option, SignalApcHandler, thread,
+		                                 reinterpret_cast<void*>(static_cast<intptr_t>(signum)),
+		                                 nullptr)
+		        : 0;
 
 		if (status != 0) {
-			PthreadTakePendingSignal(thread, signum);
+			PthreadSignalApcEnded(thread);
 			CloseHandle(target_thread);
 			LOGF("\t NtQueueApcThreadEx failed: target_os_thread=%" PRIu64 ", status=0x%016" PRIx64
 			     "\n",
 			     target_thread_id, status);
-			return KERNEL_ERROR_EINVAL;
+			return KERNEL_ERROR_ESRCH;
 		}
 
 		PthreadWakeForSignal(thread);
@@ -1113,9 +1165,11 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 		if (thread == PthreadSelfOrNull()) {
 			// Raises from other threads wait until the handler returns, as for a delivered signal.
 			const bool was_blocked = Common::HostException::SetGuestSignalDispatchBlocked(true);
+			const bool blocked     = BlockGuestSignals();
 			auto       ctx         = CreateCurrentGuestCallSignalUcontext(
 			    reinterpret_cast<uint64_t>(__builtin_return_address(0)));
 			handler(signum, &ctx);
+			g_guest_signals_blocked = blocked;
 			Common::HostException::SetGuestSignalDispatchBlocked(was_blocked);
 			return OK;
 		}
@@ -1124,11 +1178,12 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 			return KERNEL_ERROR_EINVAL;
 		}
 
-		PthreadQueuePendingSignal(thread, signum);
+		if (!PthreadQueuePendingSignal(thread, signum, PthreadGetGuestThreadId(thread))) {
+			return KERNEL_ERROR_ESRCH;
+		}
 		if (!PthreadKillHost(thread, Common::HostException::GuestSignalDispatchSignal())) {
-			PthreadTakePendingSignal(thread, signum);
 			LOGF("\t pthread_kill failed for target thread\n");
-			return KERNEL_ERROR_EINVAL;
+			return KERNEL_ERROR_ESRCH;
 		}
 
 		WaitForSignalDispatch(thread, signum);
@@ -2416,6 +2471,7 @@ struct FiberThreadContext {
 	FiberObject*    returned_fiber;
 	FiberObject*    pending_idle_fiber;
 	FiberCpuContext cpu_context;
+	bool            signals_blocked;
 };
 
 static const auto g_fiber_context_key = [] {
@@ -2461,7 +2517,7 @@ static void FiberStoreState(FiberObject* fiber, uint32_t state) {
 	std::atomic_ref<uint32_t>(fiber->state).store(state, std::memory_order_release);
 }
 
-static void FiberCompleteSwitch(FiberObject* current) {
+[[gnu::noinline]] static void FiberCompleteSwitch(FiberObject* current) {
 	auto* context = FiberGetThreadContext();
 	context->current_fiber = current;
 	// Only publish IDLE after switching away from the departing fiber's stack.
@@ -2470,6 +2526,13 @@ static void FiberCompleteSwitch(FiberObject* current) {
 	if (fiber != nullptr) {
 		FiberStoreState(fiber, FIBER_STATE_IDLE);
 	}
+	if (current != nullptr) {
+		LibKernel::RestoreGuestSignals(context->signals_blocked);
+	}
+}
+
+[[gnu::noinline]] static void FiberBeginSwitch(FiberThreadContext* context) {
+	context->signals_blocked = LibKernel::BlockGuestSignals();
 }
 
 static bool FiberCompareExchangeState(FiberObject* fiber, uint32_t expected, uint32_t desired) {
@@ -2570,10 +2633,11 @@ static void FiberRestoreContext(FiberCpuContext* ctx, uint64_t ret) {
 
 	fiber->entry(fiber->arg_on_initialize, fiber->arg_on_run);
 
+	auto* context = FiberGetThreadContext();
+	FiberBeginSwitch(context);
 	FiberStoreState(fiber, FIBER_STATE_TERMINATED);
 	FiberSetContextValid(fiber, false);
 	fiber->arg_on_return  = 0;
-	auto* context = FiberGetThreadContext();
 	context->returned_fiber = fiber;
 	context->current_fiber = nullptr;
 
@@ -2698,6 +2762,7 @@ int32_t KYTY_SYSV_ABI FiberRun(FiberObject* fiber, uint64_t arg_on_run, uint64_t
 	fiber->arg_on_return = 0;
 	// Register on the host stack; switching fibers only reads the native TLS slot.
 	FiberThreadContext context {};
+	FiberBeginSwitch(&context);
 	FiberSetThreadContext(&context);
 
 	if (FiberSaveContext(&context.cpu_context) == 0) {
@@ -2714,6 +2779,7 @@ int32_t KYTY_SYSV_ABI FiberRun(FiberObject* fiber, uint64_t arg_on_run, uint64_t
 	// Copy results before another thread can acquire and resume the fiber.
 	FiberCompleteSwitch(nullptr);
 	FiberSetThreadContext(nullptr);
+	LibKernel::RestoreGuestSignals(context.signals_blocked);
 
 	if (arg_on_return != nullptr) {
 		*arg_on_return = return_value;
@@ -2743,6 +2809,7 @@ int32_t KYTY_SYSV_ABI FiberSwitch(FiberObject* fiber, uint64_t arg_on_run,
 	fiber->arg_on_run    = arg_on_run;
 	fiber->arg_on_return = 0;
 
+	FiberBeginSwitch(context);
 	if (FiberSaveContext(&caller->saved_context) == 0) {
 		FiberSetContextValid(caller, true);
 		context->pending_idle_fiber = caller;
@@ -2785,6 +2852,7 @@ int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t arg_on_return, uint64_t* arg_
 	auto* fiber          = context->current_fiber;
 	fiber->arg_on_return = arg_on_return;
 
+	FiberBeginSwitch(context);
 	if (FiberSaveContext(&fiber->saved_context) == 0) {
 		FiberSetContextValid(fiber, true);
 		context->returned_fiber = fiber;

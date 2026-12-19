@@ -3,11 +3,14 @@
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <utility>
 #include <vector>
 
 namespace Libs::LibKernel::EventFlag {
@@ -20,14 +23,19 @@ constexpr uint32_t WAIT_AND     = 0x01;
 constexpr uint32_t CLEAR_ALL    = 0x10;
 constexpr uint32_t CLEAR_PAT    = 0x20;
 
-class KernelEventFlagPrivate {
+constexpr uint32_t SIGNAL_APC_POLL_MICROS = 10000;
+
+class KernelEventFlagPrivate: public std::enable_shared_from_this<KernelEventFlagPrivate> {
 public:
 	KernelEventFlagPrivate(uint32_t attr, uint64_t bits): m_attr(attr), m_bits(bits) {}
-	~KernelEventFlagPrivate();
 
 	KYTY_CLASS_NO_COPY(KernelEventFlagPrivate);
 
-	int  Wait(uint64_t bits, uint32_t mode, uint64_t* result, KernelUseconds* timeout);
+	KernelEventFlag Open();
+	void            Delete();
+
+	int  Wait(uint64_t bits, uint32_t mode, uint64_t* result, uint64_t deadline,
+	          const GuestSignalBlock& block);
 	int  Poll(uint64_t bits, uint32_t mode, uint64_t* result);
 	void Set(uint64_t bits);
 	void Clear(uint64_t bits);
@@ -54,14 +62,13 @@ private:
 	int  TakeLocked(uint64_t bits, uint32_t mode, uint64_t* result);
 	void ReleaseAll(int error);
 
-	Common::Mutex        m_mutex;
-	Common::CondVar      m_last_waiter_left;
-	std::vector<Waiter*> m_queue;
-	uint32_t             m_attr;
-	uint64_t             m_bits;
+	Common::Mutex                           m_mutex;
+	std::shared_ptr<KernelEventFlagPrivate> m_handle;
+	std::vector<Waiter*>                    m_queue;
+	uint32_t                                m_attr;
+	uint64_t                                m_bits;
 	// Queued and released threads that have not returned yet.
-	int  m_waiters = 0;
-	bool m_deleted = false;
+	int m_waiters = 0;
 };
 
 namespace {
@@ -91,19 +98,23 @@ uint64_t TickDeadline(uint64_t now_ns, uint32_t micros) {
 
 } // namespace
 
-KernelEventFlagPrivate::~KernelEventFlagPrivate() {
-	Common::LockGuard lock(m_mutex);
+KernelEventFlag KernelEventFlagPrivate::Open() {
+	m_handle = shared_from_this();
+	return this;
+}
 
-	m_deleted = true;
+void KernelEventFlagPrivate::Delete() {
+	GuestSignalBlock                        block;
+	std::shared_ptr<KernelEventFlagPrivate> handle;
+	Common::LockGuard                       lock(m_mutex);
+
+	handle = std::move(m_handle);
 	ReleaseAll(KERNEL_ERROR_EACCES);
-	while (m_waiters != 0) {
-		m_last_waiter_left.Wait(&m_mutex);
-	}
 }
 
 // Takes the bits when the wait condition holds; EBUSY when the thread would have to wait.
 int KernelEventFlagPrivate::TakeLocked(uint64_t bits, uint32_t mode, uint64_t* result) {
-	if (m_deleted) {
+	if (m_handle == nullptr) {
 		return KERNEL_ERROR_EACCES;
 	}
 	if ((m_attr & ATTR_MULTI) == 0 && m_waiters != 0) {
@@ -118,13 +129,14 @@ int KernelEventFlagPrivate::TakeLocked(uint64_t bits, uint32_t mode, uint64_t* r
 }
 
 int KernelEventFlagPrivate::Poll(uint64_t bits, uint32_t mode, uint64_t* result) {
+	GuestSignalBlock  block;
 	Common::LockGuard lock(m_mutex);
 
 	return TakeLocked(bits, mode, result);
 }
 
-int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
-                                 KernelUseconds* timeout) {
+int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result, uint64_t deadline,
+                                 const GuestSignalBlock& block) {
 	Common::LockGuard lock(m_mutex);
 
 	if (int ret = TakeLocked(bits, mode, result); ret != KERNEL_ERROR_EBUSY) {
@@ -141,33 +153,27 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 	               &waiter);
 	m_waiters++;
 
-	const uint64_t start    = Common::SteadyNs();
-	const uint64_t deadline = (timeout != nullptr ? TickDeadline(start, *timeout) : UINT64_MAX);
-	for (uint64_t now = start; !waiter.released && now < deadline; now = Common::SteadyNs()) {
-		if (timeout == nullptr) {
-			waiter.cond_var.Wait(&m_mutex);
-		} else {
-			waiter.cond_var.WaitFor(&m_mutex, static_cast<uint32_t>((deadline - now + 999) / 1000));
-		}
+	bool interrupted = false;
+	for (uint64_t now = Common::SteadyNs(); !waiter.released && !interrupted && now < deadline;
+	     now          = Common::SteadyNs()) {
+		waiter.cond_var.WaitFor(
+		    &m_mutex, static_cast<uint32_t>(std::min<uint64_t>((deadline - now - 1) / 1000 + 1,
+		                                                       SIGNAL_APC_POLL_MICROS)));
+		interrupted = block.Pending();
 	}
 	if (!waiter.released) {
 		std::erase(m_queue, &waiter);
 		waiter.result = m_bits;
-		waiter.error  = KERNEL_ERROR_ETIMEDOUT;
+		waiter.error  = interrupted ? KERNEL_ERROR_EINTR : KERNEL_ERROR_ETIMEDOUT;
 	}
-	if (timeout != nullptr) {
-		const uint64_t elapsed = (Common::SteadyNs() - start) / 1000;
-		*timeout = (elapsed < *timeout ? *timeout - static_cast<KernelUseconds>(elapsed) : 0);
-	}
-	if (--m_waiters == 0 && m_deleted) {
-		m_last_waiter_left.Signal();
-	}
+	m_waiters--;
 
 	*result = waiter.result;
 	return waiter.error;
 }
 
 void KernelEventFlagPrivate::Set(uint64_t bits) {
+	GuestSignalBlock  block;
 	Common::LockGuard lock(m_mutex);
 
 	m_bits |= bits;
@@ -186,12 +192,14 @@ void KernelEventFlagPrivate::Set(uint64_t bits) {
 }
 
 void KernelEventFlagPrivate::Clear(uint64_t bits) {
+	GuestSignalBlock  block;
 	Common::LockGuard lock(m_mutex);
 
 	m_bits &= bits;
 }
 
 int KernelEventFlagPrivate::Cancel(uint64_t bits) {
+	GuestSignalBlock  block;
 	Common::LockGuard lock(m_mutex);
 
 	m_bits = bits;
@@ -207,6 +215,34 @@ void KernelEventFlagPrivate::ReleaseAll(int error) {
 	m_queue.clear();
 }
 
+namespace {
+
+int WaitOnce(const std::weak_ptr<KernelEventFlagPrivate>& event_flag, uint64_t bits, uint32_t mode,
+             uint64_t* result, uint64_t deadline) {
+	GuestSignalBlock block;
+	const auto       ef = event_flag.lock();
+	return ef != nullptr ? ef->Wait(bits, mode, result, deadline, block) : KERNEL_ERROR_EACCES;
+}
+
+int WaitRestarting(KernelEventFlag ef, uint64_t bits, uint32_t mode, uint64_t* result,
+                   KernelUseconds* timeout) {
+	const uint64_t start    = Common::SteadyNs();
+	const uint64_t deadline = (timeout != nullptr ? TickDeadline(start, *timeout) : UINT64_MAX);
+
+	const auto event_flag = ef->weak_from_this();
+	int        ret        = KERNEL_ERROR_EINTR;
+	while (ret == KERNEL_ERROR_EINTR) {
+		ret = WaitOnce(event_flag, bits, mode, result, deadline);
+	}
+	if (timeout != nullptr) {
+		const uint64_t elapsed = (Common::SteadyNs() - start) / 1000;
+		*timeout = (elapsed < *timeout ? *timeout - static_cast<KernelUseconds>(elapsed) : 0);
+	}
+	return ret;
+}
+
+} // namespace
+
 int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, uint32_t attr,
                                         uint64_t init_pattern, const void* param) {
 	PRINT_NAME();
@@ -220,7 +256,7 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 		return KERNEL_ERROR_ENAMETOOLONG;
 	}
 
-	*ef = new KernelEventFlagPrivate(attr, init_pattern);
+	*ef = std::make_shared<KernelEventFlagPrivate>(attr, init_pattern)->Open();
 
 	LOGF("\tEventFlag create: %s\n", name);
 
@@ -234,7 +270,7 @@ int KYTY_SYSV_ABI KernelDeleteEventFlag(KernelEventFlag ef) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	delete ef;
+	ef->Delete();
 
 	return OK;
 }
@@ -251,7 +287,7 @@ int KYTY_SYSV_ABI KernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 	}
 
 	uint64_t  pattern = 0;
-	const int ret     = ef->Wait(bit_pattern, wait_mode, &pattern, timeout);
+	const int ret     = WaitRestarting(ef, bit_pattern, wait_mode, &pattern, timeout);
 	if (result_pat != nullptr) {
 		*result_pat = pattern;
 	}

@@ -5,13 +5,16 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
 
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::LibKernel::Semaphore {
@@ -20,31 +23,32 @@ LIB_NAME("libkernel", "libkernel");
 
 constexpr uint32_t SIGNAL_APC_POLL_MICROS = 10000;
 
-class KernelSemaPrivate {
+class KernelSemaPrivate: public std::enable_shared_from_this<KernelSemaPrivate> {
 public:
-	enum class Result { Ok, TimedOut, Canceled, Deleted, InvalCount };
+	enum class Result { Ok, TimedOut, Canceled, Deleted, InvalCount, Interrupted };
 
 	KernelSemaPrivate(const std::string& name, bool fifo, int init_count, int max_count)
 	    : m_name(name), m_fifo_order(fifo), m_count(init_count), m_init_count(init_count),
 	      m_max_count(max_count) {};
-	virtual ~KernelSemaPrivate();
 
 	KYTY_CLASS_NO_COPY(KernelSemaPrivate);
 
+	KernelSema Open();
+	void       Delete();
+
 	Result Cancel(int set_count, int* num_waiting_threads);
 	Result Signal(int signal_count);
-	Result Wait(int need_count, uint32_t* ptr_micros);
+	Result Wait(int need_count, uint32_t* ptr_micros, const GuestSignalBlock& block);
 
 	Result Poll(int need_count) {
-		uint32_t micros = 0;
-		return Wait(need_count, &micros);
+		GuestSignalBlock block;
+		uint32_t         micros = 0;
+		return Wait(need_count, &micros, block);
 	}
 
 	[[nodiscard]] const std::string& GetName() const { return m_name; }
 
 private:
-	enum class Status { Set, Deleted };
-
 	// Each waiter sleeps on its own condition variable, so a signal wakes only the waiters it
 	// gives counts to.
 	struct WaitingThread {
@@ -58,51 +62,51 @@ private:
 	void AddWaiter(WaitingThread* waiter);
 	void RemoveWaiter(WaitingThread* waiter);
 	void WakeWaiters();
+	void ReleaseAll(Result result);
 
-	Common::Mutex               m_mutex;
-	std::string                 m_name;
-	Status                      m_status = Status::Set;
-	std::vector<WaitingThread*> m_waiting_threads;
-	bool                        m_fifo_order;
-	int                         m_count;
-	int                         m_init_count;
-	int                         m_max_count;
+	Common::Mutex                      m_mutex;
+	std::string                        m_name;
+	std::shared_ptr<KernelSemaPrivate> m_handle;
+	std::vector<WaitingThread*>        m_waiting_threads;
+	bool                               m_fifo_order;
+	int                                m_count;
+	int                                m_init_count;
+	int                                m_max_count;
 };
 
-KernelSemaPrivate::~KernelSemaPrivate() {
-	Common::LockGuard lock(m_mutex);
+KernelSema KernelSemaPrivate::Open() {
+	m_handle = shared_from_this();
+	return this;
+}
 
-	while (m_status != Status::Set) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
-	}
+void KernelSemaPrivate::Delete() {
+	GuestSignalBlock                   block;
+	std::shared_ptr<KernelSemaPrivate> handle;
+	Common::LockGuard                  lock(m_mutex);
 
-	m_status = Status::Deleted;
+	handle = std::move(m_handle);
+	ReleaseAll(Result::Deleted);
+}
 
+void KernelSemaPrivate::ReleaseAll(Result result) {
 	for (auto* waiter: m_waiting_threads) {
 		if (!waiter->ready) {
-			waiter->result = Result::Deleted;
+			waiter->result = result;
 			waiter->ready  = true;
 			waiter->cond_var.Signal();
 		}
 	}
-
-	while (!m_waiting_threads.empty()) {
-		m_mutex.Unlock();
-		Common::Thread::SleepMicro(10);
-		m_mutex.Lock();
-	}
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_waiting_threads) {
+	GuestSignalBlock  block;
 	Common::LockGuard lock(m_mutex);
 
 	if (set_count > m_max_count) {
 		return Result::InvalCount;
 	}
 
-	if (m_status == Status::Deleted) {
+	if (m_handle == nullptr) {
 		return Result::Deleted;
 	}
 
@@ -114,21 +118,16 @@ KernelSemaPrivate::Result KernelSemaPrivate::Cancel(int set_count, int* num_wait
 
 	m_count = (set_count < 0 ? m_init_count : set_count);
 
-	for (auto* waiter: m_waiting_threads) {
-		if (!waiter->ready) {
-			waiter->result = Result::Canceled;
-			waiter->ready  = true;
-			waiter->cond_var.Signal();
-		}
-	}
+	ReleaseAll(Result::Canceled);
 
 	return Result::Ok;
 }
 
 KernelSemaPrivate::Result KernelSemaPrivate::Signal(int signal_count) {
+	GuestSignalBlock  block;
 	Common::LockGuard lock(m_mutex);
 
-	if (m_status == Status::Deleted) {
+	if (m_handle == nullptr) {
 		return Result::Deleted;
 	}
 
@@ -174,14 +173,15 @@ void KernelSemaPrivate::WakeWaiters() {
 	}
 }
 
-KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_micros) {
+KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_micros,
+                                                  const GuestSignalBlock& block) {
 	Common::LockGuard lock(m_mutex);
 
 	if (need_count < 1 || need_count > m_max_count) {
 		return Result::InvalCount;
 	}
 
-	if (m_status == Status::Deleted) {
+	if (m_handle == nullptr) {
 		return Result::Deleted;
 	}
 
@@ -219,9 +219,15 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 			return Result::TimedOut;
 		}
 
-		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed);
+		waiter.cond_var.WaitFor(&m_mutex, infinitely
+		                                      ? SIGNAL_APC_POLL_MICROS
+		                                      : std::min(micros - elapsed, SIGNAL_APC_POLL_MICROS));
 
 		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
+		if (!waiter.ready && block.Pending()) {
+			waiter.result = Result::Interrupted;
+			break;
+		}
 	}
 
 	RemoveWaiter(&waiter);
@@ -231,6 +237,13 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 	}
 
 	return waiter.result;
+}
+
+static KernelSemaPrivate::Result WaitOnce(const std::weak_ptr<KernelSemaPrivate>& sema, int need,
+                                          KernelUseconds* time) {
+	GuestSignalBlock block;
+	const auto       sem = sema.lock();
+	return sem != nullptr ? sem->Wait(need, time, block) : KernelSemaPrivate::Result::Deleted;
 }
 
 int KYTY_SYSV_ABI KernelCreateSema(KernelSema* sem, const char* name, uint32_t attr, int init,
@@ -251,7 +264,7 @@ int KYTY_SYSV_ABI KernelCreateSema(KernelSema* sem, const char* name, uint32_t a
 		default: fifo = false; break;
 	}
 
-	*sem = new KernelSemaPrivate(std::string(name), fifo, init, max);
+	*sem = std::make_shared<KernelSemaPrivate>(std::string(name), fifo, init, max)->Open();
 
 	return OK;
 }
@@ -263,7 +276,7 @@ int KYTY_SYSV_ABI KernelDeleteSema(KernelSema sem) {
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	delete sem;
+	sem->Delete();
 
 	return OK;
 }
@@ -273,7 +286,11 @@ int KYTY_SYSV_ABI KernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
 		return KERNEL_ERROR_ESRCH;
 	}
 
-	auto result = sem->Wait(need, time);
+	const auto sema   = sem->weak_from_this();
+	auto       result = KernelSemaPrivate::Result::Interrupted;
+	while (result == KernelSemaPrivate::Result::Interrupted) {
+		result = WaitOnce(sema, need, time);
+	}
 
 	int ret = OK;
 
@@ -283,6 +300,7 @@ int KYTY_SYSV_ABI KernelWaitSema(KernelSema sem, int need, KernelUseconds* time)
 		case KernelSemaPrivate::Result::TimedOut: ret = KERNEL_ERROR_ETIMEDOUT; break;
 		case KernelSemaPrivate::Result::Canceled: ret = KERNEL_ERROR_ECANCELED; break;
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EACCES; break;
+		case KernelSemaPrivate::Result::Interrupted: ret = KERNEL_ERROR_EINTR; break;
 	}
 
 	return ret;
@@ -304,6 +322,7 @@ int KYTY_SYSV_ABI KernelPollSema(KernelSema sem, int need) {
 		case KernelSemaPrivate::Result::InvalCount: ret = KERNEL_ERROR_EINVAL; break;
 		case KernelSemaPrivate::Result::TimedOut:
 		case KernelSemaPrivate::Result::Canceled:
+		case KernelSemaPrivate::Result::Interrupted:
 		case KernelSemaPrivate::Result::Deleted: ret = KERNEL_ERROR_EBUSY; break;
 	}
 
@@ -381,7 +400,7 @@ public:
 		SyncGuest(flags);
 	}
 
-	int Wait(uint32_t* micros) {
+	int Wait(uint32_t* micros, const LibKernel::GuestSignalBlock& block) {
 		Common::LockGuard lock(m_mutex);
 
 		uint32_t      elapsed    = 0;
@@ -398,13 +417,20 @@ public:
 			SyncGuest();
 
 			if (timed_wait) {
-				m_cond_var.WaitFor(&m_mutex, *micros - elapsed);
+				m_cond_var.WaitFor(&m_mutex, std::min(*micros - elapsed, SIGNAL_APC_POLL_MICROS));
 			} else {
 				m_cond_var.WaitFor(&m_mutex, SIGNAL_APC_POLL_MICROS);
 			}
 
 			m_waiters--;
 			elapsed = static_cast<uint32_t>(timer.GetTimeS() * 1000000.0);
+			if (m_count <= 0 && block.Pending()) {
+				SyncGuest();
+				if (timed_wait) {
+					*micros -= std::min(*micros, elapsed);
+				}
+				return POSIX_EINTR;
+			}
 		}
 
 		m_count--;
@@ -414,7 +440,8 @@ public:
 	}
 
 	int TryWait() {
-		Common::LockGuard lock(m_mutex);
+		LibKernel::GuestSignalBlock block;
+		Common::LockGuard           lock(m_mutex);
 
 		if (m_count <= 0) {
 			SyncGuest();
@@ -428,7 +455,8 @@ public:
 	}
 
 	int Post() {
-		Common::LockGuard lock(m_mutex);
+		LibKernel::GuestSignalBlock block;
+		Common::LockGuard           lock(m_mutex);
 
 		if (m_count == POSIX_SEM_VALUE_MAX) {
 			return POSIX_EOVERFLOW;
@@ -442,7 +470,8 @@ public:
 	}
 
 	int GetValue() {
-		Common::LockGuard lock(m_mutex);
+		LibKernel::GuestSignalBlock block;
+		Common::LockGuard           lock(m_mutex);
 
 		return m_count;
 	}
@@ -467,23 +496,26 @@ private:
 	uint32_t        m_waiters = 0;
 };
 
-Common::Mutex                                        g_posix_sem_mutex;
-std::unordered_map<PosixSemGuest*, PosixSemPrivate*> g_posix_sems;
+Common::Mutex                                                        g_posix_sem_mutex;
+std::unordered_map<PosixSemGuest*, std::shared_ptr<PosixSemPrivate>> g_posix_sems;
 
 static int PosixToKernel(int posix_errno) {
 	return (posix_errno >= 0 && posix_errno <= 102 ? posix_errno - 2147352576
 	                                               : LibKernel::KERNEL_ERROR_EINVAL);
 }
 
-static PosixSemPrivate* GetSem(void* sem) {
-	if (sem == nullptr) {
-		return nullptr;
-	}
-
+static std::shared_ptr<PosixSemPrivate> FindSem(void* sem) {
 	Common::LockGuard lock(g_posix_sem_mutex);
 
 	const auto it = g_posix_sems.find(static_cast<PosixSemGuest*>(sem));
 	return (it != g_posix_sems.end() ? it->second : nullptr);
+}
+
+template <typename Operation>
+static int WithSem(void* sem, Operation operation) {
+	LibKernel::GuestSignalBlock block;
+	const auto                  obj = FindSem(sem);
+	return (obj != nullptr ? operation(*obj, block) : POSIX_EINVAL);
 }
 
 static int SetErrnoReturn(int posix_errno) {
@@ -497,17 +529,13 @@ static int SemInitImpl(void* sem, int pshared, unsigned int value, const char* n
 	}
 
 	auto* guest = static_cast<PosixSemGuest*>(sem);
-	auto* obj   = new PosixSemPrivate(guest, value, static_cast<uint32_t>(pshared));
+	auto  obj   = std::make_shared<PosixSemPrivate>(guest, value, static_cast<uint32_t>(pshared));
 
 	{
-		Common::LockGuard lock(g_posix_sem_mutex);
+		LibKernel::GuestSignalBlock block;
+		Common::LockGuard           lock(g_posix_sem_mutex);
 
-		if (auto it = g_posix_sems.find(guest); it != g_posix_sems.end()) {
-			delete it->second;
-			it->second = obj;
-		} else {
-			g_posix_sems.insert({guest, obj});
-		}
+		g_posix_sems.insert_or_assign(guest, std::move(obj));
 	}
 
 	static std::atomic<uint32_t> log_count {0};
@@ -525,22 +553,15 @@ static int SemDestroyImpl(void* sem) {
 		return POSIX_EINVAL;
 	}
 
-	auto*            guest = static_cast<PosixSemGuest*>(sem);
-	PosixSemPrivate* obj   = nullptr;
+	auto* guest = static_cast<PosixSemGuest*>(sem);
 
-	{
-		Common::LockGuard lock(g_posix_sem_mutex);
+	LibKernel::GuestSignalBlock block;
+	Common::LockGuard           lock(g_posix_sem_mutex);
 
-		const auto it = g_posix_sems.find(guest);
-		if (it == g_posix_sems.end()) {
-			return POSIX_EINVAL;
-		}
-
-		obj = it->second;
-		g_posix_sems.erase(it);
+	if (g_posix_sems.erase(guest) == 0) {
+		return POSIX_EINVAL;
 	}
 
-	delete obj;
 	guest->magic       = 0;
 	guest->has_waiters = 0;
 	guest->count       = 0;
@@ -550,12 +571,12 @@ static int SemDestroyImpl(void* sem) {
 }
 
 static int SemTimedwaitImpl(void* sem, uint32_t* micros) {
-	auto* obj = GetSem(sem);
-	if (obj == nullptr) {
-		return POSIX_EINVAL;
+	int result = POSIX_EINTR;
+	while (result == POSIX_EINTR) {
+		result = WithSem(
+		    sem, [micros](auto& obj, const auto& block) { return obj.Wait(micros, block); });
 	}
-
-	return obj->Wait(micros);
+	return result;
 }
 
 static bool AbsTimespecToMicros(const LibKernel::KernelTimespec* abstime, uint32_t* micros) {
@@ -606,12 +627,7 @@ int KYTY_SYSV_ABI sem_wait(void* sem) {
 }
 
 int KYTY_SYSV_ABI sem_trywait(void* sem) {
-	auto* obj = GetSem(sem);
-	if (obj == nullptr) {
-		return SetErrnoReturn(POSIX_EINVAL);
-	}
-
-	const int result = obj->TryWait();
+	const int result = WithSem(sem, [](auto& obj, const auto&) { return obj.TryWait(); });
 	return (result == OK ? 0 : SetErrnoReturn(result));
 }
 
@@ -631,24 +647,20 @@ int KYTY_SYSV_ABI sem_timedwait(void* sem, const LibKernel::KernelTimespec* abst
 }
 
 int KYTY_SYSV_ABI sem_post(void* sem) {
-	auto* obj = GetSem(sem);
-	if (obj == nullptr) {
-		return SetErrnoReturn(POSIX_EINVAL);
-	}
-
-	const int result = obj->Post();
+	const int result = WithSem(sem, [](auto& obj, const auto&) { return obj.Post(); });
 	return (result == OK ? 0 : SetErrnoReturn(result));
 }
 
 int KYTY_SYSV_ABI sem_getvalue(void* sem, int* value) {
-	auto* obj = GetSem(sem);
-	if (obj == nullptr || value == nullptr) {
+	if (value == nullptr) {
 		return SetErrnoReturn(POSIX_EINVAL);
 	}
 
-	*value = obj->GetValue();
-
-	return 0;
+	const int result = WithSem(sem, [value](auto& obj, const auto&) {
+		*value = obj.GetValue();
+		return OK;
+	});
+	return (result == OK ? 0 : SetErrnoReturn(result));
 }
 
 } // namespace Libs::Posix
@@ -679,12 +691,7 @@ int KYTY_SYSV_ABI PthreadSemWait(void* sem) {
 }
 
 int KYTY_SYSV_ABI PthreadSemTrywait(void* sem) {
-	auto* obj = Posix::GetSem(sem);
-	if (obj == nullptr) {
-		return KERNEL_ERROR_EINVAL;
-	}
-
-	const int result = obj->TryWait();
+	const int result = Posix::WithSem(sem, [](auto& obj, const auto&) { return obj.TryWait(); });
 	return (result == OK ? OK : Posix::PosixToKernel(result));
 }
 
@@ -695,24 +702,20 @@ int KYTY_SYSV_ABI PthreadSemTimedwait(void* sem, KernelUseconds usec) {
 }
 
 int KYTY_SYSV_ABI PthreadSemPost(void* sem) {
-	auto* obj = Posix::GetSem(sem);
-	if (obj == nullptr) {
-		return KERNEL_ERROR_EINVAL;
-	}
-
-	const int result = obj->Post();
+	const int result = Posix::WithSem(sem, [](auto& obj, const auto&) { return obj.Post(); });
 	return (result == OK ? OK : Posix::PosixToKernel(result));
 }
 
 int KYTY_SYSV_ABI PthreadSemGetvalue(void* sem, int* value) {
-	auto* obj = Posix::GetSem(sem);
-	if (obj == nullptr || value == nullptr) {
+	if (value == nullptr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	*value = obj->GetValue();
-
-	return OK;
+	const int result = Posix::WithSem(sem, [value](auto& obj, const auto&) {
+		*value = obj.GetValue();
+		return OK;
+	});
+	return (result == OK ? OK : Posix::PosixToKernel(result));
 }
 
 } // namespace Libs::LibKernel::Semaphore

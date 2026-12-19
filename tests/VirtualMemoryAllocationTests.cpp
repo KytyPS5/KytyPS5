@@ -1,11 +1,15 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/singleton.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "kernel/eventFlag.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "kernel/semaphore.h"
+#include "kernel/syncOnAddress.h"
 #include "libs/errno.h"
 #include "loader/elf.h"
 #include "loader/guestInstructionPatcher.h"
@@ -84,6 +88,10 @@ int32_t KYTY_SYSV_ABI FiberSwitch(FiberObject*, uint64_t, uint64_t*);
 int32_t KYTY_SYSV_ABI FiberGetSelf(FiberObject**);
 int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t, uint64_t*);
 } // namespace Libs::Fiber
+
+namespace Libs {
+void InitLibKernel_1(Loader::SymbolDatabase* symbols);
+} // namespace Libs
 
 namespace Libs::DbgAddressSanitizer {
 void TestRegisterMemoryCallbacks();
@@ -6340,6 +6348,890 @@ void TestGuestTlsGetAddrUsesPerThreadBlocks() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestGuestCodeRangeFollowsAllocation() {
+	constexpr const char* test               = "GuestCodeRangeFollowsAllocation";
+	constexpr uint64_t    module_step        = 0x10000000;
+	constexpr uint64_t    code_size          = 0x4000;
+	constexpr uint64_t    first_code_base    = 0x900000000;
+	constexpr uint64_t    past_eight_modules = 0x980000000;
+	constexpr int         max_modules        = 16;
+	uint64_t              earlier_module     = 0;
+	for (int i = 0; i < max_modules && earlier_module < past_eight_modules; i++) {
+		earlier_module = Loader::TestMapGuestCode(code_size, 0);
+		Check(test, earlier_module != 0, "an earlier module was not mapped");
+	}
+	Check(test, Loader::IsGuestCodeAddress(earlier_module),
+	      "a module past the first eight module addresses is not guest code");
+	const auto code = Loader::TestMapGuestCode(code_size, module_step);
+	Check(test, code != 0, "the guest code was not mapped");
+	Check(test, Loader::IsGuestCodeAddress(code) && Loader::IsGuestCodeAddress(code + code_size - 1),
+	      "code mapped past an occupied module address is not guest code");
+	Check(test, Loader::IsGuestCodeAddress(first_code_base),
+	      "the lowest guest code address is not guest code");
+}
+
+struct SignalTarget {
+	Libs::LibKernel::Pthread     thread = nullptr;
+	std::vector<uint8_t>         stack  = std::vector<uint8_t>(1024 * 1024);
+	std::atomic<std::thread::id> id {};
+	std::atomic<uint64_t>        progress {0};
+	std::atomic<bool>            stop {false};
+	uint64_t                     guest_code = 0;
+	std::atomic<uint8_t>         guest_stop {0};
+};
+
+using RaiseExceptionFunc   = int(KYTY_SYSV_ABI*)(Libs::LibKernel::Pthread, int);
+using InstallExceptionFunc = int(KYTY_SYSV_ABI*)(int, void*);
+using RemoveExceptionFunc  = int(KYTY_SYSV_ABI*)(int);
+
+InstallExceptionFunc g_install_exception_handler = nullptr;
+RemoveExceptionFunc  g_remove_exception_handler  = nullptr;
+
+std::atomic<std::thread::id> g_raised_signal_thread {};
+std::atomic<bool>            g_raised_signal_entered {false};
+std::atomic<bool>            g_raised_signal_release {false};
+std::atomic<bool>            g_raised_signal_polls {false};
+std::atomic<int>             g_raised_signal_depth {0};
+std::atomic<int>             g_raised_signal_max_depth {0};
+std::atomic<int>             g_raised_signal_entries {0};
+std::atomic<uint64_t>        g_raised_signal_guest_ip {0};
+
+constexpr size_t GUEST_UCONTEXT_RIP_OFFSET = 0xa0;
+
+void* KYTY_SYSV_ABI RunSignalTarget(void* arg) {
+	auto& target = *static_cast<SignalTarget*>(arg);
+	target.id    = std::this_thread::get_id();
+	while (!target.stop) {
+		target.progress++;
+		Libs::LibKernel::KernelUsleep(100);
+	}
+	return nullptr;
+}
+
+void* KYTY_SYSV_ABI RunGuestSpinTarget(void* arg) {
+	using GuestSpin = void(KYTY_SYSV_ABI*)(std::atomic<uint64_t>*, std::atomic<uint8_t>*);
+	auto& target = *static_cast<SignalTarget*>(arg);
+	target.id    = std::this_thread::get_id();
+	reinterpret_cast<GuestSpin>(target.guest_code)(&target.progress, &target.guest_stop);
+	return nullptr;
+}
+
+void KYTY_SYSV_ABI HoldRaisedSignal(int /*signum*/, void* context) {
+	uint64_t guest_ip = 0;
+	std::memcpy(&guest_ip, static_cast<const uint8_t*>(context) + GUEST_UCONTEXT_RIP_OFFSET,
+	            sizeof(guest_ip));
+	g_raised_signal_guest_ip = guest_ip;
+	const int depth = ++g_raised_signal_depth;
+	if (depth > g_raised_signal_max_depth) {
+		g_raised_signal_max_depth = depth;
+	}
+	g_raised_signal_thread = std::this_thread::get_id();
+	g_raised_signal_entries++;
+	g_raised_signal_entered = true;
+	while (!g_raised_signal_release) {
+		if (g_raised_signal_polls) {
+			Libs::LibKernel::KernelUsleep(100);
+		} else {
+			std::this_thread::yield();
+		}
+	}
+	g_raised_signal_depth--;
+}
+
+template <typename Predicate>
+bool WaitUntil(Predicate ready) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!ready()) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		std::this_thread::yield();
+	}
+	return true;
+}
+
+RaiseExceptionFunc RaisedSignalSetup(const char* test) {
+	using namespace Libs::LibKernel;
+	static RaiseExceptionFunc raise_exception = nullptr;
+	if (raise_exception != nullptr) {
+		return raise_exception;
+	}
+	Common::Singleton<Loader::RuntimeLinker>::Instance();
+	Initialize();
+	PthreadInitSelfForMainThread();
+	static Loader::SymbolDatabase symbols;
+	Libs::InitLibKernel_1(&symbols);
+	const auto* install_symbol = symbols.FindByNid("WkwEd3N7w0Y", Loader::SymbolType::Func);
+	const auto* raise_symbol   = symbols.FindByNid("il03nluKfMk", Loader::SymbolType::Func);
+	const auto* remove_symbol  = symbols.FindByNid("Qhv5ARAoOEc", Loader::SymbolType::Func);
+	Check(test, install_symbol != nullptr && raise_symbol != nullptr && remove_symbol != nullptr,
+	      "the exception exports do not resolve");
+	const auto install =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(int, void*)>(install_symbol->vaddr);
+	CheckOk(test, install(30, reinterpret_cast<void*>(HoldRaisedSignal)), "install handler");
+	g_install_exception_handler = install;
+	g_remove_exception_handler  = reinterpret_cast<RemoveExceptionFunc>(remove_symbol->vaddr);
+	raise_exception = reinterpret_cast<RaiseExceptionFunc>(raise_symbol->vaddr);
+	return raise_exception;
+}
+
+void ResetRaisedSignal(bool polls) {
+	g_raised_signal_thread    = std::thread::id {};
+	g_raised_signal_entered   = false;
+	g_raised_signal_release   = false;
+	g_raised_signal_polls     = polls;
+	g_raised_signal_max_depth = 0;
+	g_raised_signal_entries   = 0;
+}
+
+void StartSignalTarget(const char* test, SignalTarget& target,
+                       Libs::LibKernel::pthread_entry_func_t entry) {
+	using namespace Libs::LibKernel;
+	PthreadAttr attr = nullptr;
+	CheckOk(test, PthreadAttrInit(&attr), "PthreadAttrInit");
+	CheckOk(test, PthreadAttrSetstack(&attr, target.stack.data(), target.stack.size()),
+	        "PthreadAttrSetstack");
+	CheckOk(test, PthreadCreate(&target.thread, &attr, entry, &target, "SignalTarget"),
+	        "PthreadCreate");
+	CheckOk(test, PthreadAttrDestroy(&attr), "PthreadAttrDestroy");
+	Check(test, WaitUntil([&target] { return target.progress.load() != 0; }),
+	      "the target thread did not start");
+}
+
+void TestRaisedSignalHoldsTarget() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalHoldsTarget";
+	const auto            raise_exception = RaisedSignalSetup(test);
+	static SignalTarget   target;
+	ResetRaisedSignal(false);
+	StartSignalTarget(test, target, RunSignalTarget);
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+	Check(test, WaitUntil([] { return g_raised_signal_entered.load(); }),
+	      "the handler did not run");
+	const auto progress = target.progress.load();
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	const bool held      = target.progress.load() == progress;
+	const bool on_target = g_raised_signal_thread.load() == target.id.load();
+	g_raised_signal_release = true;
+	target.stop             = true;
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test, on_target, "the handler ran on another thread than its target");
+	Check(test, held, "the target kept running while its handler held");
+}
+
+void TestRaisedSignalInterruptsGuestCode() {
+	using namespace Libs::LibKernel;
+	constexpr const char*             test = "RaisedSignalInterruptsGuestCode";
+	constexpr std::array<uint8_t, 11> spin {0x48, 0xff, 0x07, 0xf3, 0x90, 0x80,
+	                                        0x3e, 0x00, 0x74, 0xf6, 0xc3};
+	const auto                        raise_exception = RaisedSignalSetup(test);
+	static SignalTarget               target;
+	target.guest_code = Loader::TestMapGuestCode(spin.size(), 0);
+	Check(test, target.guest_code != 0, "the guest code was not mapped");
+	std::memcpy(reinterpret_cast<void*>(target.guest_code), spin.data(), spin.size());
+	ResetRaisedSignal(false);
+	StartSignalTarget(test, target, RunGuestSpinTarget);
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+	Check(test, WaitUntil([] { return g_raised_signal_entered.load(); }),
+	      "the handler did not run");
+	const auto progress = target.progress.load();
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	const bool held      = target.progress.load() == progress;
+	const bool on_target = g_raised_signal_thread.load() == target.id.load();
+	g_raised_signal_release = true;
+	target.guest_stop       = 1;
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test, on_target, "the handler ran on another thread than its target");
+	Check(test, held, "the guest code kept running while its handler held");
+	const auto guest_ip = g_raised_signal_guest_ip.load();
+	Check(test, guest_ip >= target.guest_code && guest_ip < target.guest_code + spin.size(),
+	      "the handler did not get the interrupted guest instruction");
+}
+
+void TestRaisedSignalLeavesTargetSleepIntact() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalLeavesTargetSleepIntact";
+	constexpr int         rounds          = 50;
+	const auto            raise_exception = RaisedSignalSetup(test);
+	static SignalTarget   target;
+	StartSignalTarget(test, target, RunSignalTarget);
+	for (int round = 0; round < rounds; round++) {
+		ResetRaisedSignal(true);
+		CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+		Check(test, WaitUntil([] { return g_raised_signal_entered.load(); }),
+		      "the handler did not run");
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		g_raised_signal_release = true;
+		const auto progress     = target.progress.load();
+		Check(test, WaitUntil([progress] { return target.progress.load() != progress; }),
+		      "the target's sleep did not end after its handler slept");
+	}
+	target.stop = true;
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+}
+
+void TestRaisedSignalWaitsForItsHandler() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalWaitsForItsHandler";
+	const auto            raise_exception = RaisedSignalSetup(test);
+	static SignalTarget   target;
+	ResetRaisedSignal(true);
+	StartSignalTarget(test, target, RunSignalTarget);
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+	Check(test, WaitUntil([] { return g_raised_signal_entered.load(); }),
+	      "the handler did not run");
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception again");
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	g_raised_signal_release = true;
+	const bool delivered    = WaitUntil([] { return g_raised_signal_entries.load() == 2; });
+	target.stop             = true;
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test, g_raised_signal_max_depth.load() == 1, "a raised signal ran inside its own handler");
+	Check(test, delivered, "the signal raised during its handler was not delivered after it");
+}
+
+void* KYTY_SYSV_ABI ReturnAtOnce(void* arg) {
+	static_cast<SignalTarget*>(arg)->progress = 1;
+	return nullptr;
+}
+
+void TestRaisedSignalSkipsExitedTarget() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalSkipsExitedTarget";
+	const auto            raise_exception = RaisedSignalSetup(test);
+	static SignalTarget   target;
+	ResetRaisedSignal(false);
+	g_raised_signal_release = true;
+	StartSignalTarget(test, target, ReturnAtOnce);
+	int result = OK;
+	WaitUntil([&result, raise_exception] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		result = raise_exception(target.thread, 30);
+		return result != OK;
+	});
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test, result == KERNEL_ERROR_ESRCH, "a raise to an exited thread did not fail with ESRCH");
+}
+
+void* KYTY_SYSV_ABI RunSignalTargetUntilStopped(void* arg) {
+	auto& target    = *static_cast<SignalTarget*>(arg);
+	target.id       = std::this_thread::get_id();
+	target.progress = 1;
+	while (!target.stop) {
+		std::this_thread::yield();
+	}
+	return nullptr;
+}
+
+void TestRaisedSignalRefusalKeepsOtherPending() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test    = "RaisedSignalRefusalKeepsOtherPending";
+	constexpr int         probe   = 0;
+	constexpr int         pending = 31;
+	static SignalTarget   target;
+	RaisedSignalSetup(test);
+	StartSignalTarget(test, target, RunSignalTargetUntilStopped);
+	const int target_id = PthreadGetGuestThreadId(target.thread);
+	Check(test, !PthreadQueuePendingSignal(target.thread, probe, target_id + 1),
+	      "a signal for another thread id was queued");
+	Check(test, !PthreadHasPendingSignal(target.thread, probe), "the refused signal is pending");
+	Check(test, PthreadQueuePendingSignal(target.thread, pending, target_id),
+	      "queue a pending signal");
+	target.stop = true;
+
+	bool refused = false;
+	WaitUntil([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		refused = !PthreadQueuePendingSignal(target.thread, probe, target_id);
+		return refused;
+	});
+	const bool probe_pending = PthreadHasPendingSignal(target.thread, probe);
+	const bool pending_kept  = PthreadHasPendingSignal(target.thread, pending);
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test, refused, "a raise to an exited thread was not refused");
+	Check(test, !probe_pending, "a refused raise left its own signal pending");
+	Check(test, pending_kept, "a refused raise cleared another pending signal");
+}
+
+std::atomic<int> g_raised_without_self_result {0};
+
+void* KYTY_SYSV_ABI RunTargetWithoutSelf(void* arg) {
+	using namespace Libs::LibKernel;
+	auto& target = *static_cast<SignalTarget*>(arg);
+	target.id    = std::this_thread::get_id();
+	auto* self   = PthreadSelfOrNull();
+	TestSetSelf(nullptr);
+	g_raised_without_self_result = RaisedSignalSetup("RaisedSignalRunsOnlyOnItsTarget")(self, 30);
+	target.progress              = 1;
+	while (!target.stop) {
+		std::this_thread::yield();
+	}
+	TestSetSelf(self);
+	target.progress = 2;
+	WaitUntil([] { return g_raised_signal_entries.load() != 0; });
+	return nullptr;
+}
+
+void TestRaisedSignalRunsOnlyOnItsTarget() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalRunsOnlyOnItsTarget";
+	const auto            raise_exception = RaisedSignalSetup(test);
+	static SignalTarget   target;
+	ResetRaisedSignal(false);
+	g_raised_signal_release = true;
+	StartSignalTarget(test, target, RunTargetWithoutSelf);
+	CheckOk(test, g_raised_without_self_result.load(), "raise exception from the target");
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	const int  entries_without_self = g_raised_signal_entries.load();
+	const bool pending_without_self = PthreadHasPendingSignal(target.thread, 30);
+	target.stop                     = true;
+	Check(test, entries_without_self == 0,
+	      "a raised signal ran on a thread that is not its target");
+	Check(test, pending_without_self, "a signal its target could not run was dropped");
+	Check(test, WaitUntil([] { return target.progress.load() == 2; }),
+	      "the target did not take its thread back");
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception again");
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	Check(test,
+	      g_raised_signal_entries.load() == 1 && g_raised_signal_thread.load() == target.id.load(),
+	      "the pending signal did not run once on its target");
+}
+
+struct SignalledFibers {
+	static constexpr size_t STACK_SIZE = 64 * 1024;
+
+	alignas(8) std::array<uint8_t, 256> first_object {};
+	alignas(8) std::array<uint8_t, 256> second_object {};
+	std::vector<uint8_t>  first_stack  = std::vector<uint8_t>(STACK_SIZE);
+	std::vector<uint8_t>  second_stack = std::vector<uint8_t>(STACK_SIZE);
+	std::atomic<uint64_t> handled {0};
+	std::atomic<uint64_t> handled_on_fibers {0};
+	std::atomic<uint64_t> wrong_fiber {0};
+
+	[[nodiscard]] Libs::Fiber::FiberObject* First() {
+		return reinterpret_cast<Libs::Fiber::FiberObject*>(first_object.data());
+	}
+	[[nodiscard]] Libs::Fiber::FiberObject* Second() {
+		return reinterpret_cast<Libs::Fiber::FiberObject*>(second_object.data());
+	}
+};
+
+SignalledFibers* g_signalled_fibers = nullptr;
+
+void KYTY_SYSV_ABI CompareFiberWithStack(int /*signum*/, void* /*context*/) {
+	auto&                     fibers = *g_signalled_fibers;
+	Libs::Fiber::FiberObject* self   = nullptr;
+	Libs::Fiber::FiberGetSelf(&self);
+	const auto on_stack = [here = reinterpret_cast<uintptr_t>(&self)](const std::vector<uint8_t>& stack) {
+		const auto begin = reinterpret_cast<uintptr_t>(stack.data());
+		return here >= begin && here < begin + stack.size();
+	};
+	auto* expected = on_stack(fibers.first_stack)    ? fibers.First()
+	                 : on_stack(fibers.second_stack) ? fibers.Second()
+	                                                 : nullptr;
+	fibers.handled++;
+	fibers.handled_on_fibers += expected != nullptr ? 1 : 0;
+	fibers.wrong_fiber += self != expected ? 1 : 0;
+}
+
+[[noreturn]] void KYTY_SYSV_ABI SignalledFirstEntry(uint64_t /*initial*/, uint64_t arg) {
+	for (;;) {
+		Libs::Fiber::FiberSwitch(g_signalled_fibers->Second(), arg, &arg);
+		Libs::Fiber::FiberReturnToThread(arg, &arg);
+	}
+}
+
+[[noreturn]] void KYTY_SYSV_ABI SignalledSecondEntry(uint64_t /*initial*/, uint64_t arg) {
+	for (;;) {
+		Libs::Fiber::FiberSwitch(g_signalled_fibers->First(), arg, &arg);
+	}
+}
+
+void* KYTY_SYSV_ABI RunFiberTarget(void* arg) {
+	auto& target = *static_cast<SignalTarget*>(arg);
+	while (!target.stop) {
+		target.progress++;
+		Libs::Fiber::FiberRun(g_signalled_fibers->First(), 0, nullptr);
+	}
+	return nullptr;
+}
+
+void TestRaisedSignalSeesOneFiber() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalSeesOneFiber";
+	constexpr uint64_t    enough_signals  = 20000;
+	constexpr auto        enough_time     = std::chrono::seconds(2);
+	const auto            raise_exception = RaisedSignalSetup(test);
+	auto                  fibers          = std::make_unique<SignalledFibers>();
+	g_signalled_fibers                    = fibers.get();
+	CheckOk(test, Libs::Fiber::FiberInitialize(fibers->First(), "first", SignalledFirstEntry, 0,
+	                                           fibers->first_stack.data(), SignalledFibers::STACK_SIZE,
+	                                           nullptr, 0x0a000000),
+	        "initialize first fiber");
+	CheckOk(test, Libs::Fiber::FiberInitialize(fibers->Second(), "second", SignalledSecondEntry, 0,
+	                                           fibers->second_stack.data(), SignalledFibers::STACK_SIZE,
+	                                           nullptr, 0x0a000000),
+	        "initialize second fiber");
+	CheckOk(test, g_remove_exception_handler(30), "remove handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(CompareFiberWithStack)),
+	        "install fiber handler");
+	static SignalTarget target;
+	StartSignalTarget(test, target, RunFiberTarget);
+	const auto deadline = std::chrono::steady_clock::now() + enough_time;
+	while (fibers->handled.load() < enough_signals &&
+	       std::chrono::steady_clock::now() < deadline) {
+		CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+		std::this_thread::yield();
+	}
+	target.stop = true;
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	CheckOk(test, g_remove_exception_handler(30), "remove fiber handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(HoldRaisedSignal)),
+	        "install handler");
+	std::printf("[host]    %s signals=%llu on fibers=%llu wrong=%llu\n", test,
+	            static_cast<unsigned long long>(fibers->handled.load()),
+	            static_cast<unsigned long long>(fibers->handled_on_fibers.load()),
+	            static_cast<unsigned long long>(fibers->wrong_fiber.load()));
+	Check(test, fibers->handled_on_fibers.load() != 0, "no signal was taken on a fiber");
+	Check(test, fibers->wrong_fiber.load() == 0,
+	      "a handler ran between two fibers and saw the wrong one");
+}
+
+Libs::LibKernel::PthreadMutex    g_abandoned_mutex      = nullptr;
+Libs::LibKernel::PthreadMutex    g_abandoned_cond_mutex = nullptr;
+Libs::LibKernel::PthreadCond     g_abandoned_cond       = nullptr;
+Libs::LibKernel::PthreadRwlock   g_abandoned_rwlock     = nullptr;
+Libs::LibKernel::EventFlag::KernelEventFlag g_abandoned_event_flag = nullptr;
+Libs::LibKernel::Semaphore::KernelSema      g_abandoned_sema       = nullptr;
+volatile uint64_t                g_abandoned_word       = 0;
+
+struct AbandonedWait {
+	SignalTarget target;
+	void (*wait)() = nullptr;
+	std::atomic<bool> returned {false};
+	std::atomic<bool> exiting {false};
+};
+
+thread_local AbandonedWait* g_interrupted_test_wait = nullptr;
+
+void KYTY_SYSV_ABI ExitInHandler(int /*signum*/, void* /*context*/) {
+	g_raised_signal_entered = true;
+	while (!g_raised_signal_release) {
+		std::this_thread::yield();
+	}
+	g_interrupted_test_wait->exiting = true;
+	Libs::LibKernel::PthreadExit(nullptr);
+}
+
+void* KYTY_SYSV_ABI RunAbandonedWait(void* arg) {
+	auto& wait              = *static_cast<AbandonedWait*>(arg);
+	g_interrupted_test_wait = &wait;
+	wait.target.progress    = 1;
+	wait.wait();
+	wait.returned = true;
+	return nullptr;
+}
+
+void StartAbandonedWait(const char* test, AbandonedWait& wait, void (*wait_function)()) {
+	using namespace Libs::LibKernel;
+	wait.wait            = wait_function;
+	wait.returned        = false;
+	wait.target.progress = 0;
+	PthreadAttr attr     = nullptr;
+	CheckOk(test, PthreadAttrInit(&attr), "PthreadAttrInit");
+	CheckOk(test, PthreadAttrSetstack(&attr, wait.target.stack.data(), wait.target.stack.size()),
+	        "PthreadAttrSetstack");
+	CheckOk(test, PthreadCreate(&wait.target.thread, &attr, RunAbandonedWait, &wait, "Waiter"),
+	        "PthreadCreate");
+	CheckOk(test, PthreadAttrDestroy(&attr), "PthreadAttrDestroy");
+	Check(test, WaitUntil([&wait] { return wait.target.progress.load() != 0; }),
+	      "the waiting thread did not start");
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+void InterruptWait(const char* test, void (*wait_function)(), void(KYTY_SYSV_ABI* handler)(int, void*),
+                   bool wait_returns, void (*during_handler)() = nullptr) {
+	using namespace Libs::LibKernel;
+	const auto raise_exception = RaisedSignalSetup(test);
+	auto       wait            = std::make_unique<AbandonedWait>();
+	ResetRaisedSignal(false);
+	StartAbandonedWait(test, *wait, wait_function);
+	Check(test, !wait->returned, "the thread did not wait");
+	CheckOk(test, g_remove_exception_handler(30), "remove handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(handler)),
+	        "install the test's handler");
+	CheckOk(test, raise_exception(wait->target.thread, 30), "raise exception");
+	const bool entered = WaitUntil([] { return g_raised_signal_entered.load(); });
+	if (during_handler != nullptr) {
+		during_handler();
+	}
+	g_raised_signal_release = true;
+	const bool ended        = entered && WaitUntil([&wait, wait_returns] {
+                           return wait->returned.load() || (!wait_returns && wait->exiting.load());
+                       });
+	if (!ended) {
+		(void)wait.release();
+	} else {
+		CheckOk(test, PthreadJoin(wait->target.thread, nullptr), "PthreadJoin");
+	}
+	CheckOk(test, g_remove_exception_handler(30), "remove handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(HoldRaisedSignal)),
+	        "install handler");
+	Check(test, entered, "the handler did not run");
+	Check(test, ended, "the interrupted thread is stuck");
+	Check(test, wait->returned == wait_returns, "the wait ended the wrong way after its handler");
+}
+
+void AbandonWait(const char* test, void (*wait_function)(), void (*during_handler)() = nullptr) {
+	InterruptWait(test, wait_function, ExitInHandler, false, during_handler);
+}
+
+bool LiveWaiterTakesFirstWake(const char* test, void (*wait_function)(), void (*wake)()) {
+	auto       live     = std::make_unique<AbandonedWait>();
+	const auto returned = [&live] { return live->returned.load(); };
+	StartAbandonedWait(test, *live, wait_function);
+	wake();
+	const bool first = WaitUntil(returned);
+	if (!first) {
+		wake();
+		if (!WaitUntil(returned)) {
+			(void)live.release();
+			Check(test, false, "two wakes did not reach the waiter");
+		}
+	}
+	CheckOk(test, Libs::LibKernel::PthreadJoin(live->target.thread, nullptr), "PthreadJoin");
+	return first;
+}
+
+void CheckExitedWaiterTakesNoWake(const char* test, void (*wait_function)(), void (*wake)()) {
+	constexpr int rounds = 3;
+	bool          woken  = false;
+	for (int round = 0; round < rounds && !woken; round++) {
+		AbandonWait(test, wait_function);
+		woken = LiveWaiterTakesFirstWake(test, wait_function, wake);
+	}
+	Check(test, woken, "the wake went to the thread that had exited");
+}
+
+void WaitOnAbandonedCond() {
+	using namespace Libs::LibKernel;
+	PthreadMutexLock(&g_abandoned_cond_mutex);
+	PthreadCondWait(&g_abandoned_cond, &g_abandoned_cond_mutex);
+	PthreadMutexUnlock(&g_abandoned_cond_mutex);
+}
+
+void WaitOnAbandonedWord() {
+	Libs::LibKernel::SyncOnAddress::Wait64(&g_abandoned_word, 0, nullptr);
+}
+
+void TestExitInHandlerLeavesMutexWait() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "ExitInHandlerLeavesMutexWait";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadMutexInit(&g_abandoned_mutex, nullptr, "Abandoned"), "PthreadMutexInit");
+	CheckOk(test, PthreadMutexLock(&g_abandoned_mutex), "PthreadMutexLock");
+	AbandonWait(test, [] { PthreadMutexLock(&g_abandoned_mutex); });
+	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
+	CheckOk(test, PthreadMutexTrylock(&g_abandoned_mutex), "lock after the exit of a waiter");
+	AbandonWait(test, [] { PthreadMutexLock(&g_abandoned_mutex); },
+	            [] { PthreadMutexUnlock(&g_abandoned_mutex); });
+	CheckOk(test, PthreadMutexTrylock(&g_abandoned_mutex), "lock after the exit of the next owner");
+	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
+}
+
+void TestExitInHandlerLeavesRwlockWait() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "ExitInHandlerLeavesRwlockWait";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadRwlockInit(&g_abandoned_rwlock, nullptr, "Abandoned"),
+	        "PthreadRwlockInit");
+	CheckOk(test, PthreadRwlockRdlock(&g_abandoned_rwlock), "PthreadRwlockRdlock");
+	AbandonWait(test, [] { PthreadRwlockWrlock(&g_abandoned_rwlock); });
+	CheckOk(test, PthreadRwlockUnlock(&g_abandoned_rwlock), "PthreadRwlockUnlock");
+	CheckOk(test, PthreadRwlockTimedrdlock(&g_abandoned_rwlock, 100000),
+	        "read lock after the exit of a waiting writer");
+	CheckOk(test, PthreadRwlockUnlock(&g_abandoned_rwlock), "PthreadRwlockUnlock");
+}
+
+void TestExitInHandlerLeavesCondWait() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "ExitInHandlerLeavesCondWait";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadCondInit(&g_abandoned_cond, nullptr, "Abandoned"), "PthreadCondInit");
+	CheckOk(test, PthreadMutexInit(&g_abandoned_cond_mutex, nullptr, "Abandoned"),
+	        "PthreadMutexInit");
+	CheckExitedWaiterTakesNoWake(test, WaitOnAbandonedCond,
+	                             [] { PthreadCondSignal(&g_abandoned_cond); });
+}
+
+void TestExitInHandlerLeavesEventFlagWait() {
+	using namespace Libs::LibKernel;
+	using namespace Libs::LibKernel::EventFlag;
+	constexpr const char* test             = "ExitInHandlerLeavesEventFlagWait";
+	constexpr uint32_t    single_fifo_attr = 0x11;
+	constexpr uint32_t    wait_and         = 0x01;
+	RaisedSignalSetup(test);
+	CheckOk(test,
+	        KernelCreateEventFlag(&g_abandoned_event_flag, "Abandoned", single_fifo_attr, 0, nullptr),
+	        "KernelCreateEventFlag");
+	AbandonWait(test, [] {
+		uint64_t result = 0;
+		KernelWaitEventFlag(g_abandoned_event_flag, 1, wait_and, &result, nullptr);
+	});
+	uint64_t result = 0;
+	Check(test,
+	      KernelPollEventFlag(g_abandoned_event_flag, 1, wait_and, &result) == KERNEL_ERROR_EBUSY,
+	      "the event flag still counts the thread that had exited");
+	CheckOk(test, KernelDeleteEventFlag(g_abandoned_event_flag), "KernelDeleteEventFlag");
+}
+
+void TestExitInHandlerLeavesSemaWait() {
+	using namespace Libs::LibKernel;
+	using namespace Libs::LibKernel::Semaphore;
+	constexpr const char* test      = "ExitInHandlerLeavesSemaWait";
+	constexpr uint32_t    fifo_attr = 1;
+	RaisedSignalSetup(test);
+	CheckOk(test, KernelCreateSema(&g_abandoned_sema, "Abandoned", fifo_attr, 0, 1, nullptr),
+	        "KernelCreateSema");
+	AbandonWait(test, [] { KernelWaitSema(g_abandoned_sema, 1, nullptr); });
+	CheckOk(test, KernelSignalSema(g_abandoned_sema, 1), "KernelSignalSema");
+	CheckOk(test, KernelPollSema(g_abandoned_sema, 1), "count after the exit of a waiter");
+	AbandonWait(test, [] { KernelWaitSema(g_abandoned_sema, 1, nullptr); },
+	            [] { KernelSignalSema(g_abandoned_sema, 1); });
+	CheckOk(test, KernelPollSema(g_abandoned_sema, 1), "count signalled during the exiting handler");
+	CheckOk(test, KernelDeleteSema(g_abandoned_sema), "KernelDeleteSema");
+}
+
+void KYTY_SYSV_ABI DeleteInHandler(int /*signum*/, void* /*context*/) {
+	using namespace Libs::LibKernel;
+	if (g_abandoned_event_flag != nullptr) {
+		EventFlag::KernelDeleteEventFlag(std::exchange(g_abandoned_event_flag, nullptr));
+	}
+	if (g_abandoned_sema != nullptr) {
+		Semaphore::KernelDeleteSema(std::exchange(g_abandoned_sema, nullptr));
+	}
+	g_raised_signal_entered = true;
+}
+
+std::atomic<int> g_interrupted_wait_result {0};
+
+void WaitOnEventFlag() {
+	using namespace Libs::LibKernel::EventFlag;
+	constexpr uint32_t wait_and = 0x01;
+	uint64_t           result   = 0;
+	g_interrupted_wait_result =
+	    KernelWaitEventFlag(g_abandoned_event_flag, 1, wait_and, &result, nullptr);
+}
+
+void WaitOnSema() {
+	g_interrupted_wait_result =
+	    Libs::LibKernel::Semaphore::KernelWaitSema(g_abandoned_sema, 1, nullptr);
+}
+
+void TestHandlerDeletesWaitedObject() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test      = "HandlerDeletesWaitedObject";
+	constexpr uint32_t    fifo_attr = 1;
+	RaisedSignalSetup(test);
+	g_abandoned_sema = nullptr;
+	CheckOk(test,
+	        EventFlag::KernelCreateEventFlag(&g_abandoned_event_flag, "Deleted", fifo_attr, 0,
+	                                         nullptr),
+	        "KernelCreateEventFlag");
+	InterruptWait(test, WaitOnEventFlag, DeleteInHandler, true);
+	Check(test, g_interrupted_wait_result == KERNEL_ERROR_EACCES,
+	      "the wait on an event flag its handler deleted did not report the deletion");
+	CheckOk(test,
+	        Semaphore::KernelCreateSema(&g_abandoned_sema, "Deleted", fifo_attr, 0, 1, nullptr),
+	        "KernelCreateSema");
+	InterruptWait(test, WaitOnSema, DeleteInHandler, true);
+	Check(test, g_interrupted_wait_result == KERNEL_ERROR_EACCES,
+	      "the wait on a semaphore its handler deleted did not report the deletion");
+}
+
+void KYTY_SYSV_ABI LockInHandler(int /*signum*/, void* /*context*/) {
+	g_raised_signal_entered = true;
+	while (!g_raised_signal_release) {
+		std::this_thread::yield();
+	}
+	Libs::LibKernel::PthreadMutexLock(&g_abandoned_mutex);
+}
+
+void TestHandlerTakesWaitedMutex() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "HandlerTakesWaitedMutex";
+	RaisedSignalSetup(test);
+	CheckOk(test, PthreadMutexInit(&g_abandoned_mutex, nullptr, "Taken"), "PthreadMutexInit");
+	CheckOk(test, PthreadMutexLock(&g_abandoned_mutex), "PthreadMutexLock");
+	InterruptWait(
+	    test,
+	    [] {
+		    g_interrupted_wait_result = PthreadMutexLock(&g_abandoned_mutex);
+		    PthreadMutexUnlock(&g_abandoned_mutex);
+	    },
+	    LockInHandler, true, [] { PthreadMutexUnlock(&g_abandoned_mutex); });
+	Check(test, g_interrupted_wait_result == KERNEL_ERROR_EDEADLK,
+	      "the wait did not see that its handler took the mutex");
+	CheckOk(test, PthreadMutexTrylock(&g_abandoned_mutex), "lock after the handler's owner left");
+	CheckOk(test, PthreadMutexUnlock(&g_abandoned_mutex), "PthreadMutexUnlock");
+}
+
+void TestDeleteReleasesSemaWaiter() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test      = "DeleteReleasesSemaWaiter";
+	constexpr uint32_t    fifo_attr = 1;
+	CheckOk(test,
+	        Semaphore::KernelCreateSema(&g_abandoned_sema, "Deleted", fifo_attr, 0, 1, nullptr),
+	        "KernelCreateSema");
+	auto wait = std::make_unique<AbandonedWait>();
+	StartAbandonedWait(test, *wait, WaitOnSema);
+	CheckOk(test, Semaphore::KernelDeleteSema(g_abandoned_sema), "KernelDeleteSema");
+	if (!WaitUntil([&wait] { return wait->returned.load(); })) {
+		(void)wait.release();
+		Check(test, false, "the waiter is stuck on the deleted semaphore");
+	}
+	CheckOk(test, PthreadJoin(wait->target.thread, nullptr), "PthreadJoin");
+	Check(test, g_interrupted_wait_result == KERNEL_ERROR_EACCES,
+	      "the waiter did not get the deletion");
+}
+
+void TestWaitGoesOnAfterHandler() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test      = "WaitGoesOnAfterHandler";
+	constexpr uint32_t    fifo_attr = 1;
+	RaisedSignalSetup(test);
+	CheckOk(test,
+	        EventFlag::KernelCreateEventFlag(&g_abandoned_event_flag, "Interrupted", fifo_attr, 0,
+	                                         nullptr),
+	        "KernelCreateEventFlag");
+	InterruptWait(test, WaitOnEventFlag, HoldRaisedSignal, true,
+	              [] { EventFlag::KernelSetEventFlag(g_abandoned_event_flag, 1); });
+	CheckOk(test, g_interrupted_wait_result, "event flag set during the handler");
+	CheckOk(test, EventFlag::KernelDeleteEventFlag(g_abandoned_event_flag), "KernelDeleteEventFlag");
+	CheckOk(test,
+	        Semaphore::KernelCreateSema(&g_abandoned_sema, "Interrupted", fifo_attr, 0, 1, nullptr),
+	        "KernelCreateSema");
+	InterruptWait(test, WaitOnSema, HoldRaisedSignal, true,
+	              [] { Semaphore::KernelSignalSema(g_abandoned_sema, 1); });
+	CheckOk(test, g_interrupted_wait_result, "semaphore signalled during the handler");
+	CheckOk(test, Semaphore::KernelDeleteSema(g_abandoned_sema), "KernelDeleteSema");
+}
+
+void TestExitInHandlerLeavesAddressWait() {
+	constexpr const char* test = "ExitInHandlerLeavesAddressWait";
+	CheckExitedWaiterTakesNoWake(
+	    test, WaitOnAbandonedWord,
+	    [] { Libs::LibKernel::SyncOnAddress::Wake(&g_abandoned_word, 1); });
+}
+
+std::atomic<bool>             g_mutex_wait_held {false};
+std::atomic<bool>             g_mutex_wait_raised {false};
+Libs::LibKernel::PthreadMutex g_signal_mutex = nullptr;
+
+void HoldMutexWaitUntilRaised() {
+	if (g_mutex_wait_held.exchange(true)) {
+		return;
+	}
+	WaitUntil([] { return g_mutex_wait_raised.load(); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
+void* KYTY_SYSV_ABI LockSignalMutex(void* arg) {
+	auto& target    = *static_cast<SignalTarget*>(arg);
+	target.id       = std::this_thread::get_id();
+	target.progress = 1;
+	if (Libs::LibKernel::PthreadMutexLock(&g_signal_mutex) == OK) {
+		Libs::LibKernel::PthreadMutexUnlock(&g_signal_mutex);
+	}
+	return nullptr;
+}
+
+void TestRaisedSignalRunsOutsideMutexLock() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalRunsOutsideMutexLock";
+	const auto            raise_exception = RaisedSignalSetup(test);
+	static SignalTarget   target;
+	ResetRaisedSignal(false);
+	g_mutex_wait_held   = false;
+	g_mutex_wait_raised = false;
+	CheckOk(test, PthreadMutexInit(&g_signal_mutex, nullptr, "SignalMutex"), "PthreadMutexInit");
+	CheckOk(test, PthreadMutexLock(&g_signal_mutex), "PthreadMutexLock");
+	TestSetMutexWaitHook(HoldMutexWaitUntilRaised);
+	StartSignalTarget(test, target, LockSignalMutex);
+	Check(test, WaitUntil([] { return g_mutex_wait_held.load(); }),
+	      "the target did not wait for the mutex");
+	CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+	g_mutex_wait_raised = true;
+	std::atomic<bool> watchdog_released {false};
+	std::thread       watchdog([&watchdog_released] {
+		if (!WaitUntil([] { return g_raised_signal_release.load(); })) {
+			watchdog_released       = true;
+			g_raised_signal_release = true;
+		}
+	});
+	const int busy          = PthreadMutexTrylock(&g_signal_mutex);
+	g_raised_signal_release = true;
+	watchdog.join();
+	const bool entered = WaitUntil([] { return g_raised_signal_entered.load(); });
+	TestSetMutexWaitHook(nullptr);
+	CheckOk(test, PthreadMutexUnlock(&g_signal_mutex), "PthreadMutexUnlock");
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	CheckOk(test, PthreadMutexDestroy(&g_signal_mutex), "PthreadMutexDestroy");
+	Check(test, !watchdog_released, "the handler ran while its target held the mutex's lock");
+	Check(test, busy == KERNEL_ERROR_EBUSY, "trylock of the held mutex did not report EBUSY");
+	Check(test, entered, "the handler did not run");
+	Check(test, g_raised_signal_thread.load() == target.id.load(),
+	      "the handler ran on another thread than its target");
+}
+
+Loader::Program                g_static_object_program;
+Loader::Program                g_other_static_object_program;
+Libs::LibKernel::PthreadRwlock g_static_rwlock = nullptr;
+std::atomic<bool>              g_registry_probe_done {false};
+std::atomic<bool>              g_registry_free_in_handler {false};
+std::atomic<int>               g_registry_handler_entries {0};
+std::thread                    g_registry_probe;
+
+void KYTY_SYSV_ABI ProbeStaticObjectRegistry(int /*signum*/, void* /*context*/) {
+	g_registry_handler_entries++;
+	g_registry_probe = std::thread([] {
+		Libs::LibKernel::PthreadDeleteStaticObjects(&g_other_static_object_program);
+		g_registry_probe_done = true;
+	});
+	g_registry_free_in_handler = WaitUntil([] { return g_registry_probe_done.load(); });
+}
+
+int ReplaceExceptionHandler(int signum, void* handler) {
+	const int removed = g_remove_exception_handler(signum);
+	return removed != OK ? removed : g_install_exception_handler(signum, handler);
+}
+
+void TestRaisedSignalRunsOutsideStaticObjectRegistry() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test = "RaisedSignalRunsOutsideStaticObjectRegistry";
+	RaisedSignalSetup(test);
+	CheckOk(test, ReplaceExceptionHandler(30, reinterpret_cast<void*>(ProbeStaticObjectRegistry)),
+	        "install probe handler");
+	TestSetStaticObjectProgram(&g_static_object_program);
+	CheckOk(test, PthreadRwlockRdlock(&g_static_rwlock), "PthreadRwlockRdlock");
+	TestSetStaticObjectProgram(nullptr);
+	CheckOk(test, PthreadRwlockUnlock(&g_static_rwlock), "PthreadRwlockUnlock");
+	Check(test,
+	      PthreadQueuePendingSignal(PthreadSelfOrNull(), 30,
+	                                PthreadGetGuestThreadId(PthreadSelfOrNull())),
+	      "queue a pending signal");
+	PthreadDeleteStaticObjects(&g_static_object_program);
+	if (g_registry_probe.joinable()) {
+		g_registry_probe.join();
+	}
+	CheckOk(test, ReplaceExceptionHandler(30, reinterpret_cast<void*>(HoldRaisedSignal)),
+	        "restore handler");
+	Check(test, g_registry_handler_entries.load() == 1, "the pending signal did not run once");
+	Check(test, g_registry_free_in_handler.load(),
+	      "the handler ran while the static object registry was locked");
+}
+
 int RunTrinityTests();
 
 int main(int argc, char** argv) {
@@ -6550,6 +7442,27 @@ int main(int argc, char** argv) {
 	RunTest(TestAsanShadowLifetimeAcrossRangeEdits);
 	RunTest(TestAsanAliasedPhysicalRelease);
 	RunTest(TestAsanPartialFreeAcrossSharedShadowBoundary);
+	RunTest(TestGuestCodeRangeFollowsAllocation);
+	RunTest(TestRaisedSignalHoldsTarget);
+	RunTest(TestRaisedSignalInterruptsGuestCode);
+	RunTest(TestRaisedSignalLeavesTargetSleepIntact);
+	RunTest(TestRaisedSignalWaitsForItsHandler);
+	RunTest(TestRaisedSignalSkipsExitedTarget);
+	RunTest(TestRaisedSignalRunsOnlyOnItsTarget);
+	RunTest(TestRaisedSignalSeesOneFiber);
+	RunTest(TestRaisedSignalRunsOutsideMutexLock);
+	RunTest(TestRaisedSignalRunsOutsideStaticObjectRegistry);
+	RunTest(TestRaisedSignalRefusalKeepsOtherPending);
+	RunTest(TestHandlerDeletesWaitedObject);
+	RunTest(TestWaitGoesOnAfterHandler);
+	RunTest(TestHandlerTakesWaitedMutex);
+	RunTest(TestDeleteReleasesSemaWaiter);
+	RunTest(TestExitInHandlerLeavesMutexWait);
+	RunTest(TestExitInHandlerLeavesRwlockWait);
+	RunTest(TestExitInHandlerLeavesCondWait);
+	RunTest(TestExitInHandlerLeavesEventFlagWait);
+	RunTest(TestExitInHandlerLeavesSemaWait);
+	RunTest(TestExitInHandlerLeavesAddressWait);
 
 	if (g_failed_tests != 0) {
 		std::printf("VirtualMemoryAllocationTests: %d case(s) failed\n", g_failed_tests);

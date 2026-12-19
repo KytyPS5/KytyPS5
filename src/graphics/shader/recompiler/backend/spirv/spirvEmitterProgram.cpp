@@ -288,6 +288,51 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 	}
 }
 
+std::unordered_set<const IR::Inst*> FindSharedOrderFences(const IR::Program& program) {
+	constexpr uint32_t Read = 1, Write = 2;
+
+	std::unordered_set<const IR::Inst*>            fences;
+	std::unordered_map<const IR::Block*, uint32_t> last_accesses;
+
+	const auto access_of = [&](const IR::Inst& inst) {
+		const auto shared  = IR::SharedAccessOf(inst.GetOpcode());
+		const auto address = IR::AddressOpcodeInfoOf(inst.GetOpcode()).access;
+		if (shared == IR::SharedAccess::None && address == IR::AddressAccess::None) {
+			return 0u;
+		}
+		const auto kind = program.memory_info.at(inst.Flags<IR::MemoryFlags>().index).kind;
+		if (kind != IR::ResourceKind::Lds && kind != IR::ResourceKind::FlatLocal) {
+			return 0u;
+		}
+		const bool read = shared == IR::SharedAccess::Read || address == IR::AddressAccess::Read;
+		return read ? Read : Write;
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (const auto* block: program.blocks) {
+			uint32_t last = 0;
+			for (const auto* predecessor: block->ImmPredecessors()) {
+				last |= last_accesses[predecessor];
+			}
+			for (const auto& inst: *block) {
+				if (inst.GetOpcode() == IR::ValueOpcode::Barrier) {
+					last = 0;
+				}
+				const auto access = access_of(inst);
+				if (access == 0) {
+					continue;
+				}
+				if (((last | access) & Write) != 0 && last != 0) {
+					fences.insert(&inst);
+				}
+				last = access;
+			}
+			changed |= std::exchange(last_accesses[block], last) != last;
+		}
+	}
+	return fences;
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
@@ -300,6 +345,9 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 			}
 		} else {
 			emitted_non_phi = true;
+		}
+		if (ctx.state.shared_order_fences.contains(&inst)) {
+			EmitSharedOrderFence(ctx.state);
 		}
 		for (uint32_t half = 0; half < ctx.state.lane_count; half++) {
 			auto& lane          = half == 0 ? ctx : *ctx.other_half;
@@ -742,6 +790,9 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	if (program.info.uses_lds && ShaderWorkgroupInput(program.stage, state.input_info) != nullptr) {
+		state.shared_order_fences = FindSharedOrderFences(program);
+	}
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {

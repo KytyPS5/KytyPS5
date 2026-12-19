@@ -690,19 +690,34 @@ uint32_t EmitIdentity(ValueEmitContext&, uint32_t value) {
 void EmitVoid(ValueEmitContext&) {}
 
 void EmitStoreCompletion(EmitterState& state) {
-	state.builder.AddFunction(
-	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
-	    ConstantU32(state, spv::ScopeDevice),
-	    ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask |
-	                          spv::MemorySemanticsImageMemoryMask));
+	const auto semantics = spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask |
+	                       spv::MemorySemanticsImageMemoryMask;
+	if (state.profile.fence_joins_workgroup) {
+		EmitMemoryBarrier(state, spv::ScopeDevice, semantics);
+		return;
+	}
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, semantics));
+}
+
+void EmitSharedOrderFence(EmitterState& state) {
+	const auto memory    = state.lds_storage_class == spv::StorageClassStorageBuffer
+	                           ? spv::MemorySemanticsUniformMemoryMask
+	                           : spv::MemorySemanticsWorkgroupMemoryMask;
+	const auto wave      = ConstantU32(state, spv::ScopeSubgroup);
+	const auto semantics = ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory);
+	if (state.profile.fence_joins_workgroup) {
+		state.builder.AddFunction(spv::OpMemoryBarrier, wave, semantics);
+		return;
+	}
+	state.builder.AddFunction(spv::OpControlBarrier, wave, wave, semantics);
 }
 
 void EmitDataCacheInvalidate(EmitterState& state) {
 	// RDNA2 GL0/GL1 invalidation makes vector memory visible without a workgroup rendezvous.
-	state.builder.AddFunction(
-	    spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
-	    ConstantU32(state, spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask |
-	                          spv::MemorySemanticsImageMemoryMask));
+	EmitMemoryBarrier(state, spv::ScopeDevice,
+	                  spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask |
+	                      spv::MemorySemanticsImageMemoryMask);
 }
 
 void EmitBarrier(EmitterState& state) {

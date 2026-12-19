@@ -1160,8 +1160,9 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto snapshot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
 	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask));
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+	EmitMemoryBarrier(state, spv::ScopeDevice,
+	                  spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask);
 	const std::array<uint32_t, 4> words {
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
@@ -1497,11 +1498,9 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto active = EmitLogicalAndBool(state, ctx.Arg(inst, inst.NumArgs() - 1), in_bounds);
 	const auto emit = [&]() {
 		auto native_index = index;
-		auto semantics = spv::MemorySemanticsWorkgroupMemoryMask;
 		if (state.lds_storage_class == spv::StorageClassStorageBuffer) {
 			native_index = EmitAddU32(state, index, EmitBinaryU32(
 			    state, spv::OpShiftRightLogical, state.lds_base_dwords, ConstantU32(state, 1)));
-			semantics = spv::MemorySemanticsUniformMemoryMask;
 		}
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(
@@ -1510,18 +1509,16 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto old = state.builder.AllocateId();
 		const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
-		const auto acquire_release =
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
+		const auto relaxed = ConstantU32(state, spv::MemorySemanticsMaskNone);
 		if (opcode == spv::OpAtomicCompareExchange) {
 			// RDNA2 DS compares DATA and stores DATA2, opposite to BUFFER atomics.
-			state.builder.AddFunction(
-			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
-			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, relaxed, relaxed,
+			                          ctx.Arg(inst, 2), ctx.Arg(inst, 1));
 		} else {
-			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,
-			                          acquire_release, ctx.Arg(inst, 1));
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, relaxed,
+			                          ctx.Arg(inst, 1));
 		}
+		EmitAtomicMemoryBarrier(state, mem.kind);
 		return old;
 	};
 	if (inst.HasUses()) {

@@ -15554,6 +15554,74 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckUnmapKeepsImageWrites() {
+    constexpr const char *name = "UnmapKeepsImageWrites";
+    constexpr uintptr_t first_base = 0x0000000205000000ull;
+    constexpr uintptr_t second_base = 0x0000000206000000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr uint32_t written = 0x5a3c5a3cu;
+    struct Target {
+      uint64_t offset;
+      uint32_t extent;
+    };
+    constexpr std::array targets{Target{0, 64}, Target{0x8000, 16}};
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+            "direct memory allocation failed");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    const auto map = [&](uintptr_t address) {
+      void *mapped = reinterpret_cast<void *>(address);
+      Require(name, "map",
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, physical,
+                                                       size) == 0 &&
+                  mapped == reinterpret_cast<void *>(address),
+              "direct memory mapping failed");
+    };
+    map(first_base);
+    std::memset(reinterpret_cast<void *>(first_base), 0, size);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &textures = context.GetTextureCache();
+      for (const auto &target : targets) {
+        const uint64_t bytes = uint64_t{target.extent} * target.extent * sizeof(uint32_t);
+        auto desc = MakeLinearDesc(first_base + target.offset, bytes, vk::Format::eR8G8B8A8Unorm,
+                                   Prospero::BufferFormat::k8_8_8_8UNorm,
+                                   Prospero::ImageType::kColor2D,
+                                   {target.extent, target.extent, 1}, 1, 4, 1);
+        (void)textures.FindImage(desc);
+        Require(name, "GPU write",
+                textures.ClearImageFromBuffer(context.GetCommandScheduler().Current(),
+                                              first_base + target.offset, bytes, written),
+                "failed to write the image");
+        textures.InvalidateMemory(first_base + target.offset + bytes, sizeof(uint32_t));
+      }
+    });
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(first_base, size) == 0,
+            "the first mapping was not released");
+    map(second_base);
+    for (const auto &target : targets) {
+      uint32_t value = 0;
+      std::memcpy(&value, reinterpret_cast<void *>(second_base + target.offset), sizeof(value));
+      Require(name, "image contents after the unmap", value == written,
+              fmt::format("a {}x{} image left {:08x} in its memory", target.extent, target.extent,
+                          value));
+    }
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(second_base, size) == 0,
+            "the second mapping was not released");
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    Require(name, "release",
+            LibKernel::Memory::KernelReleaseDirectMemory(physical, size) == 0,
+            "direct memory release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // Cyberpunk 2077 clears a rect of an MSAA color target from compute, one sample per store.
   void CheckMsaaStorageClear() {
     constexpr const char *name = "MsaaStorageClear";
@@ -59499,6 +59567,11 @@ int main(int argc, char **argv) {
     vulkan.CheckLargeSparseImageUpload();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--image-unmap-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapKeepsImageWrites();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-overlap-only") == 0) {
     CheckDepthAttachmentWrites();
     CheckDepthFeedbackAspects();
@@ -59891,6 +59964,7 @@ int main(int argc, char **argv) {
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();
+    vulkan.CheckUnmapKeepsImageWrites();
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();

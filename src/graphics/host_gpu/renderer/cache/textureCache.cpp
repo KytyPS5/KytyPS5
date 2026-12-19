@@ -2122,19 +2122,29 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	return registered;
 }
 
-void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
+bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
+	bool write_back = false;
 	for (const auto id: deleted_images) {
 		auto owner = m_slot_images.try_get(id);
 		if (owner == nullptr) {
 			continue;
 		}
+		if (m_scheduler.Active() && owner->registered && owner->IsGpuModified()) {
+			if (owner->IsMaybeCpuDirty()) {
+				TrackImage(id);
+				owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
+			}
+			MarkDirtyIfEdgesModified(*owner);
+			write_back |= DownloadImageMemory(id);
+		}
 		FreeImage(id);
 	}
+	return write_back;
 }
 
 void TextureCache::RunGarbageCollector() {

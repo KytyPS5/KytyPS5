@@ -86,7 +86,7 @@ public:
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
-	void UnmapMemory(uint64_t address, uint64_t size);
+	bool UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.

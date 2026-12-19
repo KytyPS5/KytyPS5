@@ -20,6 +20,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics::DeviceLossDiag {
 
@@ -31,16 +32,17 @@ constexpr size_t   SavedShaders   = 8;
 constexpr uint64_t CheckpointEnd  = 1;
 
 struct Entry {
-	std::atomic<uint32_t> id {0};
-	Kind                  kind = Kind::Draw;
-	ShaderHashes          hashes {};
-	uint64_t              tick = 0;
-	const char*           site = nullptr;
+	uint32_t     id   = 0;
+	Kind         kind = Kind::Draw;
+	ShaderHashes hashes {};
+	uint64_t     tick = 0;
+	const char*  site = nullptr;
 };
 
 GraphicContext*             g_graphics = nullptr;
 bool                        g_enabled  = false;
 std::array<Entry, RingSize> g_ring;
+std::mutex                  g_ring_mutex;
 std::atomic<uint32_t>       g_next_id {0};
 std::mutex                  g_report_mutex;
 bool                        g_reported      = false;
@@ -67,20 +69,18 @@ void Write(const std::string& text) {
 	Log::WriteToConsoleAndLog(text);
 }
 
-const Entry* Find(uint32_t id) {
-	if (id == 0) {
-		return nullptr;
-	}
-	const auto& e = g_ring[id % RingSize];
-	return e.id.load(std::memory_order_acquire) == id ? &e : nullptr;
+std::optional<Entry> Find(uint32_t id) {
+	const std::scoped_lock lock(g_ring_mutex);
+	const auto&            e = g_ring[id % RingSize];
+	return id != 0 && e.id == id ? std::optional(e) : std::nullopt;
 }
 
 std::string Describe(uint32_t id) {
 	if (id == 0) {
 		return "none";
 	}
-	const auto* e = Find(id);
-	if (e == nullptr) {
+	const auto e = Find(id);
+	if (!e) {
 		return fmt::format("#{} (overwritten)", id);
 	}
 	if (e->kind == Kind::Internal) {
@@ -200,7 +200,7 @@ Progress ReportNvCheckpoints() {
 std::vector<uint32_t> ReadShaderCode(const ShaderCodeRange& range) {
 	std::vector<uint32_t> words(range.size_bytes / sizeof(uint32_t));
 	if (words.empty() ||
-	    LibKernel::Memory::TryReadBufferBacking(range.addr, words.data(), range.size_bytes)) {
+	    LibKernel::Memory::TryReadBacking(range.addr, words.data(), range.size_bytes)) {
 		return words;
 	}
 	uint64_t   readable_size = 0;
@@ -235,6 +235,13 @@ void SaveShader(uint64_t hash) {
 			                hash, range.addr));
 			continue;
 		}
+		if (XXH3_64bits(words.data(), range.size_bytes) != range.hash) {
+			Write(
+			    fmt::format("[DEVLOST] shader 0x{:016x}: the guest code at 0x{:016x} changed after "
+			                "the command was recorded\n",
+			                hash, range.addr));
+			continue;
+		}
 		const auto name = ranges.size() == 1
 		                      ? fmt::format("{:016x}.bin", hash)
 		                      : fmt::format("{:016x}_{}.bin", hash, i == 0 ? "front" : "back");
@@ -246,7 +253,13 @@ void SaveShader(uint64_t hash) {
 			Write(fmt::format("[DEVLOST] shader 0x{:016x}: can't create {}\n", hash, path_text));
 			continue;
 		}
-		file.Write(words.data(), range.size_bytes);
+		uint32_t written = 0;
+		file.Write(words.data(), range.size_bytes, &written);
+		if (written != range.size_bytes) {
+			Write(fmt::format("[DEVLOST] shader 0x{:016x}: only {} of {} bytes written to {}\n",
+			                  hash, written, range.size_bytes, path_text));
+			continue;
+		}
 		Write(
 		    fmt::format("[DEVLOST] shader 0x{:016x}: {} bytes of guest code at 0x{:016x} saved to "
 		                "{}\n",
@@ -257,8 +270,8 @@ void SaveShader(uint64_t hash) {
 void SaveUnfinishedShaders(uint32_t from, uint32_t to) {
 	std::vector<uint64_t> saved;
 	for (uint32_t id = from; id <= to && id != 0; id++) {
-		const auto* e = Find(id);
-		if (e == nullptr) {
+		const auto e = Find(id);
+		if (!e) {
 			continue;
 		}
 		for (const auto hash: e->hashes) {
@@ -309,6 +322,20 @@ void Init(GraphicContext& graphics) {
 	                  g_markers != nullptr));
 }
 
+void Shutdown() {
+	const std::scoped_lock lock(g_report_mutex);
+	SetDeviceLostHandler(nullptr);
+	if (g_marker_buffer != nullptr) {
+		g_graphics->device.destroyBuffer(g_marker_buffer, nullptr);
+		g_graphics->device.freeMemory(g_marker_memory, nullptr);
+	}
+	g_marker_buffer = nullptr;
+	g_marker_memory = nullptr;
+	g_markers       = nullptr;
+	g_enabled       = false;
+	g_graphics      = nullptr;
+}
+
 static uint32_t Record(vk::CommandBuffer buffer, Kind kind, ShaderHashes hashes, uint64_t tick,
                        const char* site) {
 	if (!g_enabled) {
@@ -318,13 +345,10 @@ static uint32_t Record(vk::CommandBuffer buffer, Kind kind, ShaderHashes hashes,
 	if (id == 0) {
 		id = g_next_id.fetch_add(1, std::memory_order_relaxed) + 1;
 	}
-	auto& e = g_ring[id % RingSize];
-	e.id.store(0, std::memory_order_relaxed);
-	e.kind   = kind;
-	e.hashes = hashes;
-	e.tick   = tick;
-	e.site   = site;
-	e.id.store(id, std::memory_order_release);
+	{
+		const std::scoped_lock lock(g_ring_mutex);
+		g_ring[id % RingSize] = {id, kind, hashes, tick, site};
+	}
 	if (g_graphics->nv_checkpoints_enabled) {
 		buffer.setCheckpointNV(reinterpret_cast<const void*>(static_cast<uintptr_t>(id) << 1u));
 	}

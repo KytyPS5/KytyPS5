@@ -1215,11 +1215,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto    diag_kind = mesh_active                    ? DeviceLossDiag::Kind::Mesh
 	                          : args_buffer.first == nullptr ? DeviceLossDiag::Kind::Draw
 	                                                         : DeviceLossDiag::Kind::DrawIndirect;
-	const auto    diag_id   = DeviceLossDiag::Begin(
-	    vk_buffer, diag_kind,
-	    {vertex_stages.back().stage.module->info.shader_hash,
-	     state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0},
-	    m_context.GetCommandScheduler().CurrentTick());
+	DeviceLossDiag::ShaderHashes diag_hashes {};
+	for (size_t i = 0; i < vertex_stages.size(); i++) {
+		diag_hashes[i] = vertex_stages[i].stage.module->info.shader_hash;
+	}
+	if (state.ps_active) {
+		diag_hashes.back() = state.ps_input_info.stage.module->info.shader_hash;
+	}
+	const auto diag_id = DeviceLossDiag::Begin(vk_buffer, diag_kind, diag_hashes,
+	                                           m_context.GetCommandScheduler().CurrentTick());
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {

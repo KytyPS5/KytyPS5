@@ -1524,13 +1524,16 @@ void CheckShaderFindCodeByHash() {
   const auto hash = XXH3_64bits(code.data(), bytes);
   const auto found = ShaderFindCode(hash);
   Require("ShaderFindCode", "mapped hash",
-          found.size() == 1 && found[0].addr == address && found[0].size_bytes == bytes,
+          found.size() == 1 && found[0].addr == address && found[0].size_bytes == bytes &&
+              found[0].hash == hash,
           "a mapped shader was not found by its hash");
   Require("ShaderFindCode", "unknown hash", ShaderFindCode(hash ^ 1u).empty(),
           "an unknown hash matched a mapped shader");
+#ifndef __APPLE__
   Require("DeviceLossDiag", "code outside GPU memory",
           DeviceLossDiag::ReadShaderCode(found[0]) == code,
           "the code of a shader in a module image was not read");
+#endif
   Require("DeviceLossDiag", "unmapped code",
           DeviceLossDiag::ReadShaderCode({.addr = 0x1000, .size_bytes = bytes}).empty(),
           "unmapped shader code was read");

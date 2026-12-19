@@ -353,6 +353,7 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 struct ShaderCodeRange {
 	uint64_t addr       = 0;
 	uint32_t size_bytes = 0;
+	uint64_t hash       = 0;
 };
 
 std::vector<ShaderCodeRange> ShaderFindCode(uint64_t hash);

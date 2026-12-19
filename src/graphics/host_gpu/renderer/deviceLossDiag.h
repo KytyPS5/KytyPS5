@@ -16,7 +16,7 @@ namespace DeviceLossDiag {
 
 enum class Kind : uint8_t { Draw, DrawIndirect, Mesh, Dispatch, DispatchIndirect, Internal };
 
-using ShaderHashes = std::array<uint64_t, 2>;
+using ShaderHashes = std::array<uint64_t, 4>;
 
 struct Progress {
 	uint32_t started  = 0;
@@ -27,6 +27,7 @@ struct Progress {
 [[nodiscard]] std::vector<uint32_t> ReadShaderCode(const ShaderCodeRange& range);
 
 void     Init(GraphicContext& graphics);
+void     Shutdown();
 uint32_t Begin(vk::CommandBuffer buffer, Kind kind, ShaderHashes hashes, uint64_t tick);
 uint32_t BeginInternal(vk::CommandBuffer buffer, const char* site);
 void     End(vk::CommandBuffer buffer, uint32_t id);

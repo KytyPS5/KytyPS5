@@ -52,7 +52,7 @@ struct ShaderMapEntry {
 
 static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
 static std::mutex                                                      g_shader_map_mutex;
-static std::unordered_map<uint64_t, std::array<uint64_t, 2>>           g_shader_pairs;
+static std::unordered_map<uint64_t, std::array<ShaderCodeRange, 2>>    g_shader_pairs;
 
 void ShaderInit() {
 	EXIT_IF(g_shader_map != nullptr);
@@ -100,16 +100,12 @@ std::vector<ShaderCodeRange> ShaderFindCode(uint64_t hash) {
 	}
 	std::scoped_lock lock(g_shader_map_mutex);
 	if (const auto pair = g_shader_pairs.find(hash); pair != g_shader_pairs.end()) {
-		for (const auto address: pair->second) {
-			if (const auto entry = g_shader_map->find(address); entry != g_shader_map->end()) {
-				ranges.push_back({address, entry->second.data.code_size_bytes});
-			}
-		}
+		ranges.assign(pair->second.begin(), pair->second.end());
 		return ranges;
 	}
 	for (const auto& [address, entry]: *g_shader_map) {
 		if (entry.hash == hash) {
-			ranges.push_back({address, entry.data.code_size_bytes});
+			ranges.push_back({address, entry.data.code_size_bytes, hash});
 			break;
 		}
 	}
@@ -628,7 +624,9 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 		params.hash = XXH3_64bits(hashes, sizeof(hashes));
 		if (Config::DeviceLossReportEnabled()) {
 			std::scoped_lock lock(g_shader_map_mutex);
-			g_shader_pairs[params.hash] = {regs.es_regs.data_addr, regs.gs_regs.data_addr};
+			g_shader_pairs[params.hash] = {
+			    ShaderCodeRange {regs.es_regs.data_addr, data.code_size_bytes, hashes[0]},
+			    ShaderCodeRange {regs.gs_regs.data_addr, back.code_size_bytes, hashes[1]}};
 		}
 		mesh.scratch_size_dwords = std::max(mesh.scratch_size_dwords, back.scratch_size_dwords);
 	}

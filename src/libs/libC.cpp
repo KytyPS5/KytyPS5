@@ -67,7 +67,7 @@ const char** GetArgv() {
 static KYTY_SYSV_ABI void exit(int code) {
 	PRINT_NAME();
 
-	::exit(code);
+	LibKernel::ExitGame(code);
 }
 
 static void PrintAbortStringCandidate(const char* name, uint64_t addr) {

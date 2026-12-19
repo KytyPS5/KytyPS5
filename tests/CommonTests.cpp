@@ -64,6 +64,19 @@ bool RefuseFault(const Common::HostException::ExceptionInfo& /*info*/) {
 	return false;
 }
 
+TEST(HostException, NamesTheModuleOfAHostAddress) {
+	namespace HostException = Common::HostException;
+	HostException::HostModule own;
+	const auto                address = reinterpret_cast<uint64_t>(&RefuseFault);
+	ASSERT_TRUE(HostException::FindHostModule(address, own));
+	EXPECT_TRUE(std::string_view(own.name).starts_with("common_tests"));
+	EXPECT_LT(own.base, address);
+	HostException::HostModule none;
+	const uint64_t            local = 0;
+	EXPECT_FALSE(HostException::FindHostModule(reinterpret_cast<uint64_t>(&local), none));
+	EXPECT_FALSE(HostException::FindHostModule(0, none));
+}
+
 TEST(HostException, TheFirstHandlerStaysInstalledAndResolvesFaults) {
 	EXPECT_EXIT(
 	    {

@@ -684,6 +684,10 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 	               info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
 	               info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
 	               info->r14, info->r15);
+	if (Common::HostException::HostModule module;
+	    Common::HostException::FindHostModule(info->exception_address, module)) {
+		fmt::format_to(out, "pc: {}+0x{:x}\n", module.name, info->exception_address - module.base);
+	}
 	if (IsReadableRange(info->exception_address - 48, 96)) {
 		const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
 		fmt::format_to(out, "code (pc-48 .. pc+48, fault at byte 48):");

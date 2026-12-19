@@ -6512,6 +6512,8 @@ void TestFaultReportReachesTheLogFile() {
 	      text.find("--- Guest fault context ---\nthread: MainThread\nrax=0123456789abcdef") !=
 	          std::string::npos,
 	      "the fault report does not name the guest thread or the faulting rax");
+	Check(test, text.find("\npc: virtual_memory_allocation_tests") != std::string::npos,
+	      "the fault report does not name the module of pc");
 	Check(test, text.find("rbx=1111222233334444 rcx=5555666677778888") != std::string::npos,
 	      "the fault report swapped the rbx and rcx registers");
 	Check(test, text.find("\n 00 00 00 00 00 00 00 00 5a 00") != std::string::npos,

@@ -400,9 +400,8 @@ void TextureCache::TrackImage(ImageId id) {
 	image.track_addr     = image_begin;
 	image.track_addr_end = image_end;
 	MarkDirtyIfEdgesModified(image);
-	image.head_hash       = 0;
-	image.tail_hash       = 0;
-	image.edges_read_back = false;
+	image.head_hash = 0;
+	image.tail_hash = 0;
 }
 
 void TextureCache::UntrackImage(ImageId id) {
@@ -427,7 +426,6 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	}
 	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 	const auto size    = address - begin;
-	image.edges_read_back |= image.read_back && m_scheduler.HasPendingPriorityOperations();
 	image.head_hash    = HashBackingMemory(begin, size);
 	image.track_addr   = address;
 	image.HeapChanged();
@@ -447,7 +445,6 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
 	const auto size      = end - address;
-	image.edges_read_back |= image.read_back && m_scheduler.HasPendingPriorityOperations();
 	image.tail_hash      = HashBackingMemory(address, size);
 	image.track_addr_end = address;
 	image.HeapChanged();
@@ -461,7 +458,8 @@ void TextureCache::UntrackImageTail(ImageId id) {
 
 void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
 	// PS5: readback writes a GPU-written image's own bytes over its edge pages without a fault.
-	if (image.IsGpuModified() && image.edges_read_back) {
+	if (image.IsGpuModified() &&
+	    (m_readback_linear_images || m_readback_tiled_images || m_readback_storage_images)) {
 		return;
 	}
 	const auto begin = image.info.data.address;
@@ -626,7 +624,6 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
 	destination.RefreshComplete();
-	destination.read_back |= source.read_back;
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
@@ -672,7 +669,6 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
-	destination.read_back |= source.read_back;
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 	}
@@ -1113,7 +1109,6 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
-		image.ClearGpuModified();
 	}
 	image.RefreshComplete();
 }
@@ -2322,11 +2317,8 @@ bool TextureCache::DownloadQueuedImages() {
 	std::scoped_lock lock {m_lock};
 	bool             downloaded = false;
 	for (const auto id: m_download_images) {
-		auto& image = m_slot_images[id];
-		if (image.IsGpuModified() && DownloadImageMemory(id)) {
-			image.read_back = true;
-			image.edges_read_back |= image.head_hash != 0 || image.tail_hash != 0;
-			downloaded = true;
+		if (m_slot_images[id].IsGpuModified()) {
+			downloaded |= DownloadImageMemory(id);
 		}
 	}
 	m_download_images.clear();

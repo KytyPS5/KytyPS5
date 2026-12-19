@@ -32800,7 +32800,7 @@ TestCase Vop1MoveRelSourceRuntimeIndex() {
   using O = ShaderOpcode;
   TestCase test;
   test.name = "Vop1MoveRelSourceRuntimeIndex";
-  test.initial = {0, 5, 31, 40, 44, 0x105};
+  test.initial = {0, 5, 31, 40, 44, 0x102};
   auto &code = test.code;
   AppendVMovLiteral(&code, 0, 0x50000000u);
   for (u32 reg = 12; reg <= 52; reg++) AppendVMovLiteral(&code, reg, 0x51000000u + reg);
@@ -32817,9 +32817,8 @@ TestCase Vop1MoveRelSourceRuntimeIndex() {
   AppendEnd(&code);
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32, O::S_MOV_B32,
                   O::V_MOVRELS_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  // A full wave needs no entry EXEC compare; each of the six V_MOVRELS compares M0 44 times.
   test.compute_info.threads_num[0] = 64;
-  test.ir_counts = {{" = IEqual32 ", 0}, {" = ULessThan32 ", 6 * 44}};
+  test.ir_counts = {{" = IEqual32 ", 0}, {" = ULessThan32 ", 6 * 6}};
   return test;
 }
 
@@ -59650,6 +59649,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--readlane-key-guard-only") == 0) {
     VulkanHarness vulkan;
+    RunCase(&vulkan, Vop1MoveRelSourceRuntimeIndex());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;

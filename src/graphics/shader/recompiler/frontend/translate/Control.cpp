@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
+#include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
 
 #include <vector>
 
@@ -405,13 +406,21 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	const auto m0   = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
 	// A binary search on M0 over the candidates, then v0 for an M0 past them. Each select tests M0
 	// against its upper half's first index, so a bound on M0 rules out the halves above it.
+	const auto           past_end = ir.GetVectorReg(static_cast<IR::VectorReg>(0));
 	std::vector<IR::U32> level;
 	for (uint32_t index = base; index < current_vector_limit; index++) {
 		level.push_back(ir.GetVectorReg(static_cast<IR::VectorReg>(index)));
 	}
-	level.push_back(ir.GetVectorReg(static_cast<IR::VectorReg>(0)));
+	while (level.size() % IR::MOVRELS_GROUP_SIZE != 0u) {
+		level.push_back(past_end);
+	}
+	level.push_back(past_end);
 	for (uint32_t span = 1u; level.size() > 1u; span <<= 1u) {
 		for (uint32_t i = 1u; i < level.size(); i += 2u) {
+			if (level[i] == level[i - 1]) {
+				level[i / 2] = level[i];
+				continue;
+			}
 			const auto upper = ir.ULessThan(IR::U32(IR::Value(i * span - 1u)), m0);
 			upper.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true});
 			level[i / 2]     = ir.Select(upper, level[i], level[i - 1]);

@@ -75,6 +75,8 @@ public:
 			location->maximum = widen ? UINT32_MAX : next;
 			for (auto* reader: location->readers) Queue(*reader);
 		}
+		for (auto* block: blocks)
+			ShareGroupTests(*block);
 		for (auto* compare: compares) {
 			compare->SetFlags(IntegerCompareFlags {});
 			if (m_locations.at({compare, false}).maximum == 0) compare->ReplaceUsesWith(Value(false));
@@ -82,6 +84,31 @@ public:
 	}
 
 private:
+	void ShareGroupTests(Block& block) {
+		constexpr size_t SHARED_TEST_INSTRUCTIONS = 2u;
+
+		std::map<std::pair<const Inst*, uint32_t>, std::vector<Block::iterator>> levels;
+		for (auto inst = block.begin(); inst != block.end(); ++inst) {
+			if (inst->GetOpcode() != ValueOpcode::ULessThan32 || !IsRegisterIndex(&*inst) ||
+			    m_locations.at({&*inst, false}).maximum == 0)
+				continue;
+			const auto  upper_half = inst->Arg(0).Resolve().U32() + 1u;
+			const auto  bit        = upper_half & (0u - upper_half);
+			const auto* m0         = inst->Arg(1).Resolve().TryInstruction();
+			if (m0 != nullptr && bit < MOVRELS_GROUP_SIZE) levels[{m0, bit}].push_back(inst);
+		}
+		for (const auto& [level, compares]: levels) {
+			if (compares.size() <= SHARED_TEST_INSTRUCTIONS) continue;
+			const auto first  = compares.front();
+			const auto masked = block.PrependNewInst(first, ValueOpcode::BitwiseAnd32,
+			                                         {first->Arg(1), Value(level.second)});
+			const auto shared =
+			    block.PrependNewInst(first, ValueOpcode::INotEqual32, {Value(&*masked), Value(0u)});
+			for (const auto& compare: compares)
+				compare->ReplaceUsesWith(Value(&*shared));
+		}
+	}
+
 	struct Location {
 		const Inst* inst = nullptr;
 		// The bound of a ReadFirstLane source over the lanes its EXEC enables.

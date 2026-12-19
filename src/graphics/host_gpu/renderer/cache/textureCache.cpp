@@ -215,9 +215,78 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 }
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
-	const auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	while (info.pixel_format != vk::Format::eUndefined &&
+	       m_slot_images[id].backing.image == nullptr) {
+		m_slot_images.erase(id);
+		if (!ReleaseIdleImages(info.data)) {
+			EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
+			     info.extent.width, info.extent.height, info.extent.depth,
+			     static_cast<int>(info.pixel_format), info.IsVolume() ? 1u : info.resources.layers,
+			     info.resources.levels);
+		}
+		id = m_slot_images.insert(m_graphics, m_scheduler, info);
+	}
 	RegisterImage(id);
 	return id;
+}
+
+bool TextureCache::ReleaseIdleImages(GuestRange requested) {
+	if (!m_scheduler.Active() || CommandScheduler::InDeferredOperation()) {
+		return false;
+	}
+	std::unique_lock lock {m_lock, std::defer_lock};
+	if (!m_lock.HeldByCurrentThread()) {
+		lock.lock();
+	}
+	if (m_gc_tick == 0) {
+		return false;
+	}
+	std::vector<ImageId> candidates;
+	m_lru_cache.ForEachItemBelow(m_gc_tick - 1, [&](ImageId id) { candidates.push_back(id); });
+	std::vector<ImageId> released;
+	uint64_t             released_size = 0;
+	for (const auto id: candidates) {
+		if (released_size >= requested.size) {
+			break;
+		}
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->registered || image->depth_id ||
+		    image->backing.image == nullptr || image->tick_accessed_last == m_gc_tick ||
+		    image->heap_refs.load(std::memory_order_relaxed) != 0u || image->binding.is_bound ||
+		    image->binding.is_target || image->usage.video_out ||
+		    image->Overlaps(requested.address, requested.size)) {
+			continue;
+		}
+		if (image->IsGpuModified() && image->IsMaybeCpuDirty()) {
+			TrackImage(id);
+			if (image->IsMaybeCpuDirty()) {
+				image->ResolveMaybeCpuHash(image->HashGuestEdges());
+			}
+		}
+		MarkDirtyIfEdgesModified(*image);
+		if (IsStencilGpuModified(*image) ||
+		    (image->SafeToDownload() &&
+		     (image->info.HasStencil() || !DownloadImageMemory(id, true)))) {
+			continue;
+		}
+		released_size += image->AccountedSize();
+		released.push_back(id);
+		FreeImage(id);
+	}
+	if (lock.owns_lock()) {
+		lock.unlock();
+	}
+	if (released.empty()) {
+		return false;
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+	for (const auto id: released) {
+		m_slot_images[id].ReleaseBacking();
+	}
+	return true;
 }
 
 void TextureCache::RegisterImage(ImageId id) {
@@ -1902,7 +1971,30 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
+bool TextureCache::IsStencilGpuModified(const Image& depth) const {
+	return std::ranges::any_of(depth.stencil_ids, [this](ImageId stencil) {
+		return m_slot_images[stencil].IsGpuModified();
+	});
+}
+
+bool TextureCache::ReserveDownloadScratch(const Image& image, AllocationFailure on_failure) {
+	const auto& info           = image.info;
+	const bool  depth          = UploadBinding(image) == BindingType::DepthTarget;
+	const auto  transfer_bytes = depth ? DepthStencilTransferBytes(info.pixel_format) : 0u;
+	if (depth && transfer_bytes != info.bytes_per_block) {
+		const auto transfer_size = static_cast<uint64_t>(info.pitch) * info.extent.height *
+		                           info.resources.layers * transfer_bytes;
+		return m_tiler.ReserveScratch(0, transfer_size, on_failure) &&
+		       (!info.IsTiled() || m_tiler.ReserveScratch(1, info.LinearSize(), on_failure));
+	}
+	if (info.IsTiled()) {
+		return m_tiler.ReserveScratch(0, info.LinearSize(), on_failure);
+	}
+	return depth || info.GetColorTransform() == ColorTransform::None ||
+	       m_tiler.ReserveScratch(0, info.data.size, on_failure);
+}
+
+bool TextureCache::DownloadImageMemory(ImageId id, bool evicted) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -1910,9 +2002,17 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	if (!image.SafeToDownload() || !CanDownload(image)) {
 		return false;
 	}
+	const auto on_failure = evicted ? AllocationFailure::Report : AllocationFailure::Exit;
+	if (!ReserveDownloadScratch(image, on_failure)) {
+		return false;
+	}
 	const auto range = image.info.data;
-	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	auto       download =
+	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+	        .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4), on_failure);
+	if (download.mapped == nullptr) {
+		return false;
+	}
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}
@@ -2178,8 +2278,9 @@ void TextureCache::RunGarbageCollector() {
 			}
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
-			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			if (IsStencilGpuModified(*owner) ||
+			    (owner->SafeToDownload() &&
+			     (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true)))) {
 				continue;
 			}
 			--deletions;

@@ -59,7 +59,8 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+               AllocationFailure on_failure)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -85,8 +86,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	    &native_buffer, &m_allocation, &allocation_result));
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
+		if (on_failure == AllocationFailure::Exit) {
+			RequireVulkanSuccess(result, "vmaCreateBuffer");
+		}
+		return;
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	m_buffer = native_buffer;
 	if (with_bda) {
@@ -284,12 +288,17 @@ void StreamBuffer::Commit() {
 	watch.tick        = tick;
 }
 
-StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment) {
+StreamBuffer::Download StreamBuffer::MapDownload(uint64_t size, uint64_t alignment,
+                                                 AllocationFailure on_failure) {
 	if (const auto [mapped, offset] = Map(size, alignment); mapped != nullptr) {
 		Commit();
 		return {this, mapped, offset, nullptr};
 	}
-	auto owner = std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size);
+	auto owner =
+	    std::make_unique<Buffer>(Graphics(), Scheduler(), Usage(), 0, AllFlags, size, on_failure);
+	if (owner->Handle() == nullptr) {
+		return {nullptr, nullptr, 0, nullptr};
+	}
 	return {owner.get(), owner->Mapped().data(), 0, std::move(owner)};
 }
 

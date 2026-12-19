@@ -351,17 +351,31 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
 
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {
 	EXIT_IF(size == 0);
-	size = Common::AlignUp(size, 4);
-	auto& buffer = m_scratch[m_scratch[0] && m_scratch[0]->Handle() == input ? 1 : 0];
-	if (!buffer || buffer->Size() < size) {
-		if (buffer) {
-			m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
-		}
-		buffer = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
-		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
-		        vk::BufferUsageFlagBits::eTransferDst, size);
+	size            = Common::AlignUp(size, 4);
+	const auto slot = m_scratch[0] && m_scratch[0]->Handle() == input ? 1u : 0u;
+	(void)ReserveScratch(slot, size, AllocationFailure::Exit);
+	return {m_scratch[slot]->Handle(), 0, size};
+}
+
+bool TileManager::ReserveScratch(uint32_t slot, uint64_t size, AllocationFailure on_failure) {
+	size         = Common::AlignUp(size, 4);
+	auto& buffer = m_scratch[slot];
+	if (buffer && buffer->Size() >= size) {
+		return true;
 	}
-	return {buffer->Handle(), 0, size};
+	auto grown = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+	                                      vk::BufferUsageFlagBits::eStorageBuffer |
+	                                          vk::BufferUsageFlagBits::eTransferSrc |
+	                                          vk::BufferUsageFlagBits::eTransferDst,
+	                                      size, on_failure);
+	if (grown->Handle() == nullptr) {
+		return false;
+	}
+	if (buffer) {
+		m_scheduler.DeferOperation([old = std::move(buffer)]() mutable { old.reset(); });
+	}
+	buffer = std::move(grown);
+	return true;
 }
 
 TileManager::StorageBinding TileManager::BindStorage(Result buffer, uint64_t size) const {

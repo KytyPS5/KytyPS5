@@ -1140,6 +1140,18 @@ void CheckDeathCase(const char *name) {
 #endif
 }
 
+void TestTrackingLockOwner() {
+  Libs::Graphics::TrackingSpinLock lock;
+  Check(!lock.HeldByCurrentThread(), "a free tracking lock named an owner");
+  lock.lock();
+  bool held_elsewhere = true;
+  std::thread([&] { held_elsewhere = lock.HeldByCurrentThread(); }).join();
+  Check(lock.HeldByCurrentThread() && !held_elsewhere,
+        "a held tracking lock did not name only its owner");
+  lock.unlock();
+  Check(!lock.HeldByCurrentThread(), "a released tracking lock kept its owner");
+}
+
 void TestFatalPaths() {
   for (const char *name : {"gpu-dirty-explicit-cpu", "reentrant-upload",
                            "recursive-tracking-lock", "non-owner-tracking-unlock"}) {
@@ -1246,6 +1258,7 @@ int main(int argc, char **argv) {
   TestDownloadDoesNotSerializeDisjointRegion();
   TestGpuUnmarkUsesRegionMask();
   TestFullRegionGpuUnmarkBatching();
+  TestTrackingLockOwner();
   TestFatalPaths();
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();

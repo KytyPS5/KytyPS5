@@ -94,6 +94,7 @@ public:
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	[[nodiscard]] bool     ReleaseIdleImages(GuestRange requested);
 
 private:
 	struct MetaDataInfo {
@@ -261,7 +262,9 @@ private:
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 
-	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool evicted = false);
+	[[nodiscard]] bool IsStencilGpuModified(const Image& depth) const;
+	[[nodiscard]] bool ReserveDownloadScratch(const Image& image, AllocationFailure on_failure);
 	[[nodiscard]] bool DownloadQueuedImages();
 
 	GraphicContext&                                   m_graphics;

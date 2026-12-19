@@ -49916,10 +49916,18 @@ GraphicsCase GraphicsPerspectiveSample(bool multisample) {
       EncodeVop2(0x08, 3, Vgpr(1), 1), // J squared
       EncodeExp0(0x00, 0xf), EncodeExp1(2, 3, 0, 1)};
   AppendEnd(&test.fragment_code);
-  // The triangle gives I=x/2, J=y/2. Squaring before the 4x resolve
-  // distinguishes sample interpolation (21/256) from pixel-center (1/16).
-  const auto square = std::bit_cast<u32>(multisample ? 21.0f / 256.0f : 1.0f / 16.0f);
-  test.expected_pixel = {square, square, 0x3e800000u, 0x3e800000u};
+  test.vertices = {
+      0xbf800000u, 0xbf800000u, 0, 0, 0, 0,
+      0x40e00000u, 0xbf800000u, 0, 0, 0, 0,
+      0xbf800000u, 0x40400000u, 0, 0, 0, 0};
+  constexpr float i_slope = 1.0f / 4.0f;
+  constexpr float j_slope = 1.0f / 2.0f;
+  constexpr float center = 1.0f / 2.0f;
+  constexpr float mean_square_over_4_samples = 21.0f / 64.0f;
+  const float mean_square = multisample ? mean_square_over_4_samples : center * center;
+  test.expected_pixel = {std::bit_cast<u32>(i_slope * i_slope * mean_square),
+                         std::bit_cast<u32>(j_slope * j_slope * mean_square),
+                         std::bit_cast<u32>(i_slope * center), std::bit_cast<u32>(j_slope * center)};
   test.opcodes = {ShaderOpcode::V_MUL_F32, ShaderOpcode::EXP, ShaderOpcode::S_ENDPGM};
   return test;
 }

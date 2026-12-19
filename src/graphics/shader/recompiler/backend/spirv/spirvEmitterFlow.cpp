@@ -21,6 +21,23 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t& 
 	return true;
 }
 
+uint32_t EmitInterpolatedBarycentrics(EmitterState& state, uint32_t variable, bool at_sample) {
+	const auto coordinates = state.builder.AllocateId();
+	state.builder.RequireCapability(spv::CapabilityInterpolationFunction);
+	if (at_sample) {
+		const auto sample_id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeI32(state), sample_id,
+		                          InputVariableForKind(state, IR::StageInputKind::SampleId));
+		state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
+		                          GlslStd450(state), GLSLstd450InterpolateAtSample, variable,
+		                          sample_id);
+	} else {
+		state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
+		                          GlslStd450(state), GLSLstd450InterpolateAtCentroid, variable);
+	}
+	return coordinates;
+}
+
 uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
 		return EmitLocalInvocationIndex(state);
@@ -87,18 +104,9 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto value   = state.builder.AllocateId();
 		const auto bits    = state.builder.AllocateId();
 		if (centroid || sample) {
-			const auto coordinates = state.builder.AllocateId();
-			state.builder.RequireCapability(spv::CapabilityInterpolationFunction);
-			if (sample) {
-				const auto sample_id = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpLoad, TypeI32(state), sample_id,
-				                          InputVariableForKind(state, IR::StageInputKind::SampleId));
-				state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
-				                          GlslStd450(state), GLSLstd450InterpolateAtSample,
-				                          variable, sample_id);
-			} else {
-				state.builder.AddFunction(spv::OpExtInst, TypeF32Vector(state, 3), coordinates,
-				                          GlslStd450(state), GLSLstd450InterpolateAtCentroid, variable);
+			auto& coordinates = sample ? state.sample_barycentrics : state.centroid_barycentrics;
+			if (coordinates == 0) {
+				coordinates = EmitInterpolatedBarycentrics(state, variable, sample);
 			}
 			state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), value,
 			                          coordinates, component + 1u);

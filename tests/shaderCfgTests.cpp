@@ -3932,10 +3932,10 @@ void TestPerspectiveCentroidInputs() {
     const auto source = DisassembleSpirvBinary(result.spirv);
     Check(SpirvContainsCapability(result.spirv, 52u) &&
               SpirvHasDecorationValue(result.spirv, 11u, 5286u) &&
-              (source.find("InterpolateAtCentroid %gl_BaryCoordKHR") != std::string::npos) &&
+              CountSourceOccurrences(source, "InterpolateAtCentroid %gl_BaryCoordKHR") == 1 &&
               SpirvSourceHasInstructionUsing(source, "OpCompositeExtract", " 1") &&
               SpirvSourceHasInstructionUsing(source, "OpCompositeExtract", " 2"),
-          "centroid I/J did not evaluate BaryCoordKHR Y/Z at the centroid");
+          "centroid I/J did not share one BaryCoordKHR evaluation at the centroid");
     Check(!SpirvHasDecorationValueWithDecoration(result.spirv, 11u, 5286u, 16u),
           "centroid input changed the shared center builtin's interpolation location");
     if (center != UINT32_MAX) {
@@ -3976,11 +3976,11 @@ void TestPerspectiveSampleInputs() {
     const auto source = DisassembleSpirvBinary(result.spirv);
     Check(SpirvContainsCapability(result.spirv, 52u) &&
               SpirvHasDecorationValue(result.spirv, 11u, 18u) &&
-              source.find("InterpolateAtSample %gl_BaryCoordKHR") != std::string::npos &&
+              CountSourceOccurrences(source, "InterpolateAtSample %gl_BaryCoordKHR") == 1 &&
               SpirvSourceHasInstructionUsing(source, "OpLoad", "%int %gl_SampleID") &&
               SpirvSourceHasInstructionUsing(source, "OpCompositeExtract", " 1") &&
               SpirvSourceHasInstructionUsing(source, "OpCompositeExtract", " 2"),
-          "sample I/J did not evaluate BaryCoordKHR Y/Z at SampleId");
+          "sample I/J did not share one BaryCoordKHR evaluation at SampleId");
     Check(!SpirvHasDecorationValueWithDecoration(result.spirv, 11u, 5286u, 17u),
           "sample interpolation changed the shared barycentric input location");
     CheckSpirvBinaryValidates(result.spirv);

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <string_view>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <initializer_list>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -28,6 +30,38 @@ namespace Common::HostException {
 
 static std::atomic<Handler> g_handler {nullptr};
 static_assert(decltype(g_handler)::is_always_lock_free);
+
+static void SetHostModule(HostModule& module, std::string_view path, const void* base) {
+	const auto name = path.substr(path.find_last_of("\\/") + 1);
+	module          = {};
+	name.copy(module.name, sizeof(module.name) - 1);
+	module.base = reinterpret_cast<uint64_t>(base);
+}
+
+bool FindHostModule(uint64_t address, HostModule& module) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	constexpr DWORD LongestPath = 1024;
+	constexpr DWORD Flags =
+	    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+	char    path[LongestPath] {};
+	HMODULE handle = nullptr;
+	if (GetModuleHandleExA(Flags, reinterpret_cast<LPCSTR>(address), &handle) == FALSE) {
+		return false;
+	}
+	const auto length = GetModuleFileNameA(handle, path, LongestPath);
+	if (length == 0 || length == LongestPath) {
+		return false;
+	}
+	SetHostModule(module, path, handle);
+#else
+	Dl_info info {};
+	if (::dladdr(reinterpret_cast<void*>(address), &info) == 0 || info.dli_fname == nullptr) {
+		return false;
+	}
+	SetHostModule(module, info.dli_fname, info.dli_fbase);
+#endif
+	return true;
+}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 

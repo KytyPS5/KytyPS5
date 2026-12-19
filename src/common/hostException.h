@@ -39,6 +39,13 @@ using Handler = bool (*)(const ExceptionInfo&);
 
 bool InstallHandler(Handler handler);
 
+struct HostModule {
+	char     name[64] {};
+	uint64_t base = 0;
+};
+
+bool FindHostModule(uint64_t address, HostModule& module);
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 bool InitializeThreadSignalStack();
 // The host signal that delivers guest signals. Fault handling blocks it, so a guest handler runs

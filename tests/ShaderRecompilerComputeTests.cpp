@@ -2445,6 +2445,8 @@ public:
     constexpr uint64_t depth_offset = small_offset + 16 * TRACKER_PAGE_SIZE;
     constexpr uint64_t stencil_offset = depth_offset + 4 * TRACKER_PAGE_SIZE;
     constexpr uint64_t stencil_bytes = uint64_t{small_extent} * small_extent;
+    constexpr uint64_t reloaded_offset = stencil_offset + 4 * TRACKER_PAGE_SIZE;
+    constexpr uint64_t reloaded_stencil_offset = reloaded_offset + 4 * TRACKER_PAGE_SIZE;
     constexpr uint64_t tiled_offset = image_size * 3;
     constexpr uint64_t oversized_download = 65ull << 20;
     constexpr auto earlier_publication = std::chrono::milliseconds(200);
@@ -2547,6 +2549,21 @@ public:
       Require(name, "depth plane owned by the guest",
               !cache.GetImage(depth_image).SafeToDownload(),
               "a guest write did not take the depth plane back");
+      auto reloaded_desc = depth_desc;
+      reloaded_desc.info.data.address = base + reloaded_offset;
+      reloaded_desc.info.stencil.address = base + reloaded_stencil_offset;
+      const auto reloaded_image = cache.FindImage(reloaded_desc);
+      TextureCacheTestAccess::AssociateStencil(cache, reloaded_image, reloaded_desc.info.stencil);
+      Require(name, "written reloaded stencil plane",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + reloaded_stencil_offset,
+                                         stencil_bytes, stencil_written),
+              "failed to write the stencil plane the guest replaces");
+      cache.InvalidateMemory(base + reloaded_offset, small_bytes);
+      cache.InvalidateMemory(base + reloaded_stencil_offset, stencil_bytes);
+      for (const auto plane : TextureCacheTestAccess::FindImages(
+               cache, base + reloaded_stencil_offset, stencil_bytes)) {
+        cache.UpdateImage(plane);
+      }
       auto tiled_desc = MakeLinearDesc(base + tiled_offset, image_size, vk::Format::eR8G8B8A8Unorm,
                                        Prospero::BufferFormat::k8_8_8_8UNorm,
                                        Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
@@ -2634,6 +2651,9 @@ public:
               "a maybe-dirty image was released without its GPU write");
       Require(name, "kept stencil plane", TextureCacheTestAccess::Contains(cache, depth_image),
               "an image was released although its stencil plane held a GPU write");
+      Require(name, "retired reloaded stencil image",
+              !TextureCacheTestAccess::Contains(cache, reloaded_image),
+              "an image was kept for a stencil write that the guest had replaced");
       Require(name, "kept tiled image", TextureCacheTestAccess::Contains(cache, tiled_image),
               "an image was released although there was no memory to write it back");
       uint32_t edge_word = 0;
@@ -12632,8 +12652,16 @@ public:
       Require(name, "edge write before the other edge",
               ReadCachedTexel(name, context, id) == std::vector<u32>{paired},
               "the image missed a guest write to an edge untracked before its other edge");
-      // A readback that lands after the head is untracked writes the image's older texels.
       TextureCacheTestAccess::SetLinearReadback(textures, true);
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 unread = 0x55555555u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &unread, sizeof(unread));
+      textures.UpdateImage(id);
+      Require(name, "edge write before the first readback",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{unread},
+              "with readback on, an image without one missed a guest write to its untracked edge");
+      // A readback that lands after the head is untracked writes the image's older texels.
       gpu_write(7u);
       TextureCacheTestAccess::TrackDownload(textures, id);
       textures.ProcessDownloadImages();

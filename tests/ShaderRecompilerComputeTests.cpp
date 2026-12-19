@@ -12418,6 +12418,16 @@ public:
       Require(name, "bind after an aliased eviction", textures.IsMetaCleared(htile, 0),
               "the clear state was kept under an image that can write the HTile memory");
       draw_and_evict();
+      auto color = MakeLinearDesc(base + 0x4000, depth_bytes, vk::Format::eR32Uint,
+                                  Prospero::BufferFormat::k32UInt,
+                                  Prospero::ImageType::kColor2D, {extent, extent, 1}, 1, 4, 1);
+      color.info.metadata.kind = ImageMetadataKind::Dcc;
+      color.info.metadata.range = {htile, 0x1000};
+      (void)textures.FindImage(color);
+      (void)bind(base);
+      Require(name, "bind after color metadata reuse", textures.IsMetaCleared(htile, 0),
+              "color metadata in the HTile memory left the clear state of an evicted image");
+      draw_and_evict();
       (void)bind(base + 0x8000);
       Require(name, "other depth image", textures.IsMetaCleared(htile, 0),
               "a depth image took over the clear state of another one");

@@ -38,6 +38,7 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+constexpr size_t   MaxEvictedClears         = 64;
 
 // Hashes at most one tracker page of guest backing.
 [[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
@@ -317,9 +318,13 @@ void TextureCache::KeepEvictedClear(ImageId id) {
 		aliased = true;
 		return true;
 	});
-	if (!aliased) {
-		m_evicted_clears.push_back({image.info.data, htile, metadata->second.clear_mask});
+	if (aliased) {
+		return;
 	}
+	if (m_evicted_clears.size() == MaxEvictedClears) {
+		m_evicted_clears.erase(m_evicted_clears.begin());
+	}
+	m_evicted_clears.push_back({image.info.data, htile, metadata->second.clear_mask});
 }
 
 void TextureCache::EraseEvictedClears(uint64_t address, uint64_t size) {
@@ -1095,6 +1100,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile clear flag.
 		m_surface_metas.erase(range.address);
+		EraseEvictedClears(range.address, range.size);
 		if (range.size == 0 || view.level_count != 1) {
 			return;
 		}

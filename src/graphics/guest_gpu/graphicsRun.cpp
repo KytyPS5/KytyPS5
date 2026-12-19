@@ -243,7 +243,7 @@ void CommandProcessor::WaitForRewind(bool valid) {
 void CommandProcessor::RememberLabelWrite(uint64_t address, const void* value, uint64_t size) {
 	m_label_write = {};
 	if (size <= sizeof(m_label_write.value)) {
-		m_label_write = {.address = address, .size = size, .tick = GetScheduler().CurrentTick()};
+		m_label_write = {.address = address, .size = size};
 		std::memcpy(&m_label_write.value, value, size);
 	}
 }
@@ -271,8 +271,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	const auto offset = reinterpret_cast<uint64_t>(addr) - m_label_write.address;
-	if (offset < m_label_write.size && sizeof(T) <= m_label_write.size - offset &&
-	    m_label_write.tick == GetScheduler().CurrentTick()) {
+	if (offset < m_label_write.size && sizeof(T) <= m_label_write.size - offset) {
 		const auto own_value = static_cast<T>(m_label_write.value >> (offset * 8u));
 		if (TestWaitRegMemValue(own_value, ref, mask, func)) {
 			return;
@@ -934,6 +933,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 }
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
+	m_label_write = {};
 	BufferFlush();
 
 	m_renderer.GetVideoOut().WaitFlipDone(label);
@@ -1104,6 +1104,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
+	m_label_write = {};
 	m_renderer.GetOcclusionQueries().Publish();
 
 	auto& command = CurrentBuffer();

@@ -57793,8 +57793,13 @@ void CheckPm4Flip() {
   Require(name, "own label before a flip wait",
           !passes_after_reset(std::span{commands}.subspan(8 + 64, Pm4::WAIT_FLIP_DONE_PACKET_DW), false),
           "a wait used a label write from before a wait for a flip");
-  Require(name, "own label before a submission", !passes_after_reset({}, true),
-          "a wait used a label write from before a submission");
+  timeout = 2'000'000;
+  Require(name, "own label before a flip",
+          !passes_after_reset(std::span{commands}.subspan(8, Pm4::FLIP_PACKET_DW), false) &&
+              EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0,
+          "a wait used a label write from before a flip");
+  Require(name, "own label and another thread's submission", passes_after_reset({}, true),
+          "another thread's submission made a wait miss the queue's own label write");
 
   // Vblanks while the event is undelivered count in that one event.
   Require(name, "vblank event",

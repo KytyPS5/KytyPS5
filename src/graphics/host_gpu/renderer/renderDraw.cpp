@@ -593,6 +593,9 @@ struct DrawEmitInfo {
 	DrawIndirectArgs indirect;
 };
 
+static constexpr uint64_t UNBOUNDED_INDEX_SIZE    = uint64_t {1} << 30u;
+static constexpr uint64_t INDEX_SIZE_IF_UNBOUNDED = uint64_t {256} * 1024 * 1024;
+
 struct DrawIndexBufferSource {
 	uint64_t    address            = 0;
 	const void* host_data          = nullptr;
@@ -1326,15 +1329,21 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		case Prospero::IndexType::kIndex8: index_source.guest_element_size = 1; break;
 		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
 	}
-	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
+	auto index_count  = args.index_count;
+	index_source.size = static_cast<uint64_t>(index_count) * index_source.guest_element_size;
+	if (args.indirect.address != 0 && index_source.size >= UNBOUNDED_INDEX_SIZE) {
+		index_source.size =
+		    Libs::LibKernel::Memory::ClampRangeSize(index_source.address, INDEX_SIZE_IF_UNBOUNDED);
+		index_count = static_cast<uint32_t>(index_source.size / index_source.guest_element_size);
+	}
 	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
 
 	std::vector<uint16_t> expanded_indices;
 	if (index_source.guest_element_size == 1) {
 		EXIT_NOT_IMPLEMENTED(args.index_addr == nullptr);
 		const auto* src = static_cast<const uint8_t*>(args.index_addr);
-		expanded_indices.resize(args.index_count);
-		for (uint32_t i = 0; i < args.index_count; i++) {
+		expanded_indices.resize(index_count);
+		for (uint32_t i = 0; i < index_count; i++) {
 			expanded_indices[i] =
 			    state.primitive_restart_enable && src[i] == 0xffu ? 0xffffu : src[i];
 		}
@@ -1342,7 +1351,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	const DrawCallInfo draw {true, index_count, args.instance_count};
 	if (!PrepareDrawRenderState(buffer, draw, state)) {
 		ResetBindings();
 		return true;

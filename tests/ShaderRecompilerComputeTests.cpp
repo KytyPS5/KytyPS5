@@ -22756,14 +22756,15 @@ public:
           shaders.SetGsUserSgpr(i, static_cast<u32>(tables[i / 2] >> (i % 2 * 32)));
         }
         const auto check = [&](const char *step, uint64_t vertex_shader, bool indexed, u32 first,
-                               ShaderIndirectOffsets offsets = {}) {
+                               ShaderIndirectOffsets offsets = {}, u32 index_buffer_size = 3) {
           shaders.SetEsShaderBase(vertex_shader);
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
           const DrawIndirectArgs records{args_address + first * stride, 2, stride, offsets};
           const bool drawn = indexed
               ? RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(),
-                    {.index_count = 3, .index_addr = reinterpret_cast<const void *>(index_address),
+                    {.index_count = index_buffer_size,
+                     .index_addr = reinterpret_cast<const void *>(index_address),
                      .index_type_and_size = 1, .indirect = records})
               : RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
                                                    {.indirect = records});
@@ -22776,6 +22777,7 @@ public:
           }
         };
         check("indexed embedded fetch", fetch_vs, true, 0);
+        check("indexed without an index buffer size", fetch_vs, true, 0, {}, UINT32_MAX);
         check("auto embedded fetch", fetch_vs, false, records_per_kind);
         check("indexed native fetch", vertex_address, true, 2);
         check("auto native fetch", vertex_address, false, records_per_kind + 2);
@@ -23010,6 +23012,7 @@ public:
         registers.SetDrawPayloadControl(0);
         registers.SetRenderTargetMask(0xf000);
         check("first index and instances", true, 2, 1, {0, 1});
+        check("no index buffer size", true, 2, 1, {0, 1}, UINT32_MAX);
         check("auto subgroups", false, 4, 2, {0, 1});
         // Index reads stop at INDEX_BUFFER_SIZE: two of the record's three indices remain.
         check("index buffer size", true, 2, 1, {0, 1}, 8, false);

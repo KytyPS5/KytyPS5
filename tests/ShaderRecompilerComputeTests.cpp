@@ -41555,6 +41555,40 @@ TestCase DsMaskedOrBounds(bool gds) {
   return test;
 }
 
+TestCase SharedSlotWrittenByFirstLane(u32 wave_size) {
+  using O = ShaderOpcode;
+  constexpr u32 lane = 0, slot = 1, loaded = 2, read_back = 4, exec = 126, all_lanes = 193;
+  constexpr u32 lds_write = 0x0d, lds_read = 0x36, first_input = 100;
+  TestCase test;
+  test.name = wave_size == 64 ? "SharedSlotWrittenByFirstLane64" : "SharedSlotWrittenByFirstLane32";
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, slot, InlineU32(2), lane));
+  AppendBufferLoadDword(&code, loaded, slot);
+  AppendVMovU32(&code, slot, 0);
+  code.push_back(EncodeSopp(0x0c, 0));
+  code.insert(code.end(), {EncodeDs0(lds_write), EncodeDs1(0, lane, slot),
+                           EncodeSop1(0x04, exec, InlineU32(1)),
+                           EncodeDs0(lds_write), EncodeDs1(0, loaded, slot),
+                           EncodeSop1(0x04, exec, all_lanes),
+                           EncodeDs0(lds_read), EncodeDs1(read_back, 0, slot),
+                           EncodeSopp(0x0c, 0)});
+  AppendStoreVgprAtLaneDwordOffset(&code, read_back, lane, 0);
+  AppendEnd(&code);
+  test.initial.resize(wave_size);
+  std::iota(test.initial.begin(), test.initial.end(), first_input);
+  test.expected.assign(wave_size, first_input);
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::S_WAITCNT,
+                  O::DS_WRITE_B32, O::S_MOV_B64, O::DS_READ_B32, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = wave_size;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.lds_size_dwords = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
 TestCase DsMaskedOrContention(u32 wave_size) {
   using O = ShaderOpcode;
   TestCase test;
@@ -58588,6 +58622,22 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--shared-order-only") == 0) {
+    static constexpr ShaderProfile fence_profile{.maintenance8 = true,
+                                                 .fence_joins_workgroup = true};
+    VulkanHarness vulkan;
+    for (const bool joins : {true, false}) {
+      for (auto test : {SharedSlotWrittenByFirstLane(32), SharedSlotWrittenByFirstLane(64)}) {
+        test.profile = joins ? &fence_profile : &Maintenance8Profile;
+        test.compile_only = joins != vulkan.FenceJoinsWorkgroup();
+        for (const bool lds_storage : {false, true}) {
+          test.compute_info.lds_storage = lds_storage;
+          RunCase(&vulkan, test);
+        }
+      }
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {

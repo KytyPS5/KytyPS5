@@ -2126,6 +2126,7 @@ void TestMemoryBarriersDoNotJoinWorkgroup() {
       switch (inst[0] & 0xffffu) {
         case spv::OpConstant: constants[inst[2]] = inst[3]; break;
         case spv::OpMemoryBarrier:
+          if (constants.at(inst[1]) == spv::ScopeSubgroup) break;
           fences.emplace_back(constants.at(inst[1]), constants.at(inst[2]));
           break;
         case spv::OpControlBarrier:
@@ -2151,6 +2152,72 @@ void TestMemoryBarriersDoNotJoinWorkgroup() {
                 semantics == (spv::MemorySemanticsAcquireReleaseMask |
                               spv::MemorySemanticsWorkgroupMemoryMask),
             "a memory barrier that joins the workgroup was emitted");
+    }
+  }
+}
+
+void TestSharedAccessesKeepWaveOrder() {
+  constexpr uint32_t counter = 20, rounds = 4;
+  const std::vector<uint32_t> write = {EncodeDs0(0x0d), EncodeDs1(0, 1, 0)};
+  const std::vector<uint32_t> read = {EncodeDs0(0x36, 4), EncodeDs1(2, 0, 0),
+                                      EncodeMubuf0(0x1c, 0, false, true),
+                                      EncodeMubuf1(2, 0, 0)};
+  const std::vector<uint32_t> add = {EncodeDs0(0x00), EncodeDs1(0, 1, 0)};
+  const std::vector<uint32_t> barrier = {EncodeSopp(0x0a)};
+  const std::vector<uint32_t> start_loop = {EncodeSMovB32(counter, 128)};
+  const std::vector<uint32_t> next_round = {EncodeSop2(0x00, counter, counter, 129),
+                                            EncodeSopc(0x0a, counter, 128 + rounds),
+                                            EncodeSopp(0x05, static_cast<uint16_t>(-9))};
+  using Parts = std::vector<std::vector<uint32_t>>;
+  const std::array<std::pair<Parts, uint32_t>, 10> cases = {{
+      {{write, read}, 1},
+      {{read, read}, 0},
+      {{read, write}, 1},
+      {{write, write}, 1},
+      {{write, add, read}, 2},
+      {{add, add}, 1},
+      {{write, read, read, write}, 2},
+      {{write, barrier, read}, 0},
+      {{start_loop, read, write, next_round}, 2},
+      {{start_loop, write, read, next_round}, 2},
+  }};
+  static constexpr std::array<ShaderRecompiler::Spirv::Profile, 2> profiles = {
+      {{}, {.fence_joins_workgroup = true}}};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = 64;
+  compute.threads_num[1] = compute.threads_num[2] = compute.thread_ids_num = 1;
+  compute.wave_size = options.wave_size = 64;
+  compute.lds_size_dwords = 16;
+  options.input_info.compute = &compute;
+  for (const auto &profile : profiles) {
+    options.profile = &profile;
+    const auto fence = profile.fence_joins_workgroup ? spv::OpMemoryBarrier : spv::OpControlBarrier;
+    for (const uint32_t host : {32u, 64u}) {
+      compute.host_subgroup_size = host;
+      for (const bool lds_storage : {false, true}) {
+        compute.lds_storage = lds_storage;
+        const auto memory = lds_storage ? spv::MemorySemanticsUniformMemoryMask
+                                        : spv::MemorySemanticsWorkgroupMemoryMask;
+        for (const auto &[parts, expected] : cases) {
+          std::vector<uint32_t> shader;
+          for (const auto &part : parts) shader.insert(shader.end(), part.begin(), part.end());
+          shader.push_back(EncodeSopp(0x01));
+          const auto spirv = RecompileForTest(shader, options).spirv;
+          CheckSpirvBinaryValidates(spirv);
+          std::unordered_map<uint32_t, uint32_t> constants;
+          uint32_t fences = 0;
+          for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16u) {
+            const auto *inst = &spirv[i];
+            if ((inst[0] & 0xffffu) == spv::OpConstant) constants[inst[2]] = inst[3];
+            fences += (inst[0] & 0xffffu) == static_cast<uint32_t>(fence) &&
+                      constants.at(inst[1]) == spv::ScopeSubgroup &&
+                      constants.at(inst[(inst[0] >> 16u) - 1u]) ==
+                          (spv::MemorySemanticsAcquireReleaseMask | memory);
+          }
+          Check(fences == expected, "shared memory accesses of one wave lost their order");
+        }
+      }
     }
   }
 }
@@ -13795,6 +13862,7 @@ int main() {
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
   TestMemoryBarriersDoNotJoinWorkgroup();
+  TestSharedAccessesKeepWaveOrder();
   TestNativeStoreCompletion();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();

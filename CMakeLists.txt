@@ -892,6 +892,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
 	add_test(NAME shader_recompiler_float_min_max
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --float-min-max-only)
+	add_test(NAME shader_recompiler_shared_order
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shared-order-only)
 	add_test(NAME shader_recompiler_memory_barrier
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --memory-barrier-only)
 	add_test(NAME shader_recompiler_relaxed_float

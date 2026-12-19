@@ -51664,7 +51664,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
           "a store with another header was reused instead of started over");
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
-  const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9, {{10, 11}, {12, 13}}};
   {
     RenderContext context(vulkan.RuntimeContext(), store);
     auto &cache = context.GetPipelineCache();
@@ -51681,7 +51681,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     RenderContext context(vulkan.RuntimeContext(), store);
     const auto &layouts = PipelineCacheTestAccess::TessLayouts(context.GetPipelineCache());
     Require(name, "tessellation layout",
-            layouts.contains(1) && std::memcmp(&layouts.at(1), &layout, sizeof(layout)) == 0,
+            layouts.contains(1) && layouts.at(1) == layout,
             "a restart did not load the stored tessellation layout");
     Require(name, "drain at exit", layouts.contains(2),
             "a record still queued when the cache was destroyed was dropped");

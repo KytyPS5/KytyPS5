@@ -136,6 +136,8 @@ struct ShaderTessellationInputInfo {
 	uint32_t output_topology       = 0;
 
 	std::vector<ShaderTessellationCarry> carried;
+
+	bool operator==(const ShaderTessellationInputInfo&) const = default;
 };
 
 // GS user-data slots an indirect draw packet writes its record's base vertex and first instance

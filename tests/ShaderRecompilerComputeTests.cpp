@@ -12424,6 +12424,70 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckMovedArrayLookup() {
+    constexpr const char *name = "MovedArrayLookup";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr uint64_t slice = 0x1000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                0, &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                              direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "array allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      const auto Array = [&](uint64_t address, uint32_t layers) {
+        return MakeLinearDesc(address, layers * slice, vk::Format::eR32Uint,
+                              Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                              {1024, 1, 1}, layers, 4, 1);
+      };
+      auto old_array = Array(base, 2);
+      const auto old_id = textures.FindImage(old_array);
+      auto moved_array = Array(base + slice, 2);
+      const auto moved_id = textures.FindImage(moved_array);
+      Require(name, "overlapping arrays",
+              old_id != moved_id && TextureCacheTestAccess::Contains(textures, old_id),
+              "an array moved by one layer did not get its own image beside the old one");
+      auto target = Array(base + slice, 1);
+      target.type = BindingType::RenderTarget;
+      target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      const auto target_id = textures.FindImage(target);
+      Require(name, "first layer of the moved array",
+              target_id == moved_id && target.view_info.base_layer == 0,
+              "a target at an array's base resolved to a later layer of the old array");
+      auto last = Array(base, 1);
+      Require(name, "first layer of the old array",
+              textures.FindImage(last) == old_id && last.view_info.base_layer == 0,
+              "the old array lost its own first layer");
+      auto tail = Array(base + 2 * slice, 1);
+      Require(name, "second layer of the moved array",
+              textures.FindImage(tail) == moved_id && tail.view_info.base_layer == 1,
+              "a layer that only the moved array holds was not found there");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "array allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
   void CheckSampledSrgbViews() {
@@ -58827,6 +58891,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckImageEdgeWrites();
+    vulkan.CheckMovedArrayLookup();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-bits-only") == 0) {
@@ -59889,6 +59954,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
+    vulkan.CheckMovedArrayLookup();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();

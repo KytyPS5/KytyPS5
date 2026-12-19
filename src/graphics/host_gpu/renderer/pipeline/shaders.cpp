@@ -64,6 +64,9 @@ static vk::BlendOp GetBlendOp(uint32_t op) {
 	return vk::BlendOp::eAdd;
 }
 
+constexpr uint32_t UnusedAccelerationStructureBinding =
+    4u * static_cast<uint32_t>(ShaderRecompiler::IR::DescriptorBindingKind::Count);
+
 static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
                               const ShaderRecompiler::IR::CompiledShaderInfo& program,
                               vk::ShaderStageFlagBits              stage) {
@@ -73,6 +76,11 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 		descriptor_bindings.push_back(
 		    {ShaderRecompiler::IR::NativeBinding(program.stage, kind), NativeDescriptorType(kind),
 		     program.bindings.descriptor_counts[index], stage, nullptr});
+	}
+	if (program.info.ray_query) {
+		descriptor_bindings.push_back({UnusedAccelerationStructureBinding,
+		                               vk::DescriptorType::eAccelerationStructureKHR, 0, stage,
+		                               nullptr});
 	}
 }
 

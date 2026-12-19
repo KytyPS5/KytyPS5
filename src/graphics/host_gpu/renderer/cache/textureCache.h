@@ -229,7 +229,8 @@ private:
 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
 
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
-	                                           ImageId cached, ImageId merged, bool exact_format);
+	                                           ImageId cached, ImageId merged, bool exact_format,
+	                                           bool heap);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
 	                                                ImageId cached);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);

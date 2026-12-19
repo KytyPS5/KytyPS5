@@ -340,8 +340,11 @@ void Image::CopyImage(Image& source) {
 	} else if (backing.image_type == vk::ImageType::e3D) {
 		base_depth = backing.extent.depth;
 	}
-	const auto source_aspect      = DataAspect(source.backing.format);
-	const auto destination_aspect = DataAspect(backing.format);
+	const bool                 same_format = source.backing.format == backing.format;
+	const vk::ImageAspectFlags source_aspect =
+	    same_format ? ImageAspectMask(source.backing.format) : DataAspect(source.backing.format);
+	const vk::ImageAspectFlags destination_aspect =
+	    same_format ? source_aspect : DataAspect(backing.format);
 	std::array<vk::ImageCopy, std::tuple_size_v<decltype(ImageInfo::mip_layout)>> copies {};
 	for (uint32_t level = 0; level < levels; level++) {
 		// Overlapping cache images can differ in size; copying the source extent into a smaller

@@ -448,6 +448,9 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 void TextureCache::RefreshCopySource(ImageId id) {
 	auto& image = m_slot_images[id];
 	RefreshImage(id);
+	for (const auto stencil_id: image.stencil_ids) {
+		RefreshImage(stencil_id);
+	}
 	if (image.IsDefinitelyCpuDirty()) {
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
 	}
@@ -561,6 +564,17 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		}
 		return;
 	}
+	ImageId stencil_id {};
+	if (source.backing.format == destination.backing.format &&
+	    destination.info.HasSeparateStencil() &&
+	    destination.info.stencil.address == source.info.stencil.address &&
+	    HasGpuModifiedStencil(source)) {
+		destination.stencil_subresources = {0, destination.info.resources.levels, 0,
+		                                    destination.info.resources.layers};
+		stencil_id = AssociateStencil(destination_id, destination.info.stencil);
+		m_slot_images[stencil_id].MarkBufferModified();
+		RefreshImage(stencil_id);
+	}
 	const bool source_depth = source.info.IsDepth();
 	const bool dest_depth   = destination.info.IsDepth();
 	const bool direct_copy =
@@ -585,6 +599,9 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 	}
 	destination.ClearBufferModified();
+	if (stencil_id) {
+		CommitGpuWrite(m_slot_images[stencil_id]);
+	}
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -653,7 +670,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	    binding == BindingType::Texture && cached.info.IsDepth() && !cached.info.HasStencil() &&
 	    !requested.IsVolume() && requested.samples == cached.info.samples &&
 	    IsSupportedSampledDepthFormat(cached.info.pixel_format, requested.pixel_format);
-	bool recreate = cached.info.resources < requested.resources ||
+	bool recreate = !cached.info.resources.Contains(requested.resources) ||
 	                requested.IsVolume() != cached.info.IsVolume();
 	switch (binding) {
 		case BindingType::Texture:
@@ -707,6 +724,13 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
 		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
 	}
+	if (grow_depth && owns_meta) {
+		// The grown image keeps the pending HTile clears of every slice.
+		metadata->second.owner = replacement_id;
+	}
+	if (RetireThroughGuestMemory(replacement_id, cached_id)) {
+		return replacement_id;
+	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
 	    info.resources.layers > cached.info.resources.layers) {
@@ -735,10 +759,6 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		LOGF_COLOR(Log::Color::BrightYellow,
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
 		           cached.backing.samples, replacement.backing.samples);
-	}
-	if (grow_depth && owns_meta) {
-		// The grown image keeps the pending HTile clears of every slice.
-		metadata->second.owner = replacement_id;
 	}
 	FreeImage(cached_id);
 	return replacement_id;
@@ -875,7 +895,8 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		                              requested.resources.levels == cached.info.resources.levels;
 		// PS5 mip tails can expose more levels without increasing the guest allocation.
 		if ((requested.pixel_format == cached.info.pixel_format || compatible_array) &&
-		    requested.type == cached.info.type && requested.resources > cached.info.resources &&
+		    requested.type == cached.info.type &&
+		    !cached.info.resources.Contains(requested.resources) &&
 		    (requested.data.size > cached.info.data.size ||
 		     (requested.data.size == cached.info.data.size &&
 		      requested.extent == cached.info.extent &&
@@ -933,6 +954,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
+	if (RetireThroughGuestMemory(expanded_id, source_id)) {
+		return expanded_id;
+	}
 	InitializeImage(expanded_id);
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
@@ -944,11 +968,44 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	return expanded_id;
 }
 
+bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId retired_id) {
+	const auto& replacement = m_slot_images[replacement_id].info;
+	auto&       retired     = m_slot_images[retired_id];
+	PublishStencil(retired);
+	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
+	    replacement.resources.Contains(retired.info.resources) || replacement.samples != 1 ||
+	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
+	    (retired.IsGpuModified() && !retired.SafeToDownload())) {
+		return false;
+	}
+	if (HasGpuModifiedStencil(retired) ||
+	    (retired.IsGpuModified() && !BcAlias::Publish(*this, retired))) {
+		return false;
+	}
+	InitializeImage(replacement_id);
+	FreeImage(retired_id);
+	return true;
+}
+
+void TextureCache::PublishStencil(const Image& depth) {
+	for (const auto id: depth.stencil_ids) {
+		auto& plane = m_slot_images[id];
+		if (plane.IsGpuModified() && CanDownload(plane)) {
+			RefreshImage(id);
+			(void)BcAlias::Publish(*this, plane);
+		}
+	}
+}
+
 bool TextureCache::CanDownload(const Image& image) const {
-	const auto& info = image.info;
-	if (info.samples != 1 || image.backing.samples != 1 || info.resources.layers == 0 ||
+	const auto& info  = image.info;
+	const auto& owner = image.depth_id ? m_slot_images[image.depth_id] : image;
+	if (owner.info.samples != 1 || owner.backing.samples != 1 || info.resources.layers == 0 ||
 	    info.data.size % info.resources.layers != 0) {
 		return false;
+	}
+	if (image.depth_id) {
+		return !owner.info.metadata.stencil_compressed;
 	}
 	if (UploadBinding(image) == BindingType::DepthTarget) {
 		return IsSupportedDepthPlaneReadback(info) &&
@@ -1251,6 +1308,11 @@ ImageId TextureCache::FindStencilPlane(const Image& depth, GuestRange range) con
 	return {};
 }
 
+bool TextureCache::HasGpuModifiedStencil(const Image& depth) const {
+	return std::ranges::any_of(depth.stencil_ids,
+	                           [this](ImageId id) { return m_slot_images[id].IsGpuModified(); });
+}
+
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	if (!stencil.Valid()) {
 		EXIT("TextureCache: invalid stencil association range\n");
@@ -1406,7 +1468,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			                             desc.info.guest_format;
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
 				result = {};
-			} else if (resolved.info.resources < desc.info.resources) {
+			} else if (!resolved.info.resources.Contains(desc.info.resources)) {
+				if (CanDownload(resolved)) {
+					RefreshImage(result);
+					if (resolved.SafeToDownload()) {
+						(void)BcAlias::Publish(*this, resolved);
+					}
+					PublishStencil(resolved);
+				}
 				FreeImage(result);
 				result = {};
 			}
@@ -1777,6 +1846,7 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 
 void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset) {
 	const auto&    info             = image.info;
+	auto&          source           = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto     layers           = info.resources.layers;
 	const auto     full_slice_size  = info.LinearLayout().slice_stride;
 	const auto     transfer_bytes   = DepthStencilTransferBytes(info.pixel_format);
@@ -1788,20 +1858,23 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 	const uint64_t guest_slice    = texels_per_slice * info.bytes_per_block;
 	EXIT_NOT_IMPLEMENTED(transfer_slice > UINT64_MAX / layers);
 	const uint64_t transfer_size = transfer_slice * layers;
-	EXIT_NOT_IMPLEMENTED(guest_slice > full_slice_size);
 	if (transfer_bytes == info.bytes_per_block) {
+		auto copies = info.BufferCopies(info.IsTiled() ? 0 : destination_offset);
+		if (image.depth_id) {
+			for (auto& copy: copies) {
+				copy.imageSubresource.baseArrayLayer += image.stencil_subresources.base_layer;
+			}
+		}
 		if (!info.IsTiled()) {
-			const auto copies = info.BufferCopies(destination_offset);
-			image.Download(copies, destination.Handle(), destination_offset, info.data.size);
+			source.Download(copies, destination.Handle(), destination_offset, info.data.size);
 		} else {
-			const auto copies = info.BufferCopies();
-			m_tiler.TileImage(image, copies, destination.Handle(), destination_offset,
+			m_tiler.TileImage(source, info, copies, destination.Handle(), destination_offset,
 			                  info.data.size);
 		}
 		return;
 	}
 	EXIT_NOT_IMPLEMENTED(info.bytes_per_block != sizeof(uint16_t) ||
-	                     transfer_bytes != sizeof(uint32_t));
+	                     transfer_bytes != sizeof(uint32_t) || guest_slice > full_slice_size);
 	const std::array copies {vk::BufferImageCopy {0,
 	                                              info.pitch,
 	                                              info.extent.height,
@@ -1831,7 +1904,7 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 
 void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
                                  uint64_t destination_size, uint32_t levels) {
-	if (UploadBinding(image) == BindingType::DepthTarget) {
+	if (image.depth_id || UploadBinding(image) == BindingType::DepthTarget) {
 		EXIT_IF(destination_size != image.info.data.size || levels != image.info.resources.levels);
 		DownloadDepth(image, destination, destination_offset);
 		return;
@@ -1841,8 +1914,8 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	const auto  transform = info.GetColorTransform();
 	if (info.IsTiled()) {
 		const auto copies = info.BufferCopies(0, levels);
-		m_tiler.TileImage(image, copies, destination.Handle(), destination_offset, destination_size,
-		                  levels);
+		m_tiler.TileImage(image, info, copies, destination.Handle(), destination_offset,
+		                  destination_size, levels);
 	} else if (transform != ColorTransform::None) {
 		auto       linear = m_tiler.GetScratchBuffer(destination_size);
 		const auto copies = info.BufferCopies(0, levels);

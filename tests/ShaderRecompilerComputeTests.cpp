@@ -489,6 +489,24 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
+  static bool RetireThroughGuestMemory(TextureCache &cache, ImageId replacement,
+                                       ImageId retired) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.RetireThroughGuestMemory(replacement, retired);
+  }
+
+  static bool CanDownload(TextureCache &cache, ImageId id) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.CanDownload(cache.m_slot_images[id]);
+  }
+
+  static ImageId MetaOwner(TextureCache &cache, uint64_t address) {
+    std::lock_guard lock(cache.m_lock);
+    const auto metadata = cache.m_surface_metas.find(address);
+    return metadata == cache.m_surface_metas.end() ? ImageId {}
+                                                   : metadata->second.owner;
+  }
+
   static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
     std::lock_guard lock(cache.m_lock);
     auto &metadata = cache.m_surface_metas[address];
@@ -7695,7 +7713,7 @@ public:
   void CheckUnifiedTextureCacheFlow() {
     constexpr const char *name = "UnifiedTextureCacheFlow";
     constexpr uintptr_t base = 0x0000000200600000ull;
-    constexpr uint64_t allocation_size = 0x3000000;
+    constexpr uint64_t allocation_size = 0x4e00000;
     constexpr uint64_t allocation_alignment = 0x200000;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -7736,6 +7754,868 @@ public:
                   wide_download != nullptr && wide_download_offset % 16 == 0,
               "wide/block image readback was not aligned to its texel block");
       resources.MapMemory(base, allocation_size);
+
+      {
+        constexpr uint64_t offset = 0x47f0000;
+        constexpr uint32_t footprint_levels = 2;
+        constexpr uint32_t footprint_layers = 4;
+        constexpr uint32_t contained_levels = 1;
+        constexpr uint32_t contained_layers = footprint_layers - 1;
+        const auto make_view = [&](uint32_t levels, uint32_t layers) {
+          auto desc = MakeLinearDesc(
+              base + offset, 0, vk::Format::eR8Uint,
+              Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+              {4, 4, 1}, layers, 1, 1);
+          desc.info.resources = {levels, layers};
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          desc.view_info.level_count = levels;
+          desc.view_info.layer_count = layers;
+          desc.view_info.type = vk::ImageViewType::e2DArray;
+          return desc;
+        };
+        auto footprint = make_view(footprint_levels, footprint_layers);
+        const auto footprint_id = texture_cache.FindImage(footprint);
+        (void)texture_cache.FindTexture(footprint_id, footprint);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0x5au);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), footprint_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, footprint_layers}, clear);
+        auto contained = make_view(contained_levels, contained_layers);
+        const auto contained_id = texture_cache.FindImage(contained);
+        Require(name, "contained mip/layer view",
+                contained_id == footprint_id,
+                "an in-footprint view missed its backing");
+        auto adjacent = make_view(1, footprint_layers + 1);
+        adjacent.view_info.base_layer = footprint_layers;
+        adjacent.view_info.layer_count = 1;
+        const auto adjacent_id = texture_cache.FindImage(adjacent);
+        Require(name, "adjacent layer view",
+                adjacent_id != footprint_id,
+                "a view starting past the layer footprint reused its backing");
+      }
+
+      {
+        constexpr uint64_t offset = 0x4800000;
+        std::memset(memory + offset, 0x5a, 0x2c0000);
+        auto cached = MakeLinearDesc(
+            base + offset, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {1024, 1024, 1}, 1, 1, 1);
+        cached.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        cached.info.resources = {11, 1};
+        cached.view_info.level_count = 11;
+        cached.info.UpdateSize();
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {9, 2};
+        requested.view_info.level_count = 9;
+        requested.view_info.layer_count = 2;
+        requested.view_info.type = vk::ImageViewType::e2DArray;
+        requested.info.UpdateSize();
+        Require(name, "mixed resource footprints",
+                cached.info.data.size == 0x160000 &&
+                    requested.info.data.size == 0x2c0000 &&
+                    cached.info.first_tail_level == 3 &&
+                    requested.info.first_tail_level == 3,
+                "unexpected tiled fixture layout");
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        for (uint32_t mip = 0; mip < cached.info.resources.levels; ++mip) {
+          vk::ClearValue clear{};
+          clear.color.uint32.fill(0x10u + mip);
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eColor, mip, 1, 0, 1}, clear);
+        }
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "layer growth with fewer levels",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "insufficient backing was retained");
+        (void)texture_cache.FindTexture(after, requested);
+        for (uint32_t mip = 0; mip < 9; ++mip) {
+          Require(name, "mixed resource contents",
+                  ReadCachedTexel(name, context, after, {}, {4, 1, 1}, 0, mip) ==
+                          std::vector<u32>{(0x10u + mip) * 0x01010101u} &&
+                      ReadCachedTexel(name, context, after, {}, {4, 1, 1}, 1, mip) ==
+                          std::vector<u32>{0x5a5a5a5au},
+                  "lost GPU contents or failed to initialize the added layer");
+        }
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(restored, cached);
+        Require(name, "mixed resource round trip",
+                ReadCachedTexel(name, context, restored, {}, {2, 2, 1}, 0, 9) ==
+                    std::vector<u32>{0x19191919u},
+                "retiring the mip chain lost a GPU-only tail mip");
+      }
+      {
+        constexpr uint64_t offset = 0x4b10000;
+        constexpr uint32_t requested_layers = 8;
+        std::memset(memory + offset, 0x6b, 0x80000);
+        auto cached = MakeLinearDesc(
+            base + offset, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {256, 256, 1}, 1, 1, 1);
+        cached.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        cached.info.resources = {9, 1};
+        cached.view_info.level_count = 9;
+        cached.info.UpdateSize();
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, requested_layers};
+        requested.view_info.level_count = 1;
+        requested.view_info.layer_count = requested_layers;
+        requested.view_info.type = vk::ImageViewType::e2DArray;
+        requested.info.UpdateSize();
+        const uint64_t layer_size = requested.info.data.size / requested_layers;
+        const uint32_t mip0_layer =
+            static_cast<uint32_t>(cached.info.mip_layout[0].offset / layer_size);
+        Require(name, "array footprints",
+                requested.info.data.size == 0x80000 &&
+                    requested.info.data.size > cached.info.data.size &&
+                    cached.info.mip_layout[0].offset % layer_size == 0 &&
+                    mip0_layer + 1 < requested_layers,
+                "unexpected tiled array fixture layout");
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0x21u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), before,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        clear.color.uint32.fill(0x37u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), before,
+            {vk::ImageAspectFlagBits::eColor, 1, 1, 0, 1}, clear);
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "array growth with one level",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "insufficient backing was retained");
+        (void)texture_cache.FindTexture(after, requested);
+        Require(name, "array growth contents",
+                ReadCachedTexel(name, context, after, {}, {4, 1, 1}, mip0_layer) ==
+                        std::vector<u32>{0x21212121u} &&
+                    ReadCachedTexel(name, context, after, {}, {4, 1, 1},
+                                    requested_layers - 1) ==
+                        std::vector<u32>{0x6b6b6b6bu},
+                "lost GPU contents or failed to initialize the added layers");
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(restored, cached);
+        Require(name, "array resource round trip",
+                ReadCachedTexel(name, context, restored, {}, {4, 1, 1}, 0, 1) ==
+                    std::vector<u32>{0x37373737u},
+                "retiring the mip chain lost a GPU-only mip");
+      }
+      {
+        constexpr uint64_t offset = 0x4c00000;
+        constexpr uint32_t requested_layers = 8;
+        auto cached = MakeLinearDesc(
+            base + offset, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {256, 256, 1}, 1, 1, 1);
+        cached.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        cached.info.resources = {9, 1};
+        cached.view_info.level_count = 9;
+        cached.info.UpdateSize();
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, requested_layers};
+        requested.view_info.level_count = 1;
+        requested.view_info.layer_count = requested_layers;
+        requested.view_info.type = vk::ImageViewType::e2DArray;
+        requested.info.UpdateSize();
+        const uint64_t layer_size = requested.info.data.size / requested_layers;
+        const uint32_t mip0_layer =
+            static_cast<uint32_t>(cached.info.mip_layout[0].offset / layer_size);
+        for (uint32_t layer = 0; layer < requested_layers; ++layer) {
+          std::memset(memory + offset + layer * layer_size,
+                      static_cast<int>(0x40u + layer), layer_size);
+        }
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        Require(name, "guest-current array source",
+                mip0_layer != 0 &&
+                    !texture_cache.GetImage(before).IsGpuModified(),
+                "the tiled array fixture was GPU-modified or kept level 0 in layer 0");
+        const auto after = texture_cache.FindImage(requested);
+        (void)texture_cache.FindTexture(after, requested);
+        Require(name, "guest-current array growth contents",
+                after != before &&
+                    ReadCachedTexel(name, context, after, {}, {4, 1, 1}, 0) ==
+                        std::vector<u32>{0x40404040u} &&
+                    ReadCachedTexel(name, context, after, {}, {4, 1, 1},
+                                    mip0_layer) ==
+                        std::vector<u32>{(0x40u + mip0_layer) * 0x01010101u},
+                "a guest-current source overwrote layers at the wrong guest offsets");
+      }
+      {
+        constexpr uint64_t offset = 0x4b00000;
+        const std::array<uint32_t, 4> values{
+            0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        std::memcpy(memory + offset, values.data(), sizeof(values));
+        auto cached = MakeLinearDesc(
+            base + offset, sizeof(values), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        cached.info.resources = {2, 1};
+        cached.info.mip_layout[0] = {0, 8, 2, 1};
+        cached.info.mip_layout[1] = {8, 4, 1, 1};
+        cached.view_info.level_count = 2;
+        auto requested = MakeLinearDesc(
+            base + offset, sizeof(values), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 2, 4, 1);
+        requested.view_info.base_layer = 1;
+        requested.view_info.layer_count = 1;
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0xabcdef01u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), before,
+            {vk::ImageAspectFlagBits::eColor, 1, 1, 0, 1}, clear);
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "missing-layer fallback replacement",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "FindImage returned a backing without the requested layer");
+        Require(name, "missing-layer texture acquisition",
+                texture_cache.FindTexture(after, requested) != nullptr &&
+                    ReadCachedTexel(name, context, after, {}, {1, 1, 1}, 1) ==
+                        std::vector<u32>{0xabcdef01u},
+                "the requested layer lost GPU-written guest bytes");
+        clear.color.uint32.fill(0x55667788u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), after,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 1, 1}, clear);
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(restored, cached);
+        Require(name, "missing-layer round trip",
+                ReadCachedTexel(name, context, restored, {}, {1, 1, 1}, 0, 1) ==
+                    std::vector<u32>{0x55667788u},
+                "retiring the array lost GPU-written guest bytes");
+      }
+      const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
+                                       vk::PipelineStageFlags source_stage,
+                                       vk::AccessFlags source_access) {
+        vk::BufferMemoryBarrier barrier{};
+        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
+        barrier.srcAccessMask = source_access;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = buffer;
+        barrier.offset = 0;
+        barrier.size = size;
+        scheduler.Current().Handle().pipelineBarrier(
+            source_stage, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+            &barrier, 0, nullptr);
+      };
+      {
+        constexpr uint64_t unsafe_offset = 0x4bd0000;
+        constexpr uint64_t compressed_offset = 0x4be0000;
+        constexpr uint32_t retired_levels = 2;
+        constexpr uint32_t retired_gpu_level = 1;
+        constexpr uint32_t replacement_levels = 1;
+        constexpr uint32_t replacement_layers = 1;
+        const std::array<uint32_t, 4> guest_bytes{
+            0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        std::memcpy(memory + unsafe_offset, guest_bytes.data(),
+                    sizeof(guest_bytes));
+        std::memcpy(memory + compressed_offset, guest_bytes.data(),
+                    sizeof(guest_bytes));
+        auto retired = MakeLinearDesc(
+            base + unsafe_offset, sizeof(guest_bytes), vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        retired.info.resources = {retired_levels, 1};
+        retired.info.mip_layout[0] = {0, 8, 2, 1};
+        retired.info.mip_layout[1] = {8, 4, 1, 1};
+        retired.view_info.level_count = retired_levels;
+        const auto retired_id = texture_cache.FindImage(retired);
+        (void)texture_cache.FindTexture(retired_id, retired);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0xb2b2b2b2u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), retired_id,
+            {vk::ImageAspectFlagBits::eColor, retired_gpu_level, 1, 0, 1},
+            clear);
+        texture_cache.GetImage(retired_id).MarkCpuDirty();
+        Require(name, "unsafe retired source state",
+                texture_cache.GetImage(retired_id).IsGpuModified() &&
+                    texture_cache.GetImage(retired_id).IsCpuDirty() &&
+                    !texture_cache.GetImage(retired_id).SafeToDownload(),
+                "the unsafe source was not GPU-modified and CPU-dirty");
+        Require(name, "unsafe retired source publishable",
+                TextureCacheTestAccess::CanDownload(texture_cache, retired_id),
+                "the unsafe source could not be published");
+        auto replacement = retired;
+        replacement.info.resources = {replacement_levels, replacement_layers};
+        replacement.view_info.level_count = replacement_levels;
+        const auto unsafe_replacement =
+            TextureCacheTestAccess::InsertImage(texture_cache, replacement.info);
+        Require(name, "unsafe retired source kept",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, unsafe_replacement, retired_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache, retired_id) &&
+                    texture_cache.GetImage(retired_id).IsGpuModified() &&
+                    std::memcmp(memory + unsafe_offset, guest_bytes.data(),
+                                sizeof(guest_bytes)) == 0,
+                "an unsafe GPU-modified source was published");
+        TextureCacheTestAccess::DeleteImage(texture_cache, unsafe_replacement);
+        TextureCacheTestAccess::DeleteImage(texture_cache, retired_id);
+        auto compressed = MakeLinearDesc(
+            base + compressed_offset, sizeof(guest_bytes), vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        compressed.info.resources = {retired_levels, 1};
+        compressed.info.mip_layout[0] = {0, 8, 2, 1};
+        compressed.info.mip_layout[1] = {8, 4, 1, 1};
+        compressed.view_info.level_count = retired_levels;
+        const auto compressed_id = texture_cache.FindImage(compressed);
+        (void)texture_cache.FindTexture(compressed_id, compressed);
+        clear.color.uint32.fill(0xc3c3c3c3u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), compressed_id,
+            {vk::ImageAspectFlagBits::eColor, retired_gpu_level, 1, 0, 1},
+            clear);
+        auto compressed_replacement = compressed;
+        compressed_replacement.info.resources = {replacement_levels,
+                                                 replacement_layers};
+        compressed_replacement.view_info.level_count = replacement_levels;
+        compressed_replacement.info.metadata.kind = ImageMetadataKind::Dcc;
+        compressed_replacement.info.metadata.range = {
+            base + compressed_offset + 0x800, 0x1000};
+        compressed_replacement.info.metadata.compression =
+            VideoOutCompression::Dcc256_256_0;
+        const auto compressed_replacement_id =
+            TextureCacheTestAccess::InsertImage(texture_cache,
+                                                compressed_replacement.info);
+        Require(name, "compressed replacement kept the source",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, compressed_replacement_id, compressed_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache, compressed_id) &&
+                    texture_cache.GetImage(compressed_id).IsGpuModified() &&
+                    std::memcmp(memory + compressed_offset, guest_bytes.data(),
+                                sizeof(guest_bytes)) == 0,
+                "a compressed replacement retired the source without a copy");
+        TextureCacheTestAccess::DeleteImage(texture_cache, compressed_replacement_id);
+        TextureCacheTestAccess::DeleteImage(texture_cache, compressed_id);
+      }
+      enum class StencilSource { Gpu, GuestAfterGpu, GpuUnderBufferDepth };
+      for (const auto stencil_source :
+           {StencilSource::Gpu, StencilSource::GuestAfterGpu,
+            StencilSource::GpuUnderBufferDepth}) {
+        constexpr uint64_t depth_offset = 0x4bd8000;
+        constexpr uint64_t stencil_offset = 0x4bd9000;
+        constexpr uint64_t stencil_page = 0x1000;
+        constexpr uint8_t guest_stencil = 0x11;
+        constexpr uint8_t newer_guest_stencil = 0x77;
+        constexpr std::array<uint8_t, 2> gpu_stencil{0x5a, 0x3c};
+        constexpr uint32_t gpu_in_guest_layout_stencil = 0x5a5a113cu;
+        constexpr uint32_t only_newer_guest_stencil = 0x77777777u;
+        constexpr float gpu_depth = 0.25f;
+        constexpr std::array<float, 4> guest_depth{0.5f, 0.625f, 0.75f, 0.875f};
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        const auto write_stencil = [&](uint8_t value) {
+          (void)resources.HandleFault(PageFaultAccess::Write, base + stencil_offset);
+          std::memset(memory + stencil_offset, value, stencil_page);
+        };
+        (void)resources.HandleFault(PageFaultAccess::Write, base + depth_offset);
+        std::memcpy(memory + depth_offset, guest_depth.data(), sizeof(guest_depth));
+        write_stencil(guest_stencil);
+        const auto stencil_size = [](ImageSubresources subresources) {
+          ImageInfo plane{};
+          plane.pixel_format = vk::Format::eS8Uint;
+          plane.guest_format = Prospero::BufferFormat::k8UInt;
+          plane.type = Prospero::ImageType::kColor2D;
+          plane.extent = vk::Extent3D{2, 1, 1};
+          plane.resources = subresources;
+          plane.tile_mode = Prospero::TileMode::kLinear;
+          plane.pitch = plane.extent.width;
+          plane.UpdateSize();
+          return plane.data.size;
+        };
+        const auto depth_stencil_desc = [&](uint64_t texels, uint32_t layers) {
+          auto desc = MakeLinearDesc(
+              base + depth_offset, texels * sizeof(float),
+              vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
+              Prospero::ImageType::kColor2D, {2, 1, 1}, layers, sizeof(float), 1);
+          desc.type = BindingType::DepthTarget;
+          desc.info.stencil = {base + stencil_offset, stencil_size({1, layers})};
+          desc.view_info.aspect = depth_stencil;
+          return desc;
+        };
+        auto retired = depth_stencil_desc(3, 1);
+        retired.info.resources = {2, 1};
+        retired.info.stencil.size = stencil_size(retired.info.resources);
+        retired.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        retired.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        retired.view_info.level_count = retired.info.resources.levels;
+        const auto retired_id = texture_cache.FindImage(retired);
+        (void)texture_cache.FindDepthTarget(retired_id, retired);
+        for (uint32_t level = 0; level < gpu_stencil.size(); level++) {
+          vk::ClearValue clear{};
+          clear.depthStencil =
+              vk::ClearDepthStencilValue{gpu_depth, gpu_stencil[level]};
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), retired_id,
+              {depth_stencil, level, 1, 0, 1}, clear);
+        }
+        texture_cache.MarkGpuWritten(retired_id);
+        Require(name, "GPU-written stencil source",
+                texture_cache.GetImage(retired_id).SafeToDownload() &&
+                    TextureCacheTestAccess::CanDownload(texture_cache, retired_id),
+                "the depth-stencil source was not a downloadable GPU write");
+        uint32_t expected_stencil = gpu_in_guest_layout_stencil;
+        auto expected_depth =
+            std::bit_cast<std::array<u32, 2>>(std::array{gpu_depth, guest_depth[3]});
+        if (stencil_source == StencilSource::GuestAfterGpu) {
+          write_stencil(newer_guest_stencil);
+          expected_stencil = only_newer_guest_stencil;
+        } else if (stencil_source == StencilSource::GpuUnderBufferDepth) {
+          texture_cache.InvalidateMemoryFromGPU(retired.info.data.address,
+                                                retired.info.data.size);
+          expected_depth = std::bit_cast<std::array<u32, 2>>(
+              std::array{guest_depth[2], guest_depth[3]});
+        }
+        auto requested = depth_stencil_desc(4, 2);
+        const auto replacement_id = texture_cache.FindImage(requested);
+        Require(name, "stencil source replaced",
+                replacement_id != retired_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, retired_id),
+                "the request with more layers kept the depth-stencil source");
+        (void)texture_cache.FindDepthTarget(replacement_id, requested);
+        auto readback = CreateHostBuffer(
+            name, 0x1000, vk::BufferUsageFlagBits::eTransferDst, {});
+        vk::BufferImageCopy copy{};
+        copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 2};
+        copy.imageExtent = {2, 1, 1};
+        texture_cache.GetImage(replacement_id)
+            .Download({&copy, 1}, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size,
+                        vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto stencil_words = ReadBuffer(name, readback, 1);
+        DestroyBuffer(&readback);
+        Require(name, "replaced stencil contents",
+                stencil_words.at(0) == expected_stencil,
+                "the replacement does not hold the newest stencil at its guest offsets");
+        Require(name, "depth mip of a replaced depth-stencil image",
+                ReadCachedTexel(name, context, replacement_id, {}, {2, 1, 1}, 1) ==
+                    std::vector<u32>(expected_depth.begin(), expected_depth.end()),
+                "replacing a depth-stencil image lost a depth mip it does not "
+                "share with the replacement");
+        TextureCacheTestAccess::DeleteImage(texture_cache, replacement_id);
+      }
+      {
+        constexpr uint64_t depth_offset = 0x4d00000;
+        constexpr uint64_t stencil_offset = 0x4d80000;
+        constexpr uint64_t stencil_size = 0x20000;
+        constexpr uint32_t extent = 256;
+        constexpr uint8_t newer_guest_stencil = 0xee;
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        std::vector<uint8_t> pattern(stencil_size);
+        for (size_t i = 0; i < pattern.size(); i++) {
+          pattern[i] = static_cast<uint8_t>((i * 0x9e3779b1u) >> 24u);
+        }
+        const auto write_stencil = [&](const std::vector<uint8_t> &bytes) {
+          for (uint64_t page = 0; page < stencil_size; page += 0x1000) {
+            (void)resources.HandleFault(PageFaultAccess::Write,
+                                        base + stencil_offset + page);
+          }
+          std::memcpy(memory + stencil_offset, bytes.data(), bytes.size());
+        };
+        const auto tiled_desc = [&](ImageSubresources subresources) {
+          auto desc = MakeLinearDesc(
+              base + depth_offset, 0, vk::Format::eD32SfloatS8Uint,
+              Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+              {extent, extent, 1}, subresources.layers, sizeof(float), 1);
+          desc.type = BindingType::DepthTarget;
+          desc.info.resources = subresources;
+          desc.info.tile_mode = Prospero::TileMode::kDepth;
+          desc.info.pitch = 0;
+          desc.info.mip_layout = {};
+          desc.info.UpdateSize();
+          desc.info.stencil = {base + stencil_offset, stencil_size};
+          desc.view_info.aspect = depth_stencil;
+          desc.view_info.level_count = subresources.levels;
+          return desc;
+        };
+        const auto read_stencil = [&](ImageId id, ImageSubresources subresources) {
+          std::vector<vk::BufferImageCopy> copies;
+          uint64_t size = 0;
+          for (uint32_t level = 0; level < subresources.levels; level++) {
+            const uint32_t width = extent >> level;
+            vk::BufferImageCopy copy{};
+            copy.bufferOffset = size;
+            copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, level, 0,
+                                     subresources.layers};
+            copy.imageExtent = {width, width, 1};
+            copies.push_back(copy);
+            size += uint64_t{width} * width * subresources.layers;
+          }
+          auto readback = CreateHostBuffer(
+              name, size, vk::BufferUsageFlagBits::eTransferDst, {});
+          texture_cache.GetImage(id).Download(copies, readback.buffer, 0,
+                                              readback.size);
+          HostReadBarrier(readback.buffer, readback.size,
+                          vk::PipelineStageFlagBits::eTransfer,
+                          vk::AccessFlagBits::eTransferWrite);
+          scheduler.Finish();
+          auto words = ReadBuffer(name, readback, size / sizeof(uint32_t));
+          DestroyBuffer(&readback);
+          return words;
+        };
+        const auto bind = [&](auto desc) {
+          const auto id = texture_cache.FindImage(desc);
+          (void)texture_cache.FindDepthTarget(id, desc);
+          return id;
+        };
+        write_stencil(pattern);
+        const auto mipped = tiled_desc({2, 1});
+        const auto layered = tiled_desc({1, 2});
+        const auto mipped_id = bind(mipped);
+        const auto written = read_stencil(mipped_id, {2, 1});
+        write_stencil(std::vector<uint8_t>(stencil_size, newer_guest_stencil));
+        texture_cache.MarkGpuWritten(mipped_id);
+        const auto layered_id = bind(layered);
+        Require(name, "tiled stencil source replaced",
+                layered_id != mipped_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, mipped_id),
+                "the request with more layers kept the tiled depth-stencil source");
+        const auto mipped_again_id = bind(mipped);
+        const auto again = read_stencil(mipped_again_id, {2, 1});
+        Require(name, "tiled stencil written back",
+                mipped_again_id != layered_id && again == written,
+                "a replaced tiled depth image lost its GPU-written stencil");
+        write_stencil(std::vector<uint8_t>(stencil_size, newer_guest_stencil));
+        texture_cache.MarkGpuWritten(mipped_again_id);
+        auto color = mipped;
+        color.type = BindingType::RenderTarget;
+        color.info.pixel_format = vk::Format::eR32Sfloat;
+        color.info.stencil = {};
+        color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        const auto color_id = texture_cache.FindImage(color);
+        const auto after_color_id = bind(mipped);
+        const auto after_color = read_stencil(after_color_id, {2, 1});
+        Require(name, "stencil of a depth image replaced by a color image",
+                color_id != mipped_again_id && after_color_id != color_id &&
+                    after_color == written,
+                "a depth image replaced by a color image lost its GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, after_color_id);
+      }
+      {
+        constexpr uint64_t depth_offset = 0x4bdc000;
+        constexpr uint64_t stencil_offset = 0x4bde000;
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        const auto multisample_desc = [&](uint32_t layers) {
+          constexpr uint32_t samples = 2;
+          const uint64_t stored = uint64_t{2} * samples * layers;
+          auto desc = MakeLinearDesc(
+              base + depth_offset, stored * sizeof(float),
+              vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
+              Prospero::ImageType::kColor2D, {2, 1, 1}, layers, sizeof(float),
+              samples);
+          desc.type = BindingType::DepthTarget;
+          desc.info.stencil = {base + stencil_offset, stored};
+          desc.view_info.aspect = depth_stencil;
+          return desc;
+        };
+        auto single = multisample_desc(1);
+        auto array = multisample_desc(2);
+        const auto single_id = texture_cache.FindImage(single);
+        (void)texture_cache.FindDepthTarget(single_id, single);
+        texture_cache.MarkGpuWritten(single_id);
+        const auto array_id = texture_cache.FindImage(array);
+        const auto plane_id = texture_cache.FindImageFromRange(
+            array.info.stencil.address, array.info.stencil.size, false);
+        Require(name, "multisample stencil source replaced",
+                array_id != single_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, single_id) &&
+                    texture_cache.GetImage(array_id).backing.samples == 2 &&
+                    plane_id &&
+                    texture_cache.GetImage(plane_id).depth_id == array_id &&
+                    texture_cache.GetImage(plane_id).IsGpuModified(),
+                "a replaced multisample depth image lost its GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, array_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bdb000;
+        constexpr uint32_t written = 0xd4d4d4d4u;
+        std::memset(memory + offset, 0, 4 * sizeof(uint32_t));
+        auto queued = MakeLinearDesc(
+            base + offset, 3 * sizeof(uint32_t), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(uint32_t), 1);
+        queued.info.resources = {2, 1};
+        queued.info.mip_layout[0] = {0, 2 * sizeof(uint32_t), 2, 1};
+        queued.info.mip_layout[1] = {2 * sizeof(uint32_t), sizeof(uint32_t), 1, 1};
+        queued.view_info.level_count = 2;
+        const auto queued_id = texture_cache.FindImage(queued);
+        (void)texture_cache.FindTexture(queued_id, queued);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(written);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), queued_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 2, 0, 1}, clear);
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
+        TextureCacheTestAccess::TrackDownload(texture_cache, queued_id);
+        auto requested = queued;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, 2};
+        requested.info.mip_layout = {};
+        requested.info.UpdateSize();
+        requested.view_info.level_count = 1;
+        const auto requested_id = texture_cache.FindImage(requested);
+        texture_cache.ProcessDownloadImages();
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+        scheduler.Finish();
+        uint32_t guest = 0;
+        std::memcpy(&guest, memory + offset, sizeof(guest));
+        Require(name, "queued readback of a retired image",
+                !TextureCacheTestAccess::Contains(texture_cache, queued_id) &&
+                    guest == written,
+                "retiring an image dropped its queued write to guest memory");
+        TextureCacheTestAccess::DeleteImage(texture_cache, requested_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bda000;
+        constexpr std::array<float, 4> depths{0.25f, 0.5f, 0.75f, 1.f};
+        std::memcpy(memory + offset, depths.data(), sizeof(depths));
+        auto cached = MakeLinearDesc(
+            base + offset, 3 * sizeof(float), vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(float), 1);
+        cached.type = BindingType::DepthTarget;
+        cached.info.resources = {2, 1};
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        cached.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        cached.view_info.level_count = 2;
+        const auto cached_id = texture_cache.FindImage(cached);
+        Require(name, "guest-current retire source",
+                !texture_cache.GetImage(cached_id).IsGpuModified(),
+                "the depth source was GPU-modified");
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, 2};
+        requested.info.UpdateSize();
+        const auto requested_id =
+            TextureCacheTestAccess::InsertImage(texture_cache, requested.info);
+        Require(name, "guest-current retirement",
+                TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, requested_id, cached_id) &&
+                    !TextureCacheTestAccess::Contains(texture_cache, cached_id),
+                "a guest-current source was not retired through guest memory");
+        TextureCacheTestAccess::DeleteImage(texture_cache, requested_id);
+      }
+      const auto linear_d32 = [](uint64_t address, uint64_t size,
+                                 uint32_t levels, uint32_t layers) {
+        auto desc = MakeLinearDesc(address, size, vk::Format::eD32Sfloat,
+                                   Prospero::BufferFormat::k32Float,
+                                   Prospero::ImageType::kColor2D, {2, 1, 1},
+                                   layers, sizeof(float), 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.resources.levels = levels;
+        desc.view_info.format = vk::Format::eD32Sfloat;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        desc.view_info.level_count = levels;
+        desc.view_info.layer_count = layers;
+        desc.view_info.type = layers > 1 ? vk::ImageViewType::e2DArray
+                                         : vk::ImageViewType::e2D;
+        return desc;
+      };
+      const auto depth_texels = [](float first, float second) {
+        return std::vector<u32>{std::bit_cast<u32>(first),
+                                std::bit_cast<u32>(second)};
+      };
+      constexpr uint32_t depth_array_layers = 4;
+      constexpr std::array<float, 2 * depth_array_layers> depth_guest{
+          0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+      {
+        constexpr uint64_t offset = 0x4ba0000;
+        constexpr std::array<float, 2> mip_clears{0.0625f, 0.9375f};
+        constexpr float layer_clear = 0.3125f;
+        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        auto cached = linear_d32(base + offset, 3 * sizeof(float), 2, 1);
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        auto requested =
+            linear_d32(base + offset, sizeof(depth_guest), 1, depth_array_layers);
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(before, cached);
+        for (uint32_t mip = 0; mip < mip_clears.size(); ++mip) {
+          vk::ClearValue clear{};
+          clear.depthStencil.depth = mip_clears[mip];
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eDepth, mip, 1, 0, 1}, clear);
+        }
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "depth layer growth",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "insufficient depth backing was retained");
+        (void)texture_cache.FindDepthTarget(after, requested);
+        Require(name, "depth layer growth contents",
+                ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 0) ==
+                        depth_texels(mip_clears[0], mip_clears[0]) &&
+                    ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 1) ==
+                        depth_texels(mip_clears[1], depth_guest[3]) &&
+                    ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 3) ==
+                        depth_texels(depth_guest[6], depth_guest[7]),
+                "lost a GPU-only depth mip or failed to initialize the added layers");
+        vk::ClearValue clear{};
+        clear.depthStencil.depth = layer_clear;
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), after,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 1, 1}, clear);
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(restored, cached);
+        Require(name, "depth mip round trip",
+                ReadCachedTexel(name, context, restored, {}, {1, 1, 1}, 0, 1) ==
+                    std::vector<u32>{std::bit_cast<u32>(layer_clear)},
+                "retiring the depth array lost GPU-written guest bytes");
+      }
+      {
+        constexpr uint64_t offset = 0x4bc0000;
+        constexpr uint64_t htile_address = base + offset + 0x800;
+        constexpr std::array<float, 2> mip_clears{0.0625f, 0.9375f};
+        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        auto cached = linear_d32(base + offset, 3 * sizeof(float), 2, 1);
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        cached.info.metadata.kind = ImageMetadataKind::Htile;
+        cached.info.metadata.range = {htile_address, 0x200};
+        cached.info.htile_initial_clear = true;
+        auto sampled = MakeLinearDesc(
+            base + offset, sizeof(depth_guest), vk::Format::eR32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, depth_array_layers, sizeof(float), 1);
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(before, cached);
+        for (uint32_t mip = 0; mip < mip_clears.size(); ++mip) {
+          vk::ClearValue clear{};
+          clear.depthStencil.depth = mip_clears[mip];
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eDepth, mip, 1, 0, 1}, clear);
+        }
+        Require(name, "HTile slice consumed before growth",
+                texture_cache.TouchMeta(htile_address, 0, false),
+                "the depth target registered no HTile clear state");
+        const auto grown = texture_cache.FindImage(sampled);
+        Require(name, "sampled depth growth over a dropped mip",
+                grown != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(grown).backing.format ==
+                        vk::Format::eD32Sfloat &&
+                    texture_cache.GetImage(grown).info.resources ==
+                        sampled.info.resources &&
+                    !texture_cache.IsMetaCleared(htile_address, 0) &&
+                    texture_cache.IsMetaCleared(htile_address, 1),
+                "the grown depth array lost its HTile clear state");
+        Require(name, "sampled depth growth contents",
+                texture_cache.FindTexture(grown, sampled) != nullptr &&
+                    ReadCachedTexel(name, context, grown, {}, {2, 1, 1}, 0) ==
+                        depth_texels(mip_clears[0], mip_clears[0]) &&
+                    ReadCachedTexel(name, context, grown, {}, {2, 1, 1}, 1) ==
+                        depth_texels(mip_clears[1], depth_guest[3]) &&
+                    ReadCachedTexel(name, context, grown, {}, {2, 1, 1}, 3) ==
+                        depth_texels(depth_guest[6], depth_guest[7]),
+                "the grown depth array lost a GPU-only mip or skipped guest memory");
+      }
+      {
+        constexpr uint64_t offset = 0x4bf0000;
+        constexpr uint64_t other_offset = 0x4bf1000;
+        constexpr uint64_t htile_address = base + offset + 0xc00;
+        constexpr std::array<float, 2> mip_clears{0.1875f, 0.8125f};
+        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        auto cached = linear_d32(base + offset, 3 * sizeof(float), 2, 1);
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        cached.info.metadata.kind = ImageMetadataKind::Htile;
+        cached.info.metadata.range = {htile_address, 0x200};
+        cached.info.htile_initial_clear = true;
+        auto other = linear_d32(base + other_offset, 3 * sizeof(float), 2, 1);
+        other.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        other.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        other.info.metadata.kind = ImageMetadataKind::Htile;
+        other.info.metadata.range = {htile_address, 0x200};
+        other.info.htile_initial_clear = true;
+        auto sampled = MakeLinearDesc(
+            base + offset, sizeof(depth_guest), vk::Format::eR32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, depth_array_layers, sizeof(float), 1);
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(before, cached);
+        const auto other_id = texture_cache.FindImage(other);
+        (void)texture_cache.FindDepthTarget(other_id, other);
+        for (uint32_t mip = 0; mip < mip_clears.size(); ++mip) {
+          vk::ClearValue clear{};
+          clear.depthStencil.depth = mip_clears[mip];
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eDepth, mip, 1, 0, 1}, clear);
+        }
+        (void)texture_cache.TouchMeta(htile_address, 0, true);
+        Require(name, "HTile range shared by two depth targets",
+                other_id && other_id != before &&
+                    TextureCacheTestAccess::MetaOwner(texture_cache,
+                                                      htile_address) ==
+                        other_id &&
+                    texture_cache.IsMetaCleared(htile_address, 0),
+                "the second depth target did not own the HTile clear state");
+        const auto grown = texture_cache.FindImage(sampled);
+        Require(name, "sampled depth growth kept the other HTile owner",
+                grown != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    TextureCacheTestAccess::MetaOwner(texture_cache,
+                                                      htile_address) ==
+                        other_id,
+                "the grown depth array took the HTile clears of another owner");
+        TextureCacheTestAccess::DeleteImage(texture_cache, grown);
+        TextureCacheTestAccess::DeleteImage(texture_cache, other_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bb0000;
+        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        auto cached = linear_d32(base + offset, 2 * sizeof(float), 1, 1);
+        auto requested =
+            linear_d32(base + offset, sizeof(depth_guest), 1, depth_array_layers);
+        const auto before = texture_cache.FindImage(cached);
+        texture_cache.UpdateImage(before);
+        Require(name, "guest-only depth source",
+                !texture_cache.GetImage(before).IsGpuModified(),
+                "the guest-only depth source was GPU-modified before growth");
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "guest-only depth layer growth",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before),
+                "insufficient depth backing was retained");
+        (void)texture_cache.FindDepthTarget(after, requested);
+        Require(name, "guest-only depth layer contents",
+                ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 3) ==
+                    depth_texels(depth_guest[6], depth_guest[7]),
+                "the added depth layers were never initialized from guest memory");
+      }
 
       auto sampled =
           MakeLinearDesc(base, sizeof(initial), vk::Format::eR8G8B8A8Srgb,
@@ -8057,22 +8937,6 @@ public:
                       vk::Extent3D{9, 1, 1},
               "a smaller render area replaced its compatible larger backing");
 
-      const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
-                                       vk::PipelineStageFlags source_stage,
-                                       vk::AccessFlags source_access) {
-        vk::BufferMemoryBarrier barrier{};
-        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
-        barrier.srcAccessMask = source_access;
-        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.buffer = buffer;
-        barrier.offset = 0;
-        barrier.size = size;
-        scheduler.Current().Handle().pipelineBarrier(
-            source_stage, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
-            &barrier, 0, nullptr);
-      };
       const auto TransferReadBarrier = [&](vk::Buffer buffer, uint64_t size) {
         vk::BufferMemoryBarrier barrier{};
         barrier.sType = vk::StructureType::eBufferMemoryBarrier;
@@ -55419,10 +56283,12 @@ void CheckDepthTargetFootprints() {
               IsSupportedDepthPlaneReadback(compressed_stencil),
           "stencil metadata incorrectly blocked independent depth-plane "
           "readback");
-  Require("DepthTargetFootprints", "lexicographic subresource comparison",
-          ImageSubresources{2, 1} > ImageSubresources{1, 4} &&
-              ImageSubresources{1, 4} < ImageSubresources{2, 1},
-          "subresource ordering diverged from required overlap semantics");
+  Require("DepthTargetFootprints", "subresource containment",
+          ImageSubresources{2, 4}.Contains(ImageSubresources{2, 1}) &&
+              ImageSubresources{2, 4}.Contains(ImageSubresources{1, 4}) &&
+              !ImageSubresources{2, 1}.Contains(ImageSubresources{1, 4}) &&
+              !ImageSubresources{1, 4}.Contains(ImageSubresources{2, 1}),
+          "a backing must cover both the requested levels and layers");
   struct TransferPlaneCase {
     const char *name;
     vk::Format attachment;

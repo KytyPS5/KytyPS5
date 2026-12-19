@@ -92,6 +92,15 @@ void ImageEdges::LandReadBack(uint8_t* bytes) {
 	std::scoped_lock lock {m_mutex};
 	const auto       range = m_read_backs.front().range;
 	m_read_backs.pop_front();
+	struct Overlap {
+		uint8_t*       expected = nullptr;
+		const uint8_t* guest    = nullptr;
+		uint8_t*       written  = nullptr;
+		uint64_t       size     = 0;
+	};
+	std::vector<Overlap>          overlaps;
+	std::map<uint64_t, PageBytes> pages;
+
 	const auto last = m_edges.lower_bound(range.End());
 	for (auto entry = m_edges.lower_bound(Common::AlignDown(range.address, TRACKER_PAGE_SIZE));
 	     entry != last; ++entry) {
@@ -101,15 +110,26 @@ void ImageEdges::LandReadBack(uint8_t* bytes) {
 		if (!edge.gpu_modified || begin >= end) {
 			continue;
 		}
-		PageBytes guest;
-		ReadGuest(begin, guest.data(), end - begin);
-		auto* expected = edge.expected.data() + (begin - entry->first);
-		auto* written  = bytes + (begin - range.address);
-		for (uint64_t i = 0; i < end - begin; i++) {
-			if (guest[i] == expected[i]) {
-				expected[i] = written[i];
-			} else {
-				written[i] = guest[i];
+		const auto address       = Common::AlignDown(begin, TRACKER_PAGE_SIZE);
+		const auto [page, added] = pages.try_emplace(address);
+		if (added) {
+			ReadGuest(address, page->second.data(), page->second.size());
+		}
+		overlaps.push_back({edge.expected.data() + (begin - entry->first),
+		                    page->second.data() + (begin - address),
+		                    bytes + (begin - range.address), end - begin});
+	}
+	for (const auto& overlap: overlaps) {
+		for (uint64_t i = 0; i < overlap.size; i++) {
+			if (overlap.guest[i] != overlap.expected[i]) {
+				overlap.written[i] = overlap.guest[i];
+			}
+		}
+	}
+	for (const auto& overlap: overlaps) {
+		for (uint64_t i = 0; i < overlap.size; i++) {
+			if (overlap.guest[i] == overlap.expected[i]) {
+				overlap.expected[i] = overlap.written[i];
 			}
 		}
 	}

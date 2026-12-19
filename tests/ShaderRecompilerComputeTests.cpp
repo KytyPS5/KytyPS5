@@ -12484,6 +12484,34 @@ public:
       Require(name, "readback inside one page",
               ReadCachedTexel(name, context, paged) == std::vector<u32>{9u},
               "the readback of an image inside one page replaced its newer GPU texels");
+
+      auto lower = linear_desc(base + 0xa800, 1024, 1);
+      auto upper = linear_desc(base + 0xb600, 256, 1);
+      const auto refreshed = textures.FindImage(lower);
+      (void)textures.FindTexture(refreshed, lower);
+      const auto stale = textures.FindImage(upper);
+      (void)textures.FindTexture(stale, upper);
+      fill(refreshed, 7u);
+      fill(stale, 7u);
+      textures.InvalidateMemory(base + 0xbff0, sizeof(u32));
+      constexpr u32 shared = 0xbbbbbbbbu;
+      Libs::LibKernel::Memory::WriteBacking(base + 0xb600, &shared, sizeof(shared));
+      textures.UpdateImage(refreshed);
+      fill(refreshed, 7u);
+      TextureCacheTestAccess::TrackDownload(textures, refreshed);
+      textures.ProcessDownloadImages();
+      fill(refreshed, 9u);
+      textures.InvalidateMemory(base + 0xbff0, sizeof(u32));
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      textures.UpdateImage(refreshed);
+      textures.UpdateImage(stale);
+      Require(name, "readback over two images' untracked edges",
+              TextureCacheTestAccess::Contains(textures, refreshed) &&
+                  ReadCachedTexel(name, context, refreshed, {896, 0, 0}) ==
+                      std::vector<u32>{9u} &&
+                  ReadCachedTexel(name, context, stale) == std::vector<u32>{shared},
+              "a guest write one image had not seen yet replaced the other's newer GPU texels");
       gpu_write(7u);
       textures.InvalidateMemory(base + 0x10, sizeof(u32));
       constexpr u32 unsaved = 0x77777777u;

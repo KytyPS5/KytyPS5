@@ -363,21 +363,22 @@ static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideb
 
 	size_t offset = AJM_SIDEBAND_RESULT_SIZE;
 
-	if ((flags & AJM_FLAG_RUN_GET_CODEC_INFO) != 0 && decoder != nullptr) {
-		const auto codec_info_size = decoder->CodecInfoSize();
-		if (offset + codec_info_size <= sideband_output_size) {
-			decoder->WriteCodecInfo(static_cast<uint8_t*>(sideband_output) + offset,
-			                        sideband_output_size - offset, decode_result);
-			offset += codec_info_size;
-		}
+	if ((flags & AJM_FLAG_SIDEBAND_STREAM) != 0 &&
+	    offset + AJM_SIDEBAND_STREAM_SIZE <= sideband_output_size) {
+		auto* stream =
+		    reinterpret_cast<AjmSidebandStream*>(static_cast<uint8_t*>(sideband_output) + offset);
+		stream->size_consumed         = AjmClampInt32(decode_result.input_consumed);
+		stream->size_produced         = AjmClampInt32(decode_result.output_written);
+		stream->total_decoded_samples = decode_result.total_decoded_samples;
+		offset += AJM_SIDEBAND_STREAM_SIZE;
 	}
 
-	if ((flags & AJM_FLAG_SIDEBAND_RESAMPLE_INFO) != 0 &&
-	    offset + AJM_SIDEBAND_RESAMPLE_INFO_SIZE <= sideband_output_size) {
-		auto* info = reinterpret_cast<AjmSidebandResampleInfo*>(
-		    static_cast<uint8_t*>(sideband_output) + offset);
-		*info = decode_result.resample_info;
-		offset += AJM_SIDEBAND_RESAMPLE_INFO_SIZE;
+	if ((flags & AJM_FLAG_SIDEBAND_FORMAT) != 0 &&
+	    offset + AJM_SIDEBAND_FORMAT_SIZE <= sideband_output_size) {
+		auto* format =
+		    reinterpret_cast<AjmSidebandFormat*>(static_cast<uint8_t*>(sideband_output) + offset);
+		*format = decode_result.format;
+		offset += AJM_SIDEBAND_FORMAT_SIZE;
 	}
 
 	if ((flags & AJM_FLAG_SIDEBAND_GAPLESS) != 0 &&
@@ -390,22 +391,21 @@ static void AjmWriteSideband(uint64_t flags, void* sideband_output, size_t sideb
 		offset += AJM_SIDEBAND_GAPLESS_SIZE;
 	}
 
-	if ((flags & AJM_FLAG_SIDEBAND_FORMAT) != 0 &&
-	    offset + AJM_SIDEBAND_FORMAT_SIZE <= sideband_output_size) {
-		auto* format =
-		    reinterpret_cast<AjmSidebandFormat*>(static_cast<uint8_t*>(sideband_output) + offset);
-		*format = decode_result.format;
-		offset += AJM_SIDEBAND_FORMAT_SIZE;
+	if ((flags & AJM_FLAG_SIDEBAND_RESAMPLE_INFO) != 0 &&
+	    offset + AJM_SIDEBAND_RESAMPLE_INFO_SIZE <= sideband_output_size) {
+		auto* info = reinterpret_cast<AjmSidebandResampleInfo*>(
+		    static_cast<uint8_t*>(sideband_output) + offset);
+		*info = decode_result.resample_info;
+		offset += AJM_SIDEBAND_RESAMPLE_INFO_SIZE;
 	}
 
-	if ((flags & AJM_FLAG_SIDEBAND_STREAM) != 0 &&
-	    offset + AJM_SIDEBAND_STREAM_SIZE <= sideband_output_size) {
-		auto* stream =
-		    reinterpret_cast<AjmSidebandStream*>(static_cast<uint8_t*>(sideband_output) + offset);
-		stream->size_consumed         = AjmClampInt32(decode_result.input_consumed);
-		stream->size_produced         = AjmClampInt32(decode_result.output_written);
-		stream->total_decoded_samples = decode_result.total_decoded_samples;
-		offset += AJM_SIDEBAND_STREAM_SIZE;
+	if ((flags & AJM_FLAG_RUN_GET_CODEC_INFO) != 0 && decoder != nullptr) {
+		const auto codec_info_size = decoder->CodecInfoSize();
+		if (offset + codec_info_size <= sideband_output_size) {
+			decoder->WriteCodecInfo(static_cast<uint8_t*>(sideband_output) + offset,
+			                        sideband_output_size - offset, decode_result);
+			offset += codec_info_size;
+		}
 	}
 
 	if ((flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0 &&

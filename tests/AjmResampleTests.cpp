@@ -287,6 +287,53 @@ void UnbufferedAndSplit(const std::vector<uint8_t>& packet) {
 	      "split buffers retain PCM across jobs");
 }
 
+void RunResultLayout(const std::vector<uint8_t>& packet) {
+	struct {
+		AjmSidebandResult           result;
+		AjmSidebandStream           stream;
+		AjmSidebandFormat           format;
+		AjmSidebandGaplessDecode    gapless;
+		AjmSidebandResampleInfo     resample;
+		AjmSidebandDecOpusCodecInfo codec;
+		AjmSidebandMFrame           frames;
+	} all {};
+	constexpr uint64_t stream_and_format = AJM_FLAG_SIDEBAND_STREAM | AJM_FLAG_SIDEBAND_FORMAT;
+	constexpr uint64_t every_block = stream_and_format | AJM_FLAG_SIDEBAND_GAPLESS |
+	                                 AJM_FLAG_SIDEBAND_RESAMPLE_INFO | AJM_FLAG_RUN_GET_CODEC_INFO |
+	                                 AJM_FLAG_RUN_MULTIPLE_FRAMES;
+	const auto consumed = static_cast<int>(packet.size());
+	std::array<uint8_t, 1920> pcm;
+
+	Fixture f;
+	f.Gapless(2000, 0);
+	f.Parameters(1, 1);
+	AjmBatchJobRun(f.Batch(), f.instance, every_block, packet.data(), packet.size(), pcm.data(),
+	               pcm.size(), &all, sizeof(all));
+	Check(all.stream.size_consumed == consumed && all.stream.size_produced == 1920 &&
+	          all.stream.total_decoded_samples == 960,
+	      "stream info follows the result");
+	Check(all.format.channel_num == 1 && all.format.sampling_frequency == 48000,
+	      "format follows the stream info");
+	Check(all.gapless.total_samples == 1040, "gapless info follows the format");
+	Check(all.resample.ratio == 1.0f, "resample info follows the gapless info");
+	Check(all.codec.frames_per_packet == 1 && all.frames.num_frames == 1,
+	      "codec info and frame count are the last blocks");
+
+	struct {
+		AjmSidebandResult result;
+		AjmSidebandStream stream;
+		AjmSidebandFormat format;
+	} split {};
+	Fixture   g(1, AjmSampleEncoding::S16, 0);
+	AjmBuffer input {const_cast<uint8_t*>(packet.data()), packet.size()};
+	AjmBuffer output {pcm.data(), pcm.size()};
+	AjmBatchJobRunSplit(g.Batch(), g.instance, stream_and_format, &input, 1, &output, 1, &split,
+	                    sizeof(split));
+	Check(split.stream.size_consumed == consumed && split.stream.size_produced == 1920 &&
+	          split.format.channel_num == 1,
+	      "split run writes the stream info before the format");
+}
+
 void FormatChangeRequiresReset() {
 	Fixture f(2);
 	f.Parameters(1, 1);
@@ -466,6 +513,7 @@ int main(int argc, char** argv) {
 	}
 	RatesAndControls(packet);
 	UnbufferedAndSplit(packet);
+	RunResultLayout(packet);
 	ChunkedRates(Encode(1, 6), 5328, 312);
 	LoopBoundaries();
 	FormatChangeRequiresReset();

@@ -15565,6 +15565,10 @@ public:
       uint32_t extent;
     };
     constexpr std::array targets{Target{0, 64}, Target{0x8000, 16}};
+    constexpr std::array<uint64_t, 2> overlap_offsets{0xa000, 0xa800};
+    constexpr uint64_t overlap_bytes = 1024 * sizeof(uint32_t);
+    constexpr uint64_t edge_offset = 0xd800;
+    constexpr uint32_t guest_written = 0x13572468u;
     EnsureRuntimeContext();
     int64_t physical = -1;
     Require(name, "allocate",
@@ -15601,10 +15605,52 @@ public:
                 "failed to write the image");
         textures.InvalidateMemory(first_base + target.offset + bytes, sizeof(uint32_t));
       }
+      std::array<ImageId, 2> overlapping{};
+      for (u32 index = 0; index < overlapping.size(); ++index) {
+        auto desc = MakeLinearDesc(first_base + overlap_offsets[index], overlap_bytes,
+                                   vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {1024, 1, 1}, 1, 4, 1);
+        overlapping[index] = textures.FindImage(desc);
+        (void)textures.FindTexture(overlapping[index], desc);
+      }
+      for (const auto &[index, texel] :
+           {std::pair{0u, 7u}, std::pair{1u, 9u}, std::pair{0u, 11u}}) {
+        Require(name, "overlapping images",
+                TextureCacheTestAccess::Contains(textures, overlapping[index]),
+                "the cache kept only one of two overlapping images");
+        vk::ClearValue clear{};
+        clear.color.uint32 = std::array{texel, 0u, 0u, 0u};
+        TextureCacheTestAccess::ClearImage(textures, context.GetCommandScheduler().Current(),
+                                           overlapping[index],
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        textures.MarkGpuWritten(overlapping[index]);
+      }
+      auto edge = MakeLinearDesc(first_base + edge_offset, 2048 * sizeof(uint32_t),
+                                 vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                 Prospero::ImageType::kColor2D, {2048, 1, 1}, 1, 4, 1);
+      const auto edge_image = textures.FindImage(edge);
+      (void)textures.FindTexture(edge_image, edge);
+      textures.MarkGpuWritten(edge_image);
+      textures.InvalidateMemory(Common::AlignDown(first_base + edge_offset, TRACKER_PAGE_SIZE),
+                                sizeof(uint32_t));
+      LibKernel::Memory::WriteBacking(first_base + edge_offset, &guest_written,
+                                      sizeof(guest_written));
     });
     Require(name, "unmap", LibKernel::Memory::KernelMunmap(first_base, size) == 0,
             "the first mapping was not released");
     map(second_base);
+    const auto read = [&](uint64_t offset) {
+      uint32_t value = 0;
+      std::memcpy(&value, reinterpret_cast<void *>(second_base + offset), sizeof(value));
+      return value;
+    };
+    const auto shared_texel = read(overlap_offsets[1]);
+    const auto last_texel = read(overlap_offsets[0] + overlap_bytes);
+    Require(name, "overlapping images after the unmap", shared_texel == 11u && last_texel == 9u,
+            fmt::format("the shared texel holds {} and the one behind it {}", shared_texel,
+                        last_texel));
+    Require(name, "guest write on an untracked edge", read(edge_offset) == guest_written,
+            fmt::format("the unmap left {:08x} in place of the guest's write", read(edge_offset)));
     for (const auto &target : targets) {
       uint32_t value = 0;
       std::memcpy(&value, reinterpret_cast<void *>(second_base + target.offset), sizeof(value));

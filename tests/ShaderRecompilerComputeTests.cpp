@@ -12316,6 +12316,90 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckEvictedImageRebind() {
+    constexpr const char *name = "EvictedImageRebind";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                0, &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                              direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "image allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      const auto draw_and_evict = [&](uint64_t address, u32 texel) {
+        auto desc = MakeLinearDesc(address, 4 * sizeof(u32), vk::Format::eR32Uint,
+                                   Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                                   {4, 1, 1}, 1, 4, 1);
+        const auto id = textures.FindImage(desc);
+        (void)textures.FindTexture(id, desc);
+        vk::ClearColorValue clear{};
+        clear.uint32[0] = texel;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                                           vk::ClearValue{clear});
+        TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 81, 0);
+        textures.RunGarbageCollector();
+        return desc;
+      };
+      auto image_desc = draw_and_evict(base, 7u);
+      const auto image = textures.FindImage(image_desc);
+      (void)textures.FindTexture(image, image_desc);
+      Require(name, "image", ReadCachedTexel(name, context, image) == std::vector<u32>{7u},
+              "an image bound again after its eviction lost its GPU texels");
+
+      for (const uint64_t size : {uint64_t{4 * sizeof(u32)}, uint64_t{0x8000}}) {
+        const uint64_t words = base + size;
+        const auto texel = static_cast<u32>(size);
+        (void)draw_and_evict(words, texel);
+        const auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(words, size, false);
+        Require(name, "buffer owner", buffer != nullptr, "the evicted range has no buffer");
+        auto readback =
+            CreateHostBuffer(name, sizeof(u32), vk::BufferUsageFlagBits::eTransferDst, {});
+        scheduler.Current().EndRendering();
+        vk::BufferMemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = readback.buffer;
+        barrier.size = readback.size;
+        const vk::BufferCopy copy{offset, 0, sizeof(u32)};
+        scheduler.Current().Handle().copyBuffer(buffer->Handle(), readback.buffer, 1, &copy);
+        scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                                     vk::PipelineStageFlagBits::eHost, {}, 0,
+                                                     nullptr, 1, &barrier, 0, nullptr);
+        scheduler.Finish();
+        Require(name, size == 0x8000 ? "buffer" : "small buffer",
+                ReadBuffer(name, readback, 1) == std::vector<u32>{texel},
+                "a buffer over an evicted image lost its GPU texels");
+        DestroyBuffer(&readback);
+      }
+      scheduler.DrainPriorityOperations();
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                  allocation_size) == 0,
+            "image allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A CPU write beside an image untracks the tracker page it shares with the image's head or
   // tail. A guest write to the image's bytes there refreshes the image when it is tracked again,
   // also once both edges are untracked, and keeps the GC from writing the image back over them.
@@ -58865,6 +58949,11 @@ int main(int argc, char **argv) {
     vulkan.CheckMsaaStorageClear();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--evicted-rebind-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedImageRebind();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckImageEdgeWrites();
@@ -59929,6 +60018,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckEvictedImageRebind();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();

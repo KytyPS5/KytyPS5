@@ -1939,6 +1939,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicted) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
+			m_write_back_count.store(m_write_backs.size(), std::memory_order_release);
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
@@ -1950,15 +1951,20 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicted) {
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
+			m_write_back_count.store(m_write_backs.size(), std::memory_order_release);
 		}
 	});
 	return true;
 }
 
-uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
-	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
-	uint64_t   tick  = 0;
+uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size, bool whole_pages) {
+	if (m_write_back_count.load(std::memory_order_acquire) == 0) {
+		return 0;
+	}
+	const auto alignment = whole_pages ? TRACKER_PAGE_SIZE : 1;
+	const auto begin     = Common::AlignDown(address, alignment);
+	const auto end       = Common::AlignUp(address + size, alignment);
+	uint64_t   tick      = 0;
 
 	std::scoped_lock write_back_lock {m_write_back_mutex};
 	for (const auto& write_back: m_write_backs) {

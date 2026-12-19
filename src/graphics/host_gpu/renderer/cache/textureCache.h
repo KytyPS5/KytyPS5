@@ -85,6 +85,7 @@ public:
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	void               DropEvictedClears(uint64_t address, uint64_t size);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -101,6 +102,12 @@ private:
 		std::bitset<8192> clear_mask;
 		// The depth image that last acquired this HTile range.
 		ImageId owner;
+	};
+
+	struct EvictedClear {
+		GuestRange        depth;
+		GuestRange        htile;
+		std::bitset<8192> clear_mask;
 	};
 
 	struct OverlapResult {
@@ -215,6 +222,8 @@ private:
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
 	void                      FreeImage(ImageId id);
+	void                      KeepEvictedClear(ImageId id);
+	void                      EraseEvictedClears(const GuestRange& htile);
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -279,6 +288,7 @@ private:
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::map<uint64_t, EvictedClear>                  m_evicted_clears;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

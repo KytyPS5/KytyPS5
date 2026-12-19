@@ -12316,6 +12316,144 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckEvictedHtileState() {
+    constexpr const char *name = "EvictedHtileState";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x20000;
+    constexpr uint64_t htile = base + 0x10000;
+    constexpr uint64_t htile_size = 0x80;
+    constexpr uint32_t extent = 16;
+    constexpr uint64_t depth_bytes = uint64_t{extent} * extent * sizeof(float);
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+                &direct_offset) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                         direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "depth allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      const auto depth_desc = [&](uint64_t address) {
+        auto desc = MakeLinearDesc(address, depth_bytes, vk::Format::eD32Sfloat,
+                                   Prospero::BufferFormat::k32Float,
+                                   Prospero::ImageType::kColor2D, {extent, extent, 1}, 1, 4, 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {htile, htile_size};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto bind = [&](uint64_t address) {
+        auto desc = depth_desc(address);
+        const auto id = textures.FindImage(desc);
+        (void)textures.FindDepthTarget(id, desc);
+        return id;
+      };
+      const auto draw_and_evict = [&](bool guest_write = false) {
+        const auto id = bind(base);
+        Require(name, "consumed clear", textures.TouchMeta(htile, 0, false),
+                "the bound depth image has no clear state");
+        if (guest_write) {
+          textures.InvalidateMemory(base, sizeof(u32));
+        }
+        TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 17, 0);
+        textures.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "eviction", !TextureCacheTestAccess::Contains(textures, id),
+                "the GC kept the idle depth image");
+        Require(name, "evicted HTile", !textures.IsMeta(htile),
+                "the HTile of an evicted depth image still takes compute clears");
+      };
+      (void)bind(base);
+      Require(name, "first bind", textures.IsMetaCleared(htile, 0),
+              "a new depth image did not start cleared");
+      draw_and_evict();
+      (void)bind(base);
+      Require(name, "bind after an eviction", !textures.IsMetaCleared(htile, 0),
+              "an evicted depth image came back cleared");
+      draw_and_evict();
+      textures.InvalidateMemoryFromGPU(base, depth_bytes);
+      textures.InvalidateMemory(base, sizeof(u32));
+      (void)bind(base);
+      Require(name, "bind after a depth write", !textures.IsMetaCleared(htile, 0),
+              "a write to the memory of an evicted depth image brought its clear back");
+      draw_and_evict(true);
+      (void)bind(base);
+      Require(name, "bind after a depth write and an eviction", !textures.IsMetaCleared(htile, 0),
+              "a depth image with newer guest bytes came back cleared");
+      draw_and_evict();
+      textures.InvalidateMemoryFromGPU(htile + htile_size / 2, sizeof(u32));
+      (void)bind(base);
+      Require(name, "bind after an HTile write", textures.IsMetaCleared(htile, 0),
+              "a GPU write to the HTile of an evicted depth image was missed");
+      draw_and_evict();
+      context.GetBufferCache().FillBuffer(htile + htile_size / 2, sizeof(u32), 0, false);
+      (void)bind(base);
+      Require(name, "bind after an HTile fill", textures.IsMetaCleared(htile, 0),
+              "a fill of the HTile of an evicted depth image was missed");
+      draw_and_evict();
+      context.GetBufferCache().CopyBuffer(htile + htile_size / 2, base + 0xc000, sizeof(u32), false,
+                                          false);
+      (void)bind(base);
+      Require(name, "bind after an HTile copy", textures.IsMetaCleared(htile, 0),
+              "a copy into the HTile of an evicted depth image was missed");
+      draw_and_evict();
+      context.UnmapMemory(base, 0x4000);
+      context.MapMemory(base, 0x4000);
+      (void)bind(base);
+      Require(name, "bind after an unmap", textures.IsMetaCleared(htile, 0),
+              "new depth memory took over the clear state of an unmapped depth image");
+      draw_and_evict();
+      auto reuse = MakeLinearDesc(htile, sizeof(u32), vk::Format::eR32Uint,
+                                  Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                                  {1, 1, 1}, 1, 4, 1);
+      const auto reused = textures.FindImage(reuse);
+      (void)bind(base);
+      Require(name, "bind after HTile memory reuse", textures.IsMetaCleared(htile, 0),
+              "an image in the HTile memory left the clear state of the evicted depth image");
+      draw_and_evict();
+      TextureCacheTestAccess::DeleteImage(textures, reused);
+      (void)bind(base);
+      Require(name, "bind after an aliased eviction", textures.IsMetaCleared(htile, 0),
+              "the clear state was kept under an image that can write the HTile memory");
+      draw_and_evict();
+      auto color = MakeLinearDesc(base + 0x4000, depth_bytes, vk::Format::eR32Uint,
+                                  Prospero::BufferFormat::k32UInt,
+                                  Prospero::ImageType::kColor2D, {extent, extent, 1}, 1, 4, 1);
+      color.info.metadata.kind = ImageMetadataKind::Dcc;
+      color.info.metadata.range = {htile, 0x1000};
+      (void)textures.FindImage(color);
+      (void)bind(base);
+      Require(name, "bind after color metadata reuse", textures.IsMetaCleared(htile, 0),
+              "color metadata in the HTile memory left the clear state of an evicted image");
+      draw_and_evict();
+      (void)bind(base + 0x8000);
+      Require(name, "other depth image", textures.IsMetaCleared(htile, 0),
+              "a depth image took over the clear state of another one");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "depth allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A CPU write beside an image untracks the tracker page it shares with the image's head or
   // tail. A guest write to the image's bytes there refreshes the image when it is tracked again,
   // also once both edges are untracked, and keeps the GC from writing the image back over them.
@@ -59533,6 +59671,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--evicted-htile-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedHtileState();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();
@@ -59889,6 +60032,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
+    vulkan.CheckEvictedHtileState();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();

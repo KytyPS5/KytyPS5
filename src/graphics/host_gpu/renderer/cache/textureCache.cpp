@@ -29,7 +29,6 @@
 #include <tuple>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
-#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -38,25 +37,6 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
-
-constexpr uint64_t PendingEdgeHash = 1;
-
-[[nodiscard]] uint64_t HeadSize(const GuestRange& range) {
-	return Common::AlignDown(range.address + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) - range.address;
-}
-
-[[nodiscard]] uint64_t TailSize(const GuestRange& range) {
-	return range.End() - Common::AlignDown(range.End(), TRACKER_PAGE_SIZE);
-}
-
-// Hashes at most one tracker page of guest backing.
-[[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
-	std::array<uint8_t, TRACKER_PAGE_SIZE> bytes;
-	if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), size)) {
-		EXIT("TextureCache: failed to hash guest backing\n");
-	}
-	return XXH3_64bits(bytes.data(), size);
-}
 
 [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
                                   vk::ClearColorValue& clear) {
@@ -286,6 +266,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
+	m_image_edges.Track(image);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		// Only the last image to acquire an HTile range releases its clear state.
 		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
@@ -313,6 +294,9 @@ void TextureCache::TouchImage(Image& image) {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
+	if (!image.IsCpuDirty()) {
+		m_image_edges.Untrack(image);
+	}
 	image.MarkMaybeCpuDirty();
 	UntrackImage(id);
 }
@@ -341,8 +325,8 @@ void TextureCache::TrackImage(ImageId id) {
 	image.track_addr     = image_begin;
 	image.track_addr_end = image_end;
 	MarkDirtyIfEdgesModified(image);
-	image.head_hash = 0;
-	image.tail_hash = 0;
+	image.ClearMaybeCpuDirty();
+	m_image_edges.Track(image);
 }
 
 void TextureCache::UntrackImage(ImageId id) {
@@ -361,61 +345,47 @@ void TextureCache::UntrackImage(ImageId id) {
 
 void TextureCache::UntrackImageHead(ImageId id) {
 	auto&      image = m_slot_images[id];
-	const auto begin = image.info.data.address;
-	if (!image.IsTracked() || begin < image.track_addr) {
+	const auto head  = ImageEdges::Head(image.info.data);
+	if (!image.IsTracked() || head.address < image.track_addr) {
 		return;
 	}
-	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
-	const auto size    = address - begin;
-	image.head_hash = image.IsReadBackPending() ? PendingEdgeHash : HashBackingMemory(begin, size);
-	image.track_addr   = address;
+	m_image_edges.Untrack(image, head);
+	image.track_addr = head.End();
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
 		MarkAsMaybeDirty(id, image);
 	}
-	if (size != 0) {
-		m_page_manager.UpdatePageWatchers<false>(begin, size);
+	if (head.size != 0) {
+		m_page_manager.UpdatePageWatchers<false>(head.address, head.size);
 	}
 }
 
 void TextureCache::UntrackImageTail(ImageId id) {
 	auto&      image = m_slot_images[id];
-	const auto end   = image.info.data.End();
-	if (!image.IsTracked() || image.track_addr_end < end) {
+	const auto tail  = ImageEdges::Tail(image.info.data);
+	if (!image.IsTracked() || image.track_addr_end < tail.End()) {
 		return;
 	}
-	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
-	const auto size      = end - address;
-	image.tail_hash =
-	    image.IsReadBackPending() ? PendingEdgeHash : HashBackingMemory(address, size);
-	image.track_addr_end = address;
+	m_image_edges.Untrack(image, tail);
+	image.track_addr_end = tail.address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
 		MarkAsMaybeDirty(id, image);
 	}
-	if (size != 0) {
-		m_page_manager.UpdatePageWatchers<false>(address, size);
+	if (tail.size != 0) {
+		m_page_manager.UpdatePageWatchers<false>(tail.address, tail.size);
 	}
 }
 
 void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
-	// PS5: readback writes a GPU-written image's own bytes over its edge pages without a fault.
-	const auto expected = [&image](uint64_t hash, uint64_t ImageReadBack::* landed) -> uint64_t {
-		if (hash != PendingEdgeHash) {
-			return hash;
-		}
-		return image.IsReadBackPending() || image.read_back->range != image.info.data
-		           ? 0
-		           : (*image.read_back).*landed;
-	};
-	const auto& range     = image.info.data;
-	const auto  head_hash = expected(image.head_hash, &ImageReadBack::head_hash);
-	const auto  tail_hash = expected(image.tail_hash, &ImageReadBack::tail_hash);
-	const auto  tail_size = TailSize(range);
-	if ((head_hash != 0 && HashBackingMemory(range.address, HeadSize(range)) != head_hash) ||
-	    (tail_hash != 0 && HashBackingMemory(range.End() - tail_size, tail_size) != tail_hash)) {
-		image.MarkCpuDirty();
+	if (!m_image_edges.IsGuestModified(image)) {
+		return;
 	}
+	if (const auto tick = m_image_edges.ReadBackTick(image.info.data); tick != 0) {
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
+	image.MarkCpuDirty();
 }
 
 void TextureCache::TrackImageDownload(ImageId id, Image& image) {
@@ -564,7 +534,6 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
 	destination.RefreshComplete();
-	destination.InheritReadBack(source);
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
@@ -610,7 +579,6 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
-	destination.InheritReadBack(source);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 	}
@@ -1237,9 +1205,6 @@ void TextureCache::RefreshImage(ImageId id) {
 		return;
 	}
 	TrackImage(id);
-	if (image.IsMaybeCpuDirty()) {
-		image.ResolveMaybeCpuHash(image.HashGuestEdges());
-	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		if (cpu_dirty) {
@@ -1953,26 +1918,18 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
-	image.read_back         = std::make_shared<ImageReadBack>();
-	image.read_back->serial = ++m_read_back_serial;
-	image.read_back->range  = range;
-	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    read_back = image.read_back,
-	                                    trapped   = m_readback_storage_images] {
-		download.buffer->Invalidate(download.offset, range.size);
-		const auto head_size = std::min(HeadSize(range), range.size);
-		const auto tail_size = std::min(TailSize(range), range.size);
-		read_back->head_hash = XXH3_64bits(download.mapped, head_size);
-		read_back->tail_hash = XXH3_64bits(download.mapped + range.size - tail_size, tail_size);
-		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
-		read_back->landed.store(true, std::memory_order_release);
-		if (trapped) {
-			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
-			// Priority operations run in queue order, so this write-back is the oldest.
-			std::scoped_lock write_back_lock {m_write_back_mutex};
-			m_write_backs.erase(m_write_backs.begin());
-		}
-	});
+	m_image_edges.BeginReadBack(range, m_scheduler.CurrentTick());
+	m_scheduler.DeferPriorityOperation(
+	    [this, download = std::move(download), range, trapped = m_readback_storage_images] {
+		    download.buffer->Invalidate(download.offset, range.size);
+		    m_image_edges.LandReadBack(download.mapped);
+		    if (trapped) {
+			    m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
+			    // Priority operations run in queue order, so this write-back is the oldest.
+			    std::scoped_lock write_back_lock {m_write_back_mutex};
+			    m_write_backs.erase(m_write_backs.begin());
+		    }
+	    });
 	return true;
 }
 
@@ -2236,12 +2193,10 @@ bool TextureCache::DownloadQueuedImages() {
 	std::scoped_lock lock {m_lock};
 	bool             downloaded = false;
 	for (const auto id: m_download_images) {
-		auto& image = m_slot_images[id];
-		if (!image.IsGpuModified()) {
-			continue;
+		if (m_slot_images[id].IsGpuModified()) {
+			TrackImage(id);
+			downloaded |= DownloadImageMemory(id);
 		}
-		TrackImage(id);
-		downloaded |= DownloadImageMemory(id);
 	}
 	m_download_images.clear();
 	return downloaded;

@@ -8,14 +8,12 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
-#include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <fmt/format.h>
-#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -707,25 +705,6 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	    info.data.address, info.data.size, info.extent.width, info.extent.height, info.extent.depth,
 	    static_cast<uint32_t>(info.pixel_format), info.resources.levels, info.resources.layers,
 	    info.samples);
-}
-
-uint64_t Image::HashGuestEdges() const {
-	std::array<uint8_t, TRACKER_PAGE_SIZE * 2> bytes;
-	const auto                                 range = info.data;
-	const uint64_t head_end =
-	    std::min(range.End(), Common::AlignUp(range.address, TRACKER_PAGE_SIZE));
-	const uint64_t tail_begin =
-	    std::max(range.address, Common::AlignDown(range.End(), TRACKER_PAGE_SIZE));
-	const uint64_t head_size    = head_end - range.address;
-	const uint64_t tail_address = tail_begin < head_end ? head_end : tail_begin;
-	const uint64_t tail_size    = range.End() - tail_address;
-	if ((head_size != 0 &&
-	     !LibKernel::Memory::TryReadBacking(range.address, bytes.data(), head_size)) ||
-	    (tail_size != 0 &&
-	     !LibKernel::Memory::TryReadBacking(tail_address, bytes.data() + head_size, tail_size))) {
-		EXIT("Image: failed to hash guest backing\n");
-	}
-	return XXH3_64bits(bytes.data(), static_cast<size_t>(head_size + tail_size));
 }
 
 Image::~Image() {

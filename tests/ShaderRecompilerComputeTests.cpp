@@ -9956,10 +9956,10 @@ public:
       fault_b_desc.info.data.address = base + 0x8010;
       const auto fault_a_image = texture_cache.FindImage(fault_a_desc);
       const auto fault_b_image = texture_cache.FindImage(fault_b_desc);
-      Require(name, "guest edge hash",
-              texture_cache.GetImage(fault_a_image).HashGuestEdges() ==
-                  XXH3_64bits(&fault_a, sizeof(fault_a)),
-              "the edge hash covered bytes outside the image");
+      Require(name, "guest edge range",
+              ImageEdges::Head(fault_a_desc.info.data) == fault_a_desc.info.data &&
+                  ImageEdges::Tail(fault_a_desc.info.data).size == 0,
+              "the edges covered bytes outside the image");
       (void)texture_cache.FindTexture(fault_a_image, fault_a_desc);
       (void)texture_cache.FindTexture(fault_b_image, fault_b_desc);
       texture_cache.MarkGpuWritten(fault_a_image);
@@ -12352,13 +12352,14 @@ public:
       const auto id = textures.FindImage(desc);
       (void)textures.FindTexture(id, desc);
       // Fills the image on the GPU.
-      const auto gpu_write = [&](u32 texel) {
+      const auto fill = [&](ImageId target, u32 texel) {
         vk::ClearColorValue clear{};
         clear.uint32[0] = texel;
-        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), target,
                                            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
                                            vk::ClearValue{clear});
       };
+      const auto gpu_write = [&](u32 texel) { fill(id, texel); };
       for (const bool head : {true, false}) {
         const uint64_t beside = head ? base + 0x10 : base + 0x1ff0;
         const uint64_t texel = head ? base + 0x800 : base + 0x17fc;
@@ -12425,12 +12426,64 @@ public:
         Libs::LibKernel::Memory::WriteBacking(base + 0x800, &late, sizeof(late));
         textures.UpdateImage(id);
         parked.release();
+        scheduler.DrainPriorityOperations();
         Require(name,
                 untracked_first ? "edge write after a landing over an untracked edge"
                                 : "edge write after the readback",
                 ReadCachedTexel(name, context, id) == std::vector<u32>{late},
                 "a readback that had landed hid a guest write to an untracked edge page");
       }
+      gpu_write(7u);
+      TextureCacheTestAccess::TrackDownload(textures, id);
+      textures.ProcessDownloadImages();
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 early = 0x99999999u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &early, sizeof(early));
+      textures.UpdateImage(id);
+      Require(name, "edge write during the readback",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{early} &&
+                  ReadCachedTexel(name, context, id, {1023, 0, 0}) == std::vector<u32>{7u},
+              "a guest write to an untracked edge was lost in the image's readback");
+
+      const auto linear_desc = [](uint64_t address, uint32_t width, uint32_t layers) {
+        return MakeLinearDesc(address, uint64_t{width} * layers * sizeof(u32), vk::Format::eR32Uint,
+                              Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                              {width, 1, 1}, layers, 4, 1);
+      };
+      auto layer = linear_desc(base + 0x4800, 1024, 1);
+      const auto single = textures.FindImage(layer);
+      (void)textures.FindTexture(single, layer);
+      fill(single, 7u);
+      TextureCacheTestAccess::TrackDownload(textures, single);
+      textures.ProcessDownloadImages();
+      auto array = linear_desc(base + 0x4800, 1024, 2);
+      const auto grown = textures.FindImage(array);
+      (void)textures.FindTexture(grown, array);
+      textures.InvalidateMemory(base + 0x6ff0, sizeof(u32));
+      constexpr u32 added = 0xaaaaaaaau;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x67fc, &added, sizeof(added));
+      textures.UpdateImage(grown);
+      Require(name, "edge write beside another image's readback",
+              grown != single &&
+                  ReadCachedTexel(name, context, grown, {1023, 0, 0}, {1, 1, 1}, 1) ==
+                      std::vector<u32>{added} &&
+                  ReadCachedTexel(name, context, grown) == std::vector<u32>{7u},
+              "the readback of the image it grew from hid a guest write to its untracked edge");
+
+      auto page = linear_desc(base + 0x8100, 64, 1);
+      const auto paged = textures.FindImage(page);
+      (void)textures.FindTexture(paged, page);
+      fill(paged, 7u);
+      TextureCacheTestAccess::TrackDownload(textures, paged);
+      textures.ProcessDownloadImages();
+      fill(paged, 9u);
+      textures.InvalidateMemory(base + 0x8010, sizeof(u32));
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      textures.UpdateImage(paged);
+      Require(name, "readback inside one page",
+              ReadCachedTexel(name, context, paged) == std::vector<u32>{9u},
+              "the readback of an image inside one page replaced its newer GPU texels");
       gpu_write(7u);
       textures.InvalidateMemory(base + 0x10, sizeof(u32));
       constexpr u32 unsaved = 0x77777777u;

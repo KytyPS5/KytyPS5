@@ -23,6 +23,23 @@
 namespace Libs::Graphics::ShaderRecompiler {
 namespace {
 
+constexpr uint32_t WordBytes   = sizeof(uint32_t);
+constexpr uint32_t WaveSize    = 64;
+constexpr uint32_t ScalarCodes = 128;
+constexpr uint32_t VgprCode    = 256;
+constexpr uint32_t VccCode     = 106;
+constexpr uint32_t M0Code      = 124;
+constexpr uint32_t ExecCode    = 126;
+
+using RegisterSet = std::bitset<VgprCode + IR::NumVectorRegs>;
+
+struct RegisterAccess {
+	RegisterSet reads;
+	RegisterSet writes;
+};
+
+RegisterAccess AccessOf(const Decoder::Instruction& inst);
+
 struct TessellationAddress {
 	enum class Kind { Unknown, Affine, PackedControlPoint };
 	Kind     kind        = Kind::Unknown;
@@ -325,20 +342,19 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 		if (unstructured) covered.clear();
 		std::map<uint32_t, uint32_t> carried;
 		const auto                   prologue_end = guard == code.end() ? 0u : guard->pc;
+		std::vector<RegisterAccess>  accesses;
+		std::ranges::transform(code, std::back_inserter(accesses), AccessOf);
 		for (const auto& [pc, store]: local_stores) {
 			if (!covered.contains(pc)) continue;
 			const auto overwritten = [&](uint32_t reg) {
-				return std::ranges::any_of(program.instructions, [&](const Instruction& inst) {
-					const auto names = [&](const Operand& operand) {
-						return operand.kind == OperandKind::Vgpr && operand.reg <= reg &&
-						       reg < operand.reg + std::max(inst.data_dwords, WideDestination);
-					};
-					const bool prologue = inst.pc < prologue_end;
-					return (inst.pc > pc || prologue) && !IsDsWriteOpcode(inst.opcode) &&
-					       (inst.opcode == Opcode::V_MOVRELD_B32 || names(inst.dst) ||
-					        (prologue && (names(inst.src0) || names(inst.src1) ||
-					                      names(inst.src2) || names(inst.src3))));
-				});
+				for (size_t index = 0; index < code.size(); index++) {
+					const bool prologue = code[index].pc < prologue_end;
+					if ((prologue && accesses[index].reads.test(VgprCode + reg)) ||
+					    ((prologue || code[index].pc > pc) &&
+					     accesses[index].writes.test(VgprCode + reg)))
+						return true;
+				}
+				return false;
 			};
 			const auto clobbered = [&](uint64_t offset) {
 				return std::ranges::any_of(code, [&](const Instruction& inst) {
@@ -420,21 +436,6 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 	resolved.emplace(source, value);
 	return value;
 }
-
-constexpr uint32_t WordBytes   = sizeof(uint32_t);
-constexpr uint32_t WaveSize    = 64;
-constexpr uint32_t ScalarCodes = 128;
-constexpr uint32_t VgprCode    = 256;
-constexpr uint32_t VccCode     = 106;
-constexpr uint32_t M0Code      = 124;
-constexpr uint32_t ExecCode    = 126;
-
-using RegisterSet = std::bitset<VgprCode + IR::NumVectorRegs>;
-
-struct RegisterAccess {
-	RegisterSet reads;
-	RegisterSet writes;
-};
 
 bool ResetsExec(const Decoder::Instruction& inst) {
 	return inst.opcode == Decoder::Opcode::S_MOV_B64 &&

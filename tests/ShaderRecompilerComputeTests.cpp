@@ -52081,6 +52081,8 @@ enum class TessellationCarry {
   Uncarried,
   UnequalPoints,
   PrologueRead,
+  PrologueNeighborRead,
+  PrologueRelativeRead,
   WrappedOffset,
   WideRead,
   RelativeRead,
@@ -52101,8 +52103,11 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
                      mode == TessellationCarry::Overwritten ||
                      mode == TessellationCarry::PrologueWritten ||
                      mode == TessellationCarry::PrologueRead ||
+                     mode == TessellationCarry::PrologueNeighborRead ||
+                     mode == TessellationCarry::PrologueRelativeRead ||
                      mode == TessellationCarry::FusedStore || unequal;
-  const bool carried = mode == TessellationCarry::Plain || unequal;
+  const bool carried = mode == TessellationCarry::Plain ||
+                       mode == TessellationCarry::PrologueNeighborRead || unequal;
   const bool scalar = mode == TessellationCarry::ScalarRead ||
                       mode == TessellationCarry::ScalarWritten ||
                       mode == TessellationCarry::BranchRead;
@@ -52119,6 +52124,7 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   constexpr u32 SkipWrite = 1;
   constexpr u32 M0Code = 124;
   constexpr u32 ScratchVgpr = 22;
+  constexpr u32 MovRelS = 0x43;
   constexpr u32 WordBeforeRecord = 0xfffffffcu;
   u32 read_index = 0;
   u32 read_operand = 0;
@@ -52227,7 +52233,7 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
     }
     read_index = static_cast<u32>(control.size());
     read_operand = Vgpr(CarriedVgpr);
-    control.push_back(EncodeVop1(relative ? 0x43 : 0x0f, ScratchVgpr, Vgpr(CarriedVgpr - 1)));
+    control.push_back(EncodeVop1(relative ? MovRelS : 0x0f, ScratchVgpr, Vgpr(CarriedVgpr - 1)));
   }
   if (carried || mode == TessellationCarry::Uncarried) {
     read_index = static_cast<u32>(control.size());
@@ -52289,6 +52295,13 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
     }
     if (mode == TessellationCarry::PrologueRead) {
       prologue.push_back(EncodeVop1(0x01, ScratchVgpr, Vgpr(CarriedVgpr)));
+    }
+    if (mode == TessellationCarry::PrologueNeighborRead) {
+      prologue.push_back(EncodeVop1(0x01, ScratchVgpr, Vgpr(CarriedVgpr - 1)));
+    }
+    if (mode == TessellationCarry::PrologueRelativeRead) {
+      prologue.push_back(EncodeSMovB32(M0Code, InlineU32(4)));
+      prologue.push_back(EncodeVop1(MovRelS, ScratchVgpr, Vgpr(CarriedVgpr - 4)));
     }
     const auto program = MergedHullProgram(local, control, prologue);
     if (refused) {
@@ -52699,6 +52712,10 @@ void CheckTessellationPrograms() {
                            TessellationCarry::Uncarried);
   CheckTessellationProgram("TessellationMergedHullPrologueRead", 124, 128, 1, 2, 2, true,
                            TessellationCarry::PrologueRead);
+  CheckTessellationProgram("TessellationMergedHullPrologueNeighborRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueNeighborRead);
+  CheckTessellationProgram("TessellationMergedHullPrologueRelativeRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueRelativeRead);
   CheckTessellationProgram("TessellationMergedHullWrappedOffset", 124, 128, 1, 2, 2, true,
                            TessellationCarry::WrappedOffset);
   CheckTessellationProgram("TessellationMergedHullWideRead", 124, 128, 1, 2, 2, true,

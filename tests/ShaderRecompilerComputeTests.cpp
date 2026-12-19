@@ -22692,6 +22692,28 @@ public:
       {
         constexpr uint64_t vertices_address = depth_address + 0x38000;
         constexpr uint64_t args_address = vertices_address + 0x100;
+        constexpr uint64_t pool_address = 0x0000000260000000ull;
+        constexpr uint32_t pool_size = 48u << 20, pool_page = 0x10000;
+        constexpr uint64_t pool_end_address = pool_address + pool_size + pool_page;
+        int64_t pool_direct = -1;
+        void *pool = reinterpret_cast<void *>(pool_address);
+        void *pool_end = reinterpret_cast<void *>(pool_end_address);
+        Require("GpuIndirectDraw", "index pool",
+                LibKernel::Memory::KernelAllocateDirectMemory(
+                    0, LibKernel::Memory::KernelGetDirectMemorySize(), pool_size + pool_page,
+                    pool_page, 0, &pool_direct) == 0 &&
+                    LibKernel::Memory::KernelMapDirectMemory(&pool, pool_size, 0x3, 0x10,
+                                                             pool_direct, pool_page) == 0 &&
+                    LibKernel::Memory::KernelMapDirectMemory(&pool_end, pool_page, 0x3, 0x10,
+                                                             pool_direct + pool_size,
+                                                             pool_page) == 0,
+                "the index pool could not be mapped");
+        constexpr std::array<uint8_t, 3> pool_indices8{0, 1, 2};
+        constexpr std::array<u32, 3> pool_indices32{0, 1, 2};
+        std::memcpy(pool, pool_indices8.data(), sizeof(pool_indices8));
+        std::memcpy(pool_end, pool_indices32.data(), sizeof(pool_indices32));
+        context.MapMemory(pool_address, pool_size);
+        context.MapMemory(pool_end_address, pool_page);
         std::array<float, 40> positions{};
         constexpr std::array<float, 12> triangle{-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
         std::ranges::copy(triangle, positions.begin() + 28);
@@ -22700,10 +22722,12 @@ public:
         constexpr uint32_t stride = 32;
         const vk::DrawIndexedIndirectCommand indexed_records[]{
             {3, 1, 0, 0, 5}, {3, 1, 0, 7, 5}, {0, 1, 0, 0, 0}, {3, 1, 0, 0, 0},
-            {0, 1, 0, 0, 0}, {3, 1, 0, -7, 0}, {0, 1, 0, 0, 0}, {3, 1, 0, 0, 11}};
+            {0, 1, 0, 0, 0}, {3, 1, 0, -7, 0}, {0, 1, 0, 0, 0}, {3, 1, 0, 0, 11},
+            {0, 1, 0, 0, 0}, {3, 1, (pool_size + pool_page) / sizeof(u32), 7, 5}};
         const vk::DrawIndirectCommand auto_records[]{{3, 1, 0, 5}, {3, 1, 7, 5}, {0, 1, 0, 0},
                                                      {3, 1, 0, 0}, {0, 1, 0, 0}, {3, 1, 13, 0},
-                                                     {0, 1, 0, 0}, {3, 1, 0, 11}};
+                                                     {0, 1, 0, 0}, {3, 1, 0, 11}, {0, 1, 0, 0},
+                                                     {0, 1, 0, 0}};
         constexpr u32 records_per_kind = std::size(indexed_records);
         static_assert(records_per_kind == std::size(auto_records));
         for (u32 i = 0; i < records_per_kind; i++) {
@@ -22756,7 +22780,8 @@ public:
           shaders.SetGsUserSgpr(i, static_cast<u32>(tables[i / 2] >> (i % 2 * 32)));
         }
         const auto check = [&](const char *step, uint64_t vertex_shader, bool indexed, u32 first,
-                               ShaderIndirectOffsets offsets = {}, u32 index_buffer_size = 3) {
+                               ShaderIndirectOffsets offsets = {}, u32 index_buffer_size = 3,
+                               uint64_t indices = index_address, u32 index_type = 1) {
           shaders.SetEsShaderBase(vertex_shader);
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
@@ -22764,8 +22789,8 @@ public:
           const bool drawn = indexed
               ? RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(),
                     {.index_count = index_buffer_size,
-                     .index_addr = reinterpret_cast<const void *>(index_address),
-                     .index_type_and_size = 1, .indirect = records})
+                     .index_addr = reinterpret_cast<const void *>(indices),
+                     .index_type_and_size = index_type, .indirect = records})
               : RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
                                                    {.indirect = records});
           const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
@@ -22778,6 +22803,18 @@ public:
         };
         check("indexed embedded fetch", fetch_vs, true, 0);
         check("indexed without an index buffer size", fetch_vs, true, 0, {}, UINT32_MAX);
+        check("8-bit indexed without an index buffer size", fetch_vs, true, 0, {}, UINT32_MAX,
+              pool_address, 2);
+        check("indexed past a hole in the index pool", fetch_vs, true, 8, {}, UINT32_MAX,
+              pool_address);
+        scheduler.Finish();
+        context.UnmapMemory(pool_address, pool_size + 2u * pool_page);
+        Require("GpuIndirectDraw", "index pool release",
+                LibKernel::Memory::KernelMunmap(pool_address, pool_size) == 0 &&
+                    LibKernel::Memory::KernelMunmap(pool_end_address, pool_page) == 0 &&
+                    LibKernel::Memory::KernelReleaseDirectMemory(
+                        pool_direct, pool_size + pool_page) == 0,
+                "the index pool could not be released");
         check("auto embedded fetch", fetch_vs, false, records_per_kind);
         check("indexed native fetch", vertex_address, true, 2);
         check("auto native fetch", vertex_address, false, records_per_kind + 2);

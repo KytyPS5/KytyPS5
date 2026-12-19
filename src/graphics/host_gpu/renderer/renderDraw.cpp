@@ -593,8 +593,9 @@ struct DrawEmitInfo {
 	DrawIndirectArgs indirect;
 };
 
-static constexpr uint64_t UNBOUNDED_INDEX_SIZE    = uint64_t {1} << 30u;
-static constexpr uint64_t INDEX_SIZE_IF_UNBOUNDED = uint64_t {256} * 1024 * 1024;
+static constexpr uint64_t UNBOUNDED_INDEX_SIZE     = uint64_t {1} << 30u;
+static constexpr uint64_t INDEX_SIZE_IF_UNBOUNDED  = uint64_t {256} * 1024 * 1024;
+static constexpr uint64_t INDEX8_SIZE_IF_UNBOUNDED = uint64_t {16} * 1024 * 1024;
 
 struct DrawIndexBufferSource {
 	uint64_t    address            = 0;
@@ -823,7 +824,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	// Scan before preparing draw resources: readback can restart the command buffer.
 	EXIT_NOT_IMPLEMENTED(source.address == 0);
 	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
-	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
+	const auto  size    = Libs::LibKernel::Memory::ClampRangeSize(source.address, source.size);
+	for (uint64_t offset = 0; offset < size; offset += element_size) {
 		uint32_t index = 0;
 		std::memcpy(&index, indices + offset, element_size);
 		EXIT_NOT_IMPLEMENTED(index == restart_index);
@@ -1332,8 +1334,10 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	auto index_count  = args.index_count;
 	index_source.size = static_cast<uint64_t>(index_count) * index_source.guest_element_size;
 	if (args.indirect.address != 0 && index_source.size >= UNBOUNDED_INDEX_SIZE) {
-		index_source.size =
-		    Libs::LibKernel::Memory::ClampRangeSize(index_source.address, INDEX_SIZE_IF_UNBOUNDED);
+		const bool cpu_expanded = index_source.guest_element_size == 1;
+		index_source.size       = Libs::LibKernel::Memory::ClampRangeSize(
+		    index_source.address, cpu_expanded ? INDEX8_SIZE_IF_UNBOUNDED : INDEX_SIZE_IF_UNBOUNDED,
+		    !cpu_expanded);
 		index_count = static_cast<uint32_t>(index_source.size / index_source.guest_element_size);
 	}
 	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);

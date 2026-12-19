@@ -1,4 +1,5 @@
 // Exercise production output scheduling with a deterministic clock and consuming SDL queues.
+#include "common/logging/log.h"
 #include "common/threads.h"
 #include "libs/dualSenseHaptics.h"
 
@@ -10,6 +11,8 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -36,6 +39,7 @@ bool                                 pad_connected = false, pad_bluetooth = fals
 uint64_t                             pad_queue_us = 0;
 const float*                         queued_pad_gains = nullptr;
 int                                  clears = 0;
+std::vector<std::string>             lines;
 
 Stream& GetStream(SDL_AudioStream* stream) {
 	return *reinterpret_cast<Stream*>(stream);
@@ -115,7 +119,14 @@ inline void SleepMicro(uint32_t micros) {
 }
 } // namespace Common::TimingThread
 
+namespace Log {
+inline void CaptureLine(std::string_view text) {
+	lines.emplace_back(text);
+}
+} // namespace Log
+
 #define Thread                      TimingThread
+#define WriteToConsoleAndLog        CaptureLine
 #define SDL_InitSubSystem           Fake::InitSubSystem
 #define SDL_QuitSubSystem           Fake::QuitSubSystem
 #define SDL_OpenAudioDeviceStream   Fake::OpenAudioDeviceStream
@@ -126,6 +137,7 @@ inline void SleepMicro(uint32_t micros) {
 #define SDL_ClearAudioStream        Fake::ClearAudioStream
 #include "libs/audio.cpp"
 #undef Thread
+#undef WriteToConsoleAndLog
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
 #undef SDL_OpenAudioDeviceStream
@@ -188,6 +200,7 @@ struct Fixture {
 		pad_queue_us = 0;
 		queued_pad_gains = nullptr;
 		sleeps.clear();
+		lines.clear();
 	}
 
 	Audio::Id Open(uint32_t frames = 256, int type = 0) {
@@ -255,6 +268,39 @@ void TestUnderrunAndStalledQueueRecovery() {
 	f.Output(port);
 	Check(now - start >= 5333 && now - start <= 5334,
 	      "queue clear retained an old pacing deadline");
+}
+
+void TestUnderrunReport() {
+	Fixture    f;
+	const auto port = f.Open();
+	f.Prime(port);
+	Check(lines.empty(), "steady output reported a gap");
+
+	now += 60000;
+	f.Output(port);
+	Check(lines.size() == 1 && lines.front().find("left 1 times on port type 0") != std::string::npos &&
+	          lines.front().find("(one block plays 5333 us)") != std::string::npos,
+	      "the first gap was not reported");
+
+	const auto refill = [&] {
+		for (int i = 0; i < 8; i++) {
+			f.Output(port);
+		}
+	};
+	for (const uint32_t gap: {80000u, 70000u}) {
+		refill();
+		now += gap;
+		f.Output(port);
+	}
+	Check(lines.size() == 1, "gaps within ten seconds got a line each");
+
+	now += 10000000;
+	refill();
+	now += 60000;
+	f.Output(port);
+	Check(lines.size() == 2 && lines.back().find("left 3 times") != std::string::npos &&
+	          lines.back().find("between two blocks 85333 us") != std::string::npos,
+	      "the next line lost the gaps since the last one");
 }
 
 void TestFallbackClockAndLongGap() {
@@ -535,6 +581,7 @@ int main() {
 	Config::Initialize();
 	TestPrimingAndSteadyCadence();
 	TestUnderrunAndStalledQueueRecovery();
+	TestUnderrunReport();
 	TestFallbackClockAndLongGap();
 	TestAsyncDoesNotAccumulateDeadlines();
 	TestSynchronizedBatchAndInactivePorts();

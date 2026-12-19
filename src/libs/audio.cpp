@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <vector>
 
@@ -27,6 +28,7 @@ namespace {
 constexpr uint32_t AUDIO_OUT_PARAM_FORMAT_MASK     = 0x000000ffu;
 constexpr uint32_t AUDIO_OUT_PARAM_ATTR_MIX_TO_MAIN = 0x00020000u;
 constexpr uint64_t AUDIO_OUT_TARGET_LATENCY_US      = 40000;
+constexpr uint64_t AUDIO_OUT_GAP_REPORT_INTERVAL_US = 10000000;
 
 constexpr int      AUDIO_IN_SILENT_STATE_DEVICE_NONE = 0x1;
 constexpr uint32_t AUDIO_IN_GRAIN_MAX_ASYNC          = 384;
@@ -46,6 +48,34 @@ struct OutputClock {
 		next_time += duration / rate;
 		remainder = duration % rate;
 		return deadline;
+	}
+};
+
+struct OutputGaps {
+	uint64_t last_block  = 0;
+	uint64_t interval    = 0;
+	uint64_t longest     = 0;
+	uint64_t next_report = 0;
+	uint32_t count       = 0;
+
+	void Block(uint64_t now) {
+		interval   = last_block != 0 ? now - last_block : 0;
+		last_block = now;
+	}
+
+	void Underrun(int type, uint64_t block_us) {
+		count++;
+		longest = std::max(longest, interval);
+		if (last_block < next_report) {
+			return;
+		}
+		Log::WriteToConsoleAndLog(fmt::format("AudioOut: less than one block left {} times on port "
+		                                      "type {}, longest time between two blocks "
+		                                      "{} us (one block plays {} us)\n",
+		                                      count, type, longest, block_us));
+		next_report = last_block + AUDIO_OUT_GAP_REPORT_INTERVAL_US;
+		longest     = 0;
+		count       = 0;
 	}
 };
 
@@ -117,6 +147,7 @@ private:
 		uint32_t    freq        = 0;
 		Format      format      = Format::Unknown;
 		OutputClock clock;
+		OutputGaps  gaps;
 		bool        queue_primed = false;
 		int         channels_num = 0;
 		int         volume[12]   = {};
@@ -388,6 +419,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		        : 2u;
 		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
 		const auto wait_start      = LibKernel::KernelGetProcessTime();
+		port->gaps.Block(wait_start);
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
 		while (queued > static_cast<int>(min_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {
@@ -401,6 +433,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		if (queued < static_cast<int>(prepared_size)) {
 			if (port->queue_primed) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+				port->gaps.Underrun(port->type, buffer_us);
 			}
 			port->queue_primed = false;
 		}

@@ -1,7 +1,6 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include "common/assert.h"
-#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -12,9 +11,8 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <bit>
 #include <cstdint>
-#include <fmt/format.h>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -63,14 +61,6 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 			                                      ImageCreateFlags(graphics, info, storage),
 			                                      nullptr) == vk::Result::eSuccess) {
 				usage = storage;
-			} else {
-				static std::atomic_flag warned = ATOMIC_FLAG_INIT;
-				if (!warned.test_and_set(std::memory_order_relaxed)) {
-					Log::WriteToConsoleAndLog(fmt::format(
-					    "Warning: format {} does not support storage access; block-compressed "
-					    "textures written by the guest will not render.\n",
-					    vk::to_string(info.pixel_format)));
-				}
 			}
 		}
 		return usage;
@@ -658,6 +648,16 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 	}
 }
 
+static vk::Extent3D ExtentHoldingAllLevels(const ImageInfo& info) {
+	auto       extent = info.extent;
+	auto&      longer = extent.width >= extent.height ? extent.width : extent.height;
+	const auto levels = static_cast<uint32_t>(std::bit_width(std::max(longer, extent.depth)));
+	if (info.resources.levels > levels) {
+		longer <<= info.resources.levels - static_cast<uint32_t>(std::bit_width(longer));
+	}
+	return extent;
+}
+
 } // namespace ImageOps
 
 Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info)
@@ -676,7 +676,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.usage         = ImageUsageFlags(graphics, info);
 	create.flags         = ImageCreateFlags(graphics, info, create.usage);
 	create.imageType     = HostImageType(info.type);
-	create.extent        = info.extent;
+	create.extent        = ImageOps::ExtentHoldingAllLevels(info);
 	create.mipLevels     = info.resources.levels;
 	create.arrayLayers   = info.IsVolume() ? 1u : info.resources.layers;
 	create.format        = info.pixel_format;
@@ -701,6 +701,7 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
 	}
+	backing.extent = info.extent;
 	SetVulkanObjectNameF(
 	    graphics.device, backing.image,
 	    "Kyty.Image[guest=0x{:016x} size=0x{:x} extent={}x{}x{} format={} mips={} layers={} samples={}]",

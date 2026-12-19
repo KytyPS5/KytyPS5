@@ -37,7 +37,7 @@ struct TextureCacheTestAccess;
 namespace BcAlias {
 [[nodiscard]] bool Matches(const ImageInfo& requested, const ImageInfo& cached);
 [[nodiscard]] bool Publish(TextureCache& cache, Image& image);
-void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
+void Resolve(TextureCache& cache, ImageId cached, ImageId merged, bool keep_cached = false);
 } // namespace BcAlias
 
 class TextureCache {
@@ -229,10 +229,12 @@ private:
 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
 
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
-	                                           ImageId cached, ImageId merged, bool exact_format);
+	                                           uint32_t view_levels, ImageId cached, ImageId merged,
+	                                           bool exact_format);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
 	                                                ImageId cached);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	void                        SettleGuestEdges(ImageId id);
 	void                        RefreshImage(ImageId id);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
@@ -295,7 +297,7 @@ private:
 	friend class ResolveCache;
 	friend bool BcAlias::Matches(const ImageInfo&, const ImageInfo&);
 	friend bool BcAlias::Publish(TextureCache&, Image&);
-	friend void BcAlias::Resolve(TextureCache&, ImageId, ImageId);
+	friend void BcAlias::Resolve(TextureCache&, ImageId, ImageId, bool);
 };
 
 } // namespace Libs::Graphics

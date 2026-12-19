@@ -752,9 +752,17 @@ bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
 	       requested.tile_mode == cached.tile_mode &&
 	       requested.bytes_per_block == cached.bytes_per_block &&
 	       requested.samples == 1 && cached.samples == 1 &&
-	       (requested.data != cached.data || requested.resources != cached.resources ||
-	        requested.BlockExtent() != cached.BlockExtent()) &&
 	       !TextureCache::SameBacking(cached, requested, false);
+}
+
+[[nodiscard]] static bool HasRawView(const GraphicContext& graphics, const Image& image,
+                                     TextureCache::BindingType binding, uint32_t levels) {
+	using enum TextureCache::BindingType;
+	const auto usage = binding == Texture   ? vk::ImageUsageFlagBits::eSampled
+	                   : binding == Storage ? vk::ImageUsageFlagBits::eStorage
+	                                        : vk::ImageUsageFlagBits::eColorAttachment;
+	return graphics.supports_block_texel_view && (binding != Texture || levels == 1) &&
+	       (image.backing.usage & usage);
 }
 
 bool Publish(TextureCache& cache, Image& image) {
@@ -770,7 +778,7 @@ bool Publish(TextureCache& cache, Image& image) {
 	return true;
 }
 
-void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
+void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id, bool keep_cached) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
@@ -786,6 +794,9 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 			merged->MarkBufferModified();
 		}
 	}
+	if (keep_cached) {
+		return;
+	}
 	cached.binding.needs_rebind |= cached.binding.is_bound || cached.binding.is_target;
 	cache.FreeImage(cached_id);
 }
@@ -793,10 +804,19 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 } // namespace BcAlias
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
-                                                         BindingType binding, ImageId cached_id,
-                                                         ImageId merged_id, bool exact_format) {
+                                                         BindingType binding, uint32_t view_levels,
+                                                         ImageId cached_id, ImageId merged_id,
+                                                         bool exact_format) {
 	auto& cached = m_slot_images[cached_id];
 	if (!cached.registered) {
+		return {merged_id};
+	}
+	const bool block_alias = BcAlias::Matches(requested, cached.info);
+	if (block_alias && !requested.IsBlock() &&
+	    !BcAlias::HasRawView(m_graphics, cached, binding, view_levels)) {
+		BcAlias::Resolve(*this, cached_id, merged_id,
+		                 binding == BindingType::Texture &&
+		                     requested.data.address == cached.info.data.address);
 		return {merged_id};
 	}
 	// PS5: image heaps keep BC images and raw block views of their layers resident together, so a
@@ -807,7 +827,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.BlockExtent() == cached.info.BlockExtent() &&
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
-	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsCpuDirty()) {
+	const bool same_range = requested.data == cached.info.data &&
+	                        requested.resources == cached.info.resources &&
+	                        requested.BlockExtent() == cached.info.BlockExtent();
+	if (block_alias && !raw_view && !same_range && !cached.IsCpuDirty()) {
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
@@ -1218,6 +1241,14 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	}
 }
 
+void TextureCache::SettleGuestEdges(ImageId id) {
+	auto& image = m_slot_images[id];
+	TrackImage(id);
+	if (image.IsMaybeCpuDirty()) {
+		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+	}
+}
+
 void TextureCache::RefreshImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id &&
@@ -1225,10 +1256,7 @@ void TextureCache::RefreshImage(ImageId id) {
 	     m_slot_images[image.depth_id].info.samples != 1)) {
 		return;
 	}
-	TrackImage(id);
-	if (image.IsMaybeCpuDirty()) {
-		image.ResolveMaybeCpuHash(image.HashGuestEdges());
-	}
+	SettleGuestEdges(id);
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		if (cpu_dirty) {
@@ -1330,7 +1358,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
-		bool block_alias = false;
+		const bool writes      = desc.type != BindingType::Texture;
+		bool       block_alias = false;
 
 		for (const auto id: candidates) {
 			const auto& image = m_slot_images[id];
@@ -1351,9 +1380,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			if (image.info.resources.levels == desc.info.resources.levels &&
 			    SameBacking(image.info, desc.info, exact_format)) {
 				result = id;
-			} else if (image.SafeToDownload() &&
-			           BcAlias::Matches(desc.info, image.info)) {
-				block_alias = true;
+			} else if (BcAlias::Matches(desc.info, image.info)) {
+				SettleGuestEdges(id);
+				block_alias |= writes || image.SafeToDownload();
 			}
 		}
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
@@ -1365,7 +1394,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			// only a new view replaces the view's mip and layer.
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
-				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
+				const auto  overlap =
+				    ResolveOverlap(merged_info, desc.type, desc.view_info.level_count, candidate,
+				                   result, exact_format);
 				if (overlap.image) {
 					result = overlap.image;
 				}
@@ -1380,19 +1411,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			    std::any_of(candidates.begin(), candidates.end(), [&](ImageId id) {
 				    const auto* image = m_slot_images.try_get(id);
 				    return image != nullptr && image->registered &&
-					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
-					       image->info.data.address == desc.info.data.address &&
-					       image->info.type == desc.info.type &&
-					       image->info.extent != desc.info.extent;
+				           image->heap_refs.load(std::memory_order_relaxed) != 0u &&
+				           image->info.data.address == desc.info.data.address &&
+				           image->info.type == desc.info.type &&
+				           image->info.extent != desc.info.extent &&
+				           !BcAlias::Matches(desc.info, image->info);
 			    })) {
 				return {};
 			}
 		} else if (block_alias) {
 			for (const auto candidate: candidates) {
 				const auto& owner = m_slot_images[candidate];
-				if (candidate != result && owner.registered && !owner.IsCpuDirty() &&
+				if (candidate != result && owner.registered && (writes || !owner.IsCpuDirty()) &&
 				    BcAlias::Matches(m_slot_images[result].info, owner.info)) {
-					BcAlias::Resolve(*this, candidate, result);
+					BcAlias::Resolve(*this, candidate, result, !writes);
 				}
 			}
 		}
@@ -1649,6 +1681,11 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		stencil_id   = owner.depth_id ? id : ImageId {};
 		aspect       = candidate;
 		subresources = candidate_subresources;
+	}
+	if (selected && std::ranges::any_of(image_ids, [&](ImageId id) {
+		    return BcAlias::Matches(m_slot_images[selected].info, m_slot_images[id].info);
+	    })) {
+		return false;
 	}
 	if (!selected) {
 		return false;

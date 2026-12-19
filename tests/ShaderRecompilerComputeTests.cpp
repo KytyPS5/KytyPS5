@@ -9617,10 +9617,8 @@ public:
       }
 
       // Image heaps keep a BC6H array and a raw block view of its first cube resident together.
-      // That raw read views the BC image and creates its view; a raw writer or a raw image of
-      // other levels, whose layers lie elsewhere, still replaces it.
-      for (uint32_t scenario = 0; scenario < 3; ++scenario) {
-        const uint64_t address = base + 0x1b00000 + scenario * 0x180000;
+      for (uint32_t scenario = 0; scenario < 4; ++scenario) {
+        const uint64_t address = base + 0x1b00000 + scenario * 0x110000;
         auto bc = MakeLinearDesc(address, 0, vk::Format::eBc6HUfloatBlock,
             Prospero::BufferFormat::kBc6UFloat, Prospero::ImageType::kColor2D,
             {256, 256, 1}, 12, 16, 1);
@@ -9636,18 +9634,24 @@ public:
         }
         if (scenario == 1) {
           raw.type = BindingType::Storage;
+          raw.view_info.level_count = 1;
           raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        }
+        if (scenario == 3) {
+          raw.view_info.level_count = 1;
         }
         const auto bc_image = texture_cache.FindImage(bc);
         (void)texture_cache.FindTexture(bc_image, bc);
         const auto raw_image = texture_cache.FindImage(raw);
-        const bool viewed = scenario == 0;
+        const bool block_views = m_runtime_context.supports_block_texel_view;
+        const bool viewed = scenario == 3 && block_views;
+        const bool kept = scenario == 0 || scenario == 3 || (scenario == 2 && !block_views);
         Require(name, "raw block view of a BC image",
                 (raw_image == bc_image) == viewed &&
-                    texture_cache.GetImage(bc_image).registered == viewed,
-                "a raw block read did not view the clean BC image, or a raw writer or "
+                    texture_cache.GetImage(bc_image).registered == kept,
+                "a raw block read did not view or keep the clean BC image, or a raw writer or "
                 "raw image of other levels kept it");
-        if (viewed) (void)texture_cache.FindTexture(raw_image, raw);
+        if (kept) (void)texture_cache.FindTexture(raw_image, raw);
       }
 
       // A write through a separate buffer must not replace untouched image
@@ -15551,6 +15555,306 @@ public:
     Require(name, "release",
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
             "depth allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckRawBlockMipChain() {
+    constexpr const char *name = "RawBlockMipChain";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x300000;
+    constexpr uint64_t output = base + 0x2f0000;
+    constexpr u32 levels = 9;
+    constexpr u32 raw_layers = 6;
+    constexpr u32 lanes = 8;
+    const auto block = [](u32 level, u32 layer) {
+      return std::array<u32, 4>{level + 1u, layer + 1u, 0x5a5a5a5au, level << 16u | layer};
+    };
+    std::vector<u32> code{EncodeVop2(0x1b, 23, InlineU32(3), 0),
+                          EncodeVop2(0x16, 22, InlineU32(2), 0),
+                          EncodeVop2(0x0b, 22, InlineU32(5), 22),
+                          EncodeVop1(0x01, 21, InlineU32(1)),
+                          EncodeVop1(0x01, 20, InlineU32(1)),
+                          EncodeVop2(0x1a, 24, InlineU32(4), 0),
+                          EncodeMimg0(0x01, 0xf, 0, false, 5), EncodeMimg1(1, 20),
+                          0xbf8c3f70u,
+                          EncodeMubuf0(0x1e), EncodeMubuf1(1, 2, 24)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x10000, 0, &direct_offset) == 0,
+            "block chain allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "block chain mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    const auto chain_address = [](u32 variant) -> uint64_t { return base + variant * 0x180000ull; };
+    for (u32 variant = 0; variant < 2; ++variant) {
+      auto layout = MakeLinearDesc(chain_address(variant), 0, vk::Format::eR32G32B32A32Uint,
+          Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D, {64, 64, 1},
+          variant == 0 ? 12 : raw_layers, 16, 1);
+      layout.info.resources.levels = levels;
+      layout.info.tile_mode = Prospero::TileMode::kStandard4KB;
+      layout.info.UpdateSize();
+      const auto layers = layout.info.resources.layers;
+      const auto slice = layout.info.data.size / layers;
+      for (u32 layer = 0; layer < layers; ++layer) {
+        for (u32 level = levels; level-- != 0;) {
+          const auto &mip = layout.info.mip_layout[level];
+          const auto value = block(level, layer);
+          auto *destination = reinterpret_cast<uint8_t *>(chain_address(variant)) +
+                              layer * slice + mip.offset;
+          for (uint64_t at = 0; at < mip.size / layers; at += sizeof(value)) {
+            std::memcpy(destination + at, value.data(), sizeof(value));
+          }
+        }
+      }
+    }
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &textures = context.GetTextureCache();
+      auto &shaders = processor.GetShCtx();
+      context.MapMemory(base, allocation_size);
+      const auto texture = [&](u32 variant, Prospero::BufferFormat format, u32 extent, u32 layers,
+                               u32 first_level, u32 last_level) {
+        return ShaderTextureResource{{static_cast<u32>(chain_address(variant) >> 8u),
+            (static_cast<u32>(format) << 20u) | (((extent - 1u) & 3u) << 30u),
+            ((extent - 1u) >> 2u) | ((extent - 1u) << 14u),
+            DstSel(4, 5, 6, 7) | (first_level << 12u) | (last_level << 16u) |
+                (static_cast<u32>(Prospero::TileMode::kStandard4KB) << 20u) |
+                (static_cast<u32>(Prospero::ImageType::kColor2DArray) << 28u),
+            layers - 1u, 0x00700000u | ((levels - 1u) << 4u), 0, 0}};
+      };
+      const auto resolve = [&](const ShaderTextureResource &descriptor,
+                               Prospero::TextureNumericClass numeric) {
+        ShaderRecompiler::IR::DescriptorValue value{};
+        value.dword_count = 8;
+        std::copy_n(descriptor.fields, 8, value.dwords.begin());
+        ShaderRecompiler::IR::ImageResource resource{};
+        resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        resource.numeric_class = numeric;
+        resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+        resource.read = true;
+        resource.heap = true;
+        auto binding = RenderExecutorTestAccess::ResolveTexture(context.GetRenderExecutor(),
+                                                                resource, value);
+        Require(name, "heap lookup", static_cast<bool>(binding.image_id),
+                "a heap descriptor beside its BC or raw twin found no image");
+        (void)textures.FindTexture(binding.image_id, binding.desc);
+        return binding.image_id;
+      };
+      for (u32 variant = 0; variant < 2; ++variant) {
+        const auto bc = texture(variant, Prospero::BufferFormat::kBc6UFloat, 256,
+                                variant == 0 ? 12 : raw_layers, 0, levels - 1u);
+        const auto raw = texture(variant, Prospero::BufferFormat::k32_32_32_32UInt, 64, raw_layers,
+                                 0, levels - 1u);
+        const auto raw_mip = texture(variant, Prospero::BufferFormat::k32_32_32_32UInt, 64,
+                                     raw_layers, 1, 1);
+        const auto bc_image = resolve(bc, Prospero::TextureNumericClass::Float);
+        textures.GetImage(bc_image).heap_refs.fetch_add(1);
+        Require(name, "one raw level",
+                (resolve(raw_mip, Prospero::TextureNumericClass::Uint) == bc_image) ==
+                    m_runtime_context.supports_block_texel_view,
+                "a raw view of one mip level did not use the BC image where the host can");
+        const auto raw_image = resolve(raw, Prospero::TextureNumericClass::Uint);
+
+        const uint64_t result_address = output + variant * 0x1000u;
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = lanes, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 12});
+        ShaderBufferResource results{};
+        results.UpdateAddress48(result_address);
+        results.fields[2] = lanes * 4u * sizeof(u32);
+        results.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+        for (u32 i = 0; i < 8; ++i)
+          shaders.SetCsUserSgpr(i, raw.fields[i]);
+        for (u32 i = 0; i < 4; ++i)
+          shaders.SetCsUserSgpr(8u + i, results.fields[i]);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        std::array<std::array<u32, 4>, lanes> actual{};
+        context.GetBufferCache().ReadMemory(result_address, sizeof(actual));
+        Require(name, "chain read back",
+                LibKernel::Memory::TryReadBacking(result_address, actual.data(), sizeof(actual)),
+                "the results are not readable");
+        for (u32 lane = 0; lane < lanes; ++lane) {
+          const auto level = lane & 3u;
+          const auto layer = (lane >> 2u) * 5u;
+          Require(name, "raw mip chain", actual[lane] == block(level, layer),
+                  fmt::format("variant {} level {} layer {} returned {:08x} {:08x} {:08x} {:08x}",
+                              variant, level, layer, actual[lane][0], actual[lane][1],
+                              actual[lane][2], actual[lane][3]));
+        }
+
+        Require(name, "chain beside the BC image",
+                raw_image != bc_image && TextureCacheTestAccess::Contains(textures, bc_image) &&
+                    resolve(bc, Prospero::TextureNumericClass::Float) == bc_image &&
+                    resolve(raw, Prospero::TextureNumericClass::Uint) == raw_image,
+                "a raw mip chain viewed or replaced the BC image");
+        textures.GetImage(bc_image).heap_refs.fetch_sub(1);
+
+        constexpr std::array<u32, 4> written{9u, 8u, 7u, 6u};
+        vk::ClearValue clear{};
+        clear.color.uint32 = written;
+        constexpr std::array written_levels{1u, levels - 1u};
+        for (const auto level : written_levels)
+          TextureCacheTestAccess::ClearImage(
+              textures, scheduler.Current(), raw_image,
+              {vk::ImageAspectFlagBits::eColor, level, 1, 2, 1}, clear);
+        textures.MarkGpuWritten(raw_image);
+        for (const auto level : written_levels) {
+          const auto side = std::min(4u, 256u >> level);
+          const auto refreshed =
+              ReadCachedTexel(name, context, resolve(bc, Prospero::TextureNumericClass::Float), {},
+                              {side, side, 1}, 2, level);
+          Require(name, "raw write reaches the BC image",
+                  std::equal(written.begin(), written.end(), refreshed.begin()),
+                  fmt::format("variant {} level {} kept {:08x} {:08x} {:08x} {:08x}", variant,
+                              level, refreshed[0], refreshed[1], refreshed[2], refreshed[3]));
+        }
+        Require(name, "readers keep both images",
+                TextureCacheTestAccess::Contains(textures, raw_image) &&
+                    resolve(bc, Prospero::TextureNumericClass::Float) == bc_image,
+                "a BC read removed the raw image that held its contents");
+
+        for (const auto type : {TextureCache::BindingType::Storage,
+                                TextureCache::BindingType::RenderTarget}) {
+          const bool storage = type == TextureCache::BindingType::Storage;
+          const auto usage = storage ? vk::ImageUsageFlagBits::eStorage
+                                     : vk::ImageUsageFlagBits::eColorAttachment;
+          auto writer = MakeLinearDesc(chain_address(variant), 0, vk::Format::eR32G32B32A32Uint,
+              Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D, {64, 64, 1},
+              raw_layers, 16, 1);
+          writer.type = type;
+          writer.info.resources.levels = levels;
+          writer.info.tile_mode = Prospero::TileMode::kStandard4KB;
+          writer.info.UpdateSize();
+          writer.view_info.usage = usage;
+          const auto resident = resolve(bc, Prospero::TextureNumericClass::Float);
+          Require(name, "CPU write", context.InvalidateMemory(chain_address(variant), 16),
+                  "the CPU write was not tracked");
+          const auto target = textures.FindImage(writer);
+          Require(name, "raw writer replaces the BC image",
+                  TextureCacheTestAccess::Contains(textures, resident) == (target == resident),
+                  "a raw writer left a stale BC image registered");
+          Require(name, "raw writer",
+                  static_cast<bool>(textures.GetImage(target).backing.usage & usage),
+                  storage ? "a raw storage image has no storage usage"
+                          : "a raw render target has no color attachment usage");
+          (void)(storage ? textures.FindTexture(target, writer)
+                         : textures.FindRenderTarget(target, writer));
+          const std::array<u32, 4> value{storage ? 21u : 22u, 23u, 24u, 25u};
+          clear.color.uint32 = value;
+          TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), target,
+                                             {vk::ImageAspectFlagBits::eColor, 0, 1, 3, 1}, clear);
+          textures.MarkGpuWritten(target);
+          const auto rewritten = resolve(bc, Prospero::TextureNumericClass::Float);
+          const auto stored = ReadCachedTexel(name, context, rewritten, {}, {4, 4, 1}, 3);
+          Require(name, "raw writer reaches the BC image",
+                  std::equal(value.begin(), value.end(), stored.begin()),
+                  fmt::format("variant {} storage {} kept {:08x} {:08x} {:08x} {:08x}", variant,
+                              storage, stored[0], stored[1], stored[2], stored[3]));
+          textures.GetImage(rewritten).MarkMaybeCpuDirty();
+          const auto reread = ReadCachedTexel(
+              name, context, resolve(raw, Prospero::TextureNumericClass::Uint), {}, {1, 1, 1}, 3);
+          Require(name, "raw chain after the BC image",
+                  std::equal(value.begin(), value.end(), reread.begin()),
+                  fmt::format("variant {} storage {} read {:08x} {:08x} {:08x} {:08x}", variant,
+                              storage, reread[0], reread[1], reread[2], reread[3]));
+          const auto last = ReadCachedTexel(name, context,
+                                            resolve(raw, Prospero::TextureNumericClass::Uint), {},
+                                            {1, 1, 1}, 2, levels - 1u);
+          Require(name, "last level of the raw chain",
+                  std::equal(written.begin(), written.end(), last.begin()),
+                  fmt::format("variant {} storage {} read {:08x} {:08x} {:08x} {:08x}", variant,
+                              storage, last[0], last[1], last[2], last[3]));
+        }
+      }
+
+      const auto pair = [&](vk::Format format, Prospero::BufferFormat guest, u32 extent, u32 layers,
+                            TextureCache::BindingType type = TextureCache::BindingType::Texture,
+                            uint64_t offset = 0) {
+        auto desc = MakeLinearDesc(base + 0x110000 + offset, 0, format, guest,
+                                   Prospero::ImageType::kColor2D, {extent, extent, 1}, layers, 8,
+                                   1);
+        desc.info.resources.levels = levels;
+        desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
+        desc.info.UpdateSize();
+        desc.type = type;
+        desc.view_info.level_count = levels;
+        const auto image = textures.FindImage(desc);
+        if (type == TextureCache::BindingType::Texture)
+          (void)textures.FindTexture(image, desc);
+        return std::pair{image, desc.info.data};
+      };
+      const auto bc4 =
+          pair(vk::Format::eBc4UnormBlock, Prospero::BufferFormat::kBc4UNorm, 256, 6).first;
+      const bool bc4_storage = static_cast<bool>(textures.GetImage(bc4).backing.usage &
+                                                 vk::ImageUsageFlagBits::eStorage);
+      const auto stored = pair(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt, 64, 6,
+                               TextureCache::BindingType::Storage).first;
+      Require(name, "raw storage over every level", (stored == bc4) == bc4_storage,
+              "a raw storage binding, one view per level, did not use the writable BC image");
+      (void)pair(vk::Format::eBc4UnormBlock, Prospero::BufferFormat::kBc4UNorm, 256, 6);
+      const auto cleared =
+          pair(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt, 64, 3).second;
+      Require(name, "buffer clear of a raw image beside a BC image",
+              !textures.ClearImageFromBuffer(scheduler.Current(), cleared.address, cleared.size, 0),
+              "the clear reached only the raw image");
+      const auto [containing, range] =
+          pair(vk::Format::eBc4UnormBlock, Prospero::BufferFormat::kBc4UNorm, 256, 6);
+      (void)pair(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt, 64, 3,
+                 TextureCache::BindingType::Texture, range.size / 2);
+      Require(name, "raw chain inside a BC image",
+              !TextureCacheTestAccess::Contains(textures, containing),
+              "a raw chain kept the BC image around it, which misses buffer writes to the chain");
+
+      constexpr uint64_t edge_image = base + 0x280800;
+      const auto edge_chain = [&](vk::Format format, Prospero::BufferFormat guest, u32 extent) {
+        auto desc = MakeLinearDesc(edge_image, 0, format, guest, Prospero::ImageType::kColor2D,
+                                   {extent, extent, 1}, 1, 8, 1);
+        desc.info.resources.levels = 3;
+        desc.info.UpdateSize();
+        desc.view_info.level_count = 3;
+        const auto image = textures.FindImage(desc);
+        (void)textures.FindTexture(image, desc);
+        return image;
+      };
+      textures.MarkGpuWritten(
+          edge_chain(vk::Format::eBc4UnormBlock, Prospero::BufferFormat::kBc4UNorm, 256));
+      textures.InvalidateMemory(Common::AlignDown(edge_image, TRACKER_PAGE_SIZE), sizeof(u32));
+      constexpr std::array<u32, 2> guest_block{0x11223344u, 0x55667788u};
+      LibKernel::Memory::WriteBacking(edge_image, guest_block.data(), sizeof(guest_block));
+      const auto edge_texel = ReadCachedTexel(
+          name, context,
+          edge_chain(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt, 64), {},
+          {1, 1, 1}, 0, 2);
+      Require(name, "guest write on an untracked edge",
+              std::equal(guest_block.begin(), guest_block.end(), edge_texel.begin()),
+              fmt::format("the raw chain read {:08x} {:08x}", edge_texel[0], edge_texel[1]));
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "block chain mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "block chain allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -58835,6 +59139,11 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageLoadDepthBits());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--raw-block-chain-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRawBlockMipChain();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--packed-texture-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ImageLoadSintUsesSignedSampledImage<false>());
@@ -59888,6 +60197,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckRawBlockMipChain();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();

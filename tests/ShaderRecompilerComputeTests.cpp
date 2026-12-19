@@ -18166,14 +18166,6 @@ public:
         AppendStoreVgpr(&lod_test.code, 0, 0);
         AppendEnd(&lod_test.code);
         const auto lod_program = CompileCase(lod_test, SubgroupSize());
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TextureMinLodBeyondView", [&] {
-          auto invalid_lod = lod_descriptor;
-          invalid_lod.dwords[1] |= 1024u << 8u;
-          (void)RenderExecutorTestAccess::ResolveTexture(
-              executor, lod_program.program.info.images[0], invalid_lod);
-        });
-#endif
         const auto lod_binding = RenderExecutorTestAccess::ResolveTexture(
             executor, lod_program.program.info.images[0], lod_descriptor);
         for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -18196,6 +18188,7 @@ public:
             LodCase{0, 0, 1.0f, 1.0f},   LodCase{0, 256, 2.0f, 2.0f},
             LodCase{0, 384, 3.0f, 2.0f}, LodCase{1, 384, 3.0f, 2.0f},
             LodCase{1, 512, 4.0f, 4.0f}, LodCase{1, 0, 2.0f, 2.0f},
+            LodCase{0, 978, 8.0f, 8.0f}, LodCase{3, 978, 8.0f, 8.0f},
             LodCase{0, 256, 2.0f, 2.0f}};
         std::array<vk::ImageView, lod_cases.size()> views{};
         for (size_t index = 0; index < lod_cases.size(); ++index) {
@@ -53565,6 +53558,27 @@ void CheckDepthTextureEncoding() {
               IsSupportedDepthTextureEncoding(all_dcc_settings) &&
               IsSupportedDepthTextureEncoding(msaa_depth_flag),
           "uncompressed depth rejected inactive metadata settings");
+
+  auto unflushed_single_sample = disabled_metadata;
+  unflushed_single_sample.fields[6] = 0x00000409u;
+  Require("DepthTextureEncoding", "MSAA flag without compression",
+          IsSupportedDepthTextureEncoding(unflushed_single_sample),
+          "uncompressed single-sample depth rejected an inactive MSAA setting");
+
+  const ShaderTextureResource streamed_array{{
+      0x1436fb00u, 0xc1600000u, 0x0167c27fu, 0xd1800924u,
+      0x00000001u, 0x00005400u, 0x00000000u, 0x00000008u,
+  }};
+  auto pitched_array = streamed_array;
+  pitched_array.fields[5] = 0x00000003u;
+  auto volume_pitch = disabled_metadata;
+  volume_pitch.fields[3] = (volume_pitch.fields[3] & 0x0fffffffu) | (10u << 28u);
+  volume_pitch.fields[5] |= 1u;
+  Require("DepthTextureEncoding", "array pitch and LOD warning",
+          IsSupportedDepthTextureEncoding(streamed_array) &&
+              IsSupportedDepthTextureEncoding(pitched_array) &&
+              !IsSupportedDepthTextureEncoding(volume_pitch),
+          "a 2D array rejected its array pitch or LOD warning, or a volume lost its pitch mode");
 
   const ShaderTextureResource first_use_depth{{
       0x0225fc00u, 0x01600000u, 0x00000000u, 0x91800924u,

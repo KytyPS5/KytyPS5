@@ -566,7 +566,9 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	}
 	ImageId stencil_id {};
 	if (source.backing.format == destination.backing.format &&
-	    destination.info.HasSeparateStencil() && HasGpuModifiedStencil(source)) {
+	    destination.info.HasSeparateStencil() &&
+	    destination.info.stencil.address == source.info.stencil.address &&
+	    HasGpuModifiedStencil(source)) {
 		destination.stencil_subresources = {0, destination.info.resources.levels, 0,
 		                                    destination.info.resources.layers};
 		stencil_id = AssociateStencil(destination_id, destination.info.stencil);
@@ -969,13 +971,13 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId retired_id) {
 	const auto& replacement = m_slot_images[replacement_id].info;
 	auto&       retired     = m_slot_images[retired_id];
+	PublishStencil(retired);
 	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
 	    replacement.resources.Contains(retired.info.resources) || replacement.samples != 1 ||
 	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
 	    (retired.IsGpuModified() && !retired.SafeToDownload())) {
 		return false;
 	}
-	PublishStencil(retired);
 	if (HasGpuModifiedStencil(retired) ||
 	    (retired.IsGpuModified() && !BcAlias::Publish(*this, retired))) {
 		return false;

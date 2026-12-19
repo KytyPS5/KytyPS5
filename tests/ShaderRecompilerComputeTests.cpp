@@ -8301,7 +8301,21 @@ public:
         Require(name, "tiled stencil written back",
                 mipped_again_id != layered_id && again == written,
                 "a replaced tiled depth image lost its GPU-written stencil");
-        TextureCacheTestAccess::DeleteImage(texture_cache, mipped_again_id);
+        write_stencil(std::vector<uint8_t>(stencil_size, newer_guest_stencil));
+        texture_cache.MarkGpuWritten(mipped_again_id);
+        auto color = mipped;
+        color.type = BindingType::RenderTarget;
+        color.info.pixel_format = vk::Format::eR32Sfloat;
+        color.info.stencil = {};
+        color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        const auto color_id = texture_cache.FindImage(color);
+        const auto after_color_id = bind(mipped);
+        const auto after_color = read_stencil(after_color_id, {2, 1});
+        Require(name, "stencil of a depth image replaced by a color image",
+                color_id != mipped_again_id && after_color_id != color_id &&
+                    after_color == written,
+                "a depth image replaced by a color image lost its GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, after_color_id);
       }
       {
         constexpr uint64_t depth_offset = 0x4bdc000;

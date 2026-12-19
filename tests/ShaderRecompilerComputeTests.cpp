@@ -8120,7 +8120,8 @@ public:
         constexpr uint64_t stencil_page = 0x1000;
         constexpr uint8_t guest_stencil = 0x11;
         constexpr uint8_t newer_guest_stencil = 0x77;
-        constexpr uint32_t gpu_then_guest_stencil = 0x11115a5au;
+        constexpr std::array<uint8_t, 2> gpu_stencil{0x5a, 0x3c};
+        constexpr uint32_t gpu_in_guest_layout_stencil = 0x5a5a113cu;
         constexpr uint32_t only_newer_guest_stencil = 0x77777777u;
         constexpr float gpu_depth = 0.25f;
         constexpr std::array<float, 4> guest_depth{0.5f, 0.625f, 0.75f, 0.875f};
@@ -8163,17 +8164,20 @@ public:
         retired.view_info.level_count = retired.info.resources.levels;
         const auto retired_id = texture_cache.FindImage(retired);
         (void)texture_cache.FindDepthTarget(retired_id, retired);
-        vk::ClearValue clear{};
-        clear.depthStencil = vk::ClearDepthStencilValue{gpu_depth, 0x5a};
-        TextureCacheTestAccess::ClearImage(
-            texture_cache, scheduler.Current(), retired_id,
-            {depth_stencil, 0, retired.info.resources.levels, 0, 1}, clear);
+        for (uint32_t level = 0; level < gpu_stencil.size(); level++) {
+          vk::ClearValue clear{};
+          clear.depthStencil =
+              vk::ClearDepthStencilValue{gpu_depth, gpu_stencil[level]};
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), retired_id,
+              {depth_stencil, level, 1, 0, 1}, clear);
+        }
         texture_cache.MarkGpuWritten(retired_id);
         Require(name, "GPU-written stencil source",
                 texture_cache.GetImage(retired_id).SafeToDownload() &&
                     TextureCacheTestAccess::CanDownload(texture_cache, retired_id),
                 "the depth-stencil source was not a downloadable GPU write");
-        uint32_t expected_stencil = gpu_then_guest_stencil;
+        uint32_t expected_stencil = gpu_in_guest_layout_stencil;
         auto expected_depth =
             std::bit_cast<std::array<u32, 2>>(std::array{gpu_depth, guest_depth[3]});
         if (stencil_source == StencilSource::GuestAfterGpu) {
@@ -8207,13 +8211,97 @@ public:
         DestroyBuffer(&readback);
         Require(name, "replaced stencil contents",
                 stencil_words.at(0) == expected_stencil,
-                "the replacement does not hold the newest stencil of each layer");
+                "the replacement does not hold the newest stencil at its guest offsets");
         Require(name, "depth mip of a replaced depth-stencil image",
                 ReadCachedTexel(name, context, replacement_id, {}, {2, 1, 1}, 1) ==
                     std::vector<u32>(expected_depth.begin(), expected_depth.end()),
                 "replacing a depth-stencil image lost a depth mip it does not "
                 "share with the replacement");
         TextureCacheTestAccess::DeleteImage(texture_cache, replacement_id);
+      }
+      {
+        constexpr uint64_t depth_offset = 0x4d00000;
+        constexpr uint64_t stencil_offset = 0x4d80000;
+        constexpr uint64_t stencil_size = 0x20000;
+        constexpr uint32_t extent = 256;
+        constexpr uint8_t newer_guest_stencil = 0xee;
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        std::vector<uint8_t> pattern(stencil_size);
+        for (size_t i = 0; i < pattern.size(); i++) {
+          pattern[i] = static_cast<uint8_t>((i * 0x9e3779b1u) >> 24u);
+        }
+        const auto write_stencil = [&](const std::vector<uint8_t> &bytes) {
+          for (uint64_t page = 0; page < stencil_size; page += 0x1000) {
+            (void)resources.HandleFault(PageFaultAccess::Write,
+                                        base + stencil_offset + page);
+          }
+          std::memcpy(memory + stencil_offset, bytes.data(), bytes.size());
+        };
+        const auto tiled_desc = [&](ImageSubresources subresources) {
+          auto desc = MakeLinearDesc(
+              base + depth_offset, 0, vk::Format::eD32SfloatS8Uint,
+              Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+              {extent, extent, 1}, subresources.layers, sizeof(float), 1);
+          desc.type = BindingType::DepthTarget;
+          desc.info.resources = subresources;
+          desc.info.tile_mode = Prospero::TileMode::kDepth;
+          desc.info.pitch = 0;
+          desc.info.mip_layout = {};
+          desc.info.UpdateSize();
+          desc.info.stencil = {base + stencil_offset, stencil_size};
+          desc.view_info.aspect = depth_stencil;
+          desc.view_info.level_count = subresources.levels;
+          return desc;
+        };
+        const auto read_stencil = [&](ImageId id, ImageSubresources subresources) {
+          std::vector<vk::BufferImageCopy> copies;
+          uint64_t size = 0;
+          for (uint32_t level = 0; level < subresources.levels; level++) {
+            const uint32_t width = extent >> level;
+            vk::BufferImageCopy copy{};
+            copy.bufferOffset = size;
+            copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, level, 0,
+                                     subresources.layers};
+            copy.imageExtent = {width, width, 1};
+            copies.push_back(copy);
+            size += uint64_t{width} * width * subresources.layers;
+          }
+          auto readback = CreateHostBuffer(
+              name, size, vk::BufferUsageFlagBits::eTransferDst, {});
+          texture_cache.GetImage(id).Download(copies, readback.buffer, 0,
+                                              readback.size);
+          HostReadBarrier(readback.buffer, readback.size,
+                          vk::PipelineStageFlagBits::eTransfer,
+                          vk::AccessFlagBits::eTransferWrite);
+          scheduler.Finish();
+          auto words = ReadBuffer(name, readback, size / sizeof(uint32_t));
+          DestroyBuffer(&readback);
+          return words;
+        };
+        const auto bind = [&](auto desc) {
+          const auto id = texture_cache.FindImage(desc);
+          (void)texture_cache.FindDepthTarget(id, desc);
+          return id;
+        };
+        write_stencil(pattern);
+        const auto mipped = tiled_desc({2, 1});
+        const auto layered = tiled_desc({1, 2});
+        const auto mipped_id = bind(mipped);
+        const auto written = read_stencil(mipped_id, {2, 1});
+        write_stencil(std::vector<uint8_t>(stencil_size, newer_guest_stencil));
+        texture_cache.MarkGpuWritten(mipped_id);
+        const auto layered_id = bind(layered);
+        Require(name, "tiled stencil source replaced",
+                layered_id != mipped_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, mipped_id),
+                "the request with more layers kept the tiled depth-stencil source");
+        const auto mipped_again_id = bind(mipped);
+        const auto again = read_stencil(mipped_again_id, {2, 1});
+        Require(name, "tiled stencil written back",
+                mipped_again_id != layered_id && again == written,
+                "a replaced tiled depth image lost its GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, mipped_again_id);
       }
       {
         constexpr uint64_t depth_offset = 0x4bdc000;

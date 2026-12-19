@@ -972,23 +972,38 @@ bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId reti
 	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
 	    replacement.resources.Contains(retired.info.resources) || replacement.samples != 1 ||
 	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
-	    (retired.IsGpuModified() &&
-	     (!retired.SafeToDownload() || !BcAlias::Publish(*this, retired)))) {
+	    (retired.IsGpuModified() && !retired.SafeToDownload())) {
+		return false;
+	}
+	PublishStencil(retired);
+	if (HasGpuModifiedStencil(retired) ||
+	    (retired.IsGpuModified() && !BcAlias::Publish(*this, retired))) {
 		return false;
 	}
 	InitializeImage(replacement_id);
-	if (HasGpuModifiedStencil(retired)) {
-		CopyImage(replacement_id, retired_id);
-	}
 	FreeImage(retired_id);
 	return true;
 }
 
+void TextureCache::PublishStencil(const Image& depth) {
+	for (const auto id: depth.stencil_ids) {
+		auto& plane = m_slot_images[id];
+		if (plane.IsGpuModified() && CanDownload(plane)) {
+			RefreshImage(id);
+			(void)BcAlias::Publish(*this, plane);
+		}
+	}
+}
+
 bool TextureCache::CanDownload(const Image& image) const {
-	const auto& info = image.info;
-	if (info.samples != 1 || image.backing.samples != 1 || info.resources.layers == 0 ||
+	const auto& info  = image.info;
+	const auto& owner = image.depth_id ? m_slot_images[image.depth_id] : image;
+	if (owner.info.samples != 1 || owner.backing.samples != 1 || info.resources.layers == 0 ||
 	    info.data.size % info.resources.layers != 0) {
 		return false;
+	}
+	if (image.depth_id) {
+		return !owner.info.metadata.stencil_compressed;
 	}
 	if (UploadBinding(image) == BindingType::DepthTarget) {
 		return IsSupportedDepthPlaneReadback(info) &&
@@ -1457,6 +1472,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 					if (resolved.SafeToDownload()) {
 						(void)BcAlias::Publish(*this, resolved);
 					}
+					PublishStencil(resolved);
 				}
 				FreeImage(result);
 				result = {};
@@ -1828,6 +1844,7 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 
 void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset) {
 	const auto&    info             = image.info;
+	auto&          source           = image.depth_id ? m_slot_images[image.depth_id] : image;
 	const auto     layers           = info.resources.layers;
 	const auto     full_slice_size  = info.LinearLayout().slice_stride;
 	const auto     transfer_bytes   = DepthStencilTransferBytes(info.pixel_format);
@@ -1839,20 +1856,23 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 	const uint64_t guest_slice    = texels_per_slice * info.bytes_per_block;
 	EXIT_NOT_IMPLEMENTED(transfer_slice > UINT64_MAX / layers);
 	const uint64_t transfer_size = transfer_slice * layers;
-	EXIT_NOT_IMPLEMENTED(guest_slice > full_slice_size);
 	if (transfer_bytes == info.bytes_per_block) {
+		auto copies = info.BufferCopies(info.IsTiled() ? 0 : destination_offset);
+		if (image.depth_id) {
+			for (auto& copy: copies) {
+				copy.imageSubresource.baseArrayLayer += image.stencil_subresources.base_layer;
+			}
+		}
 		if (!info.IsTiled()) {
-			const auto copies = info.BufferCopies(destination_offset);
-			image.Download(copies, destination.Handle(), destination_offset, info.data.size);
+			source.Download(copies, destination.Handle(), destination_offset, info.data.size);
 		} else {
-			const auto copies = info.BufferCopies();
-			m_tiler.TileImage(image, copies, destination.Handle(), destination_offset,
+			m_tiler.TileImage(source, info, copies, destination.Handle(), destination_offset,
 			                  info.data.size);
 		}
 		return;
 	}
 	EXIT_NOT_IMPLEMENTED(info.bytes_per_block != sizeof(uint16_t) ||
-	                     transfer_bytes != sizeof(uint32_t));
+	                     transfer_bytes != sizeof(uint32_t) || guest_slice > full_slice_size);
 	const std::array copies {vk::BufferImageCopy {0,
 	                                              info.pitch,
 	                                              info.extent.height,
@@ -1882,7 +1902,7 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 
 void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
                                  uint64_t destination_size, uint32_t levels) {
-	if (UploadBinding(image) == BindingType::DepthTarget) {
+	if (image.depth_id || UploadBinding(image) == BindingType::DepthTarget) {
 		EXIT_IF(destination_size != image.info.data.size || levels != image.info.resources.levels);
 		DownloadDepth(image, destination, destination_offset);
 		return;
@@ -1892,8 +1912,8 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	const auto  transform = info.GetColorTransform();
 	if (info.IsTiled()) {
 		const auto copies = info.BufferCopies(0, levels);
-		m_tiler.TileImage(image, copies, destination.Handle(), destination_offset, destination_size,
-		                  levels);
+		m_tiler.TileImage(image, info, copies, destination.Handle(), destination_offset,
+		                  destination_size, levels);
 	} else if (transform != ColorTransform::None) {
 		auto       linear = m_tiler.GetScratchBuffer(destination_size);
 		const auto copies = info.BufferCopies(0, levels);

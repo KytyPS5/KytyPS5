@@ -2432,6 +2432,7 @@ public:
     constexpr VkDeviceSize slack = 256ull << 20;
     constexpr VkDeviceSize hole = 1ull << 20;
     constexpr uint32_t written = 0x5a3c5a3cu;
+    constexpr uint32_t stencil_written = 0x35353535u;
     constexpr uint32_t stale = 0;
     constexpr uint64_t edge_page = small_offset + TRACKER_PAGE_SIZE;
     constexpr uint64_t edge_offset = edge_page + TRACKER_PAGE_SIZE / 2;
@@ -2441,6 +2442,11 @@ public:
     constexpr uint64_t paired_page = edge_page + 2 * TRACKER_PAGE_SIZE;
     constexpr uint64_t paired_offset = paired_page + TRACKER_PAGE_SIZE / 2;
     constexpr uint32_t guest_paired = 0x55667788u;
+    constexpr uint64_t depth_offset = small_offset + 16 * TRACKER_PAGE_SIZE;
+    constexpr uint64_t stencil_offset = depth_offset + 4 * TRACKER_PAGE_SIZE;
+    constexpr uint64_t stencil_bytes = uint64_t{small_extent} * small_extent;
+    constexpr uint64_t tiled_offset = image_size * 3;
+    constexpr uint64_t oversized_download = 65ull << 20;
     constexpr auto earlier_publication = std::chrono::milliseconds(200);
     EnsureRuntimeContext();
     VmaBudget runtime[VK_MAX_MEMORY_HEAPS]{};
@@ -2496,7 +2502,7 @@ public:
           }
         }
       };
-      fill(image_size * 2);
+      fill(image_size * 3);
       auto small_desc = MakeLinearDesc(base + small_offset, small_bytes, vk::Format::eR8G8B8A8Unorm,
                                        Prospero::BufferFormat::k8_8_8_8UNorm,
                                        Prospero::ImageType::kColor2D,
@@ -2523,6 +2529,33 @@ public:
               cache.ClearImageFromBuffer(scheduler.Current(), base + paired_offset, edge_bytes,
                                          written),
               "failed to write the paired edge image the allocation retires");
+      auto depth_desc = MakeLinearDesc(base + depth_offset, small_bytes,
+                                       vk::Format::eD32SfloatS8Uint,
+                                       Prospero::BufferFormat::k32Float,
+                                       Prospero::ImageType::kColor2D,
+                                       {small_extent, small_extent, 1}, 1, 4, 1);
+      depth_desc.info.stencil = {base + stencil_offset, stencil_bytes};
+      depth_desc.view_info.aspect =
+          vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+      const auto depth_image = cache.FindImage(depth_desc);
+      TextureCacheTestAccess::AssociateStencil(cache, depth_image, depth_desc.info.stencil);
+      Require(name, "written stencil plane",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + stencil_offset, stencil_bytes,
+                                         stencil_written),
+              "failed to write the stencil plane the allocation must keep");
+      cache.InvalidateMemory(base + depth_offset, small_bytes);
+      Require(name, "depth plane owned by the guest",
+              !cache.GetImage(depth_image).SafeToDownload(),
+              "a guest write did not take the depth plane back");
+      auto tiled_desc = MakeLinearDesc(base + tiled_offset, image_size, vk::Format::eR8G8B8A8Unorm,
+                                       Prospero::BufferFormat::k8_8_8_8UNorm,
+                                       Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+      tiled_desc.info.tile_mode = Prospero::TileMode::kStandard64KB;
+      const auto tiled_image = cache.FindImage(tiled_desc);
+      Require(name, "written tiled image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + tiled_offset, image_size,
+                                         written),
+              "failed to write the tiled image the allocation must keep");
       auto desc = MakeLinearDesc(base, image_size, vk::Format::eR8G8B8A8Unorm,
                                  Prospero::BufferFormat::k8_8_8_8UNorm,
                                  Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
@@ -2549,6 +2582,12 @@ public:
       }
       Require(name, "allocation pressure", pressured,
               "the fill left room for another image, so the test cannot check a release");
+      Require(name, "download without memory",
+              context.GetBufferCache()
+                      .GetUtilityBuffer(MemoryUsage::Download)
+                      .MapDownload(oversized_download, sizeof(uint32_t), AllocationFailure::Report)
+                      .mapped == nullptr,
+              "a download larger than the free memory got a buffer");
       cache.InvalidateMemory(base + small_offset + small_bytes, sizeof(stale));
       Require(name, "maybe-dirty small image", cache.GetImage(small_image).IsMaybeCpuDirty(),
               "a CPU write next to the small image did not leave it maybe-dirty");
@@ -2593,6 +2632,10 @@ public:
               "the small image was not released");
       Require(name, "published maybe-dirty GPU write", published_small == written,
               "a maybe-dirty image was released without its GPU write");
+      Require(name, "kept stencil plane", TextureCacheTestAccess::Contains(cache, depth_image),
+              "an image was released although its stencil plane held a GPU write");
+      Require(name, "kept tiled image", TextureCacheTestAccess::Contains(cache, tiled_image),
+              "an image was released although there was no memory to write it back");
       uint32_t edge_word = 0;
       LibKernel::Memory::TryReadBacking(base + edge_offset, &edge_word, sizeof(edge_word));
       Require(name, "retired edge image", !TextureCacheTestAccess::Contains(cache, edge_image),

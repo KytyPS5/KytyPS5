@@ -400,7 +400,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	while (true) {
 		id = m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, range.address,
 		                           AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
-		                           range.size);
+		                           range.size, AllocationFailure::Report);
 		if (m_slot_buffers[id].Handle() != nullptr) {
 			break;
 		}

@@ -12,6 +12,7 @@
 
 namespace Libs::Graphics {
 
+enum class AllocationFailure : uint8_t;
 class CommandScheduler;
 class Buffer;
 class Image;
@@ -50,6 +51,7 @@ public:
 	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, vk::Buffer tiled,
 	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
+	[[nodiscard]] bool   ReserveScratch(uint32_t slot, uint64_t size, AllocationFailure on_failure);
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
 	[[nodiscard]] Result TransformColor(Result input, ColorTransform transform, bool to_host);

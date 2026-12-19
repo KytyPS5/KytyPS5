@@ -265,7 +265,9 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 			}
 		}
 		MarkDirtyIfEdgesModified(*image);
-		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadImageMemory(id))) {
+		if (IsStencilGpuModified(*image) ||
+		    (image->SafeToDownload() &&
+		     (image->info.HasStencil() || !DownloadImageMemory(id, true)))) {
 			continue;
 		}
 		released_size += image->AccountedSize();
@@ -1969,7 +1971,30 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
+bool TextureCache::IsStencilGpuModified(const Image& depth) const {
+	return std::ranges::any_of(depth.stencil_ids, [this](ImageId stencil) {
+		return m_slot_images[stencil].IsGpuModified();
+	});
+}
+
+bool TextureCache::ReserveDownloadScratch(const Image& image, AllocationFailure on_failure) {
+	const auto& info           = image.info;
+	const bool  depth          = UploadBinding(image) == BindingType::DepthTarget;
+	const auto  transfer_bytes = depth ? DepthStencilTransferBytes(info.pixel_format) : 0u;
+	if (depth && transfer_bytes != info.bytes_per_block) {
+		const auto transfer_size = static_cast<uint64_t>(info.pitch) * info.extent.height *
+		                           info.resources.layers * transfer_bytes;
+		return m_tiler.ReserveScratch(0, transfer_size, on_failure) &&
+		       (!info.IsTiled() || m_tiler.ReserveScratch(1, info.LinearSize(), on_failure));
+	}
+	if (info.IsTiled()) {
+		return m_tiler.ReserveScratch(0, info.LinearSize(), on_failure);
+	}
+	return depth || info.GetColorTransform() == ColorTransform::None ||
+	       m_tiler.ReserveScratch(0, info.data.size, on_failure);
+}
+
+bool TextureCache::DownloadImageMemory(ImageId id, bool evicted) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id) {
 		return false;
@@ -1977,9 +2002,17 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 	if (!image.SafeToDownload() || !CanDownload(image)) {
 		return false;
 	}
+	const auto on_failure = evicted ? AllocationFailure::Report : AllocationFailure::Exit;
+	if (!ReserveDownloadScratch(image, on_failure)) {
+		return false;
+	}
 	const auto range = image.info.data;
-	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
+	auto       download =
+	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
+	        .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4), on_failure);
+	if (download.mapped == nullptr) {
+		return false;
+	}
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
 		return false;
 	}
@@ -2245,8 +2278,9 @@ void TextureCache::RunGarbageCollector() {
 			}
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
-			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			if (IsStencilGpuModified(*owner) ||
+			    (owner->SafeToDownload() &&
+			     (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true)))) {
 				continue;
 			}
 			--deletions;

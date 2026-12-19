@@ -37,10 +37,13 @@ inline constexpr vk::BufferUsageFlags ReadFlags =
 inline constexpr vk::BufferUsageFlags AllFlags =
     ReadFlags | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eStorageBuffer;
 
+enum class AllocationFailure : uint8_t { Exit, Report };
+
 class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
+	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size,
+	       AllocationFailure on_failure = AllocationFailure::Exit);
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -112,7 +115,8 @@ public:
 	[[nodiscard]] std::pair<uint8_t*, uint64_t> Map(uint64_t size, uint64_t alignment = 0,
 	                                                bool allow_wait = true);
 	void                                        Commit();
-	[[nodiscard]] Download                      MapDownload(uint64_t size, uint64_t alignment);
+	[[nodiscard]] Download MapDownload(uint64_t size, uint64_t alignment,
+	                                   AllocationFailure on_failure = AllocationFailure::Exit);
 	[[nodiscard]] uint64_t Copy(const void* source, uint64_t size, uint64_t alignment = 0);
 	// Bytes the ring has moved past; a wrap skips the rest of the lap.
 	[[nodiscard]] uint64_t Position() const noexcept { return m_lap_start + m_offset; }

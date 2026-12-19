@@ -12408,10 +12408,15 @@ public:
       auto reuse = MakeLinearDesc(htile, sizeof(u32), vk::Format::eR32Uint,
                                   Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
                                   {1, 1, 1}, 1, 4, 1);
-      TextureCacheTestAccess::DeleteImage(textures, textures.FindImage(reuse));
+      const auto reused = textures.FindImage(reuse);
       (void)bind(base);
       Require(name, "bind after HTile memory reuse", textures.IsMetaCleared(htile, 0),
               "an image in the HTile memory left the clear state of the evicted depth image");
+      draw_and_evict();
+      TextureCacheTestAccess::DeleteImage(textures, reused);
+      (void)bind(base);
+      Require(name, "bind after an aliased eviction", textures.IsMetaCleared(htile, 0),
+              "the clear state was kept under an image that can write the HTile memory");
       draw_and_evict();
       (void)bind(base + 0x8000);
       Require(name, "other depth image", textures.IsMetaCleared(htile, 0),

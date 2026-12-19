@@ -308,8 +308,16 @@ void TextureCache::KeepEvictedClear(ImageId id) {
 	const auto& image    = m_slot_images[id];
 	const auto& htile    = image.info.metadata.range;
 	const auto  metadata = m_surface_metas.find(htile.address);
-	if (metadata != m_surface_metas.end() && metadata->second.owner == id && !image.IsCpuDirty() &&
-	    !image.IsBufferModified()) {
+	if (metadata == m_surface_metas.end() || metadata->second.owner != id || image.IsCpuDirty() ||
+	    image.IsBufferModified()) {
+		return;
+	}
+	bool aliased = false;
+	ForEachImageInRegion(htile.address, htile.size, [&](ImageId, Image&) {
+		aliased = true;
+		return true;
+	});
+	if (!aliased) {
 		m_evicted_clears.push_back({image.info.data, htile, metadata->second.clear_mask});
 	}
 }

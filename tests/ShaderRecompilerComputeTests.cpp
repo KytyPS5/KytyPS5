@@ -57726,6 +57726,63 @@ void CheckPm4Flip() {
               flipped_arg == compute_arg,
           "the compute flip packet is not the native one or did not flip");
 
+  const auto passes_after_reset = [&](std::span<const uint32_t> between, bool submits) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+      std::atomic<uint64_t> own_label{0};
+      uint32_t passed = 0;
+      const auto low = [](const void *value) {
+        return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value));
+      };
+      const auto high = [](const void *value) {
+        return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value) >> 32u);
+      };
+      std::vector<uint32_t> stream{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
+                                   low(&own_label), high(&own_label), 1, 0};
+      stream.resize(stream.size() + (size_t{1} << 20u), 0x80000000u);
+      stream.insert(stream.end(), between.begin(), between.end());
+      const std::array<uint32_t, 14> check{
+          KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), 0x113u, low(&own_label), high(&own_label), 1, 0,
+          UINT32_MAX, UINT32_MAX, 0x19, KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
+          low(&passed), high(&passed), 1};
+      stream.insert(stream.end(), check.begin(), check.end());
+      std::atomic<bool> reset{false};
+      bool was_reset = false;
+      std::jthread other_agent([&] {
+        while (own_label == 0) {
+        }
+        own_label = 0;
+        if (submits) {
+          gpu.SendCommandSync([&] {
+            auto &scheduler = renderer.GetCommandScheduler();
+            scheduler.Wait(scheduler.CurrentTick());
+            reset = true;
+          });
+        } else {
+          reset = true;
+        }
+      });
+      gpu.SendCommandSync([&] {
+        CommandProcessor processor(renderer, 0);
+        processor.BufferInit();
+        Pm4Execution execution;
+        (void)processor.Process(execution, stream);
+        was_reset = reset;
+        processor.BufferFlush();
+      });
+      if (was_reset) {
+        return passed == 1;
+      }
+    }
+    Fail(name, "label reset", "the other agent never reset the label before the wait");
+  };
+  Require(name, "own label", passes_after_reset({}, false),
+          "a wait missed the queue's own label write that another agent reset");
+  Require(name, "own label before a flip wait",
+          !passes_after_reset(std::span{commands}.subspan(8 + 64, Pm4::WAIT_FLIP_DONE_PACKET_DW), false),
+          "a wait used a label write from before a wait for a flip");
+  Require(name, "own label before a submission", !passes_after_reset({}, true),
+          "a wait used a label write from before a submission");
+
   // Vblanks while the event is undelivered count in that one event.
   Require(name, "vblank event",
           VideoOut::VideoOutAddVblankEvent(flips, handle, nullptr) == 0,
@@ -58038,31 +58095,45 @@ void CheckPm4WaitAfterOwnLabelWrite(RenderContext &renderer) {
     return Stream{KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x113u, low(address), high(address), value,
                   UINT32_MAX, 0x19};
   };
-  const auto completes = [&](Pm4Execution &execution, Streams parts) {
+  const auto joined = [&](Streams parts) {
     Stream commands;
     for (const auto &part : parts) {
       commands.insert(commands.end(), part.begin(), part.end());
     }
     const auto finish = write32(&done, 7);
     commands.insert(commands.end(), finish.begin(), finish.end());
+    return commands;
+  };
+  const auto finishes = [&](Pm4Execution &execution, const Stream &commands) {
     done = 0;
     return processor.Process(execution, commands) == Pm4ProcessResult::Complete && done == 7;
+  };
+  const auto completes = [&](Pm4Execution &execution, Streams parts) {
+    return finishes(execution, joined(parts));
   };
   const Stream pause(size_t{1} << 20u, 0x80000000u);
   const auto completes_after_reset = [&](const Stream &set, const Stream &between,
                                          const Stream &own_wait) {
-    label = 0;
-    std::atomic<bool> watching{false};
-    std::jthread other_agent([&] {
-      watching = true;
-      while (label == 0) {
-      }
+    for (int attempt = 0; attempt < 20; attempt++) {
       label = 0;
-    });
-    while (!watching) {
+      std::atomic<bool> watching{false};
+      std::atomic<bool> reset{false};
+      std::jthread other_agent([&] {
+        watching = true;
+        while (label == 0) {
+        }
+        label = 0;
+        reset = true;
+      });
+      while (!watching) {
+      }
+      Pm4Execution execution;
+      const bool completed = completes(execution, {set, pause, between, own_wait, own_wait});
+      if (reset) {
+        return completed;
+      }
     }
-    Pm4Execution execution;
-    return completes(execution, {set, pause, between, own_wait, own_wait});
+    Fail(name, "reset", "the other agent never reset the label before the waits");
   };
   const auto blocks_after_reset = [&](const Stream &set, const Stream &between,
                                       const Stream &own_wait) {
@@ -58104,15 +58175,15 @@ void CheckPm4WaitAfterOwnLabelWrite(RenderContext &renderer) {
   label = 0;
   other = 0;
   Pm4Execution handshake;
-  const Streams handshake_packets{write(&label, 1), wait(&other, 1), wait(&label, 1)};
-  Require(name, "handshake", !completes(handshake, handshake_packets) && label == 1,
+  const auto handshake_packets = joined({write(&label, 1), wait(&other, 1), wait(&label, 1)});
+  Require(name, "handshake", !finishes(handshake, handshake_packets) && label == 1,
           "the other agent's part did not block");
   label = 0;
   other = 1;
-  Require(name, "handshake", !completes(handshake, handshake_packets),
+  Require(name, "handshake", !finishes(handshake, handshake_packets),
           "a wait used a label write from before a blocked wait");
   label = 1;
-  Require(name, "handshake", completes(handshake, handshake_packets),
+  Require(name, "handshake", finishes(handshake, handshake_packets),
           "a wait did not read the label after a blocked wait");
 
   Pm4Execution replaced;

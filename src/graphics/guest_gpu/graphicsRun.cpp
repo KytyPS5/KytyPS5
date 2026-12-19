@@ -241,8 +241,9 @@ void CommandProcessor::WaitForRewind(bool valid) {
 }
 
 void CommandProcessor::RememberLabelWrite(uint64_t address, const void* value, uint64_t size) {
+	m_label_write = {};
 	if (size <= sizeof(m_label_write.value)) {
-		m_label_write = {address, size};
+		m_label_write = {.address = address, .size = size, .tick = GetScheduler().CurrentTick()};
 		std::memcpy(&m_label_write.value, value, size);
 	}
 }
@@ -270,7 +271,8 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	}
 
 	const auto offset = reinterpret_cast<uint64_t>(addr) - m_label_write.address;
-	if (offset < m_label_write.size && sizeof(T) <= m_label_write.size - offset) {
+	if (offset < m_label_write.size && sizeof(T) <= m_label_write.size - offset &&
+	    m_label_write.tick == GetScheduler().CurrentTick()) {
 		const auto own_value = static_cast<T>(m_label_write.value >> (offset * 8u));
 		if (TestWaitRegMemValue(own_value, ref, mask, func)) {
 			return;
@@ -319,14 +321,14 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
-	if (!write_one_address) {
-		RememberLabelWrite(dst, src, uint64_t {dw_num} * sizeof(uint32_t));
-	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
 		*output = src[i];
 		output += !write_one_address;
+	}
+	if (!write_one_address) {
+		RememberLabelWrite(dst, src, uint64_t {dw_num} * sizeof(uint32_t));
 	}
 }
 
@@ -977,12 +979,12 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
 		auto&      buffers = m_renderer.GetBufferCache();
-		RememberLabelWrite(vaddr, value, size);
 		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 		    buffers.HasGpuDirtyBytes(vaddr, size) ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
 		}
+		RememberLabelWrite(vaddr, value, size);
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
 	switch (data_sel) {

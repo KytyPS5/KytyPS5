@@ -122,6 +122,7 @@ private:
 		uint64_t address = 0;
 		uint64_t size    = 0;
 		uint64_t value   = 0;
+		uint64_t tick    = 0;
 	};
 
 	void ProcessPm4(Pm4Execution& execution);

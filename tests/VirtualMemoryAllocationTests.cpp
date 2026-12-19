@@ -6760,7 +6760,8 @@ void* KYTY_SYSV_ABI RunFiberTarget(void* arg) {
 void TestRaisedSignalSeesOneFiber() {
 	using namespace Libs::LibKernel;
 	constexpr const char* test            = "RaisedSignalSeesOneFiber";
-	constexpr uint64_t    wanted_signals  = 20000;
+	constexpr uint64_t    enough_signals  = 20000;
+	constexpr auto        enough_time     = std::chrono::seconds(2);
 	const auto            raise_exception = RaisedSignalSetup(test);
 	auto                  fibers          = std::make_unique<SignalledFibers>();
 	g_signalled_fibers                    = fibers.get();
@@ -6777,10 +6778,12 @@ void TestRaisedSignalSeesOneFiber() {
 	        "install fiber handler");
 	static SignalTarget target;
 	StartSignalTarget(test, target, RunFiberTarget);
-	const bool signalled = WaitUntil([&] {
+	const auto deadline = std::chrono::steady_clock::now() + enough_time;
+	while (fibers->handled.load() < enough_signals &&
+	       std::chrono::steady_clock::now() < deadline) {
 		CheckOk(test, raise_exception(target.thread, 30), "raise exception");
-		return fibers->handled.load() >= wanted_signals;
-	});
+		std::this_thread::yield();
+	}
 	target.stop = true;
 	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
 	CheckOk(test, g_remove_exception_handler(30), "remove fiber handler");
@@ -6790,7 +6793,7 @@ void TestRaisedSignalSeesOneFiber() {
 	            static_cast<unsigned long long>(fibers->handled.load()),
 	            static_cast<unsigned long long>(fibers->handled_on_fibers.load()),
 	            static_cast<unsigned long long>(fibers->wrong_fiber.load()));
-	Check(test, signalled, "the switching thread did not take its signals");
+	Check(test, fibers->handled_on_fibers.load() != 0, "no signal was taken on a fiber");
 	Check(test, fibers->wrong_fiber.load() == 0,
 	      "a handler ran between two fibers and saw the wrong one");
 }

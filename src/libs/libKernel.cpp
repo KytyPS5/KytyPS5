@@ -2526,7 +2526,9 @@ static void FiberStoreState(FiberObject* fiber, uint32_t state) {
 	if (fiber != nullptr) {
 		FiberStoreState(fiber, FIBER_STATE_IDLE);
 	}
-	LibKernel::RestoreGuestSignals(context->signals_blocked);
+	if (current != nullptr) {
+		LibKernel::RestoreGuestSignals(context->signals_blocked);
+	}
 }
 
 [[gnu::noinline]] static void FiberBeginSwitch(FiberThreadContext* context) {
@@ -2777,6 +2779,7 @@ int32_t KYTY_SYSV_ABI FiberRun(FiberObject* fiber, uint64_t arg_on_run, uint64_t
 	// Copy results before another thread can acquire and resume the fiber.
 	FiberCompleteSwitch(nullptr);
 	FiberSetThreadContext(nullptr);
+	LibKernel::RestoreGuestSignals(context.signals_blocked);
 
 	if (arg_on_return != nullptr) {
 		*arg_on_return = return_value;

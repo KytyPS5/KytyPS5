@@ -64,9 +64,8 @@ struct OutputGaps {
 		last_block = now;
 	}
 
-	void Underrun(int type, uint64_t block_us) {
-		count++;
-		if (last_block < next_report) {
+	void Report(int type, uint64_t block_us) {
+		if (count == 0) {
 			return;
 		}
 		Log::WriteToConsoleAndLog(fmt::format("AudioOut: less than one block left {} times on port "
@@ -178,6 +177,7 @@ private:
 	static bool            FormatIsStd(Format format);
 	static uint32_t        BytesPerSample(Format format);
 	static uint32_t        OutputChannels(const PortOut& port);
+	static uint64_t        BlockMicros(const PortOut& port);
 	static SDL_AudioFormat SdlFormat(Format format);
 	static bool            OpenSdlDevice(PortOut* port);
 	static void            CloseSdlDevice(PortOut* port);
@@ -281,6 +281,10 @@ uint32_t Audio::BytesPerSample(Format format) {
 uint32_t Audio::OutputChannels(const PortOut& port) {
 	// SDL only takes up to 8 channels. Keep the guest buffer's channel count separate.
 	return std::min(port.channels_num, 8);
+}
+
+uint64_t Audio::BlockMicros(const PortOut& port) {
+	return port.freq != 0 ? (1000000ULL * port.samples_num) / port.freq : 0;
 }
 
 SDL_AudioFormat Audio::SdlFormat(Format format) {
@@ -412,7 +416,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 
 	uint32_t min_queued_size = 0;
 	if (blocking) {
-		const auto buffer_us = port->freq != 0 ? (1000000ULL * port->samples_num) / port->freq : 0;
+		const auto buffer_us = BlockMicros(*port);
 		const auto buffers =
 		    buffer_us != 0
 		        ? static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us)
@@ -433,9 +437,12 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		if (queued < static_cast<int>(prepared_size)) {
 			if (port->queue_primed) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
-				port->gaps.Underrun(port->type, buffer_us);
+				port->gaps.count++;
 			}
 			port->queue_primed = false;
+		}
+		if (wait_start >= port->gaps.next_report) {
+			port->gaps.Report(port->type, buffer_us);
 		}
 	}
 
@@ -513,6 +520,7 @@ bool Audio::AudioOutClose(Id handle) {
 	if (AudioOutValid(handle)) {
 		auto& port = m_out_ports[handle.GetId()];
 
+		port.gaps.Report(port.type, BlockMicros(port));
 		CloseSdlDevice(&port);
 		port = {};
 

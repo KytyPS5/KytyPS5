@@ -294,24 +294,37 @@ void TestUnderrunReport() {
 	}
 	Check(lines.size() == 1, "gaps within ten seconds got a line each");
 
-	now += 10000000;
+	const auto play = [&](uint64_t time) {
+		for (const auto end = now + time; now < end;) {
+			f.Output(port);
+		}
+	};
+	play(11000000);
+	Check(lines.size() == 2 && lines.back().find("left 2 times") != std::string::npos &&
+	          lines.back().find("between two blocks 85333 us") != std::string::npos,
+	      "the gaps since the last line were lost when the sound recovered");
+
+	play(11000000);
+	now += 20000;
+	f.Output(port);
+	Check(lines.size() == 2, "a gap that the queue covered got a line");
+	now += 24000;
+	f.Output(port);
+	Check(lines.size() == 3 && lines.back().find("left 1 times") != std::string::npos &&
+	          lines.back().find("between two blocks 25333 us") != std::string::npos,
+	      "the line lost a longer gap that the queue covered");
+
 	refill();
 	now += 60000;
 	f.Output(port);
-	Check(lines.size() == 2 && lines.back().find("left 3 times") != std::string::npos &&
-	          lines.back().find("between two blocks 85333 us") != std::string::npos,
-	      "the next line lost the gaps since the last one");
+	Check(lines.size() == 3, "a gap within ten seconds got a line");
+	Check(f.audio.AudioOutClose(port) && lines.size() == 4 &&
+	          lines.back().find("left 1 times") != std::string::npos,
+	      "the gaps since the last line were lost when the port closed");
 
-	now += 10000000;
-	refill();
-	now += 30000;
-	f.Output(port);
-	Check(lines.size() == 2, "a gap that the queue covered got a line");
-	now += 20000;
-	f.Output(port);
-	Check(lines.size() == 3 && lines.back().find("left 1 times") != std::string::npos &&
-	          lines.back().find("between two blocks 30000 us") != std::string::npos,
-	      "the line lost a longer gap that the queue covered");
+	const auto healthy = f.Open();
+	f.Output(healthy);
+	Check(f.audio.AudioOutClose(healthy) && lines.size() == 4, "closing a steady port got a line");
 }
 
 void TestFallbackClockAndLongGap() {

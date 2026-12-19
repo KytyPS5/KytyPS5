@@ -4,7 +4,6 @@
 #include "common/timer.h"
 
 #include <algorithm>
-#include <array>
 #include <thread>
 #include <unordered_map>
 
@@ -63,10 +62,11 @@ std::string ThreadName(HANDLE thread) {
 	std::string name;
 	PWSTR       description = nullptr;
 	if (SUCCEEDED(GetThreadDescription(thread, &description))) {
-		std::array<char, 64> utf8 {};
-		if (WideCharToMultiByte(CP_UTF8, 0, description, -1, utf8.data(),
-		                        static_cast<int>(utf8.size()), nullptr, nullptr) != 0) {
-			name = utf8.data();
+		const int size =
+		    WideCharToMultiByte(CP_UTF8, 0, description, -1, nullptr, 0, nullptr, nullptr);
+		if (size > 1) {
+			name.resize(static_cast<size_t>(size) - 1);
+			WideCharToMultiByte(CP_UTF8, 0, description, -1, name.data(), size, nullptr, nullptr);
 		}
 		LocalFree(description);
 	}

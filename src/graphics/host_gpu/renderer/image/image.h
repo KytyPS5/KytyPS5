@@ -152,6 +152,7 @@ public:
 	// XXH3 of the image's bytes on its untracked head and tail pages; 0 while tracked.
 	uint64_t         head_hash      = 0;
 	uint64_t         tail_hash      = 0;
+	uint64_t         read_back_tick = 0;
 	ImageId          depth_id {};
 	// Stencil associations that refer to this depth image.
 	std::vector<ImageId> stencil_ids;

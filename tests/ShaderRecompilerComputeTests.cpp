@@ -12386,8 +12386,16 @@ public:
       Require(name, "edge write before the other edge",
               ReadCachedTexel(name, context, id) == std::vector<u32>{paired},
               "the image missed a guest write to an edge untracked before its other edge");
-      // A readback that lands after the head is untracked writes the image's older texels.
       TextureCacheTestAccess::SetLinearReadback(textures, true);
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 unread = 0x55555555u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &unread, sizeof(unread));
+      textures.UpdateImage(id);
+      Require(name, "edge write before the first readback",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{unread},
+              "with readback on, an image without one missed a guest write to its untracked edge");
+      // A readback that lands after the head is untracked writes the image's older texels.
       gpu_write(7u);
       TextureCacheTestAccess::TrackDownload(textures, id);
       textures.ProcessDownloadImages();
@@ -12399,6 +12407,27 @@ public:
       Require(name, "readback over an untracked edge",
               ReadCachedTexel(name, context, id) == std::vector<u32>{9u},
               "the image's own readback replaced its newer GPU texels");
+      scheduler.DeferPriorityOperation([] {});
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 landed = 0x66666666u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &landed, sizeof(landed));
+      textures.UpdateImage(id);
+      Require(name, "edge write after the readback",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{landed},
+              "an earlier readback hid a guest write to an untracked edge page");
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 unsaved = 0x77777777u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &unsaved, sizeof(unsaved));
+      TextureCacheTestAccess::TrackDownload(textures, id);
+      textures.ProcessDownloadImages();
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      Require(name, "edge write before a readback",
+              std::memcmp(reinterpret_cast<const void *>(base + 0x800), &unsaved,
+                          sizeof(unsaved)) == 0,
+              "a readback replaced the guest's write to an untracked edge page");
+      textures.UpdateImage(id);
       TextureCacheTestAccess::SetLinearReadback(textures, false);
       gpu_write(7u);
       textures.InvalidateMemory(base + 0x10, sizeof(u32));

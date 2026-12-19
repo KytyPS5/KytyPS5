@@ -217,9 +217,14 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	operation();
 }
 
-bool CommandScheduler::HasPendingPriorityOperations() {
+bool CommandScheduler::HasPendingPriorityOperations(uint64_t tick) {
 	std::lock_guard lock(m_operation_mutex);
-	return !m_priority_operations.empty() || m_priority_active_tick != 0;
+	return PriorityOperationsPending(tick);
+}
+
+bool CommandScheduler::PriorityOperationsPending(uint64_t tick) const {
+	return (m_priority_active_tick != 0 && m_priority_active_tick <= tick) ||
+	       (!m_priority_operations.empty() && m_priority_operations.front().tick <= tick);
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
@@ -259,13 +264,7 @@ void CommandScheduler::DrainPriorityOperations() {
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
-	m_operation_available.wait(lock, [this, tick] {
-		const bool active_before_or_at =
-		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
-		const bool queued_before_or_at =
-		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
-		return !active_before_or_at && !queued_before_or_at;
-	});
+	m_operation_available.wait(lock, [this, tick] { return !PriorityOperationsPending(tick); });
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {

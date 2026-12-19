@@ -220,6 +220,7 @@ private:
 	void                      UntrackImage(ImageId id);
 	void                      UntrackImageHead(ImageId id);
 	void                      UntrackImageTail(ImageId id);
+	[[nodiscard]] bool        IsReadBackPending(const Image& image) const;
 	// Marks the image CPU dirty if the guest wrote to its untracked head or tail page.
 	void                      MarkDirtyIfEdgesModified(Image& image);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);

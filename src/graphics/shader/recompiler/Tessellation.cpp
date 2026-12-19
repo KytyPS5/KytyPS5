@@ -114,7 +114,7 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 	struct LocalStore {
 		uint32_t data   = 0;
 		uint32_t dwords = 0;
-		uint32_t offset = 0;
+		uint64_t offset = 0;
 	};
 	std::map<uint32_t, LocalStore> local_stores;
 	const auto                     plain_local_store = [](Opcode opcode) {
@@ -158,7 +158,7 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 					if (local && plain_local_store(inst.opcode) &&
 					    inst.src1.kind == OperandKind::Vgpr) {
 						local_stores[inst.pc] = {inst.src1.reg, inst.data_dwords,
-						                         address.constant + inst.offset};
+						                         uint64_t {address.constant} + inst.offset};
 					}
 				} else if (control_store) {
 					// Other HS outputs are patch constants; later patches sit lower in the ring.
@@ -329,14 +329,18 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 			if (!covered.contains(pc)) continue;
 			const auto overwritten = [&](uint32_t reg) {
 				return std::ranges::any_of(program.instructions, [&](const Instruction& inst) {
-					return (inst.pc > pc || inst.pc < prologue_end) &&
-					       !IsDsWriteOpcode(inst.opcode) &&
-					       (inst.opcode == Opcode::V_MOVRELD_B32 ||
-					        (inst.dst.kind == OperandKind::Vgpr && inst.dst.reg <= reg &&
-					         reg < inst.dst.reg + std::max(inst.data_dwords, WideDestination)));
+					const auto names = [&](const Operand& operand) {
+						return operand.kind == OperandKind::Vgpr && operand.reg <= reg &&
+						       reg < operand.reg + std::max(inst.data_dwords, WideDestination);
+					};
+					const bool prologue = inst.pc < prologue_end;
+					return (inst.pc > pc || prologue) && !IsDsWriteOpcode(inst.opcode) &&
+					       (inst.opcode == Opcode::V_MOVRELD_B32 || names(inst.dst) ||
+					        (prologue && (names(inst.src0) || names(inst.src1) ||
+					                      names(inst.src2) || names(inst.src3))));
 				});
 			};
-			const auto clobbered = [&](uint32_t offset) {
+			const auto clobbered = [&](uint64_t offset) {
 				return std::ranges::any_of(code, [&](const Instruction& inst) {
 					if (inst.pc <= pc || !IsDsWriteOpcode(inst.opcode)) return false;
 					const auto other = local_stores.find(inst.pc);
@@ -350,7 +354,7 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 				const auto offset = store.offset + 4u * index;
 				if (reg >= HullEntryVgprs && reg < IR::NumVectorRegs && offset + 4u <= stride &&
 				    !overwritten(reg) && !clobbered(offset))
-					carried[reg] = offset;
+					carried[reg] = static_cast<uint32_t>(offset);
 			}
 		}
 		info.carried.clear();
@@ -504,6 +508,31 @@ bool WideVectorResult(Decoder::Opcode opcode) {
 	}
 }
 
+bool WideVectorSource(Decoder::Opcode opcode, uint32_t index) {
+	using Decoder::Opcode;
+	if ((opcode >= Opcode::V_CMP_F_F64 && opcode <= Opcode::V_CMPX_TRU_F64) ||
+	    (opcode >= Opcode::V_CMP_F_I64 && opcode <= Opcode::V_CMPX_T_U64))
+		return true;
+	switch (opcode) {
+		case Opcode::V_CVT_F32_F64:
+		case Opcode::V_RCP_F64:
+		case Opcode::V_FRACT_F64:
+		case Opcode::V_TRUNC_F64:
+		case Opcode::V_CEIL_F64:
+		case Opcode::V_FLOOR_F64:
+		case Opcode::V_FMA_F64:
+		case Opcode::V_ADD_F64:
+		case Opcode::V_MUL_F64:
+		case Opcode::V_MIN_F64:
+		case Opcode::V_MAX_F64: return true;
+		case Opcode::V_LSHLREV_B64:
+		case Opcode::V_LSHRREV_B64:
+		case Opcode::V_ASHRREV_I64: return index == 1u;
+		case Opcode::V_MAD_U64_U32: return index == 2u;
+		default: return false;
+	}
+}
+
 bool StoresData(Decoder::Opcode opcode) {
 	using Decoder::Opcode;
 	return (opcode >= Opcode::BUFFER_STORE_FORMAT_X &&
@@ -603,7 +632,10 @@ RegisterAccess AccessOf(const Decoder::Instruction& inst) {
 			    inst.opcode == Opcode::V_CNDMASK_B32 || inst.opcode == Opcode::V_ADDC_U32 ||
 			    inst.opcode == Opcode::V_SUB_CO_CI_U32 || inst.opcode == Opcode::V_SUBREV_CO_CI_U32;
 			read_sources([&](uint32_t index) {
-				return relative ? 0u : lane_mask && index == 2u ? LaneMaskDwords : 1u;
+				return relative                               ? IR::NumVectorRegs
+				       : WideVectorSource(inst.opcode, index) ? 2u
+				       : lane_mask && index == 2u             ? LaneMaskDwords
+				                                              : 1u;
 			});
 			if (inst.opcode == Opcode::V_CNDMASK_B32 && inst.src_count < 3u) read_vcc();
 			if (inst.opcode == Opcode::V_MAC_F32 || inst.opcode == Opcode::V_FMAC_F32 ||

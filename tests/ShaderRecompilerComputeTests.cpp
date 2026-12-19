@@ -52079,7 +52079,11 @@ enum class TessellationCarry {
   ScalarWritten,
   BranchRead,
   Uncarried,
-  UnequalPoints
+  UnequalPoints,
+  PrologueRead,
+  WrappedOffset,
+  WideRead,
+  RelativeRead
 };
 
 void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u32 domain = 1,
@@ -52094,20 +52098,26 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   const bool carry = mode == TessellationCarry::Plain || mode == TessellationCarry::Predicated ||
                      mode == TessellationCarry::Clobbered ||
                      mode == TessellationCarry::Overwritten ||
-                     mode == TessellationCarry::PrologueWritten || unequal;
+                     mode == TessellationCarry::PrologueWritten ||
+                     mode == TessellationCarry::PrologueRead || unequal;
   const bool carried = mode == TessellationCarry::Plain || unequal;
   const bool scalar = mode == TessellationCarry::ScalarRead ||
                       mode == TessellationCarry::ScalarWritten ||
                       mode == TessellationCarry::BranchRead;
   const bool refused = mode == TessellationCarry::ScalarRead ||
                        mode == TessellationCarry::BranchRead ||
-                       mode == TessellationCarry::Uncarried || unequal;
+                       mode == TessellationCarry::Uncarried ||
+                       mode == TessellationCarry::WideRead ||
+                       mode == TessellationCarry::RelativeRead || unequal;
   constexpr u32 CarriedVgpr = 12;
   constexpr u32 CarriedOffset = 8;
   constexpr u32 CarriedValue = 0x3f800000u;
   constexpr u32 LocalScalar = 100;
   constexpr u32 ScalarCopy = 40;
   constexpr u32 SkipWrite = 1;
+  constexpr u32 M0Code = 124;
+  constexpr u32 ScratchVgpr = 22;
+  constexpr u32 WordBeforeRecord = 0xfffffffcu;
   u32 read_index = 0;
   u32 read_operand = 0;
   const bool quad = domain == 2;
@@ -52146,8 +52156,15 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
       AppendVMovLiteral(&local, CarriedVgpr, ~CarriedValue);
     }
   }
-  if (mode == TessellationCarry::Uncarried) {
+  if (mode == TessellationCarry::Uncarried || mode == TessellationCarry::WrappedOffset ||
+      mode == TessellationCarry::WideRead || mode == TessellationCarry::RelativeRead) {
     AppendVMovLiteral(&local, CarriedVgpr, CarriedValue);
+  }
+  if (mode == TessellationCarry::WrappedOffset) {
+    local.push_back(EncodeVop2(0x25, ScratchVgpr, 255u, local_address));
+    local.push_back(WordBeforeRecord);
+    local.push_back(EncodeDs0(0x0d, 0));
+    local.push_back(EncodeDs1Ex(0, 0, CarriedVgpr, ScratchVgpr));
   }
   if (scalar) {
     AppendSMovLiteral(&local, LocalScalar, CarriedValue);
@@ -52201,6 +52218,15 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   // Keep the control-point-dependent value and the last written dword live.
   control.push_back(EncodeMubuf0(0x1c, hs_stride - 8));
   control.push_back(EncodeMubuf1(0, 2, output_address, 2));
+  if (mode == TessellationCarry::WideRead || mode == TessellationCarry::RelativeRead) {
+    const bool relative = mode == TessellationCarry::RelativeRead;
+    if (relative) {
+      control.push_back(EncodeSMovB32(M0Code, InlineU32(1)));
+    }
+    read_index = static_cast<u32>(control.size());
+    read_operand = Vgpr(CarriedVgpr);
+    control.push_back(EncodeVop1(relative ? 0x43 : 0x0f, ScratchVgpr, Vgpr(CarriedVgpr - 1)));
+  }
   if (carried || mode == TessellationCarry::Uncarried) {
     read_index = static_cast<u32>(control.size());
     read_operand = Vgpr(CarriedVgpr);
@@ -52258,6 +52284,9 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
     std::vector<u32> prologue;
     if (mode == TessellationCarry::PrologueWritten) {
       AppendVMovLiteral(&prologue, CarriedVgpr, ~CarriedValue);
+    }
+    if (mode == TessellationCarry::PrologueRead) {
+      prologue.push_back(EncodeVop1(0x01, ScratchVgpr, Vgpr(CarriedVgpr)));
     }
     const auto program = MergedHullProgram(local, control, prologue);
     if (refused) {
@@ -52664,6 +52693,14 @@ void CheckTessellationPrograms() {
                            TessellationCarry::BranchRead);
   CheckTessellationProgram("TessellationMergedHullUncarried", 124, 128, 1, 2, 2, true,
                            TessellationCarry::Uncarried);
+  CheckTessellationProgram("TessellationMergedHullPrologueRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueRead);
+  CheckTessellationProgram("TessellationMergedHullWrappedOffset", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::WrappedOffset);
+  CheckTessellationProgram("TessellationMergedHullWideRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::WideRead);
+  CheckTessellationProgram("TessellationMergedHullRelativeRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::RelativeRead);
   CheckTessellationProgram("TessellationMergedHullUnequalPoints", 124, 128, 1, 2, 2, true,
                            TessellationCarry::UnequalPoints);
   CheckTessellationPatchConstants();

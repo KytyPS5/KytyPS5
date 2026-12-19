@@ -301,6 +301,17 @@ void TestUnderrunReport() {
 	Check(lines.size() == 2 && lines.back().find("left 3 times") != std::string::npos &&
 	          lines.back().find("between two blocks 85333 us") != std::string::npos,
 	      "the next line lost the gaps since the last one");
+
+	now += 10000000;
+	refill();
+	now += 30000;
+	f.Output(port);
+	Check(lines.size() == 2, "a gap that the queue covered got a line");
+	now += 20000;
+	f.Output(port);
+	Check(lines.size() == 3 && lines.back().find("left 1 times") != std::string::npos &&
+	          lines.back().find("between two blocks 30000 us") != std::string::npos,
+	      "the line lost a longer gap that the queue covered");
 }
 
 void TestFallbackClockAndLongGap() {

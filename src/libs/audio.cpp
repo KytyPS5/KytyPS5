@@ -53,19 +53,19 @@ struct OutputClock {
 
 struct OutputGaps {
 	uint64_t last_block  = 0;
-	uint64_t interval    = 0;
 	uint64_t longest     = 0;
 	uint64_t next_report = 0;
 	uint32_t count       = 0;
 
-	void Block(uint64_t now) {
-		interval   = last_block != 0 ? now - last_block : 0;
+	void Block(uint64_t now, bool playing) {
+		if (playing) {
+			longest = std::max(longest, now - last_block);
+		}
 		last_block = now;
 	}
 
 	void Underrun(int type, uint64_t block_us) {
 		count++;
-		longest = std::max(longest, interval);
 		if (last_block < next_report) {
 			return;
 		}
@@ -419,7 +419,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		        : 2u;
 		min_queued_size           = prepared_size * std::clamp(buffers, 2u, 16u);
 		const auto wait_start      = LibKernel::KernelGetProcessTime();
-		port->gaps.Block(wait_start);
+		port->gaps.Block(wait_start, port->queue_primed);
 		auto       queued          = SDL_GetAudioStreamQueued(port->stream);
 		while (queued > static_cast<int>(min_queued_size)) {
 			if (LibKernel::KernelGetProcessTime() - wait_start > 200000) {

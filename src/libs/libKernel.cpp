@@ -2535,22 +2535,21 @@ static void FiberReleaseStack(FiberObject* fiber) {
 	fiber->stack_size    = 0;
 }
 
-static bool FiberAcquireStack(FiberObject* fiber) {
+static void FiberAcquireStack(FiberObject* fiber) {
 	if (fiber->stack_address != 0 || fiber->size_context >= FIBER_SMALL_CONTEXT_SIZE) {
-		return true;
+		return;
 	}
 	const uint64_t size    = (fiber->size_context + FIBER_HOST_STACK_SIZE + FIBER_PAGE_SIZE - 1) &
 	                         ~(FIBER_PAGE_SIZE - 1);
 	const auto     address = LibKernel::Memory::AllocateGuestStackMemory(
 	    0, size, Common::VirtualMemory::Mode::ReadWrite, "fiber_stack");
 	if (address == 0) {
-		return false;
+		EXIT("Fiber %s: no guest memory for a stack of 0x%" PRIx64 " bytes\n", fiber->name, size);
 	}
 	Common::LockGuard lock(g_fiber_stacks_mutex);
-	g_fiber_stacks.emplace(address, fiber);
+	g_fiber_stacks.insert_or_assign(address, fiber);
 	fiber->stack_address = address;
 	fiber->stack_size    = size;
-	return true;
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -2806,8 +2805,7 @@ int32_t KYTY_SYSV_ABI FiberRun(FiberObject* fiber, uint64_t arg_on_run, uint64_t
 	if (!FiberCompareExchangeState(fiber, FIBER_STATE_IDLE, FIBER_STATE_RUNNING)) {
 		return FIBER_ERROR_STATE;
 	}
-	const bool stack_acquired = FiberAcquireStack(fiber);
-	EXIT_IF(!stack_acquired);
+	FiberAcquireStack(fiber);
 
 	fiber->arg_on_run    = arg_on_run;
 	fiber->arg_on_return = 0;
@@ -2861,8 +2859,7 @@ int32_t KYTY_SYSV_ABI FiberSwitch(FiberObject* fiber, uint64_t arg_on_run,
 	if (!FiberCompareExchangeState(fiber, FIBER_STATE_IDLE, FIBER_STATE_RUNNING)) {
 		return FIBER_ERROR_STATE;
 	}
-	const bool stack_acquired = FiberAcquireStack(fiber);
-	EXIT_IF(!stack_acquired);
+	FiberAcquireStack(fiber);
 
 	auto* caller = context->current_fiber;
 
@@ -2931,12 +2928,19 @@ int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t arg_on_return, uint64_t* arg_
 
 void FiberExitThread(void* value, void (*run_destructors)()) {
 	auto* context = FiberGetThreadContext();
-	if (context != nullptr) {
+	if (context == nullptr) {
+		return;
+	}
+	if (context->current_fiber != nullptr) {
 		context->exiting = true;
 		run_destructors();
 		context->exit_thread = true;
 		context->exit_value  = value;
 		FiberEnd(context);
+	}
+	if (context->entry_returned) {
+		FiberCompareExchangeState(context->returned_fiber, FIBER_STATE_RETURNING,
+		                          FIBER_STATE_TERMINATED);
 	}
 }
 

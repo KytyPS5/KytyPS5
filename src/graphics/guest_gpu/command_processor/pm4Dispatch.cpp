@@ -104,6 +104,18 @@ constexpr auto MakeKeepsDrawWindowTable() {
 	return table;
 }
 
+constexpr auto MakeKeepsLabelWriteTable() {
+	std::array<bool, 256> table {};
+
+	for (const uint32_t opcode:
+	     {Pm4::IT_NOP, Pm4::IT_SET_CONTEXT_REG, Pm4::IT_SET_SH_REG, Pm4::IT_SET_UCONFIG_REG,
+	      Pm4::IT_SET_UCONFIG_REG_INDEX, Pm4::IT_WAIT_REG_MEM, Pm4::IT_WAIT_REG_MEM_64}) {
+		table[opcode] = true;
+	}
+
+	return table;
+}
+
 constexpr auto MakeCustomOpcodeDispatchTable() {
 	std::array<cp_op_parser_func_t, Pm4::R_NUM> table {};
 
@@ -121,6 +133,7 @@ constinit const std::array<hw_sh_parser_func_t, Pm4::SH_NUM> g_hw_sh_func =
     MakeShaderDispatchTable();
 constinit const std::array<cp_op_parser_func_t, 256> g_cp_op_func = MakeOpcodeDispatchTable();
 constinit const std::array<bool, 256> g_cp_op_keeps_draw_window = MakeKeepsDrawWindowTable();
+constinit const std::array<bool, 256> g_cp_op_keeps_label_write   = MakeKeepsLabelWriteTable();
 constinit const std::array<cp_op_parser_func_t, Pm4::R_NUM> g_cp_op_custom_func =
     MakeCustomOpcodeDispatchTable();
 

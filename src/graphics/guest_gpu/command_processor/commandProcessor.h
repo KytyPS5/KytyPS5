@@ -118,8 +118,15 @@ public:
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
+	struct LabelWrite {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint64_t value   = 0;
+	};
+
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	void                RememberLabelWrite(uint64_t address, const void* value, uint64_t size);
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
@@ -146,6 +153,7 @@ private:
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
+	LabelWrite     m_label_write;
 };
 
 } // namespace Libs::Graphics

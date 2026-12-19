@@ -240,6 +240,14 @@ void CommandProcessor::WaitForRewind(bool valid) {
 	}
 }
 
+void CommandProcessor::RememberLabelWrite(uint64_t address, const void* value, uint64_t size) {
+	m_label_write = {};
+	if (size <= sizeof(m_label_write.value)) {
+		m_label_write = {.address = address, .size = size};
+		std::memcpy(&m_label_write.value, value, size);
+	}
+}
+
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func) {
 	switch (func) {
 		case 0: return true;
@@ -262,6 +270,14 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	const auto offset = reinterpret_cast<uint64_t>(addr) - m_label_write.address;
+	if (offset < m_label_write.size && sizeof(T) <= m_label_write.size - offset) {
+		const auto own_value = static_cast<T>(m_label_write.value >> (offset * 8u));
+		if (TestWaitRegMemValue(own_value, ref, mask, func)) {
+			return;
+		}
+	}
+	m_label_write = {};
 	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
 		SuspendPm4();
 	}
@@ -310,6 +326,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		*output = src[i];
 		output += !write_one_address;
 	}
+	const uint32_t overwritten = write_one_address && dw_num != 0 ? dw_num - 1 : 0;
+	RememberLabelWrite(dst, src + overwritten, uint64_t {dw_num - overwritten} * sizeof(uint32_t));
 }
 
 void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes) {
@@ -557,6 +575,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		~ExecutionScope() { g_current_execution = nullptr; }
 	} execution_scope(execution);
 
+	m_label_write = {};
 	ProcessPm4(execution);
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
 	                                        : Pm4ProcessResult::Blocked;
@@ -633,6 +652,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		if (!g_cp_op_keeps_draw_window[opcode]) {
 			m_renderer.GetBufferCache().EndDrawWindow();
+		}
+		if (!g_cp_op_keeps_label_write[opcode]) {
+			m_label_write = {};
 		}
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
@@ -885,6 +907,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
+	m_label_write = {};
 	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
 }
 
@@ -910,6 +933,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 }
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
+	m_label_write = {};
 	BufferFlush();
 
 	m_renderer.GetVideoOut().WaitFlipDone(label);
@@ -959,6 +983,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
 		}
+		RememberLabelWrite(vaddr, value, size);
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
 	switch (data_sel) {
@@ -1079,6 +1104,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
+	m_label_write = {};
 	m_renderer.GetOcclusionQueries().Publish();
 
 	auto& command = CurrentBuffer();

@@ -12407,14 +12407,30 @@ public:
       Require(name, "readback over an untracked edge",
               ReadCachedTexel(name, context, id) == std::vector<u32>{9u},
               "the image's own readback replaced its newer GPU texels");
-      scheduler.DeferPriorityOperation([] {});
-      textures.InvalidateMemory(base + 0x10, sizeof(u32));
-      constexpr u32 landed = 0x66666666u;
-      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &landed, sizeof(landed));
-      textures.UpdateImage(id);
-      Require(name, "edge write after the readback",
-              ReadCachedTexel(name, context, id) == std::vector<u32>{landed},
-              "an earlier readback hid a guest write to an untracked edge page");
+      for (const bool untracked_first : {false, true}) {
+        gpu_write(7u);
+        TextureCacheTestAccess::TrackDownload(textures, id);
+        textures.ProcessDownloadImages();
+        if (untracked_first) textures.InvalidateMemory(base + 0x10, sizeof(u32));
+        std::binary_semaphore landed{0};
+        std::binary_semaphore parked{0};
+        scheduler.DeferPriorityOperation([&] {
+          landed.release();
+          parked.acquire();
+        });
+        scheduler.Flush();
+        landed.acquire();
+        if (!untracked_first) textures.InvalidateMemory(base + 0x10, sizeof(u32));
+        const u32 late = untracked_first ? 0x66666666u : 0x88888888u;
+        Libs::LibKernel::Memory::WriteBacking(base + 0x800, &late, sizeof(late));
+        textures.UpdateImage(id);
+        parked.release();
+        Require(name,
+                untracked_first ? "edge write after a landing over an untracked edge"
+                                : "edge write after the readback",
+                ReadCachedTexel(name, context, id) == std::vector<u32>{late},
+                "a readback that had landed hid a guest write to an untracked edge page");
+      }
       gpu_write(7u);
       textures.InvalidateMemory(base + 0x10, sizeof(u32));
       constexpr u32 unsaved = 0x77777777u;

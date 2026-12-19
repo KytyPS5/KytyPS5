@@ -39,6 +39,16 @@ constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
 
+constexpr uint64_t PendingEdgeHash = 1;
+
+[[nodiscard]] uint64_t HeadSize(const GuestRange& range) {
+	return Common::AlignDown(range.address + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) - range.address;
+}
+
+[[nodiscard]] uint64_t TailSize(const GuestRange& range) {
+	return range.End() - Common::AlignDown(range.End(), TRACKER_PAGE_SIZE);
+}
+
 // Hashes at most one tracker page of guest backing.
 [[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
 	std::array<uint8_t, TRACKER_PAGE_SIZE> bytes;
@@ -357,7 +367,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	}
 	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 	const auto size    = address - begin;
-	image.head_hash    = IsReadBackPending(image) ? 0 : HashBackingMemory(begin, size);
+	image.head_hash = image.IsReadBackPending() ? PendingEdgeHash : HashBackingMemory(begin, size);
 	image.track_addr   = address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
@@ -376,7 +386,8 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
 	const auto size      = end - address;
-	image.tail_hash      = IsReadBackPending(image) ? 0 : HashBackingMemory(address, size);
+	image.tail_hash =
+	    image.IsReadBackPending() ? PendingEdgeHash : HashBackingMemory(address, size);
 	image.track_addr_end = address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
@@ -387,26 +398,23 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 }
 
-// PS5: readback writes a GPU-written image's own bytes over its edge pages without a fault.
-bool TextureCache::IsReadBackPending(const Image& image) const {
-	return image.read_back_tick != 0 &&
-	       m_scheduler.HasPendingPriorityOperations(image.read_back_tick);
-}
-
 void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
-	const auto begin = image.info.data.address;
-	const auto end   = image.info.data.End();
-	if (image.head_hash != 0) {
-		const auto head_end = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
-		if (HashBackingMemory(begin, head_end - begin) != image.head_hash) {
-			image.MarkCpuDirty();
+	// PS5: readback writes a GPU-written image's own bytes over its edge pages without a fault.
+	const auto expected = [&image](uint64_t hash, uint64_t ImageReadBack::* landed) -> uint64_t {
+		if (hash != PendingEdgeHash) {
+			return hash;
 		}
-	}
-	if (image.tail_hash != 0) {
-		const auto tail_begin = Common::AlignDown(end, TRACKER_PAGE_SIZE);
-		if (HashBackingMemory(tail_begin, end - tail_begin) != image.tail_hash) {
-			image.MarkCpuDirty();
-		}
+		return image.IsReadBackPending() || image.read_back->range != image.info.data
+		           ? 0
+		           : (*image.read_back).*landed;
+	};
+	const auto& range     = image.info.data;
+	const auto  head_hash = expected(image.head_hash, &ImageReadBack::head_hash);
+	const auto  tail_hash = expected(image.tail_hash, &ImageReadBack::tail_hash);
+	const auto  tail_size = TailSize(range);
+	if ((head_hash != 0 && HashBackingMemory(range.address, HeadSize(range)) != head_hash) ||
+	    (tail_hash != 0 && HashBackingMemory(range.End() - tail_size, tail_size) != tail_hash)) {
+		image.MarkCpuDirty();
 	}
 }
 
@@ -556,7 +564,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
 	destination.RefreshComplete();
-	destination.read_back_tick = std::max(destination.read_back_tick, source.read_back_tick);
+	destination.InheritReadBack(source);
 	if (source.IsBufferModified()) {
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
@@ -602,7 +610,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
-	destination.read_back_tick = std::max(destination.read_back_tick, source.read_back_tick);
+	destination.InheritReadBack(source);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 	}
@@ -1945,10 +1953,19 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
+	image.read_back         = std::make_shared<ImageReadBack>();
+	image.read_back->serial = ++m_read_back_serial;
+	image.read_back->range  = range;
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	                                    read_back = image.read_back,
+	                                    trapped   = m_readback_storage_images] {
 		download.buffer->Invalidate(download.offset, range.size);
+		const auto head_size = std::min(HeadSize(range), range.size);
+		const auto tail_size = std::min(TailSize(range), range.size);
+		read_back->head_hash = XXH3_64bits(download.mapped, head_size);
+		read_back->tail_hash = XXH3_64bits(download.mapped + range.size - tail_size, tail_size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
+		read_back->landed.store(true, std::memory_order_release);
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.
@@ -2224,10 +2241,7 @@ bool TextureCache::DownloadQueuedImages() {
 			continue;
 		}
 		TrackImage(id);
-		if (DownloadImageMemory(id)) {
-			image.read_back_tick = m_scheduler.CurrentTick();
-			downloaded           = true;
-		}
+		downloaded |= DownloadImageMemory(id);
 	}
 	m_download_images.clear();
 	return downloaded;

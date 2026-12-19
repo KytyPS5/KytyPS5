@@ -220,7 +220,6 @@ private:
 	void                      UntrackImage(ImageId id);
 	void                      UntrackImageHead(ImageId id);
 	void                      UntrackImageTail(ImageId id);
-	[[nodiscard]] bool        IsReadBackPending(const Image& image) const;
 	// Marks the image CPU dirty if the guest wrote to its untracked head or tail page.
 	void                      MarkDirtyIfEdgesModified(Image& image);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
@@ -277,6 +276,7 @@ private:
 	ImagePageTable                                    m_image_page_table;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
+	uint64_t                                          m_read_back_serial = 0;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;

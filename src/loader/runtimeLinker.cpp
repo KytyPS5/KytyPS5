@@ -1278,6 +1278,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	auto* main_stack_top = Libs::LibKernel::PthreadCreateMainGuestStack();
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	Common::Thread::SetCurrentThreadName("Thread_Main");
 	// Guest code has no Windows stack probes and may jump over the guard page. Module
 	// initializers execute on the host stack too, so grow it before calling any guest code.
 	size_t expanded_size = 0;

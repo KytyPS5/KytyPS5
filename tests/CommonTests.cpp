@@ -4,12 +4,14 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/hostException.h"
+#include "common/hostStats.h"
 #include "common/logging/log.h"
 #include "common/platform/sysDbg.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -295,6 +297,33 @@ TEST(Thread, SleepsAtLeastTheRequestedTimeAndIdsAreUniquePerThread) {
 	}).join();
 	EXPECT_NE(other_id, id);
 	EXPECT_FALSE(other_main);
+}
+
+TEST(HostStats, ListsABusyThreadByItsName) {
+	const std::string full_name = "BusyWorker" + std::string(90, 'x');
+	std::atomic_bool  stop      = false;
+	std::atomic_bool  named     = false;
+	std::thread       worker([&] {
+		Common::Thread::SetCurrentThreadName(full_name);
+		named = true;
+		while (!stop) {
+		}
+	});
+	while (!named) {
+		std::this_thread::yield();
+	}
+	Common::HostStatsSampler sampler;
+	(void)sampler.Sample();
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	const auto stats = sampler.Sample();
+	stop = true;
+	worker.join();
+	ASSERT_TRUE(stats.thread_count.has_value());
+	EXPECT_GE(*stats.thread_count, 2u);
+	ASSERT_FALSE(stats.busiest_threads.empty());
+	EXPECT_TRUE(stats.busiest_threads.front().name.starts_with("BusyWorker"));
+	EXPECT_TRUE(full_name.starts_with(stats.busiest_threads.front().name));
+	EXPECT_GT(stats.busiest_threads.front().cpu_percent, 0.0);
 }
 
 #ifdef __linux__

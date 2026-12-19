@@ -6,14 +6,18 @@
 #include <chrono> // IWYU pragma: keep
 #include <ctime>
 #include <memory>
+#include <string>
 #include <thread>
 #include <tuple>
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+#include <pthread.h>
+#endif
 
 #ifdef __linux__
 #include <fstream>
 #include <map>
 #include <sched.h>
-#include <string>
 
 struct CoreReservation {
 	cpu_set_t allowed {};
@@ -250,6 +254,23 @@ int Thread::GetThreadIdUnique() {
 	static std::atomic<int> counter = 0;
 	static thread_local int tid     = ++counter;
 	return tid;
+}
+
+void Thread::SetCurrentThreadName(const std::string& name) {
+	if (name.empty()) {
+		return;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	std::wstring wide(name.size() + 1, L'\0');
+	if (MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, wide.data(),
+	                        static_cast<int>(wide.size())) != 0) {
+		SetThreadDescription(GetCurrentThread(), wide.c_str());
+	}
+#elif defined(__APPLE__)
+	pthread_setname_np(name.substr(0, 63).c_str());
+#else
+	pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
+#endif
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

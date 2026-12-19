@@ -6450,7 +6450,8 @@ int RunFaultReportChild(const char* test, const char* mode,
 	}
 	const char* self_path = self.data();
 #else
-	const char* self_path = "/proc/self/exe";
+	const auto  self      = std::filesystem::read_symlink("/proc/self/exe").string();
+	const char* self_path = self.c_str();
 #endif
 	const pid_t pid = ::fork();
 	Check(test, pid >= 0, "fork failed");

@@ -814,7 +814,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	const bool block_alias = BcAlias::Matches(requested, cached.info);
 	if (block_alias && !requested.IsBlock() &&
 	    !BcAlias::HasRawView(m_graphics, cached, binding, view_levels)) {
-		BcAlias::Resolve(*this, cached_id, merged_id, binding == BindingType::Texture);
+		BcAlias::Resolve(*this, cached_id, merged_id,
+		                 binding == BindingType::Texture &&
+		                     requested.data.address == cached.info.data.address);
 		return {merged_id};
 	}
 	// PS5: image heaps keep BC images and raw block views of their layers resident together, so a
@@ -1241,8 +1243,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 
 void TextureCache::SettleGuestEdges(ImageId id) {
 	auto& image = m_slot_images[id];
+	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
-		TrackImage(id);
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
 	}
 }
@@ -1254,10 +1256,7 @@ void TextureCache::RefreshImage(ImageId id) {
 	     m_slot_images[image.depth_id].info.samples != 1)) {
 		return;
 	}
-	TrackImage(id);
-	if (image.IsMaybeCpuDirty()) {
-		image.ResolveMaybeCpuHash(image.HashGuestEdges());
-	}
+	SettleGuestEdges(id);
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
 		if (cpu_dirty) {

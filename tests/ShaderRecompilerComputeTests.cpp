@@ -9643,8 +9643,8 @@ public:
         const auto bc_image = texture_cache.FindImage(bc);
         (void)texture_cache.FindTexture(bc_image, bc);
         const auto raw_image = texture_cache.FindImage(raw);
-        const bool viewed = scenario == 3;
-        const bool kept = viewed || scenario == 0;
+        const bool viewed = scenario == 3 && m_runtime_context.supports_block_texel_view;
+        const bool kept = scenario == 0 || scenario == 3;
         Require(name, "raw block view of a BC image",
                 (raw_image == bc_image) == viewed &&
                     texture_cache.GetImage(bc_image).registered == kept,
@@ -15665,8 +15665,9 @@ public:
         const auto bc_image = resolve(bc, Prospero::TextureNumericClass::Float);
         textures.GetImage(bc_image).heap_refs.fetch_add(1);
         Require(name, "one raw level",
-                resolve(raw_mip, Prospero::TextureNumericClass::Uint) == bc_image,
-                "a raw view of one mip level did not use the BC image");
+                (resolve(raw_mip, Prospero::TextureNumericClass::Uint) == bc_image) ==
+                    m_runtime_context.supports_block_texel_view,
+                "a raw view of one mip level did not use the BC image where the host can");
         const auto raw_image = resolve(raw, Prospero::TextureNumericClass::Uint);
 
         const uint64_t result_address = output + variant * 0x1000u;
@@ -15783,9 +15784,11 @@ public:
       }
 
       const auto pair = [&](vk::Format format, Prospero::BufferFormat guest, u32 extent, u32 layers,
-                            TextureCache::BindingType type = TextureCache::BindingType::Texture) {
-        auto desc = MakeLinearDesc(base + 0x110000, 0, format, guest, Prospero::ImageType::kColor2D,
-                                   {extent, extent, 1}, layers, 8, 1);
+                            TextureCache::BindingType type = TextureCache::BindingType::Texture,
+                            uint64_t offset = 0) {
+        auto desc = MakeLinearDesc(base + 0x110000 + offset, 0, format, guest,
+                                   Prospero::ImageType::kColor2D, {extent, extent, 1}, layers, 8,
+                                   1);
         desc.info.resources.levels = levels;
         desc.info.tile_mode = Prospero::TileMode::kStandard4KB;
         desc.info.UpdateSize();
@@ -15810,6 +15813,37 @@ public:
       Require(name, "buffer clear of a raw image beside a BC image",
               !textures.ClearImageFromBuffer(scheduler.Current(), cleared.address, cleared.size, 0),
               "the clear reached only the raw image");
+      const auto [containing, range] =
+          pair(vk::Format::eBc4UnormBlock, Prospero::BufferFormat::kBc4UNorm, 256, 6);
+      (void)pair(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt, 64, 3,
+                 TextureCache::BindingType::Texture, range.size / 2);
+      Require(name, "raw chain inside a BC image",
+              !TextureCacheTestAccess::Contains(textures, containing),
+              "a raw chain kept the BC image around it, which misses buffer writes to the chain");
+
+      constexpr uint64_t edge_image = base + 0x280800;
+      const auto edge_chain = [&](vk::Format format, Prospero::BufferFormat guest, u32 extent) {
+        auto desc = MakeLinearDesc(edge_image, 0, format, guest, Prospero::ImageType::kColor2D,
+                                   {extent, extent, 1}, 1, 8, 1);
+        desc.info.resources.levels = 3;
+        desc.info.UpdateSize();
+        desc.view_info.level_count = 3;
+        const auto image = textures.FindImage(desc);
+        (void)textures.FindTexture(image, desc);
+        return image;
+      };
+      textures.MarkGpuWritten(
+          edge_chain(vk::Format::eBc4UnormBlock, Prospero::BufferFormat::kBc4UNorm, 256));
+      textures.InvalidateMemory(Common::AlignDown(edge_image, TRACKER_PAGE_SIZE), sizeof(u32));
+      constexpr std::array<u32, 2> guest_block{0x11223344u, 0x55667788u};
+      LibKernel::Memory::WriteBacking(edge_image, guest_block.data(), sizeof(guest_block));
+      const auto edge_texel = ReadCachedTexel(
+          name, context,
+          edge_chain(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt, 64), {},
+          {1, 1, 1}, 0, 2);
+      Require(name, "guest write on an untracked edge",
+              std::equal(guest_block.begin(), guest_block.end(), edge_texel.begin()),
+              fmt::format("the raw chain read {:08x} {:08x}", edge_texel[0], edge_texel[1]));
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     });

@@ -824,8 +824,9 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	// Scan before preparing draw resources: readback can restart the command buffer.
 	EXIT_NOT_IMPLEMENTED(source.address == 0);
 	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
-	const auto  size    = Libs::LibKernel::Memory::ClampRangeSize(source.address, source.size);
-	for (uint64_t offset = 0; offset < size; offset += element_size) {
+	EXIT_NOT_IMPLEMENTED(Libs::LibKernel::Memory::ClampRangeSize(source.address, source.size) !=
+	                     source.size);
+	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
 		uint32_t index = 0;
 		std::memcpy(&index, indices + offset, element_size);
 		EXIT_NOT_IMPLEMENTED(index == restart_index);

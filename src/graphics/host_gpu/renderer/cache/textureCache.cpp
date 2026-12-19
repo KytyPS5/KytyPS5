@@ -582,7 +582,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}
 	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
+		destination.MarkGpuModified(source.LastGpuWrite());
 	}
 	destination.ClearBufferModified();
 }
@@ -601,7 +601,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	}
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
+		destination.MarkGpuModified(source.LastGpuWrite());
 	}
 }
 
@@ -1605,7 +1605,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	}
 	image.ClearBufferModified();
 	image.RefreshComplete();
-	image.MarkGpuModified();
+	image.MarkGpuModified(++m_gpu_writes);
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -2122,19 +2122,31 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	return registered;
 }
 
-void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
+bool TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
-	Common::SmallVector<ImageId, 16> deleted_images;
+	std::vector<ImageId> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
+	std::ranges::stable_sort(deleted_images, {},
+	                         [&](ImageId id) { return m_slot_images[id].LastGpuWrite(); });
+	bool write_back = false;
 	for (const auto id: deleted_images) {
 		auto owner = m_slot_images.try_get(id);
 		if (owner == nullptr) {
 			continue;
 		}
+		if (m_scheduler.Active() && owner->registered && owner->IsGpuModified()) {
+			if (owner->IsMaybeCpuDirty()) {
+				TrackImage(id);
+				owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
+			}
+			MarkDirtyIfEdgesModified(*owner);
+			write_back |= DownloadImageMemory(id);
+		}
 		FreeImage(id);
 	}
+	return write_back;
 }
 
 void TextureCache::RunGarbageCollector() {

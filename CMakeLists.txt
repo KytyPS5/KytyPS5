@@ -962,6 +962,8 @@ if(BUILD_TESTING)
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
+	add_test(NAME texture_cache_image_unmap
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-unmap-only)
 	add_test(NAME texture_cache_image_overlap
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear

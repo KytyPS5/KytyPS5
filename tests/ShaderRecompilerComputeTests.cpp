@@ -23007,6 +23007,33 @@ public:
         Require("GpuMeshIndirectDraw", "register and exported primitive ID",
                 std::ranges::all_of(id_pixels, [](u32 id) { return id == 0x1ffff + 37 + 2; }),
                 "RT7 did not add the register object ID to the mesh primitive payload");
+        static const auto stale_discard = [] {
+          std::vector<u32> code{EncodeSop1(0x04, 126, InlineU32(0)),
+                                EncodeExp0(0x09, 0, true, false, true), EncodeExp1(0, 0, 0, 0)};
+          AppendEnd(&code);
+          return code;
+        }();
+        const auto discard_address = reinterpret_cast<uint64_t>(stale_discard.data());
+        ShaderMapUserData(discard_address,
+            {.type = Prospero::ShaderBinaryType::kPs,
+             .code_size_bytes = static_cast<u32>(stale_discard.size() * sizeof(u32))});
+        const auto previous_ps = shaders.GetPs().ps_regs.data_addr;
+        shaders.SetPsShaderBase(discard_address);
+        registers.SetRenderTargetMask(0xf0000000);
+        user_config.SetObjectId(0x2ffff);
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), ids.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        const bool id_drawn = RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(),
+            {.index_count = 9,
+             .index_addr = reinterpret_cast<const void *>(mesh_indices_address),
+             .index_type_and_size = 1,
+             .indirect = {mesh_args_address, 2, stride, {0, 1}}});
+        const auto id_only = ReadCachedTexel(name, context, ids.image_id, {}, {extent, extent, 1});
+        Require("GpuMeshIndirectDraw", "primitive ID without a pixel shader",
+                id_drawn && std::ranges::all_of(
+                                id_only, [](u32 id) { return id == 0x2ffff + 37 + 2; }),
+                "the PS of an earlier draw ran in a draw that only writes the ID");
+        shaders.SetPsShaderBase(previous_ps);
         registers.SetDrawPayloadControl(0);
         registers.SetRenderTargetMask(0xf000);
         check("first index and instances", true, 2, 1, {0, 1});

@@ -402,6 +402,7 @@ struct PthreadPrivate {
 	uint64_t              cond_sequence = 0;
 	std::condition_variable cond_cv;
 	std::atomic<uint64_t> pending_signal_mask {0};
+	std::atomic<bool>         signal_apc_queued {false};
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	uintptr_t guest_host_gs8;
 	uintptr_t guest_host_gs10;
@@ -3145,7 +3146,7 @@ bool PthreadKillHost(Pthread thread, int host_signal) {
 }
 #endif
 
-bool PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id) {
+bool PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id, bool* needs_apc) {
 	if (thread == nullptr || signum < 0 || signum >= 64) {
 		return false;
 	}
@@ -3160,7 +3161,14 @@ bool PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id) 
 		return false;
 	}
 	thread->pending_signal_mask.fetch_or(mask);
+	if (needs_apc != nullptr) {
+		*needs_apc = !thread->signal_apc_queued.exchange(true);
+	}
 	return true;
+}
+
+void PthreadSignalApcEnded(Pthread thread) {
+	thread->signal_apc_queued = false;
 }
 
 bool PthreadHasPendingSignal(Pthread thread, int signum) {
@@ -3357,6 +3365,7 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
 		created_thread->host_thread_id  = 0;
 		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
+		created_thread->signal_apc_queued = false;
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
 		created_thread->state           = PthreadState::Running;

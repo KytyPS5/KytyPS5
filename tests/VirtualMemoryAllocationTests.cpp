@@ -6698,6 +6698,103 @@ void TestRaisedSignalRunsOnlyOnItsTarget() {
 	      "the pending signal did not run once on its target");
 }
 
+struct SignalledFibers {
+	static constexpr size_t STACK_SIZE = 64 * 1024;
+
+	alignas(8) std::array<uint8_t, 256> first_object {};
+	alignas(8) std::array<uint8_t, 256> second_object {};
+	std::vector<uint8_t>  first_stack  = std::vector<uint8_t>(STACK_SIZE);
+	std::vector<uint8_t>  second_stack = std::vector<uint8_t>(STACK_SIZE);
+	std::atomic<uint64_t> handled {0};
+	std::atomic<uint64_t> handled_on_fibers {0};
+	std::atomic<uint64_t> wrong_fiber {0};
+
+	[[nodiscard]] Libs::Fiber::FiberObject* First() {
+		return reinterpret_cast<Libs::Fiber::FiberObject*>(first_object.data());
+	}
+	[[nodiscard]] Libs::Fiber::FiberObject* Second() {
+		return reinterpret_cast<Libs::Fiber::FiberObject*>(second_object.data());
+	}
+};
+
+SignalledFibers* g_signalled_fibers = nullptr;
+
+void KYTY_SYSV_ABI CompareFiberWithStack(int /*signum*/, void* /*context*/) {
+	auto&                     fibers = *g_signalled_fibers;
+	Libs::Fiber::FiberObject* self   = nullptr;
+	Libs::Fiber::FiberGetSelf(&self);
+	const auto on_stack = [here = reinterpret_cast<uintptr_t>(&self)](const std::vector<uint8_t>& stack) {
+		const auto begin = reinterpret_cast<uintptr_t>(stack.data());
+		return here >= begin && here < begin + stack.size();
+	};
+	auto* expected = on_stack(fibers.first_stack)    ? fibers.First()
+	                 : on_stack(fibers.second_stack) ? fibers.Second()
+	                                                 : nullptr;
+	fibers.handled++;
+	fibers.handled_on_fibers += expected != nullptr ? 1 : 0;
+	fibers.wrong_fiber += self != expected ? 1 : 0;
+}
+
+[[noreturn]] void KYTY_SYSV_ABI SignalledFirstEntry(uint64_t /*initial*/, uint64_t arg) {
+	for (;;) {
+		Libs::Fiber::FiberSwitch(g_signalled_fibers->Second(), arg, &arg);
+		Libs::Fiber::FiberReturnToThread(arg, &arg);
+	}
+}
+
+[[noreturn]] void KYTY_SYSV_ABI SignalledSecondEntry(uint64_t /*initial*/, uint64_t arg) {
+	for (;;) {
+		Libs::Fiber::FiberSwitch(g_signalled_fibers->First(), arg, &arg);
+	}
+}
+
+void* KYTY_SYSV_ABI RunFiberTarget(void* arg) {
+	auto& target = *static_cast<SignalTarget*>(arg);
+	while (!target.stop) {
+		target.progress++;
+		Libs::Fiber::FiberRun(g_signalled_fibers->First(), 0, nullptr);
+	}
+	return nullptr;
+}
+
+void TestRaisedSignalSeesOneFiber() {
+	using namespace Libs::LibKernel;
+	constexpr const char* test            = "RaisedSignalSeesOneFiber";
+	constexpr uint64_t    wanted_signals  = 20000;
+	const auto            raise_exception = RaisedSignalSetup(test);
+	auto                  fibers          = std::make_unique<SignalledFibers>();
+	g_signalled_fibers                    = fibers.get();
+	CheckOk(test, Libs::Fiber::FiberInitialize(fibers->First(), "first", SignalledFirstEntry, 0,
+	                                           fibers->first_stack.data(), SignalledFibers::STACK_SIZE,
+	                                           nullptr, 0x0a000000),
+	        "initialize first fiber");
+	CheckOk(test, Libs::Fiber::FiberInitialize(fibers->Second(), "second", SignalledSecondEntry, 0,
+	                                           fibers->second_stack.data(), SignalledFibers::STACK_SIZE,
+	                                           nullptr, 0x0a000000),
+	        "initialize second fiber");
+	CheckOk(test, g_remove_exception_handler(30), "remove handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(CompareFiberWithStack)),
+	        "install fiber handler");
+	static SignalTarget target;
+	StartSignalTarget(test, target, RunFiberTarget);
+	const bool signalled = WaitUntil([&] {
+		CheckOk(test, raise_exception(target.thread, 30), "raise exception");
+		return fibers->handled.load() >= wanted_signals;
+	});
+	target.stop = true;
+	CheckOk(test, PthreadJoin(target.thread, nullptr), "PthreadJoin");
+	CheckOk(test, g_remove_exception_handler(30), "remove fiber handler");
+	CheckOk(test, g_install_exception_handler(30, reinterpret_cast<void*>(HoldRaisedSignal)),
+	        "install handler");
+	std::printf("[host]    %s signals=%llu on fibers=%llu wrong=%llu\n", test,
+	            static_cast<unsigned long long>(fibers->handled.load()),
+	            static_cast<unsigned long long>(fibers->handled_on_fibers.load()),
+	            static_cast<unsigned long long>(fibers->wrong_fiber.load()));
+	Check(test, signalled, "the switching thread did not take its signals");
+	Check(test, fibers->wrong_fiber.load() == 0,
+	      "a handler ran between two fibers and saw the wrong one");
+}
+
 Libs::LibKernel::PthreadMutex    g_abandoned_mutex      = nullptr;
 Libs::LibKernel::PthreadMutex    g_abandoned_cond_mutex = nullptr;
 Libs::LibKernel::PthreadCond     g_abandoned_cond       = nullptr;
@@ -7349,6 +7446,7 @@ int main(int argc, char** argv) {
 	RunTest(TestRaisedSignalWaitsForItsHandler);
 	RunTest(TestRaisedSignalSkipsExitedTarget);
 	RunTest(TestRaisedSignalRunsOnlyOnItsTarget);
+	RunTest(TestRaisedSignalSeesOneFiber);
 	RunTest(TestRaisedSignalRunsOutsideMutexLock);
 	RunTest(TestRaisedSignalRunsOutsideStaticObjectRegistry);
 	RunTest(TestRaisedSignalRefusalKeepsOtherPending);

@@ -112,7 +112,9 @@ int KYTY_SYSV_ABI     PthreadGetaffinity(Pthread thread, KernelCpumask* mask);
 uint64_t              PthreadGetHostThreadId(Pthread thread);
 int                   PthreadGetGuestThreadId(Pthread thread);
 void                  PthreadWakeForSignal(Pthread thread);
-bool                  PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id);
+bool                  PthreadQueuePendingSignal(Pthread thread, int signum, int guest_thread_id,
+                                                bool* needs_apc = nullptr);
+void                  PthreadSignalApcEnded(Pthread thread);
 bool                  PthreadHasPendingSignal(Pthread thread, int signum);
 bool                  PthreadTakePendingSignal(Pthread thread, int signum);
 bool                  PthreadHasAnyPendingSignal(Pthread thread);

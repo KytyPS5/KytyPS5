@@ -803,19 +803,21 @@ bool BlockGuestSignals() {
 	return std::exchange(g_guest_signals_blocked, true);
 }
 
-void RestoreGuestSignals(bool blocked) {
-	g_guest_signals_blocked = blocked;
-	auto* thread            = PthreadSelfOrNull();
-	if (blocked || !PthreadHasAnyPendingSignal(thread)) {
-		return;
-	}
-	const auto return_address = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+[[gnu::noinline]] static void RunPendingGuestSignals(Pthread thread, uint64_t return_address) {
 	DispatchPendingSignals(thread,
 	                       [thread, return_address](exception_handler_func_t handler, int signum) {
 		                       auto ctx = CreateCurrentGuestCallSignalUcontext(return_address);
 		                       SanitizeNonGuestSignalUcontext(&ctx, thread);
 		                       handler(signum, &ctx);
 	                       });
+}
+
+void RestoreGuestSignals(bool blocked) {
+	g_guest_signals_blocked = blocked;
+	auto* thread            = PthreadSelfOrNull();
+	if (!blocked && PthreadHasAnyPendingSignal(thread)) {
+		RunPendingGuestSignals(thread, reinterpret_cast<uint64_t>(__builtin_return_address(0)));
+	}
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -1044,6 +1046,8 @@ static NtQueueApcThreadExFunc GetNtQueueApcThreadEx() {
 
 static void SignalApcHandler(void* arg1, void* /*arg2*/, void* /*arg3*/, PCONTEXT context) {
 	auto* thread = static_cast<Pthread>(arg1);
+
+	PthreadSignalApcEnded(thread);
 	if (PthreadSelfOrNull() != thread) {
 		return;
 	}
@@ -1117,7 +1121,8 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 				return KERNEL_ERROR_ESRCH;
 			}
 		}
-		if (!PthreadQueuePendingSignal(thread, signum, guest_thread_id)) {
+		bool needs_apc = true;
+		if (!PthreadQueuePendingSignal(thread, signum, guest_thread_id, &needs_apc)) {
 			if (target_thread != nullptr) {
 				CloseHandle(target_thread);
 			}
@@ -1137,10 +1142,14 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 		option.UserApcFlags = KytyQueueUserApcFlagsSpecialUserApc;
 
 		const auto status =
-		    nt_queue_apc_thread_ex(target_thread, option, SignalApcHandler, thread,
-		                           reinterpret_cast<void*>(static_cast<intptr_t>(signum)), nullptr);
+		    needs_apc
+		        ? nt_queue_apc_thread_ex(target_thread, option, SignalApcHandler, thread,
+		                                 reinterpret_cast<void*>(static_cast<intptr_t>(signum)),
+		                                 nullptr)
+		        : 0;
 
 		if (status != 0) {
+			PthreadSignalApcEnded(thread);
 			CloseHandle(target_thread);
 			LOGF("\t NtQueueApcThreadEx failed: target_os_thread=%" PRIu64 ", status=0x%016" PRIx64
 			     "\n",
@@ -2462,6 +2471,7 @@ struct FiberThreadContext {
 	FiberObject*    returned_fiber;
 	FiberObject*    pending_idle_fiber;
 	FiberCpuContext cpu_context;
+	bool            signals_blocked;
 };
 
 static const auto g_fiber_context_key = [] {
@@ -2507,7 +2517,7 @@ static void FiberStoreState(FiberObject* fiber, uint32_t state) {
 	std::atomic_ref<uint32_t>(fiber->state).store(state, std::memory_order_release);
 }
 
-static void FiberCompleteSwitch(FiberObject* current) {
+[[gnu::noinline]] static void FiberCompleteSwitch(FiberObject* current) {
 	auto* context = FiberGetThreadContext();
 	context->current_fiber = current;
 	// Only publish IDLE after switching away from the departing fiber's stack.
@@ -2516,6 +2526,11 @@ static void FiberCompleteSwitch(FiberObject* current) {
 	if (fiber != nullptr) {
 		FiberStoreState(fiber, FIBER_STATE_IDLE);
 	}
+	LibKernel::RestoreGuestSignals(context->signals_blocked);
+}
+
+[[gnu::noinline]] static void FiberBeginSwitch(FiberThreadContext* context) {
+	context->signals_blocked = LibKernel::BlockGuestSignals();
 }
 
 static bool FiberCompareExchangeState(FiberObject* fiber, uint32_t expected, uint32_t desired) {
@@ -2616,10 +2631,11 @@ static void FiberRestoreContext(FiberCpuContext* ctx, uint64_t ret) {
 
 	fiber->entry(fiber->arg_on_initialize, fiber->arg_on_run);
 
+	auto* context = FiberGetThreadContext();
+	FiberBeginSwitch(context);
 	FiberStoreState(fiber, FIBER_STATE_TERMINATED);
 	FiberSetContextValid(fiber, false);
 	fiber->arg_on_return  = 0;
-	auto* context = FiberGetThreadContext();
 	context->returned_fiber = fiber;
 	context->current_fiber = nullptr;
 
@@ -2744,6 +2760,7 @@ int32_t KYTY_SYSV_ABI FiberRun(FiberObject* fiber, uint64_t arg_on_run, uint64_t
 	fiber->arg_on_return = 0;
 	// Register on the host stack; switching fibers only reads the native TLS slot.
 	FiberThreadContext context {};
+	FiberBeginSwitch(&context);
 	FiberSetThreadContext(&context);
 
 	if (FiberSaveContext(&context.cpu_context) == 0) {
@@ -2789,6 +2806,7 @@ int32_t KYTY_SYSV_ABI FiberSwitch(FiberObject* fiber, uint64_t arg_on_run,
 	fiber->arg_on_run    = arg_on_run;
 	fiber->arg_on_return = 0;
 
+	FiberBeginSwitch(context);
 	if (FiberSaveContext(&caller->saved_context) == 0) {
 		FiberSetContextValid(caller, true);
 		context->pending_idle_fiber = caller;
@@ -2831,6 +2849,7 @@ int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t arg_on_return, uint64_t* arg_
 	auto* fiber          = context->current_fiber;
 	fiber->arg_on_return = arg_on_return;
 
+	FiberBeginSwitch(context);
 	if (FiberSaveContext(&fiber->saved_context) == 0) {
 		FiberSetContextValid(fiber, true);
 		context->returned_fiber = fiber;

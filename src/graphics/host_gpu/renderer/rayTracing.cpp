@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
@@ -613,7 +614,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+		const auto loss_id = DeviceLossDiag::BeginInternal(command, "BVH mirror");
 		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
+		DeviceLossDiag::End(command, loss_id);
 	};
 	if (!area.walks.empty()) {
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
@@ -635,8 +638,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		info.scratchData.deviceAddress += scratch;
 	}
 	if (!builds.empty()) {
+		const auto loss_id = DeviceLossDiag::BeginInternal(command, "BLAS build");
 		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
 		                                       range_pointers.data());
+		DeviceLossDiag::End(command, loss_id);
 	}
 	Barrier(command);
 
@@ -650,7 +655,9 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	info.scratchData.deviceAddress = scratch;
 	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.instance_slots, 0, 0, 0};
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
+	const auto loss_id = DeviceLossDiag::BeginInternal(command, "TLAS build");
 	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
+	DeviceLossDiag::End(command, loss_id);
 	Barrier(command);
 
 	if (readback) {

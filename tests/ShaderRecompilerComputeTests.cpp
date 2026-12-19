@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/deviceLossDiag.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -1512,6 +1513,64 @@ void CheckLeastRecentlyUsedCacheOrdering() {
           visited == std::vector<uint32_t>{1, 3, 2},
           "touching a non-tail item left a cycle or changed LRU order");
   std::printf("[host]    %-32s ok\n", "LeastRecentlyUsedCache");
+}
+
+void CheckShaderFindCodeByHash() {
+  static std::vector<u32> code = {EncodeVop1(0x01, 1, 20)};
+  if (code.size() == 1) AppendEnd(&code);
+  const auto bytes = static_cast<u32>(code.size() * sizeof(u32));
+  const auto address = reinterpret_cast<uint64_t>(code.data());
+  ShaderMapUserData(address, {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = bytes});
+  const auto hash = XXH3_64bits(code.data(), bytes);
+  const auto found = ShaderFindCode(hash);
+  Require("ShaderFindCode", "mapped hash",
+          found.size() == 1 && found[0].addr == address && found[0].size_bytes == bytes &&
+              found[0].hash == hash,
+          "a mapped shader was not found by its hash");
+  Require("ShaderFindCode", "unknown hash", ShaderFindCode(hash ^ 1u).empty(),
+          "an unknown hash matched a mapped shader");
+#ifndef __APPLE__
+  Require("DeviceLossDiag", "code outside GPU memory",
+          DeviceLossDiag::ReadShaderCode(found[0]) == code,
+          "the code of a shader in a module image was not read");
+#endif
+  Require("DeviceLossDiag", "unmapped code",
+          DeviceLossDiag::ReadShaderCode({.addr = 0x1000, .size_bytes = bytes}).empty(),
+          "unmapped shader code was read");
+  Require("DeviceLossDiag", "report off",
+          DeviceLossDiag::Begin(vk::CommandBuffer {}, DeviceLossDiag::Kind::Draw, {hash}, 1) == 0,
+          "a draw was recorded without --device-loss-report");
+  std::printf("[host]    %-32s ok\n", "ShaderFindCode");
+}
+
+void CheckDeviceLossProgress() {
+  const auto checkpoint = [](vk::PipelineStageFlagBits stage, uintptr_t id, bool end) {
+    vk::CheckpointDataNV data{};
+    data.stage = stage;
+    data.pCheckpointMarker = reinterpret_cast<void *>(id << 1u | (end ? 1u : 0u));
+    return data;
+  };
+  constexpr auto top = vk::PipelineStageFlagBits::eTopOfPipe;
+  constexpr auto bottom = vk::PipelineStageFlagBits::eBottomOfPipe;
+  const std::array behind{checkpoint(top, 9, false), checkpoint(bottom, 5, true)};
+  const auto ended = DeviceLossDiag::CheckpointProgress(behind);
+  Require("DeviceLossDiag", "finished command", ended.started == 9 && ended.finished == 5,
+          "the end checkpoint of a command did not count it as finished");
+  const std::array running{checkpoint(bottom, 6, false), checkpoint(top, 8, true)};
+  const auto begun = DeviceLossDiag::CheckpointProgress(running);
+  Require("DeviceLossDiag", "running command", begun.started == 8 && begun.finished == 5,
+          "the begin checkpoint of a command counted it as finished");
+  static const char *noticed = nullptr;
+  SetDeviceLostHandler([](const char *operation) { noticed = operation; });
+  NotifyIfDeviceLost(vk::Result::eErrorOutOfDeviceMemory, "vkAllocateMemory");
+  Require("DeviceLossDiag", "other error", noticed == nullptr,
+          "an error that keeps the device was reported as a lost device");
+  NotifyIfDeviceLost(vk::Result::eErrorDeviceLost, "vkQueueSubmit");
+  SetDeviceLostHandler(nullptr);
+  Require("DeviceLossDiag", "lost device",
+          noticed != nullptr && std::string_view(noticed) == "vkQueueSubmit",
+          "a lost device did not reach its handler");
+  std::printf("[host]    %-32s ok\n", "DeviceLossProgress");
 }
 
 struct BdaMapping {
@@ -58425,6 +58484,8 @@ int main(int argc, char **argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
+  CheckShaderFindCodeByHash();
+  CheckDeviceLossProgress();
   if (argc == 2 && std::strcmp(argv[1], "--mul-hi24-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorMulHi24(32));

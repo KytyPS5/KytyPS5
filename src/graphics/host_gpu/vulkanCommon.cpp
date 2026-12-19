@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
+#include <atomic>
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -116,8 +117,22 @@ vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
 	return index < kFormatLookup.size() ? kFormatLookup[index] : vk::Format::eUndefined;
 }
 
+static std::atomic<DeviceLostHandler> g_device_lost_handler {nullptr};
+
+void SetDeviceLostHandler(DeviceLostHandler handler) {
+	g_device_lost_handler.store(handler, std::memory_order_release);
+}
+
+void NotifyIfDeviceLost(vk::Result result, const char* operation) {
+	const auto handler = g_device_lost_handler.load(std::memory_order_acquire);
+	if (result == vk::Result::eErrorDeviceLost && handler != nullptr) {
+		handler(operation);
+	}
+}
+
 void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	if (result != vk::Result::eSuccess) {
+		NotifyIfDeviceLost(result, operation);
 		EXIT("%s failed: %s (%d)\n", operation, vk::to_string(result).c_str(),
 		     static_cast<int>(result));
 	}

@@ -107,8 +107,9 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
 	layout_info.bindingCount = 1;
 	layout_info.pBindings    = &binding;
-	EXIT_IF(graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_layout) !=
-	        vk::Result::eSuccess);
+	RequireVulkanSuccess(
+	    graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_layout),
+	    "vkCreateDescriptorSetLayout");
 	const vk::DescriptorPoolSize pool_size {vk::DescriptorType::eSampledImage,
 	                                        IR::ImageHeapCapacity};
 	vk::DescriptorPoolCreateInfo pool_info {};
@@ -116,13 +117,14 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	pool_info.maxSets       = 1;
 	pool_info.poolSizeCount = 1;
 	pool_info.pPoolSizes    = &pool_size;
-	EXIT_IF(graphics.device.createDescriptorPool(&pool_info, nullptr, &m_pool) !=
-	        vk::Result::eSuccess);
+	RequireVulkanSuccess(graphics.device.createDescriptorPool(&pool_info, nullptr, &m_pool),
+	                     "vkCreateDescriptorPool");
 	vk::DescriptorSetAllocateInfo allocate {};
 	allocate.descriptorPool     = m_pool;
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts        = &m_layout;
-	EXIT_IF(graphics.device.allocateDescriptorSets(&allocate, &m_set) != vk::Result::eSuccess);
+	RequireVulkanSuccess(graphics.device.allocateDescriptorSets(&allocate, &m_set),
+	                     "vkAllocateDescriptorSets");
 	graphics.image_heap_layout = m_layout;
 	// Slot word 0 selects element 0, which stays a null image.
 	m_elements.emplace_back();

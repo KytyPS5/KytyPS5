@@ -28,6 +28,9 @@ struct GraphicContext {
 	vk::Device                         device                                = nullptr;
 	VmaAllocator                       allocator                             = nullptr;
 	bool                               memory_budget_ext_enabled             = false;
+	bool                                      device_fault_enabled                   = false;
+	bool                                      nv_checkpoints_enabled                 = false;
+	bool                                      amd_buffer_marker_enabled              = false;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;

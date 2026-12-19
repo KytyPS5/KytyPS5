@@ -589,6 +589,12 @@
             <property name="clearButtonEnabled"><bool>true</bool></property>
            </widget>
           </item>
+          <item row="5" column="0" colspan="4">
+           <widget class="QCheckBox" name="checkBox_device_loss_report">
+            <property name="toolTip"><string>If the GPU stops responding, log the unfinished commands and save their shaders. May decrease emulator performance</string></property>
+            <property name="text"><string>Device loss report</string></property>
+           </widget>
+          </item>
          </layout>
         </widget>
        </item>

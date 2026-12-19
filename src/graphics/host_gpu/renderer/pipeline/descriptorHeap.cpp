@@ -72,7 +72,8 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	if (const auto& [pool, tick] = m_pending_pools.front(); m_master_semaphore.IsFree(tick)) {
 		m_current_pool = pool;
 		m_pending_pools.pop_front();
-		EXIT_IF(m_graphics.device.resetDescriptorPool(m_current_pool, {}) != vk::Result::eSuccess);
+		RequireVulkanSuccess(m_graphics.device.resetDescriptorPool(m_current_pool, {}),
+		                     "vkResetDescriptorPool");
 	} else {
 		CreateDescriptorPool();
 	}
@@ -89,8 +90,8 @@ void DescriptorHeap::CreateDescriptorPool() {
 	create.maxSets       = DescriptorHeapCount;
 	create.poolSizeCount = static_cast<uint32_t>(DescriptorPoolSizes.size());
 	create.pPoolSizes    = DescriptorPoolSizes.data();
-	EXIT_IF(m_graphics.device.createDescriptorPool(&create, nullptr, &m_current_pool) !=
-	        vk::Result::eSuccess);
+	RequireVulkanSuccess(m_graphics.device.createDescriptorPool(&create, nullptr, &m_current_pool),
+	                     "vkCreateDescriptorPool");
 }
 
 } // namespace Libs::Graphics

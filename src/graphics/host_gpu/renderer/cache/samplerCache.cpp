@@ -157,8 +157,8 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.pNext = &reduction;
 
 	vk::Sampler vk_sampler = nullptr;
-	const auto  result     = m_graphics.device.createSampler(&sampler_info, nullptr, &vk_sampler);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || vk_sampler == nullptr);
+	RequireVulkanSuccess(m_graphics.device.createSampler(&sampler_info, nullptr, &vk_sampler),
+	                     "vkCreateSampler");
 
 	m_samplers.emplace(key, vk_sampler);
 	return vk_sampler;

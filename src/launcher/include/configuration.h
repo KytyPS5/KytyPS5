@@ -151,6 +151,7 @@ public:
 	QString                shader_log_folder           = "_Shaders";
 	bool                   command_buffer_dump_enabled = false;
 	QString                command_buffer_dump_folder  = "_Buffers";
+	bool                   device_loss_report_enabled  = false;
 	LogDirection           printf_direction            = LogDirection::Silent;
 	QString                printf_output_file          = "_kyty.txt";
 	bool                   profiler_enabled            = false;
@@ -205,6 +206,7 @@ public:
 		shader_log_folder           = other.shader_log_folder;
 		command_buffer_dump_enabled = other.command_buffer_dump_enabled;
 		command_buffer_dump_folder  = other.command_buffer_dump_folder;
+		device_loss_report_enabled  = other.device_loss_report_enabled;
 		printf_direction            = other.printf_direction;
 		printf_output_file          = other.printf_output_file;
 		profiler_enabled            = other.profiler_enabled;

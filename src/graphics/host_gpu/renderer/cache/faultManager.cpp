@@ -84,9 +84,15 @@ void FaultManager::ProcessFaultBuffer() {
 	pre_barrier.buffer        = m_fault_buffer.Handle();
 	pre_barrier.offset        = 0;
 	pre_barrier.size           = m_fault_buffer.Size();
-	auto post_barrier         = pre_barrier;
-	post_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	post_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	std::array post_barriers {pre_barrier, pre_barrier};
+	post_barriers[0].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	post_barriers[0].dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	post_barriers[1].srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+	post_barriers[1].dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+	post_barriers[1].dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	post_barriers[1].buffer        = m_download_buffer.Handle();
+	post_barriers[1].offset        = offset;
+	post_barriers[1].size          = PageFaultAreaSize;
 
 	const vk::DescriptorBufferInfo infos[] {
 	    {m_fault_buffer.Handle(), 0, m_fault_buffer.Size()},
@@ -113,7 +119,8 @@ void FaultManager::ProcessFaultBuffer() {
 	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 128; // Four words per invocation.
 	const auto num_workgroups = (num_threads + 63) / 64;
 	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
-	dependency.pBufferMemoryBarriers = &post_barrier;
+	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(post_barriers.size());
+	dependency.pBufferMemoryBarriers    = post_barriers.data();
 	command.pipelineBarrier2(dependency);
 
 	const auto area = m_current_area;

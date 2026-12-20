@@ -655,8 +655,13 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			table_base = (static_cast<uint64_t>(table_value.dwords[1]) << 32u) | table_value.dwords[0];
 			// A bounded address table's heap spans the slots of keys 0 through its maximum.
 			if (byte_keys) {
+				uint32_t rows = UINT32_MAX;
+				if (!indirect.key_count.IsEmpty() &&
+				    !EvaluateIndirectCount(program, indirect, runtime, rows))
+					return false;
 				table_base += uint64_t {indirect.table_offset} + (indirect.table_immediate & ~3u);
-				table_size = (uint64_t {*indirect.table_maximum} + 1u) * indirect.table_stride;
+				table_size = std::min(uint64_t {*indirect.table_maximum} + 1u, uint64_t {rows}) *
+				             indirect.table_stride;
 			}
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
@@ -734,6 +739,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		if (byte_keys && !use_selector) {
 			descriptors[resource_index] = {.dword_count = dword_count};
+			if (image_heap && count == 0u) return true;
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
 				// A resident heap maps slot words instead of materializing its entries.

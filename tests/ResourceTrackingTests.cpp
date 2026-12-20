@@ -2571,7 +2571,7 @@ void TestDescendingImageRange() {
     Bitmap8, Bitmap8MisplacedLoad, Bitmap8OtherBuffer, Bitmap8OuterClobber, Bitmap8WrongUpperWord,
     Bitmap8NarrowMask, Bitmap8OtherGuard
   };
-  const auto make_plan = [](Variant variant) {
+  const auto make_plan = [](Variant variant, ValueOpcode access = ValueOpcode::ImageRead) {
     Fixture fixture;
     const bool bitmap = variant >= Variant::Bitmap;
     // Eight-word records are two four-word loads of one buffer record.
@@ -2706,9 +2706,14 @@ void TestDescendingImageRange() {
     MemoryInfo sample;
     sample.kind = ResourceKind::Image;
     sample.image_dimension = Decoder::ImageDimension::Dim2D;
-    fixture.Emit(ValueOpcode::ImageSampleRaw,
-        {fixture.Image(words), fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}),
-         fixture.ImageAddress(), active}, fixture.AddMemory(sample, 0x30));
+    const bool samples = access == ValueOpcode::ImageSampleRaw;
+    if (samples)
+      fixture.Emit(access,
+          {fixture.Image(words), fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)}),
+           fixture.ImageAddress(), active}, fixture.AddMemory(sample, 0x30));
+    else
+      fixture.Emit(access, {fixture.Image(words), fixture.ImageAddress(), active},
+                   fixture.AddMemory(sample, 0x30));
     if (bitmap) {
       auto next = fixture.Emit(ValueOpcode::BitwiseAnd32,
           {mask, fixture.Emit(ValueOpcode::BitwiseNot32,
@@ -2744,7 +2749,13 @@ void TestDescendingImageRange() {
     const auto &indirect = fixture.program.descriptor_sources[
         fixture.program.info.images[0].source].indirect_descriptor;
     const bool selects = variant == Variant::Bitmap || variant == Variant::Bitmap8;
-    Check(indirect && indirect->selector.has_value() == selects &&
+    if (samples)
+      Check(indirect && !indirect->selector && indirect->selector_first.IsEmpty() &&
+                indirect->signed_count && !indirect->key_count.IsEmpty() &&
+                indirect->table_maximum == MaxIndirectDescriptorProbes - 1u && indirect->table_scalar,
+            "a descending sample did not keep its GPU key over a heap of the runtime count");
+    else
+      Check(indirect && indirect->selector.has_value() == selects &&
               (!indirect->selector || (indirect->selector->bitset &&
                                        indirect->selector->stride == bitmap_words * 4u)) &&
               indirect->key_count == Value(bitmap_words * 32u) &&
@@ -2937,6 +2948,39 @@ void TestDescendingImageRange() {
     Check(!MaterializeResources(wide_plan, bitmap_runtime, snapshot, specialization),
           "an eight-word bitmap selector accepted a different record stride");
   }
+
+  std::fill_n(memory.words.begin() + bitmap_word, MaxIndirectDescriptorProbes, 0u);
+  bitmap_data = valid_data;
+  auto heap_plan = make_plan(Variant::Bitmap, ValueOpcode::ImageSampleRaw);
+  FakeImageHeap heap;
+  auto resident = bitmap_runtime;
+  resident.image_heap = &heap;
+  constexpr uint32_t table_address = 0x2000u;
+  memory.watched_address = bitmap_address;
+  memory.watched_reads = 0u;
+  for (const uint32_t count : {0u, 2u, 127u, 200u}) {
+    bitmap_data[2] = count;
+    heap.requests.clear();
+    Check(MaterializeResources(heap_plan, resident, snapshot, specialization) &&
+              heap.requests.size() == 1u && heap.requests[0].base == table_address &&
+              heap.requests[0].size == (count + 1u) * 32u && heap.requests[0].step == 32u &&
+              heap.requests[0].first == 0u && heap.requests[0].count == count + 1u,
+          "a descending sample requested slots outside keys 0 through the count");
+  }
+  for (const uint32_t count : {UINT32_MAX, 0x80000000u, uint32_t(INT32_MAX)}) {
+    bitmap_data[2] = count;
+    heap.requests.clear();
+    Check(MaterializeResources(heap_plan, resident, snapshot, specialization) &&
+              heap.requests.empty() && snapshot.images.size() == 1u &&
+              std::ranges::all_of(snapshot.images[0].dwords, [](uint32_t value) { return value == 0u; }),
+          "a negative count selected a descriptor");
+  }
+  bitmap_data[2] = 1u;
+  memory.fail_address = table_address + 2u * 32u;
+  Check(MaterializeResources(heap_plan, bitmap_runtime, snapshot, specialization) &&
+            snapshot.images.size() == 3u && snapshot.images[1].dwords[0] == 0x100u + (table_address - memory.base) / 32u &&
+            snapshot.images[2].dwords[0] == 0x101u + (table_address - memory.base) / 32u && memory.watched_reads == 0u,
+        "a descending sample without a heap read past its count or lost a slot");
 }
 
 void TestUniformizedMaterialImageKeys() {

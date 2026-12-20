@@ -3018,6 +3018,21 @@ private:
 		return false;
 	}
 
+	void SelectReversedImageRange(Value key, IndirectDescriptorPlan& plan,
+	                              DescriptorSource::IndirectDescriptor& indirect) {
+		auto& count = m_program.value_storage.emplace_back(ValueOpcode::IAdd32);
+		count.SetArg(0, key.ResolveInstruction()->Arg(0));
+		count.SetArg(1, Value(1u));
+		indirect.selector_first = {};
+		indirect.selector.reset();
+		indirect.key_count     = Value(&count);
+		indirect.signed_count  = true;
+		indirect.table_maximum = MaxIndirectDescriptorProbes - 1u;
+		indirect.table_scalar  = true;
+		plan.table_read        = plan.reads[0];
+		plan.retain_reads      = true;
+	}
+
 	bool MatchReversedImageRange(Value key, DescriptorSource::IndirectDescriptor& indirect) {
 		const auto* subtract = key.Resolve().TryInstruction();
 		if (subtract == nullptr || subtract->GetOpcode() != ValueOpcode::ISub32 ||
@@ -3429,10 +3444,18 @@ private:
 					}
 				}
 			}
-			if (indirect.key_count.IsEmpty() &&
-			    !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Global) &&
-			    !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Indexed) &&
-			    !MatchReversedImageRange(key, indirect) && !MatchWorkgroupKey(key, indirect)) {
+			const bool samples_only =
+			    !sampler && std::ranges::all_of(handle.Uses(), [](const Use& use) {
+				    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
+			    });
+			if (!indirect.key_count.IsEmpty() ||
+			    MatchUniformizedMaterialKey(key, handle, indirect, material_source,
+			                                MaterialKey::Global) ||
+			    MatchUniformizedMaterialKey(key, handle, indirect, material_source,
+			                                MaterialKey::Indexed)) {
+			} else if (MatchReversedImageRange(key, indirect)) {
+				if (samples_only) SelectReversedImageRange(key, plan, indirect);
+			} else if (!MatchWorkgroupKey(key, indirect)) {
 				auto maximum = SelectorMaximum(key);
 				if (maximum >= MaxIndirectDescriptorProbes) {
 					// Each image access bounds the key on the lanes it executes.
@@ -3450,10 +3473,7 @@ private:
 					maximum = ClampedTableMaximum(key, table_source, indirect);
 				// A static key range can cover other operations' slots, so samples keep their GPU key
 				// over an image heap, which reads slots of another type or invalid T#s as null.
-				if (maximum < MaxIndirectDescriptorProbes && !sampler &&
-				    std::ranges::all_of(handle.Uses(), [](const Use& use) {
-					    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
-				    })) {
+				if (maximum < MaxIndirectDescriptorProbes && samples_only) {
 					indirect.table_maximum = maximum;
 					indirect.table_scalar = true;
 					plan.table_read = plan.reads[0];

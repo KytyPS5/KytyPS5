@@ -1412,6 +1412,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 		}
 		if (!result) {
+			view_mip       = -1;
+			view_layer     = -1;
 			result         = InsertImage(desc.info);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
@@ -1424,7 +1426,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
 		}
 		if (view_layer >= 0) {
-			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);
+			desc.view_info.base_layer += static_cast<uint32_t>(view_layer);
 		}
 		if (desc.type == BindingType::DepthTarget && image.depth_id) {
 			// The combined attachment already owns this stencil plane.

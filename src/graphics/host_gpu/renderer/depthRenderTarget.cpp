@@ -275,6 +275,7 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		r.image_id = m_context.GetTextureCache().FindImage(r.desc);
 		m_context.GetResolveCache().SetDepth(z, r.desc, r.image_id);
 	}
+	r.guest_array_layer       = z.depth_view.slice_start;
 	r.depth_clear_enable      = has_depth && rc.depth_clear_enable;
 	r.depth_clear_value       = hw.GetDepthClearValue();
 	r.depth_test_enable       = has_depth && dc.z_enable;

@@ -8803,6 +8803,7 @@ public:
       grow_depth.desc.view_info.type = vk::ImageViewType::e2D;
       grow_depth.desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       grow_depth.desc.view_info.base_layer = 1;
+      grow_depth.guest_array_layer = 1;
       grow_depth.desc.view_info.layer_count = 1;
       grow_depth.desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
       grow_depth.image_id = texture_cache.FindImage(grow_depth.desc);
@@ -8844,6 +8845,59 @@ public:
                   ReadCachedTexel(name, context, grown, {}, {2, 1, 1}, 3) ==
                       std::vector<u32>{0x44424441u},
               "the grown depth image lost a GPU-written layer or skipped guest memory");
+
+      constexpr uint64_t cascade_offset = 0x2b20000;
+      constexpr uint64_t cascade_slice_size = 2 * sizeof(uint16_t);
+      constexpr uint64_t cascade_htile_address = base + cascade_offset + 0x1000;
+      const auto make_cascades = [&](uint32_t first_slice, uint32_t slices) {
+        auto desc = MakeLinearDesc(
+            base + cascade_offset + first_slice * cascade_slice_size, slices * cascade_slice_size,
+            vk::Format::eD16Unorm, Prospero::BufferFormat::k16UNorm,
+            Prospero::ImageType::kColor2D, {2, 1, 1}, slices, sizeof(uint16_t), 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {cascade_htile_address + first_slice * 0x200u, slices * 0x200u};
+        desc.info.htile_initial_clear = false;
+        desc.view_info.type = vk::ImageViewType::e2D;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        desc.view_info.layer_count = 1;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      auto four_cascades = make_cascades(0, 4);
+      const auto cascade_image = texture_cache.FindImage(four_cascades);
+      (void)texture_cache.FindDepthTarget(cascade_image, four_cascades);
+      DrawTargets cascade_targets{};
+      auto &cascade = cascade_targets.depth;
+      cascade.desc = make_cascades(1, 3);
+      cascade.desc.view_info.base_layer = 1;
+      cascade.guest_array_layer = 1;
+      cascade.depth_clear_value = 1.0f;
+      cascade.image_id = texture_cache.FindImage(cascade.desc);
+      Require(name, "moved depth array keeps its view layer",
+              cascade.image_id == cascade_image && cascade.desc.view_info.base_layer == 2,
+              "a view of an array inside a larger one lost its own layer");
+      (void)texture_cache.FindDepthTarget(cascade.image_id, cascade.desc);
+      const auto moved_htile_address = cascade.desc.info.metadata.range.address;
+      Require(name, "moved depth array clear pending",
+              texture_cache.TouchMeta(moved_htile_address, 1, true) &&
+                  !texture_cache.IsMetaCleared(moved_htile_address, 2),
+              "the moved depth array did not register its HTile range");
+      RenderExecutorTestAccess::BindRenderTarget(context.GetRenderExecutor(), cascade.image_id);
+      texture_cache.GetImage(cascade_image).binding.needs_rebind = true;
+      RenderExecutorTestAccess::PrepareGraphicsBindings(
+          context.GetRenderExecutor(), std::span<PreparedBindings *const>{}, cascade_targets);
+      Require(name, "moved depth array found again",
+              cascade.image_id == cascade_image && cascade.desc.view_info.base_layer == 2,
+              "a second lookup did not start from the guest's layer");
+      const auto cascade_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+          context.GetRenderExecutor(), scheduler.Current(), cascade_targets.colors, 0, cascade);
+      Require(name, "moved depth array clears its own slice",
+              cascade_rendering.depth_stencil_attachment.image_view != nullptr &&
+                  (cascade.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) &&
+                  !texture_cache.IsMetaCleared(moved_htile_address, 1),
+              "the pending clear of the guest slice was not applied");
+      RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
 
       // RE2 converts a prefix of a 32-layer HTile depth array to R32F storage.
       constexpr uint32_t htile_layers = 32;

@@ -57893,15 +57893,17 @@ void CheckFlipRate() {
               VideoOut::VideoOutAddFlipEvent(flips, handle, nullptr) == 0 &&
               VideoOut::VideoOutSetFlipRate(handle, 1) == 0,
           "video-out setup failed");
-  const auto flip = [&] {
+  const auto flipped = [&] {
     EventQueue::KernelEvent event{};
     int count = 0;
     LibKernel::KernelUseconds timeout = 2'000'000;
+    return EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) ==
+               0 &&
+           count == 1;
+  };
+  const auto flip = [&] {
     Require(name, "flip",
-            VideoOut::VideoOutSubmitFlip(handle, -1, 1, 0) == 0 &&
-                EventQueue::KernelWaitEqueue(flips, &event, 1, &count,
-                                             &timeout) == 0 &&
-                count == 1,
+            VideoOut::VideoOutSubmitFlip(handle, -1, 1, 0) == 0 && flipped(),
             "the flip did not complete");
     return std::chrono::steady_clock::now();
   };
@@ -57923,6 +57925,20 @@ void CheckFlipRate() {
           "the present thread fell behind the vblank rate");
   Common::DebugCounters::SetEnabled(false);
   const double next_gap = (next - late) / period;
+  constexpr int unregistered = 0;
+  renderer.GetGpu().WaitForIdle();
+  Require(name, "cpu flip",
+          VideoOut::VideoOutSubmitFlip(handle, unregistered, 1, 0) ==
+              VideoOut::VIDEO_OUT_ERROR_INVALID_INDEX,
+          "a CPU flip of an unregistered buffer was accepted");
+  {
+    CommandProcessor processor(renderer, 0);
+    processor.BufferInit();
+    processor.Flip(handle, unregistered, 1, 0);
+    processor.BufferFlush();
+  }
+  Require(name, "gpu flip", flipped(),
+          "a GPU flip of an unregistered buffer did not complete");
   Require(name, "late flip", (late - first) / period < 3.5,
           "a late frame did not flip at the next vblank");
   Require(name, "interval", next_gap > 1.5 && next_gap < 2.5,

@@ -1529,6 +1529,32 @@ void TestVoiceCommandIndexes() {
 	      "a port volume command did not apply");
 }
 
+void TestNullVoiceHandle() {
+	std::array<uint8_t, 64> output;
+	output.fill(0xab);
+	const Ngs2VoiceEventParam event {{sizeof(Ngs2VoiceEventParam), 0, 6}, 1};
+	const Ngs2VoiceCommand    volume {6, 0, 1, 0, {.f = 0.5f}};
+	Check(Ngs2VoiceControl(0, &event.header) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceControl(0, nullptr) == NGS2_ERROR_NULL_PARAM_LIST &&
+	          Ngs2VoiceRunCommands(0, &volume, 1) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceRunCommands(0, nullptr, 0) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetState(0, nullptr, 0) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetState(0, reinterpret_cast<Ngs2VoiceState*>(output.data()),
+	                            output.size()) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetStateFlags(0, reinterpret_cast<uint32_t*>(output.data())) ==
+	              NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceQueryInfo(0, 0x4001, output.data(), 8) == NGS2_ERROR_INVALID_VOICE_HANDLE &&
+	          Ngs2VoiceGetPortInfo(0, 0, output.data(), 24) == NGS2_ERROR_INVALID_VOICE_HANDLE,
+	      "a null voice handle did not return its error");
+	Check(std::ranges::all_of(output, [](uint8_t b) { return b == 0xab; }),
+	      "a call on a null voice handle wrote its output");
+	Fixture fixture(48000);
+	Check(static_cast<uint32_t>(Ngs2VoiceControl(reinterpret_cast<uintptr_t>(&fixture.voice),
+	                                             nullptr)) == 0x804a8360u &&
+	          static_cast<uint32_t>(Ngs2VoiceRunCommands(0, &volume, 1)) == 0x804a8203u,
+	      "a missing parameter list or voice did not return the PS5's error code");
+}
+
 // A render checks the system handle, then the buffer array, then each buffer in index order, and
 // returns the first failure.
 void TestRenderBufferChecks() {
@@ -4332,6 +4358,7 @@ int main() {
 	TestMasteringMatrixSpill();
 	TestMasteringOutputRange();
 	TestVoiceCommandIndexes();
+	TestNullVoiceHandle();
 	TestRenderBufferChecks();
 	TestFailedRender();
 	TestRenderBufferWrites();

@@ -622,6 +622,10 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 	return true;
 }
 
+bool RedZoneProtectionMayHelp(uint64_t pc, uint64_t guest_code_end, bool protection_enabled) {
+	return !protection_enabled && pc >= SYSTEM_RESERVED + CODE_BASE_OFFSET && pc < guest_code_end;
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -659,6 +663,14 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (RedZoneProtectionMayHelp(info->exception_address, g_desired_base_addr,
+		                             Config::RedZoneProtectionEnabled())) {
+			Log::WriteToConsoleAndLog(
+			    "The game's own code crashed while red zone protection is off. Try again with "
+			    "\"Windows SysV red zone crash protection\" (--redzone) on.\n");
+		}
+#endif
 	}
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.

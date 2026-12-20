@@ -17,6 +17,8 @@ namespace Loader {
 // The emulator's host exception handler: emulated instructions, walker loads, GPU-tracked pages.
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info);
 
+bool RedZoneProtectionMayHelp(uint64_t pc, uint64_t guest_code_end, bool protection_enabled);
+
 struct EntryParams {
 	int         argc;
 	uint32_t    pad;

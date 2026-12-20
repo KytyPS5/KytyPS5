@@ -5,9 +5,19 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <numbers>
 #include <thread>
+
+namespace Libs::LibKernel::FileSystem {
+
+std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
+	return mounted_file_name;
+}
+
+} // namespace Libs::LibKernel::FileSystem
 
 using namespace Libs::Audio::Ngs2;
 
@@ -2752,6 +2762,41 @@ void TestParseAtrac9Headers() {
 	}
 }
 
+void TestParseWaveformFile() {
+	constexpr uint32_t start  = 5;
+	const auto         stereo = HexBytes(STEREO_ATRAC9);
+	const auto         path   = std::filesystem::temp_directory_path() / "kyty_ngs2_waveform.at9";
+	{
+		std::ofstream out(path, std::ios::binary);
+		out.write("12345", start);
+		out.write(reinterpret_cast<const char*>(stereo.data()),
+		          static_cast<std::streamsize>(stereo.size()));
+	}
+	const auto       name = path.string();
+	Ngs2WaveformInfo memory;
+	Ngs2WaveformInfo info;
+	Check(ParseWaveform(stereo, stereo.size(), memory) == OK, "the stereo header did not parse");
+	memory.data_offset += start;
+	memory.blocks[0].data_offset += start;
+	std::memset(&info, 0xab, sizeof(info));
+	Check(Ngs2ParseWaveformFile(name.c_str(), start, &info) == OK &&
+	          std::memcmp(&info, &memory, sizeof(info)) == 0,
+	      "a waveform in a file parsed to other values than in memory");
+	const auto fails = [&](const char* file, uint32_t offset) {
+		std::memset(&info, 0xab, sizeof(info));
+		return Ngs2ParseWaveformFile(file, offset, &info) == NGS2_ERROR_INVALID_WAVEFORM_DATA &&
+		       info.format.waveform_type == 0 && info.format.num_channels == 0;
+	};
+	Check(fails(name.c_str(), 0) && fails(name.c_str(), start + 1) &&
+	          fails(name.c_str(), start + static_cast<uint32_t>(stereo.size()) + 1) &&
+	          fails(nullptr, 0),
+	      "a file without a waveform at the offset parsed");
+	Check(Ngs2ParseWaveformFile(name.c_str(), start, nullptr) == NGS2_ERROR_INVALID_OUT_ADDRESS,
+	      "a null waveform info was accepted");
+	std::filesystem::remove(path);
+	Check(fails(name.c_str(), start), "a missing file parsed");
+}
+
 // Each chunk is the first of its id, found by a walk from offset 12. A missing chunk or a read past
 // the data fails with 0x804A8430, a format other than ATRAC9 with 0x804A8432, and a failed parse
 // clears only the waveform type and channel count.
@@ -4388,6 +4433,7 @@ int main() {
 	TestPcmBlocksEndWithTheirData();
 	TestPcmWaveformTypes();
 	TestParseAtrac9Headers();
+	TestParseWaveformFile();
 	TestParseWaveformErrors();
 	TestPcmFrameGather();
 	TestDecodedDataSizeAndEmptyBlockCallbacks();

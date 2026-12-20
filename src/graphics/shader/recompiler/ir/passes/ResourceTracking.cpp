@@ -3027,7 +3027,7 @@ private:
 		indirect.selector.reset();
 		indirect.key_count     = Value(&count);
 		indirect.signed_count  = true;
-		indirect.table_maximum = MaxIndirectDescriptorProbes - 1u;
+		indirect.table_maximum = (UINT32_MAX - indirect.table_offset) / indirect.table_stride;
 		indirect.table_scalar  = true;
 		plan.table_read        = plan.reads[0];
 		plan.retain_reads      = true;

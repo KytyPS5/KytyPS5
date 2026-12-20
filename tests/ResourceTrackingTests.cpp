@@ -182,12 +182,13 @@ bool ReadTestMemory(void *userdata, uint64_t address, std::span<uint32_t> values
 
 struct FakeImageHeap final : ImageHeapSource {
   bool accept = true;
+  uint32_t slot_count = 36u;
   std::vector<DescriptorValue> kinds;
   std::vector<ImageHeapRequest> requests;
   bool Acquire(const ImageHeapRequest &request, ImageHeapView &view) override {
     requests.push_back(request);
     if (!accept) return false;
-    view = {.slots = 0x123456789abcull, .slot_count = 36u, .kinds = kinds};
+    view = {.slots = 0x123456789abcull, .slot_count = slot_count, .kinds = kinds};
     return true;
   }
 };
@@ -2752,7 +2753,7 @@ void TestDescendingImageRange() {
     if (samples)
       Check(indirect && !indirect->selector && indirect->selector_first.IsEmpty() &&
                 indirect->signed_count && !indirect->key_count.IsEmpty() &&
-                indirect->table_maximum == MaxIndirectDescriptorProbes - 1u && indirect->table_scalar,
+                indirect->table_maximum > MaxIndirectDescriptorProbes && indirect->table_scalar,
             "a descending sample did not keep its GPU key over a heap of the runtime count");
     else
       Check(indirect && indirect->selector.has_value() == selects &&
@@ -2958,13 +2959,15 @@ void TestDescendingImageRange() {
   constexpr uint32_t table_address = 0x2000u;
   memory.watched_address = bitmap_address;
   memory.watched_reads = 0u;
-  for (const uint32_t count : {0u, 2u, 127u, 200u}) {
+  for (const uint32_t count : {0u, 2u, 127u, 200u, MaxIndirectDescriptorProbes}) {
     bitmap_data[2] = count;
+    heap.slot_count = (count + 1u) * 8u;
     heap.requests.clear();
     Check(MaterializeResources(heap_plan, resident, snapshot, specialization) &&
               heap.requests.size() == 1u && heap.requests[0].base == table_address &&
               heap.requests[0].size == (count + 1u) * 32u && heap.requests[0].step == 32u &&
-              heap.requests[0].first == 0u && heap.requests[0].count == count + 1u,
+              heap.requests[0].first == 0u && heap.requests[0].count == count + 1u &&
+              snapshot.images.size() == 1u,
           "a descending sample requested slots outside keys 0 through the count");
   }
   for (const uint32_t count : {UINT32_MAX, 0x80000000u, uint32_t(INT32_MAX)}) {
@@ -2975,12 +2978,19 @@ void TestDescendingImageRange() {
               std::ranges::all_of(snapshot.images[0].dwords, [](uint32_t value) { return value == 0u; }),
           "a negative count selected a descriptor");
   }
+  bitmap_data[2] = MaxIndirectDescriptorProbes;
+  Check(!MaterializeResources(heap_plan, bitmap_runtime, snapshot, specialization),
+        "a list without a heap took more slots than its limit");
   bitmap_data[2] = 1u;
   memory.fail_address = table_address + 2u * 32u;
   Check(MaterializeResources(heap_plan, bitmap_runtime, snapshot, specialization) &&
             snapshot.images.size() == 3u && snapshot.images[1].dwords[0] == 0x100u + (table_address - memory.base) / 32u &&
             snapshot.images[2].dwords[0] == 0x101u + (table_address - memory.base) / 32u && memory.watched_reads == 0u,
         "a descending sample without a heap read past its count or lost a slot");
+  heap.slot_count = 8u;
+  Check(MaterializeResources(heap_plan, resident, snapshot, specialization) &&
+            snapshot.images.size() == 3u,
+        "a descending sample used a heap that ends before its count");
 }
 
 void TestUniformizedMaterialImageKeys() {

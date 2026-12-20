@@ -747,8 +747,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (image_heap && runtime.image_heap != nullptr &&
 				    image.resource_class == ImageResourceClass::Sampled &&
 				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image},
-				                                view)) {
+				    runtime.image_heap->Acquire(
+				        {table_base, table_size, step, first, count, &image}, view) &&
+				    (indirect.key_count.IsEmpty() || view.slot_count >= table_size / 4u)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (view.kinds.empty()) return true;
 					auto root = root_resource;
@@ -765,6 +766,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return true;
 				}
 			}
+			if (!indirect.key_count.IsEmpty() && count > MaxIndirectDescriptorProbes)
+				return failed("candidate count",
+				              fmt::format("rows={} limit={}", count, MaxIndirectDescriptorProbes));
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
 			auto& heap_words = program.material_keys;

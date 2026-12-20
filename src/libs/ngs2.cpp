@@ -1,8 +1,10 @@
 #include "libs/ngs2.h"
 
 #include "common/assert.h"
+#include "common/file.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
+#include "kernel/fileSystem.h"
 #include "libs/ajm/atrac9_decoder.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -3409,15 +3411,24 @@ struct Ngs2RiffChunk {
 	uint32_t size = 0;
 };
 
-// A waveform in guest memory, read at offsets from its start.
 struct Ngs2WaveformReader {
-	const uint8_t* data = nullptr;
-	size_t         size = 0;
+	const uint8_t* data       = nullptr;
+	size_t         size       = 0;
+	Common::File*  file       = nullptr;
+	uint32_t       file_start = 0;
 
 	// Copies `n` bytes at `offset` into `out`; false when they are not all inside the data.
 	bool ReadAt(uint64_t offset, void* out, size_t n) const {
-		if (data == nullptr || offset + n > size) {
+		if ((data == nullptr && file == nullptr) || offset + n > size) {
 			return false;
+		}
+		if (file != nullptr) {
+			uint32_t bytes_read = 0;
+			if (!file->Seek(file_start + offset)) {
+				return false;
+			}
+			file->Read(out, static_cast<uint32_t>(n), &bytes_read);
+			return bytes_read == n;
 		}
 		std::memcpy(out, data + offset, n);
 		return true;
@@ -3534,6 +3545,30 @@ int KYTY_SYSV_ABI Ngs2ParseWaveformData(const void* data, size_t data_size,
 		info->format.num_channels  = 0;
 	}
 	return Ngs2ParseWaveform({static_cast<const uint8_t*>(data), data_size}, info);
+}
+
+int KYTY_SYSV_ABI Ngs2ParseWaveformFile(const char* path, uint32_t offset, Ngs2WaveformInfo* info) {
+	PRINT_NAME();
+	LOGF("\t path = %s, offset = %" PRIu32 "\n", path != nullptr ? path : "(null)", offset);
+
+	if (info != nullptr) {
+		info->format.waveform_type = 0;
+		info->format.num_channels  = 0;
+	}
+	Common::File       file;
+	Ngs2WaveformReader reader;
+	if (path != nullptr &&
+	    file.Open(LibKernel::FileSystem::GetRealFilename(path), Common::File::Mode::Read) &&
+	    offset <= file.Size()) {
+		reader = {nullptr, static_cast<size_t>(file.Size() - offset), &file, offset};
+	}
+	const int result = Ngs2ParseWaveform(reader, info);
+	if (result == OK) {
+		info->data_offset += offset;
+		info->blocks[0].data_offset += offset;
+	}
+	LOGF("\t result = 0x%08" PRIx32 "\n", static_cast<uint32_t>(result));
+	return result;
 }
 
 int KYTY_SYSV_ABI Ngs2CalcWaveformBlock(const Ngs2WaveformFormat* format, uint32_t sample_pos,

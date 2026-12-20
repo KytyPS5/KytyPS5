@@ -8845,6 +8845,103 @@ public:
                       std::vector<u32>{0x44424441u},
               "the grown depth image lost a GPU-written layer or skipped guest memory");
 
+      struct PlaneReuse {
+        uint64_t owner_offset;
+        uint32_t owner_layer;
+        uint32_t recycled_layers;
+        BindingType recycled_type;
+      };
+      constexpr uint64_t planes_distance = 0x1000;
+      for (const auto [owner_offset, owner_layer, recycled_layers, recycled_type] :
+           {PlaneReuse{0x2b30000, 0, 2, BindingType::Texture},
+            PlaneReuse{0x2b40000, 1, 2, BindingType::Texture},
+            PlaneReuse{0x2b50000, 1, 1, BindingType::RenderTarget}}) {
+        const uint64_t planes_offset = owner_offset + planes_distance;
+        const std::array<uint8_t, 12> guest_stencil{0x11, 0x12, 0x13, 0x14, 0x21, 0x22,
+                                                    0x23, 0x24, 0x31, 0x32, 0x33, 0x34};
+        std::memcpy(memory + planes_offset, guest_stencil.data(), guest_stencil.size());
+        const auto make_owner = [&](uint32_t first, uint32_t layers) {
+          auto desc = MakeLinearDesc(
+              base + owner_offset + first * 4 * sizeof(float), layers * 4 * sizeof(float),
+              vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
+              Prospero::ImageType::kColor2D, {4, 1, 1}, layers, sizeof(float), 1);
+          desc.type = BindingType::DepthTarget;
+          desc.info.stencil = {base + planes_offset + first * 4, layers * 4};
+          desc.view_info.aspect =
+              vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+          desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+          return desc;
+        };
+        auto owner_desc = make_owner(0, 2);
+        const auto owner_id = texture_cache.FindImage(owner_desc);
+        auto plane_desc = make_owner(owner_layer, 1);
+        Require(name, "stencil plane owner", texture_cache.FindImage(plane_desc) == owner_id,
+                "one layer of a depth array got its own image");
+        (void)texture_cache.FindDepthTarget(owner_id, plane_desc);
+        for (const uint32_t layer : {0u, 1u}) {
+          vk::ClearValue written{};
+          written.depthStencil.stencil = layer == owner_layer ? 0x5au : 0x33u;
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), owner_id,
+              {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, layer, 1},
+              written);
+        }
+        texture_cache.MarkGpuWritten(owner_id);
+        auto recycled = MakeLinearDesc(
+            plane_desc.info.stencil.address, recycled_layers * 4, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {4, 1, 1},
+            recycled_layers, 1, 1);
+        recycled.type = recycled_type;
+        const auto recycled_id = texture_cache.FindImage(recycled);
+        texture_cache.UpdateImage(recycled_id);
+        Require(name, "texture over a GPU-written stencil plane",
+                ReadCachedTexel(name, context, recycled_id, {}, {4, 1, 1}, 0) ==
+                        std::vector<u32>{0x5a5a5a5au} &&
+                    (recycled_layers == 1 ||
+                     ReadCachedTexel(name, context, recycled_id, {}, {4, 1, 1}, 1) ==
+                         std::vector<u32>{owner_layer == 0 ? 0x24232221u : 0x34333231u}),
+                "the new texture lost the stencil or the guest bytes after it");
+      }
+
+      {
+        constexpr uint64_t owner_offset = 0x2b60000;
+        constexpr uint32_t pitch = 192;
+        constexpr uint32_t layers = 2;
+        constexpr uint64_t plane_slice = 256;
+        auto owner_desc = MakeLinearDesc(
+            base + owner_offset, layers * pitch * sizeof(float), vk::Format::eD32SfloatS8Uint,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {pitch, 1, 1}, layers,
+            sizeof(float), 1);
+        owner_desc.type = BindingType::DepthTarget;
+        owner_desc.info.stencil = {base + owner_offset + planes_distance, layers * plane_slice};
+        owner_desc.view_info.aspect =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        owner_desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto owner_id = texture_cache.FindImage(owner_desc);
+        (void)texture_cache.FindDepthTarget(owner_id, owner_desc);
+        vk::ClearValue written{};
+        written.depthStencil.stencil = 0x5a;
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), owner_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, layers},
+            written);
+        texture_cache.MarkGpuWritten(owner_id);
+        auto smaller = MakeLinearDesc(
+            owner_desc.info.stencil.address, plane_slice, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D, {pitch / 2, 1, 1}, 1, 1,
+            1);
+        smaller.type = BindingType::RenderTarget;
+        smaller.info.pitch = smaller.info.mip_layout[0].pitch = pitch;
+        const auto smaller_id = texture_cache.FindImage(smaller);
+        texture_cache.UpdateImage(smaller_id);
+        const auto &smaller_backing = texture_cache.GetImage(smaller_id).backing;
+        Require(name, "smaller target over a stencil plane",
+                smaller_backing.extent.width == pitch / 2 && smaller_backing.layers == 1 &&
+                    ReadCachedTexel(name, context, smaller_id, {}, {pitch / 2, 1, 1}) ==
+                        std::vector<u32>(pitch / 2 / sizeof(u32), 0x5a5a5a5au),
+                "a target smaller than the stencil plane lost the stencil");
+      }
+
       // RE2 converts a prefix of a 32-layer HTile depth array to R32F storage.
       constexpr uint32_t htile_layers = 32;
       constexpr uint64_t htile_slice_size = 0x10000;
@@ -13343,8 +13440,7 @@ public:
                   vk::AccessFlagBits2::eTransferRead, {},
                   scheduler.Current().Handle());
     vk::BufferImageCopy copy{};
-    copy.imageSubresource = {image->info.IsDepth() ? vk::ImageAspectFlagBits::eDepth
-                                                : vk::ImageAspectFlagBits::eColor, mip, layer, 1};
+    copy.imageSubresource = {Libs::Graphics::DataAspect(image->backing.format), mip, layer, 1};
     copy.imageOffset = offset;
     copy.imageExtent = extent;
     scheduler.Current().Handle().copyImageToBuffer(

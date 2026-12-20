@@ -258,6 +258,7 @@ private:
 	// The depth image's stencil plane record covering exactly range, or none.
 	[[nodiscard]] ImageId FindStencilPlane(const Image& depth, GuestRange range) const;
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
+	void                  CopyStencilPlane(ImageId destination_id, ImageId plane_id);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 

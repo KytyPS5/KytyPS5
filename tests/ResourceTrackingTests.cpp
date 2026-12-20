@@ -5071,6 +5071,31 @@ void TestCountedRowImageSelector() {
             {.user_data = user_data, .userdata = &distinct, .read_specialization_memory = read_distinct},
             snapshot, specialization) && distinct.key_reads == 2u && distinct.other_reads == 0u,
         "more distinct keys than the cap were accepted or read their descriptors");
+  auto masked_plan = make_plan();
+  const auto root_source = masked_plan.info.images[0].source;
+  masked_plan.descriptor_sources[root_source].indirect_descriptor->selector->bit_mask = 1u;
+  CompileSrtWalker(masked_plan);
+  constexpr uint32_t MaskedKeyBase = 0x100000u;
+  user_data[0] = MaskedKeyBase;
+  struct MaskedMemory { LinearTestMemory *linear; uint32_t key_reads = 0; } masked{&memory};
+  const auto read_masked = +[](void *data, uint64_t address, std::span<uint32_t> words) {
+    auto &memory = *static_cast<MaskedMemory *>(data);
+    if (address == CountBase) {
+      std::ranges::fill(words, 16u);
+      return true;
+    }
+    if (address >= MaskedKeyBase) {
+      ++memory.key_reads;
+      std::iota(words.begin(), words.end(), static_cast<uint32_t>((address - MaskedKeyBase) / 4u));
+      return true;
+    }
+    return ReadLinearTestMemory(memory.linear, address, words);
+  };
+  Check(MaterializeResources(masked_plan,
+            {.user_data = user_data, .userdata = &masked, .read_specialization_memory = read_masked},
+            snapshot, specialization) && masked.key_reads == 2u,
+        "words that a mask turns into few keys counted against the cap on distinct keys");
+  user_data[0] = KeyBase;
   user_data[2] = 64u;
 
   struct OverflowMemory { uint32_t count_reads = 0, other_reads = 0; } overflow;

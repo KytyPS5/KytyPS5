@@ -432,13 +432,6 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 					keys.push_back(key);
 				}
 			}
-			if (keys.size() > MaxIndirectDescriptorProbes) {
-				std::ranges::sort(keys);
-				keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-				if (keys.size() > MaxIndirectDescriptorProbes)
-					return SpecializationFail(
-					    fmt::format("counted selector rows hold {} distinct keys", keys.size()));
-			}
 		}
 	} else if (selector->bitset) {
 		ShaderBufferResource material;
@@ -591,6 +584,9 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		if (selector->excluded) std::erase(keys, *selector->excluded);
 		std::ranges::sort(keys);
 		keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+		if (selector->rows && keys.size() > MaxIndirectDescriptorProbes)
+			return SpecializationFail(
+			    fmt::format("counted selector rows hold {} distinct keys", keys.size()));
 	}
 	return true;
 }

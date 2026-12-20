@@ -19484,6 +19484,50 @@ public:
       Require(name, "copy without attachment tests",
               !copy_disabled_depth.image_id,
               "disabled depth/stencil tests acquired a regular attachment");
+      {
+        clear_copy_target(copy_source.image_id, true);
+        clear_copy_target(copy_destination.image_id, false);
+        auto second_layer_source = copy_target;
+        second_layer_source.z_read_base_addr += copy_source.desc.info.data.size / 2;
+        second_layer_source.stencil_read_base_addr += copy_source.desc.info.stencil.size / 2;
+        second_layer_source.depth_view.slice_start = 0;
+        second_layer_source.depth_view.slice_max = 0;
+        registers.SetDepthRenderTarget(second_layer_source);
+        registers.SetDepthRenderOverride({true, true, true, true});
+        auto color_control = registers.GetColorControl();
+        color_control.mode = 0;
+        registers.SetColorControl(color_control);
+        Require(name, "copy from a source inside a larger array",
+                RenderExecutorTestAccess::DepthStencilCopy(
+                    executor, scheduler.Current()),
+                "DB override copy was not taken");
+        RenderExecutorTestAccess::ResetBindings(executor);
+        registers.SetDepthRenderTarget(copy_target);
+        auto layer_readback =
+            CreateHostBuffer(name, copy_readback_stride,
+                             vk::BufferUsageFlagBits::eTransferDst, {});
+        const std::array<vk::BufferImageCopy, 2> copies{
+            {{0, 0, 0, {vk::ImageAspectFlagBits::eDepth, 0, 0, 2}, {},
+              copy_destination.desc.info.extent},
+             {copy_depth_bytes, 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, 0, 2}, {},
+              copy_destination.desc.info.extent}}};
+        texture_cache.GetImage(copy_destination.image_id)
+            .Download(copies, layer_readback.buffer, 0, layer_readback.size);
+        scheduler.Current().Handle().pipelineBarrier2(readback_dependency);
+        scheduler.Finish();
+        const auto words = ReadBuffer(name, layer_readback,
+                                      copy_readback_stride / sizeof(uint32_t));
+        const auto *stencil =
+            reinterpret_cast<const uint8_t *>(words.data()) + copy_depth_bytes;
+        for (uint32_t texel = 0; texel < copy_layer_texels; ++texel) {
+          Require(name, "copy into the destination's own layer",
+                  words[texel] == std::bit_cast<uint32_t>(0.25f) && stencil[texel] == 0x5a &&
+                      words[copy_layer_texels + texel] == std::bit_cast<uint32_t>(0.625f) &&
+                      stencil[copy_layer_texels + texel] == 0xc4,
+                  "the source's layer in its image selected the destination layer");
+        }
+        DestroyBuffer(&layer_readback);
+      }
       for (size_t index = 0; index < copy_cases.size(); ++index) {
         const auto &test = copy_cases[index];
         clear_copy_target(copy_source.image_id, true);

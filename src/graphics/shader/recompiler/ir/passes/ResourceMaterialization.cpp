@@ -694,8 +694,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (!WalkedValue(program, indirect.heap_count, rows)) return false;
 				descriptors[resource_index] = {.dword_count = dword_count};
 				const auto heap_size        = uint64_t {rows} * indirect.table_stride;
-				if (heap_size > indirect.table_offset - indirect.heap_offset &&
-				    rows <= MaxIndirectDescriptorProbes &&
+				if (rows >= indirect.key_count.U32() && rows <= MaxIndirectDescriptorProbes &&
 				    indirect.heap_offset + heap_size <= UINT32_MAX &&
 				    use_heap(table_base + indirect.heap_offset + (indirect.table_immediate & ~3u),
 				             heap_size, indirect.table_stride, 0u, rows))

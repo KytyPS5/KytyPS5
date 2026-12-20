@@ -2981,8 +2981,10 @@ void TestDescendingImageRange() {
     FakeImageHeap heap;
     auto resident = bitmap_runtime;
     resident.image_heap = &heap;
+    const uint32_t upper = wide ? 128u : 0u;
+    const uint32_t first_count = wide ? 127u : 0u;
     const uint32_t last_count = MaxIndirectDescriptorProbes - slots_before - 1u;
-    for (const uint32_t count : {0u, 2u, 127u, 200u, last_count}) {
+    for (const uint32_t count : {first_count, first_count + 2u, 200u, last_count}) {
       const auto slots = count + slots_before + 1u;
       bitmap_data[2] = count;
       heap.slot_count = slots * 8u;
@@ -2997,10 +2999,11 @@ void TestDescendingImageRange() {
     }
     ResourceSnapshot expected;
     ResourceSpecialization expected_specialization;
-    const auto check_list = [&](const SrtRuntime &list_runtime, uint32_t count, const char *message) {
+    const auto check_list = [&](const SrtRuntime &list_runtime, uint32_t count, uint32_t first_rank,
+                                const char *message) {
       bitmap_data[2] = count;
       for (const auto mask : {0u, 1u, (1u << 3u) | (1u << 30u) | 1u}) {
-        memory.words[bitmap_word] = mask;
+        memory.words[bitmap_word + first_rank / 32u] = mask;
         Check(MaterializeResources(listed, bitmap_runtime, expected, expected_specialization) &&
                   MaterializeResources(sampled, list_runtime, snapshot, specialization) &&
                   snapshot.images.size() == expected.images.size(), message);
@@ -3017,29 +3020,29 @@ void TestDescendingImageRange() {
           return decltype(DescriptorValue::dwords) {};
         };
         Check(snapshot.flattened_srt[offset] == expected.flattened_srt[expected_offset], message);
-        for (uint32_t rank = 0; rank < 32u; ++rank)
+        for (uint32_t rank = first_rank; rank < first_rank + 32u; ++rank)
           Check(find(snapshot, offset, (count - rank + slots_before) * 32u) ==
                     find(expected, expected_offset, count - rank), message);
       }
-      memory.words[bitmap_word] = 0u;
+      memory.words[bitmap_word + first_rank / 32u] = 0u;
     };
-    for (const uint32_t count : {0u, 2u, 90u}) {
+    for (const uint32_t count : {upper, upper + 2u, upper + 90u}) {
       const auto slots = (count + slots_before + 1u) * 8u;
-      check_list(bitmap_runtime, count, "a descending sample without a heap lost its selected keys");
+      check_list(bitmap_runtime, count, upper, "a descending sample without a heap lost its selected keys");
       heap.slot_count = slots - 1u;
-      check_list(resident, count, "a descending sample used a heap that ends before its count");
+      check_list(resident, count, upper, "a descending sample used a heap that ends before its count");
       heap.slot_count = slots;
       heap.needs_conversion = true;
-      check_list(resident, count, "a descending sample used a heap with textures that need conversion");
+      check_list(resident, count, upper, "a descending sample used a heap with textures that need conversion");
       heap.needs_conversion = false;
       heap.accept = false;
-      check_list(resident, count, "a descending sample without a resident heap lost its selected keys");
+      check_list(resident, count, upper, "a descending sample without a resident heap lost its selected keys");
       heap.accept = true;
     }
     heap.requests.clear();
     heap.slot_count = UINT32_MAX;
-    for (const uint32_t count : {UINT32_MAX, 1u << 27u})
-      check_list(resident, count, "a descending sample outside its table lost its selected keys");
+    for (const uint32_t count : {first_count - 1u, UINT32_MAX, 1u << 27u})
+      check_list(resident, count, 0u, "a descending sample outside its table lost its selected keys");
     bitmap_data[2] = last_count + 1u;
     Check(MaterializeResources(sampled, resident, snapshot, specialization) && snapshot.images.size() == 1u,
           "a descending sample with an empty mask and a large count was declined");

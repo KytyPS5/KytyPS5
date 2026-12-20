@@ -28,6 +28,7 @@ struct RenderDepthInfo {
 	vk::StencilOpState          stencil_front;
 	vk::StencilOpState          stencil_back;
 	ImageId                     image_id;
+	uint32_t                    guest_array_layer = 0;
 
 	[[nodiscard]] vk::ImageAspectFlags AttachmentWriteAspects() const;
 };

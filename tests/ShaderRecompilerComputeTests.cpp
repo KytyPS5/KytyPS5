@@ -489,10 +489,10 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
-    std::lock_guard lock(cache.m_lock);
-    auto &metadata = cache.m_surface_metas[address];
-    metadata.clear_mask.reset();
+  static bool HtileExpanded(BufferCache &cache, uint64_t address, uint64_t size,
+                            vk::ImageAspectFlags aspects = vk::ImageAspectFlagBits::eDepth) {
+    const auto known = cache.KnownHtileClears(address, size);
+    return known && !(*known & aspects);
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -517,12 +517,6 @@ struct RenderExecutorTestAccess {
       const ShaderComputeInputInfo &input, CommandBuffer &command,
       uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
     return executor.TryConsumeComputeFill(input, command, x, y, z, mode);
-  }
-
-  static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
-                                         const ShaderComputeInputInfo &input,
-                                         const CommandBuffer &buffer) {
-    return executor.TryConsumeComputeMetaClear(input, buffer);
   }
 
   static TextureBinding
@@ -3094,6 +3088,7 @@ public:
       HW::Shader shaders{};
       auto &scheduler = context.GetCommandScheduler();
       scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
       context.MapMemory(base, size);
       auto &cache = context.GetTextureCache();
       auto &resolve_cache = context.GetResolveCache();
@@ -3320,13 +3315,8 @@ public:
       Require(name, "plane repeat", resolve_cache.Reuse(depth_id, associated),
           "an unchanged stencil association changed the image set");
       (void)cache.FindDepthTarget(depth_id, depth.desc);
-      Require(name, "metadata insert", !resolve_cache.Reuse(depth_id, associated),
-          "new HTile metadata kept the stamp current");
-      resolve_depth();
-      const auto described = depth.desc.stamp;
-      (void)cache.FindDepthTarget(depth_id, depth.desc);
-      Require(name, "metadata repeat", resolve_cache.Reuse(depth_id, described),
-          "known HTile metadata changed the image set");
+      Require(name, "HTile target", resolve_cache.Reuse(depth_id, associated),
+          "binding an HTile depth target changed the image set");
 
       context.UnmapMemory(base, size);
       scheduler.Finish();
@@ -7045,12 +7035,8 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
-  void CheckComputeMetaClearClassification() {
-    constexpr const char *name = "ComputeMetaClearClassification";
-    constexpr uint64_t read_only_meta = 0x0000000204201f00ull;
-    constexpr uint64_t read_write_meta = 0x0000000204202000ull;
-    constexpr uint64_t write_only_meta = 0x0000000204202100ull;
-    constexpr uint64_t mixed_meta = 0x0000000204202200ull;
+  void CheckEmptyDispatch() {
+    constexpr const char *name = "EmptyDispatch";
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -7058,12 +7044,6 @@ public:
     HW::UserConfig user_config{};
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
-    auto &texture_cache = context.GetTextureCache();
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
-
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
     constexpr std::array<std::array<uint32_t, 3>, 3> empty_dispatches{{
@@ -7074,122 +7054,6 @@ public:
             scheduler.Current(), groups[0], groups[1], groups[2], mode, false);
       }
     }
-    Require(name, "HTile fixture",
-            texture_cache.IsMeta(read_only_meta) &&
-                texture_cache.IsMeta(read_write_meta) &&
-                texture_cache.IsMeta(write_only_meta) &&
-                texture_cache.IsMeta(mixed_meta) &&
-                !texture_cache.IsMetaCleared(read_only_meta, 0) &&
-                !texture_cache.IsMetaCleared(read_write_meta, 0) &&
-                !texture_cache.IsMetaCleared(write_only_meta, 0) &&
-                !texture_cache.IsMetaCleared(mixed_meta, 0),
-            "test HTile entries were not registered in their initial state");
-
-    const auto MakeInput = [](uint64_t address, bool read, bool written,
-                              ShaderModule &module,
-                              ShaderRecompiler::IR::ResourceSnapshot &snapshot) {
-      auto &program = module.info;
-      program.stage = ShaderType::Compute;
-      ShaderRecompiler::IR::BufferResource resource{};
-      resource.read = read;
-      resource.written = written;
-      resource.formatted = true;
-      program.info.buffers.push_back(resource);
-
-      ShaderBufferResource descriptor{};
-      descriptor.UpdateAddress48(address);
-      descriptor.fields[1] |= 16u << 16u;
-      descriptor.fields[2] = 8;
-      descriptor.fields[3] =
-          DstSel(4, 5, 6, 7) |
-          (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt)
-           << 12u);
-      ShaderRecompiler::IR::DescriptorValue value{};
-      value.dword_count = 4;
-      std::copy_n(descriptor.fields, value.dword_count, value.dwords.begin());
-      ShaderComputeInputInfo input{};
-      input.stage.module = &module;
-      snapshot.buffers.push_back(value);
-      input.stage.resources = &snapshot;
-      return input;
-    };
-    auto &executor = context.GetRenderExecutor();
-    auto &command = scheduler.Current();
-    ShaderModule read_only_program;
-    ShaderRecompiler::IR::ResourceSnapshot read_only_snapshot;
-    const auto read_only_input =
-        MakeInput(read_only_meta, true, false, read_only_program,
-                  read_only_snapshot);
-    const bool read_only_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, read_only_input, command);
-    Require(name, "read-only dispatch preserved",
-            !read_only_consumed &&
-                !texture_cache.IsMetaCleared(read_only_meta, 0),
-            "a metadata read-only dispatch changed logical clear state");
-
-    ShaderModule read_write_program;
-    ShaderRecompiler::IR::ResourceSnapshot read_write_snapshot;
-    const auto read_write_input =
-        MakeInput(read_write_meta, true, true, read_write_program,
-                  read_write_snapshot);
-    const bool read_write_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, read_write_input, command);
-    Require(name, "read/write dispatch preserved",
-            !read_write_consumed &&
-                !texture_cache.IsMetaCleared(read_write_meta, 0),
-            "a metadata read/modify/write dispatch was replaced by a clear");
-
-    ShaderModule write_only_program;
-    ShaderRecompiler::IR::ResourceSnapshot write_only_snapshot;
-    const auto write_only_input =
-        MakeInput(write_only_meta, false, true, write_only_program,
-                  write_only_snapshot);
-    const bool write_only_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, write_only_input, command);
-    Require(name, "write-only fill consumed",
-            write_only_consumed &&
-                texture_cache.IsMetaCleared(write_only_meta, 0),
-            "a metadata write-only fill was not consumed as a clear");
-
-    // PPSA20955 reuses a depth target's memory for counters, so a dispatch
-    // clearing them writes a plain buffer at a stale HTile base.
-    ShaderModule mixed_program;
-    ShaderRecompiler::IR::ResourceSnapshot mixed_snapshot;
-    (void)MakeInput(0x0000000204202300ull, false, true, mixed_program,
-                    mixed_snapshot);
-    const auto mixed_input =
-        MakeInput(mixed_meta, false, true, mixed_program, mixed_snapshot);
-    const bool mixed_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, mixed_input, command);
-    Require(name, "plain writes preserved",
-            !mixed_consumed && !texture_cache.IsMetaCleared(mixed_meta, 0),
-            "a dispatch also writing plain memory was replaced by a clear");
-
-    // Image and address writes reach other memory as well.
-    ShaderModule image_program;
-    ShaderRecompiler::IR::ResourceSnapshot image_snapshot;
-    const auto image_input =
-        MakeInput(mixed_meta, false, true, image_program, image_snapshot);
-    image_program.info.info.images.push_back({.written = true});
-    ShaderModule address_program;
-    ShaderRecompiler::IR::ResourceSnapshot address_snapshot;
-    const auto address_input =
-        MakeInput(mixed_meta, false, true, address_program, address_snapshot);
-    address_program.info.has_address_writes = true;
-    const bool image_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, image_input, command);
-    const bool address_consumed =
-        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
-            executor, address_input, command);
-    Require(name, "image and address writes preserved",
-            !image_consumed && !address_consumed &&
-                !texture_cache.IsMetaCleared(mixed_meta, 0),
-            "a dispatch writing an image or address was replaced by a clear");
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
   }
@@ -8799,7 +8663,6 @@ public:
       grow_depth.desc.type = BindingType::DepthTarget;
       grow_depth.desc.info.metadata.kind = ImageMetadataKind::Htile;
       grow_depth.desc.info.metadata.range = {grow_htile_address, 0x200};
-      grow_depth.desc.info.htile_initial_clear = true;
       grow_depth.desc.view_info.type = vk::ImageViewType::e2D;
       grow_depth.desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       grow_depth.desc.view_info.base_layer = 1;
@@ -8826,7 +8689,6 @@ public:
                   !TextureCacheTestAccess::Contains(texture_cache, two_layer_depth) &&
                   texture_cache.GetImage(grown).backing.format == vk::Format::eD16Unorm &&
                   texture_cache.GetImage(grown).info.resources.layers == 4 &&
-                  texture_cache.IsMetaCleared(grow_htile_address, 3) &&
                   texture_cache.FindTexture(grown, grow_sampled) != nullptr,
               "a sampled view of more layers moved the depth target to a color copy");
       RenderExecutorTestAccess::PrepareGraphicsBindings(
@@ -8943,8 +8805,7 @@ public:
                   ReadCachedTexel(name, context, prefix_id, {}, {1, 1, 1}, htile_layers - 1) ==
                       std::vector<u32>{std::bit_cast<u32>(0.25f)},
               "rebinding a depth prefix discarded the remaining storage layers");
-      Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000),
-              "the depth prefix did not register its HTile range");
+      context.GetBufferCache().FillHtile(base + 0x2a00000, htile_layers * 0x8000, 0xfffffff0u);
       const auto prefix_alias = texture_cache.FindImage(htile_storage);
       Require(name, "HTile array storage alias layers",
               prefix_alias != prefix_id &&
@@ -8964,7 +8825,6 @@ public:
       cleared_depth.desc.type = BindingType::DepthTarget;
       cleared_depth.desc.info.metadata.kind = ImageMetadataKind::Htile;
       cleared_depth.desc.info.metadata.range = {cleared_htile_address, 0x200};
-      cleared_depth.desc.info.htile_initial_clear = false;
       cleared_depth.desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
       cleared_depth.desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
       cleared_depth.depth_clear_value = 0.75f;
@@ -8981,9 +8841,7 @@ public:
           context.GetRenderExecutor(), scheduler.Current(), cleared_targets.colors, 0,
           cleared_depth);
       RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
-      Require(name, "HTile clear pending before storage",
-              texture_cache.ClearMeta(cleared_htile_address),
-              "the bound depth target did not register its HTile range");
+      context.GetBufferCache().FillHtile(cleared_htile_address, 0x200, 0xfffffff0u);
       auto cleared_storage = cleared_depth.desc;
       cleared_storage.type = BindingType::Storage;
       cleared_storage.info.pixel_format = vk::Format::eR32Sfloat;
@@ -8993,7 +8851,8 @@ public:
       cleared_storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
       const auto cleared_alias = texture_cache.FindImage(cleared_storage);
       Require(name, "HTile clear before storage alias",
-              !texture_cache.IsMeta(cleared_htile_address) &&
+              TextureCacheTestAccess::HtileExpanded(context.GetBufferCache(),
+                                                    cleared_htile_address, 0x200) &&
                   ReadCachedTexel(name, context, cleared_alias, {}, {2, 1, 1}) ==
                       std::vector<u32>(2, std::bit_cast<u32>(0.75f)),
               "a depth-to-storage conversion dropped the pending HTile clear");
@@ -9019,8 +8878,7 @@ public:
       stencil_storage.view_info.aspect = vk::ImageAspectFlagBits::eColor;
       stencil_storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
       Require(name, "stencil-only HTile storage alias",
-              texture_cache.IsMetaCleared(stencil_only_htile_address, 0) &&
-                  texture_cache.FindImage(stencil_storage) != stencil_only_image,
+              texture_cache.FindImage(stencil_storage) != stencil_only_image,
               "a stencil-only HTile target did not convert to storage");
 
       auto layered_stencil_desc = MakeLinearDesc(
@@ -9285,11 +9143,8 @@ public:
               texture_cache.GetImage(ms_depth_image).backing.state.layout ==
                   vk::ImageLayout::eDepthStencilAttachmentOptimal &&
               texture_cache.GetImage(ms_depth_image).IsGpuModified() &&
-              !texture_cache.GetImage(ms_depth_image).info.htile_initial_clear &&
               texture_cache.GetImage(ms_depth_image).info.metadata.range ==
                   ms_depth_desc.info.metadata.range &&
-              texture_cache.IsMeta(ms_htile_address) &&
-              !texture_cache.IsMetaCleared(ms_htile_address, 0) &&
               !resources.GetBufferCache().HasGpuDirtyBytes(
                   base + ms_stencil_offset, ms_stencil_size) &&
               ms_stencil_alias &&
@@ -10237,29 +10092,18 @@ public:
       };
       auto metadata_depth_a = MakeMetadataDepth(metadata_data_a, metadata_a);
       auto metadata_depth_b = MakeMetadataDepth(metadata_data_b, metadata_b);
-      metadata_depth_a.info.htile_initial_clear = false;
       const auto metadata_depth_a_id =
           texture_cache.FindImage(metadata_depth_a);
       const auto metadata_depth_b_id =
           texture_cache.FindImage(metadata_depth_b);
-      WriteMetadata(context, base + metadata_a, 0x80, 0);
-      Require(
-          name, "unbound metadata separation",
-          !texture_cache.IsMeta(base + metadata_a),
-          "unbound metadata bytes were exposed as registered HTile");
       const auto metadata_depth_a_view =
           texture_cache.FindDepthTarget(metadata_depth_a_id, metadata_depth_a);
       const auto metadata_depth_b_view =
           texture_cache.FindDepthTarget(metadata_depth_b_id, metadata_depth_b);
       Require(name, "shared-page metadata state",
               metadata_depth_a_view != nullptr &&
-                  metadata_depth_b_view != nullptr &&
-                  !texture_cache.IsMetaCleared(base + metadata_a, 0) &&
-                  !texture_cache.IsMetaCleared(base + metadata_a, 86) &&
-                  !texture_cache.IsMetaCleared(base + metadata_a, 8191) &&
-                  texture_cache.ClearMeta(base + metadata_a) &&
-                  texture_cache.ClearMeta(base + metadata_b),
-              "shared-page metadata did not retain logical clear state");
+                  metadata_depth_b_view != nullptr,
+              "depth targets with HTile in one page were not bound");
       auto metadata_alias = MakeLinearDesc(
           base + metadata_a, sizeof(uint32_t), vk::Format::eR32Sfloat,
           Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
@@ -10274,83 +10118,13 @@ public:
           name, "exact alias metadata coexistence",
           metadata_alias_view != nullptr &&
               texture_cache.GetImage(metadata_depth_a_id).IsGpuModified() &&
-              texture_cache.GetImage(metadata_depth_b_id).IsGpuModified() &&
-              texture_cache.IsMeta(base + metadata_a) &&
-              texture_cache.IsMetaCleared(base + metadata_a, 0) &&
-              texture_cache.IsMeta(base + metadata_b) &&
-              texture_cache.IsMetaCleared(base + metadata_b, 0),
+              texture_cache.GetImage(metadata_depth_b_id).IsGpuModified(),
           "image discovery retired aliased metadata or its live depth image");
-      const bool touched_metadata = texture_cache.TouchMeta(base + metadata_a, 0, false);
-      WriteMetadata(context, base + metadata_a, 0x80, 0);
-      Require(
-          name, "registered DCC/HTile separation",
-          touched_metadata && !texture_cache.IsMetaCleared(base + metadata_a, 0),
-          "a PS5 DCC fill changed registered HTile state");
-      Require(
-          name, "metadata first-touch state",
-          texture_cache.TouchMeta(base + metadata_b, 0, true) &&
-              texture_cache.IsMetaCleared(base + metadata_b, 0) &&
-              texture_cache.TouchMeta(base + metadata_b, 0, false) &&
-              !texture_cache.IsMetaCleared(base + metadata_b, 0),
-          "per-slice metadata update incorrectly required prior GPU ownership");
-      constexpr std::array htile_slices{31u, 32u, 63u, 64u, 86u, 8191u};
-      Require(name, "HTile clear across slice words",
-              texture_cache.ClearMeta(base + metadata_b),
-              "registered metadata did not accept a full clear");
-      for (const auto slice : htile_slices) {
-        Require(name, "independent high HTile slice",
-                texture_cache.IsMetaCleared(base + metadata_b, slice) &&
-                    texture_cache.TouchMeta(base + metadata_b, slice, false) &&
-                    !texture_cache.IsMetaCleared(base + metadata_b, slice) &&
-                    texture_cache.IsMetaCleared(base + metadata_b, 0),
-                "high slice clear state was missing or aliased a lower slice");
-      }
-      (void)texture_cache.FindDepthTarget(metadata_depth_b_id, metadata_depth_b);
-      Require(name, "HTile registration retains consumed slices",
-              std::ranges::none_of(htile_slices, [&](uint32_t slice) {
-                return texture_cache.IsMetaCleared(base + metadata_b, slice);
-              }) && texture_cache.TouchMeta(base + metadata_b, 86, true) &&
-                  texture_cache.IsMetaCleared(base + metadata_b, 86) &&
-                  !texture_cache.IsMetaCleared(base + metadata_b, 64) &&
-                  !texture_cache.IsMetaCleared(base + metadata_b, 8192) &&
-                  !texture_cache.TouchMeta(base + metadata_b, 8192, true) &&
-                  texture_cache.ClearMeta(base + metadata_b) &&
-                  std::ranges::all_of(htile_slices, [&](uint32_t slice) {
-                    return texture_cache.IsMetaCleared(base + metadata_b, slice);
-                  }),
-              "registration reset consumed slices or full clear failed to rearm them");
-      resources.GetBufferCache().FillBuffer(base + metadata_b, sizeof(uint32_t),
-                                            0, false);
-      Require(
-          name, "metadata buffer fill state",
-          texture_cache.IsMetaCleared(base + metadata_b, 0),
-          "BufferCache fill did not publish an exact-address metadata clear");
-
-      // A dynamic-resolution depth target keeps its HTile range at every extent; freeing the
-      // superseded image must leave its successor's consumed clear state alone.
-      constexpr uint64_t shared_htile = 0x13200;
-      auto retired_depth = MakeMetadataDepth(0x12400, shared_htile);
-      auto live_depth = MakeMetadataDepth(0x12500, shared_htile);
-      const auto retired_id = texture_cache.FindImage(retired_depth);
-      const auto live_id = texture_cache.FindImage(live_depth);
-      (void)texture_cache.FindDepthTarget(retired_id, retired_depth);
-      (void)texture_cache.FindDepthTarget(live_id, live_depth);
-      const bool live_consumed = texture_cache.TouchMeta(base + shared_htile, 0, false);
-      TextureCacheTestAccess::DeleteImage(texture_cache, retired_id);
-      (void)texture_cache.FindDepthTarget(live_id, live_depth);
-      Require(name, "superseded HTile image release",
-              live_consumed && !texture_cache.IsMetaCleared(base + shared_htile, 0),
-              "freeing a superseded depth image re-armed its successor's HTile clear");
-      TextureCacheTestAccess::DeleteImage(texture_cache, live_id);
-      Require(name, "HTile owner release", !texture_cache.IsMeta(base + shared_htile),
-              "freeing the HTile owner kept its clear state");
-
       // R-Type Final 3 reuses an old color allocation inside a new stencil plane,
       // with the same metadata address changing from DCC to HTile.
       auto reused_depth = MakeMetadataDepth(0x12300, 0x28000);
       reused_depth.info.pixel_format = vk::Format::eD32SfloatS8Uint;
       reused_depth.info.stencil = {base + 0x12200, 0x80};
-      reused_depth.info.htile_initial_clear = false;
       reused_depth.view_info.format = vk::Format::eD32SfloatS8Uint;
       reused_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth |
                                       vk::ImageAspectFlagBits::eStencil;
@@ -10383,28 +10157,14 @@ public:
       WriteMetadata(context, base + 0x28000, 0x1000, 0);
       const auto reused_depth_id = texture_cache.FindImage(reused_depth);
       (void)texture_cache.FindDepthTarget(reused_depth_id, reused_depth);
-      Require(
-          name, "DCC allocation reused as HTile",
-          TextureCacheTestAccess::Contains(texture_cache, reused_color_id) &&
-              !texture_cache.IsMetaCleared(base + 0x28000, 0) &&
-              texture_cache.ClearMeta(base + 0x28000) &&
-              texture_cache.TouchMeta(base + 0x28000, 0, false),
-          "depth binding retained incompatible DCC clear state");
       texture_cache.UnmapMemory(reused_color.info.data.address,
                                 reused_color.info.data.size);
       (void)texture_cache.FindDepthTarget(reused_depth_id, reused_depth);
       Require(
           name, "reused metadata owner retirement",
           !TextureCacheTestAccess::Contains(texture_cache, reused_color_id) &&
-              texture_cache.IsMeta(base + 0x28000) &&
-              !texture_cache.IsMetaCleared(base + 0x28000, 0) &&
-              texture_cache.IsMetaCleared(base + 0x28000, 1),
-          "retiring the old DCC image erased the live HTile slice state");
-      texture_cache.UnmapMemory(reused_depth.info.data.address,
-                                reused_depth.info.data.size);
-      Require(name, "reused metadata final retirement",
-              !texture_cache.IsMeta(base + 0x28000),
-              "retiring the HTile image left its metadata registered");
+              TextureCacheTestAccess::Contains(texture_cache, reused_depth_id),
+          "retiring the old DCC image erased the live HTile depth image");
 
       constexpr uint64_t partial_unmap_image_offset = 0x2700000;
       auto partial_unmap_image =
@@ -13012,9 +12772,6 @@ public:
       auto &executor = context.GetRenderExecutor();
       resources.MapMemory(base, allocation_size);
       WriteMetadata(context, dcc_address, metadata_size, 0);
-      Require(name, "deferred DCC clear",
-              !texture_cache.IsMeta(dcc_address),
-              "a pre-registration DCC clear was not deferred");
 
       RenderColorInfo color{};
       RenderExecutorTestAccess::ResolveRenderColorTarget(
@@ -13033,7 +12790,6 @@ public:
               color.desc.info.mip_layout[0].size == 0x10000 &&
               color.desc.info.metadata.kind == ImageMetadataKind::Dcc &&
               color.desc.info.metadata.range.address == dcc_address &&
-              !texture_cache.IsMeta(dcc_address) && !texture_cache.ClearMeta(dcc_address) &&
               color.desc.view_info.type == vk::ImageViewType::e2D &&
               color.desc.view_info.layer_count == 1 &&
               image.backing.image_type == vk::ImageType::e3D &&
@@ -13316,6 +13072,45 @@ public:
     return desc;
   }
 
+  static void ResolveDepth(CommandScheduler &scheduler, Libs::Graphics::Image &source,
+                           Libs::Graphics::Image &destination) {
+    constexpr auto layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+    constexpr auto access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                            vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+    ImageViewInfo view{};
+    view.format = source.backing.format;
+    view.aspect = ImageAspectMask(source.backing.format);
+    view.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    vk::RenderingAttachmentInfo attachment{};
+    attachment.imageView = source.FindView(view);
+    attachment.resolveImageView = destination.FindView(view);
+    attachment.imageLayout = attachment.resolveImageLayout = layout;
+    attachment.resolveMode = vk::ResolveModeFlagBits::eSampleZero;
+    attachment.loadOp = vk::AttachmentLoadOp::eLoad;
+    attachment.storeOp = vk::AttachmentStoreOp::eStore;
+    scheduler.EndRendering();
+    const auto command = scheduler.Current().Handle();
+    source.Transit(layout, access, {}, command);
+    destination.Transit(layout, access, {}, command);
+    const vk::MemoryBarrier barrier{
+        .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+        .dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite};
+    const auto wait = [&] {
+      command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                              vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr,
+                              0, nullptr);
+    };
+    wait();
+    vk::RenderingInfo rendering{};
+    rendering.renderArea.extent = vk::Extent2D{destination.backing.extent.width,
+                                               destination.backing.extent.height};
+    rendering.layerCount = 1;
+    rendering.pDepthAttachment = &attachment;
+    command.beginRendering(&rendering);
+    command.endRendering();
+    wait();
+  }
+
   std::vector<u32> ReadCachedTexel(const char *name, RenderContext &context,
                                  ImageId id, vk::Offset3D offset = {},
                                  vk::Extent3D extent = {1, 1, 1}, uint32_t layer = 0,
@@ -13327,12 +13122,32 @@ public:
       auto info = image->info;
       info.data = {};
       info.metadata = {};
-      info.samples = 1;
       info.resources = {1, 1};
-      resolved = std::make_unique<Libs::Graphics::Image>(m_runtime_context, scheduler, info);
-      resolved->Resolve(*image, {mip, 1, layer, 1}, {});
-      image = resolved.get();
+      if (image->info.IsDepth()) {
+        Libs::Graphics::Image single{m_runtime_context, scheduler, info};
+        scheduler.EndRendering();
+        const auto command = scheduler.Current().Handle();
+        image->Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+                       command);
+        single.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+                       command);
+        const auto aspects = ImageAspectMask(image->backing.format);
+        const vk::ImageCopy copy{.srcSubresource = {aspects, mip, layer, 1},
+                                 .dstSubresource = {aspects, 0, 0, 1},
+                                 .extent = image->backing.extent};
+        command.copyImage(image->backing.image, vk::ImageLayout::eTransferSrcOptimal,
+                          single.backing.image, vk::ImageLayout::eTransferDstOptimal, copy);
+        info.samples = 1;
+        resolved = std::make_unique<Libs::Graphics::Image>(m_runtime_context, scheduler, info);
+        ResolveDepth(scheduler, single, *resolved);
+        scheduler.Finish();
+      } else {
+        info.samples = 1;
+        resolved = std::make_unique<Libs::Graphics::Image>(m_runtime_context, scheduler, info);
+        resolved->Resolve(*image, {mip, 1, layer, 1}, {});
+      }
       layer = mip = 0;
+      image = resolved.get();
     }
     const auto bytes = image->info.bytes_per_block * extent.width *
                        extent.height * extent.depth;
@@ -15039,9 +14854,6 @@ public:
           WriteMetadata(context, dcc_address, metadata_size, 0xa5a5a5a5u);
         }
         fill_metadata(metadata_words);
-        Require(name, "metadata before descriptor",
-                !texture_cache.IsMeta(dcc_address),
-                "the native fill guessed an unbound metadata allocation's type");
         if (fill_case.goat) {
           std::vector<uint32_t> filled_metadata(metadata_words);
           Require(name, "Goat metadata fill stays CPU-owned",
@@ -15137,8 +14949,7 @@ public:
                         (fill_case.cmask ? ImageMetadataKind::Cmask : ImageMetadataKind::Dcc) &&
                     color.desc.info.metadata.range.address == dcc_address &&
                     color.desc.info.metadata.range.size == metadata_size &&
-                    rendering.num_color_attachments == 1 &&
-                    !texture_cache.IsMeta(dcc_address),
+                    rendering.num_color_attachments == 1,
                 "color metadata did not retain its type and full native allocation");
         const auto read_texel = [&] {
           return ReadCachedTexel(name, context, color.image_id, {}, {probe_width, 1, 1}, selected_layer);
@@ -15346,21 +15157,18 @@ public:
         previous_depth.info.UpdateSize();
         previous_depth.info.metadata.kind = ImageMetadataKind::Htile;
         previous_depth.info.metadata.range = {dcc_address, metadata_size};
-        previous_depth.info.htile_initial_clear = false;
         previous_depth.view_info.format = vk::Format::eD32Sfloat;
         previous_depth.view_info.type = vk::ImageViewType::e2D;
         previous_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
         previous_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
         const auto previous_depth_id = texture_cache.FindImage(previous_depth);
         Require(name, "old HTile interpretation",
-                texture_cache.FindDepthTarget(previous_depth_id, previous_depth) != nullptr &&
-                    texture_cache.IsMeta(dcc_address),
-                "the old depth target did not register its metadata allocation");
+                texture_cache.FindDepthTarget(previous_depth_id, previous_depth) != nullptr,
+                "the old depth target was not bound");
         paint();
         bind();
         Require(name, "HTile allocation reused as expanded color metadata",
-                !texture_cache.IsMeta(dcc_address) && !texture_cache.ClearMeta(dcc_address) &&
-                    read_texel() == painted,
+                read_texel() == painted,
                 "color discovery retained the old HTile classification or erased rendering");
         fill_metadata(metadata_words);
         bind();
@@ -15437,7 +15245,452 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
-  // Cyberpunk 2077 copies its HTile D16 depth target through a kDepth k16UInt image load.
+  void CheckHtileWords() {
+    constexpr const char *name = "HtileWords";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x4000000;
+    constexpr uint64_t stencil_address = base + 0x3000000;
+    constexpr uint64_t htile_address = base + 0x3800000;
+    constexpr uint64_t source_address = base + 0x3c00000;
+    constexpr uint64_t read_address = base + 0x3d00000;
+    constexpr uint64_t moved_address = base + 0x1800000;
+    constexpr uint32_t htile_slice_words = 0x2000;
+    constexpr float clear_depth = 0.375f;
+    constexpr float prior_depth = 0.625f;
+    constexpr float guest_depth = 0.875f;
+    constexpr uint8_t clear_stencil = 5;
+    constexpr uint8_t prior_stencil = 2;
+    constexpr int any_stencil = -1;
+    struct Case {
+      const char *name;
+      uint32_t width, height, first_layer, last_layer, samples_log2;
+      bool stencil;
+    };
+    constexpr std::array cases{
+        Case{"HtileWords", 1100, 600, 0, 0, 0, true},
+        Case{"HtileWordsDepthOnly", 264, 136, 0, 0, 0, false},
+        Case{"HtileWordsArray", 264, 136, 1, 2, 0, true},
+        Case{"HtileWordsHighLayer", 264, 136, 13, 13, 0, true},
+        Case{"HtileWordsMs4", 264, 136, 1, 1, 2, false},
+        Case{"HtileWordsMs8", 264, 136, 3, 3, 3, false}};
+    std::vector<uint32_t> reader;
+    AppendVop3(&reader, 0x346u, 1, 8, InlineU32(6), Vgpr(0));
+    reader.push_back(EncodeMubuf0(0x0cu, 0, true, false));
+    reader.push_back(EncodeMubuf1(2, 0, 1));
+    reader.push_back(EncodeSopp(0x0c, 0));
+    reader.push_back(EncodeMubuf0(0x1cu, 0, true, false));
+    reader.push_back(EncodeMubuf1(2, 1, 1));
+    AppendEnd(&reader);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(reader.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<uint32_t>(reader.size() * sizeof(uint32_t))});
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+        &physical) == 0, "HTile allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, allocation_size, 0x33, 0x10, physical, 0x10000) == 0 &&
+        mapped == reinterpret_cast<void *>(base), "HTile mapping failed");
+    for (const auto &test : cases) {
+      const auto layers = test.last_layer + 1;
+      const auto pitch_blocks = (test.width + 1023) / 1024;
+      const auto slice_words = htile_slice_words * pitch_blocks * ((test.height + 511) / 512);
+      const uint64_t htile_bytes = uint64_t{slice_words} * layers * sizeof(uint32_t);
+      const auto expanded = test.stencil ? 0xfffff3ffu : 0xfffc000fu;
+      const auto word_index = [&](uint32_t x, uint32_t y, uint32_t z) {
+        const auto bit = [](uint32_t value, uint32_t index) { return (value >> index) & 1u; };
+        const bool ms8 = test.samples_log2 == 3;
+        const std::array<uint32_t, 13> bits{
+            bit(x, 3), bit(y, 4), bit(x, 6), bit(y, 6), bit(x, 7), bit(y, 7),
+            bit(x, 3) ^ bit(y, 3) ^ bit(z, ms8 ? 2 : 3), bit(x, 4) ^ bit(y, 4) ^ bit(z, ms8 ? 1 : 2),
+            bit(x, 6) ^ bit(y, 5) ^ bit(z, ms8 ? 0 : 1), bit(x, 5) ^ bit(y, 6) ^ (ms8 ? 0 : bit(z, 0)),
+            bit(x, 8), bit(y, 8), bit(x, 9)};
+        uint32_t index = 0;
+        for (uint32_t i = 0; i < bits.size(); i++) index |= bits[i] << i;
+        return z * slice_words + (y / 512 * pitch_blocks + x / 1024) * htile_slice_words + index;
+      };
+      const auto depth_cleared = [](uint32_t x, uint32_t y, uint32_t z) {
+        return (x / 8 * 7 + y / 8 * 5 + z) % 3 == 0;
+      };
+      const auto stencil_cleared = [](uint32_t x, uint32_t y, uint32_t z) {
+        return (x / 8 + y / 8 * 3 + z) % 5 < 2;
+      };
+      std::vector<uint32_t> tile_words(slice_words * layers, 0xffffffffu);
+      for (uint32_t z = 0; z < layers; z++) {
+        for (uint32_t y = 0; y < test.height; y += 8) {
+          for (uint32_t x = 0; x < test.width; x += 8) {
+            tile_words[word_index(x, y, z)] = 0xfffff0f0u | (depth_cleared(x, y, z) ? 0u : 0xfu) |
+                                              (stencil_cleared(x, y, z) ? 0u : 0x300u);
+          }
+        }
+      }
+
+      std::ranges::fill(std::span{reinterpret_cast<float *>(base),
+                                  (stencil_address - base) / sizeof(float)}, guest_depth);
+      std::memcpy(reinterpret_cast<void *>(htile_address), tile_words.data(), htile_bytes);
+      std::memcpy(reinterpret_cast<void *>(source_address), tile_words.data(), htile_bytes);
+
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+      auto &executor = context.GetRenderExecutor();
+      HW::DepthRenderTarget target{};
+      target.z_info = HW::DepthZInfo::Decode(0x22900983u);
+      target.z_info.num_samples = test.samples_log2;
+      target.z_info.z_compare_base = test.first_layer == 0 ? Prospero::ZCompareBase::kZMin
+                                                           : Prospero::ZCompareBase::kZMax;
+      target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
+      target.stencil_info.format = test.stencil ? Prospero::StencilFormat::k8UInt
+                                                : Prospero::StencilFormat::kInvalid;
+      target.stencil_info.htile_stencil_disabled = !test.stencil;
+      target.z_read_base_addr = target.z_write_base_addr = base;
+      target.stencil_read_base_addr = target.stencil_write_base_addr = stencil_address;
+      target.htile_data_base_addr = htile_address;
+      target.size = {static_cast<uint16_t>(test.width - 1),
+                     static_cast<uint16_t>(test.height - 1), true};
+      target.depth_view.slice_start = test.first_layer;
+      target.depth_view.slice_max = test.last_layer;
+      registers.SetDepthRenderTarget(target);
+      registers.SetDepthControl({.z_enable = true,
+                                 .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+      registers.SetDepthClearValue(clear_depth);
+      registers.SetStencilClearValue(clear_stencil);
+
+      RenderDepthInfo depth{};
+      const auto bind = [&] {
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        Require(test.name, "depth target", depth.image_id &&
+                depth.desc.info.metadata.range == GuestRange{htile_address, htile_bytes} &&
+                depth.desc.info.metadata.stencil_compressed == test.stencil,
+                "the target does not have the HTile surface this test writes");
+      };
+      const auto seed = [&] {
+        vk::ClearValue prior{};
+        prior.depthStencil = vk::ClearDepthStencilValue{prior_depth, prior_stencil};
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), depth.image_id,
+            {depth.desc.view_info.aspect, 0, 1, 0, layers}, prior);
+      };
+      const auto read_stencil = [&](uint32_t layer) {
+        const uint64_t bytes = Common::AlignUp(uint64_t{test.width} * test.height, 4);
+        auto readback = CreateHostBuffer(name, bytes, vk::BufferUsageFlagBits::eTransferDst, {});
+        const vk::BufferImageCopy copy{0, 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, layer, 1},
+                                       {}, {test.width, test.height, 1}};
+        textures.GetImage(depth.image_id).Download(std::span{&copy, 1}, readback.buffer, 0,
+                                                   readback.size);
+        const vk::MemoryBarrier barrier{.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0, nullptr);
+        scheduler.Finish();
+        auto words = ReadBuffer(name, readback, bytes / 4);
+        DestroyBuffer(&readback);
+        return words;
+      };
+      const auto expect = [&](const char *stage, float kept_depth, int kept_stencil,
+                              auto &&cleared_depth, auto &&cleared_stencil) {
+        for (uint32_t z = 0; z < layers; z++) {
+          const bool bound = z >= test.first_layer;
+          if (!bound && kept_depth == guest_depth) continue;
+          const auto pixels = ReadCachedTexel(name, context, depth.image_id, {},
+                                              {test.width, test.height, 1}, z);
+          const auto stencil = test.stencil ? read_stencil(z) : std::vector<uint32_t>{};
+          uint32_t wrong = 0, wrong_x = 0, wrong_y = 0;
+          for (uint32_t y = 0; y < test.height; y++) {
+            for (uint32_t x = 0; x < test.width; x++) {
+              const auto i = y * test.width + x;
+              const auto value = bound && cleared_depth(x, y, z) ? clear_depth : kept_depth;
+              const int index = bound && cleared_stencil(x, y, z) ? clear_stencil : kept_stencil;
+              if (pixels[i] != std::bit_cast<uint32_t>(value) ||
+                  (test.stencil && index != any_stencil &&
+                   static_cast<int>((stencil[i / 4] >> (i % 4 * 8)) & 0xffu) != index)) {
+                if (wrong++ == 0) { wrong_x = x; wrong_y = y; }
+              }
+            }
+          }
+          if (wrong != 0) {
+            std::printf("%s %s: %u wrong pixels in layer %u, first at %u,%u\n", test.name, stage,
+                        wrong, z, wrong_x, wrong_y);
+          }
+          Require(test.name, stage, wrong == 0, "the HTile words did not select the cleared tiles");
+        }
+      };
+      const auto never = [](uint32_t, uint32_t, uint32_t) { return false; };
+      const auto always = [](uint32_t, uint32_t, uint32_t) { return true; };
+      const auto expect_words = [&](const char *stage, const std::vector<uint32_t> &unbound) {
+        buffers.ReadMemory(htile_address, htile_bytes);
+        std::vector<uint32_t> words(slice_words * layers);
+        Require(test.name, stage, LibKernel::Memory::TryReadBacking(htile_address, words.data(),
+                                                                   htile_bytes),
+                "HTile words could not be read");
+        const auto first = words.begin() + slice_words * test.first_layer;
+        Require(test.name, stage, std::equal(words.begin(), first, unbound.begin()) &&
+                std::all_of(first, words.end(), [=](uint32_t word) { return word == expanded; }),
+                "a depth bind left cleared words behind or changed another layer's words");
+      };
+
+      bind();
+      if (test.samples_log2 == 0) {
+        expect("words older than the image", guest_depth, any_stencil, depth_cleared,
+               stencil_cleared);
+      }
+      expect_words("words after the first bind", tile_words);
+      Require(test.name, "cleared stencil plane",
+              std::ranges::all_of(textures.GetImage(depth.image_id).stencil_ids, [&](ImageId plane) {
+                return textures.GetImage(plane).IsGpuModified();
+              }) && textures.GetImage(depth.image_id).stencil_ids.empty() != test.stencil,
+              "clearing stencil tiles did not mark the stencil plane as written");
+      seed();
+      bind();
+      expect("second bind", prior_depth, prior_stencil, never, never);
+
+      if (test.samples_log2 == 0) {
+        const auto shader_words = [&] {
+          const auto dwords = static_cast<uint32_t>(htile_bytes / sizeof(uint32_t));
+          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(reader.data()),
+                               .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true});
+          uint32_t sgpr = 0;
+          for (const auto address : {htile_address, read_address}) {
+            const ShaderBufferResource descriptor{{static_cast<uint32_t>(address),
+                static_cast<uint32_t>(address >> 32u) | (4u << 16u), dwords, 0x5204u}};
+            for (const auto field : descriptor.fields) shaders.SetCsUserSgpr(sgpr++, field);
+          }
+          executor.DispatchDirect(scheduler.Current(), dwords / 64, 1, 1, 0x41u, false);
+          buffers.ReadMemory(read_address, htile_bytes);
+          std::vector<uint32_t> words(dwords);
+          Require(test.name, "shader words", LibKernel::Memory::TryReadBacking(
+                  read_address, words.data(), htile_bytes), "shader output could not be read");
+          return words;
+        };
+        const auto drawn_depth = [](uint32_t x, uint32_t y, uint32_t z) {
+          return static_cast<float>((x * 7 + y * 13 + z * 29) % 1021) / 1020.0f;
+        };
+        auto tile_ranges = tile_words;
+        for (uint32_t z = test.first_layer; z < layers; z++) {
+          std::fill_n(tile_ranges.begin() + z * slice_words, slice_words, expanded);
+          std::vector<uint32_t> pixels(test.width * test.height);
+          for (uint32_t y = 0; y < test.height; y++) {
+            for (uint32_t x = 0; x < test.width; x++) {
+              pixels[y * test.width + x] = std::bit_cast<uint32_t>(drawn_depth(x, y, z));
+            }
+          }
+          for (uint32_t y = 0; y < test.height; y += 8) {
+            for (uint32_t x = 0; x < test.width; x += 8) {
+              float lowest = 1.0f, highest = 0.0f;
+              for (uint32_t i = 0; i < 64; i++) {
+                const auto value = drawn_depth(std::min(x + i % 8, test.width - 1),
+                                               std::min(y + i / 8, test.height - 1), z);
+                lowest = std::min(lowest, value);
+                highest = std::max(highest, value);
+              }
+              const auto low = static_cast<uint32_t>(std::floor(lowest * 16383.0f));
+              const auto high = static_cast<uint32_t>(std::ceil(highest * 16383.0f));
+              tile_ranges[word_index(x, y, z)] =
+                  test.stencil ? ((test.first_layer == 0 ? low : high) << 18u) | 0x3f3ffu
+                               : (high << 18u) | (low << 4u) | 0xfu;
+            }
+          }
+          auto upload = CreateHostBuffer(name, pixels.size() * sizeof(uint32_t),
+                                         vk::BufferUsageFlagBits::eTransferSrc, pixels);
+          registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                                     .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+          bind();
+          const vk::BufferImageCopy copy{0, 0, 0, {vk::ImageAspectFlagBits::eDepth, 0, z, 1},
+                                         {}, {test.width, test.height, 1}};
+          textures.GetImage(depth.image_id).Upload(std::span{&copy, 1}, upload.buffer, 0,
+                                                   upload.size);
+          scheduler.Finish();
+          DestroyBuffer(&upload);
+        }
+        const auto first_read = shader_words();
+        for (size_t i = 0; i < first_read.size(); i++) {
+          if (first_read[i] != tile_ranges[i]) {
+            std::printf("%s: word %zu is 0x%08x, not 0x%08x\n", test.name, i, first_read[i],
+                        tile_ranges[i]);
+            break;
+          }
+        }
+        Require(test.name, "words a shader reads after drawing", first_read == tile_ranges,
+                "the words do not hold the depth range of their tile");
+        Require(test.name, "words read twice", shader_words() == tile_ranges,
+                "a second read changed the words");
+        auto wide_words = tile_words;
+        std::fill(wide_words.begin() + slice_words * test.first_layer, wide_words.end(), expanded);
+        bind();
+        buffers.ReadMemory(htile_address, htile_bytes);
+        Require(test.name, "words after drawing again and a readback", shader_words() == wide_words,
+                "words kept the depth range of an earlier draw");
+        if (layers > 1) {
+          auto other = target;
+          other.z_read_base_addr = other.z_write_base_addr = moved_address;
+          other.stencil_read_base_addr = other.stencil_write_base_addr =
+              stencil_address + 0x400000;
+          other.size = {1099, 599, true};
+          other.depth_view.slice_start = other.depth_view.slice_max = 0;
+          bind();
+          registers.SetDepthRenderTarget(other);
+          RenderDepthInfo larger{};
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), larger);
+          RenderExecutorTestAccess::ResetBindings(executor);
+          constexpr float larger_depth = 0.25f;
+          vk::ClearValue larger_clear{};
+          larger_clear.depthStencil = vk::ClearDepthStencilValue{larger_depth, 0};
+          TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), larger.image_id,
+              {larger.desc.view_info.aspect, 0, 1, 0, 1}, larger_clear);
+          const auto base_code = static_cast<uint32_t>(
+              other.z_info.z_compare_base == Prospero::ZCompareBase::kZMin
+                  ? std::floor(larger_depth * 16383.0f) : std::ceil(larger_depth * 16383.0f));
+          const auto larger_word = (base_code << 18u) | 0x3f3ffu;
+          auto shared = shader_words();
+          shared.resize(std::min<size_t>(shared.size(), 4 * htile_slice_words));
+          Require(test.name, "words of a larger target at the same address",
+                  std::ranges::count(shared, larger_word) != 0 &&
+                      std::ranges::all_of(shared, [&](uint32_t word) {
+                        return word == larger_word || word == expanded;
+                      }),
+                  "slices of an earlier target were written into the words of the current one");
+          registers.SetDepthRenderTarget(target);
+          buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+          bind();
+        } else {
+          auto plain = target;
+          plain.z_info.htile_acceleration = false;
+          bind();
+          registers.SetDepthRenderTarget(plain);
+          RenderDepthInfo without_htile{};
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(),
+                                                             without_htile);
+          (void)textures.FindDepthTarget(without_htile.image_id, without_htile.desc);
+          RenderExecutorTestAccess::ResetBindings(executor);
+          auto texel = without_htile.desc;
+          texel.type = BindingType::Storage;
+          texel.info.pixel_format = texel.view_info.format = vk::Format::eR32Sfloat;
+          texel.info.metadata = {};
+          texel.info.stencil = {};
+          texel.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+          texel.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          Require(test.name, "target replaced while bound without HTile",
+                  without_htile.image_id == depth.image_id &&
+                      textures.FindImage(texel) != depth.image_id,
+                  "the storage view did not replace the depth image");
+          Require(test.name, "words of a deleted image", shader_words() == wide_words,
+                  "words were built from an image that no longer exists");
+          registers.SetDepthRenderTarget(target);
+        }
+        bind();
+        buffers.FillBuffer(htile_address, htile_bytes, expanded, false);
+        Require(test.name, "words the game wrote",
+                shader_words() == std::vector<uint32_t>(slice_words * layers, expanded),
+                "words the game wrote after drawing were replaced");
+        registers.SetDepthControl({.z_enable = true,
+                                   .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+        bind();
+        Require(test.name, "words after a read-only bind",
+                shader_words() == std::vector<uint32_t>(slice_words * layers, expanded),
+                "a bind that writes no depth changed the words");
+        seed();
+      }
+
+      buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+      bind();
+      expect("copied words", prior_depth, prior_stencil, depth_cleared, stencil_cleared);
+      expect_words("words after the copy", tile_words);
+
+      seed();
+      buffers.FillBuffer(htile_address, htile_bytes, test.stencil ? 0xfffff30fu : 0xfffc000fu, false);
+      bind();
+      expect("expanded fill", prior_depth, prior_stencil, never, never);
+      buffers.FillBuffer(htile_address, htile_bytes, 0xfffffff0u, false);
+      bind();
+      expect("depth clear fill", prior_depth, prior_stencil, always, never);
+      expect_words("words after the depth clear",
+                   std::vector<uint32_t>(slice_words * layers, 0xfffffff0u));
+      seed();
+      buffers.FillBuffer(htile_address, htile_bytes, 0, false);
+      bind();
+      expect("full clear fill", prior_depth, prior_stencil, always, always);
+      if (!test.stencil && layers == 1) {
+        seed();
+        buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+        target.z_write_base_addr = moved_address;
+        registers.SetDepthRenderTarget(target);
+        auto color_control = registers.GetColorControl();
+        color_control.mode = 0;
+        registers.SetColorControl(color_control);
+        registers.SetDepthRenderOverride({.force_z_valid = true, .force_z_dirty = true});
+        Require(test.name, "depth copy", RenderExecutorTestAccess::DepthStencilCopy(
+                executor, scheduler.Current()), "the depth copy was not recognized");
+        RenderExecutorTestAccess::ResetBindings(executor);
+        registers.SetDepthRenderOverride({});
+        target.z_read_base_addr = moved_address;
+        registers.SetDepthRenderTarget(target);
+        bind();
+        expect("depth copy of cleared tiles", prior_depth, any_stencil, depth_cleared, never);
+        target.z_read_base_addr = target.z_write_base_addr = base;
+        registers.SetDepthRenderTarget(target);
+        bind();
+      }
+      if (layers == 1) {
+        for (const bool whole : {false, true}) {
+          bind();
+          seed();
+          (void)textures.FindDepthTarget(depth.image_id, [&] {
+            auto desc = depth.desc;
+            desc.info.metadata.clear_word = std::bit_cast<uint32_t>(clear_depth);
+            return desc;
+          }());
+          if (whole) {
+            buffers.FillBuffer(htile_address, htile_bytes, 0, false);
+          } else {
+            buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+          }
+          auto alias = depth.desc;
+          alias.type = BindingType::Storage;
+          alias.info.pixel_format = alias.view_info.format = vk::Format::eR32Sfloat;
+          alias.info.metadata = {};
+          alias.info.stencil = {};
+          alias.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+          alias.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          const auto alias_id = textures.FindImage(alias);
+          const auto texels = ReadCachedTexel(name, context, alias_id, {},
+                                              {test.width, test.height, 1});
+          bool same = alias_id != depth.image_id;
+          for (uint32_t y = 0; y < test.height; y++) {
+            for (uint32_t x = 0; x < test.width; x++) {
+              same &= texels[y * test.width + x] == std::bit_cast<uint32_t>(
+                  whole || depth_cleared(x, y, 0) ? clear_depth : prior_depth);
+            }
+          }
+          Require(test.name, "storage alias", same,
+                  "a storage alias of the depth target lost the pending tile clears");
+          bind();
+          expect("stencil clears behind a storage alias", prior_depth, any_stencil,
+                 [&](uint32_t x, uint32_t y, uint32_t z) { return whole || depth_cleared(x, y, z); },
+                 [&](uint32_t x, uint32_t y, uint32_t z) { return whole || stencil_cleared(x, y, z); });
+        }
+      }
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      std::printf("[gpu]     %-32s ok\n", test.name);
+    }
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "HTile unmap failed");
+    Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(
+        physical, allocation_size) == 0, "HTile release failed");
+  }
+
   void CheckDepthBitsCopy() {
     constexpr const char *name = "DepthBitsCopy";
     constexpr uintptr_t base = 0x0000000205000000ull;
@@ -15490,7 +15743,6 @@ public:
       depth.info.UpdateSize();
       depth.info.metadata.kind = ImageMetadataKind::Htile;
       depth.info.metadata.range = {htile_address, 0x8000};
-      depth.info.htile_initial_clear = false;
       depth.view_info.format = vk::Format::eD16Unorm;
       depth.view_info.type = vk::ImageViewType::e2D;
       depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
@@ -15682,9 +15934,6 @@ public:
       auto &executor = context.GetRenderExecutor();
       resources.MapMemory(base, allocation_size);
       WriteMetadata(context, dcc_address, initial_size, 0x40404040u);
-      Require(name, "deferred metadata fill",
-              !cache.IsMeta(dcc_address),
-              "unknown metadata was consumed before descriptor discovery");
 
       // PPSA19244's first sampled scene descriptor, with relocated allocations.
       ShaderTextureResource descriptor{{static_cast<uint32_t>(base >> 8u),
@@ -18818,9 +19067,7 @@ public:
               non_texture_compatible_depth.desc.info.metadata.range ==
                   phased_depth.desc.info.metadata.range &&
               phased_depth.desc.info.metadata.stencil_compressed &&
-              !phased_depth.depth_clear_enable &&
-              !texture_cache.IsMeta(phased_depth.desc.info.metadata.range.address) &&
-              !texture_cache.GetImage(phased_depth.image_id).IsGpuModified(),
+              !phased_depth.depth_clear_enable,
           "valid PS5 texture-compatibility policy changed logical depth image "
           "identity or discovery side effects");
 
@@ -19016,12 +19263,10 @@ public:
           phased_rendering.depth_stencil_attachment.image_view != nullptr &&
               phased_rendering.num_color_attachments == 0 &&
               phased_rendering.depth_stencil_attachment.has_depth &&
-              phased_rendering.depth_stencil_attachment.depth_clear &&
-              static_cast<bool>(phased_depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) &&
-              texture_cache.IsMeta(phased_depth.desc.info.metadata.range.address) &&
-              !texture_cache.IsMetaCleared(
-                  phased_depth.desc.info.metadata.range.address,
-                  phased_depth.desc.view_info.base_layer) &&
+              !phased_rendering.depth_stencil_attachment.depth_clear &&
+              TextureCacheTestAccess::HtileExpanded(
+                  context.GetBufferCache(), phased_depth.desc.info.metadata.range.address,
+                  phased_depth.desc.info.metadata.range.size, phased_depth.desc.view_info.aspect) &&
               texture_cache.GetImage(phased_depth.image_id).IsGpuModified(),
           "final depth acquisition did not publish and consume HTile "
           "state at the final acquisition boundary");
@@ -19168,9 +19413,7 @@ public:
                     std::bit_cast<uint32_t>(0.625f)),
                 "failed to seed depth before the deferred HTile clear");
         if (pass == 0) {
-          Require(name, "bounds deferred HTile clear",
-                  texture_cache.ClearMeta(depth_only_htile_address),
-                  "depth-only HTile was not registered");
+          context.GetBufferCache().FillHtile(depth_only_htile_address, 0x8000, 0xfffffff0u);
         } else {
           bounds_target.z_write_base_addr = depth_only_address;
           bounds_target.depth_view.depth_write_disable = false;
@@ -19194,25 +19437,19 @@ public:
             bounds_bindings.pixel));
         const auto &vertex_depth = bounds_bindings.vertex[0].images[0];
         const auto &pixel_depth = bounds_bindings.pixel.images[0];
-        const auto expected_layout = pass == 0
-            ? vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT
-            : vk::ImageLayout::eDepthReadOnlyOptimal;
+        constexpr auto expected_layout = vk::ImageLayout::eDepthReadOnlyOptimal;
         Require(name, "deferred clear with sampled depth bounds",
                 bounds_depth.image_id == depth_only.image_id &&
                     bounds_depth.depth_bounds_test_enable &&
                     !bounds_depth.depth_write_enable &&
-                    static_cast<bool>(bounds_depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) == (pass == 0) &&
-                    !texture_cache.IsMetaCleared(depth_only_htile_address, 0) &&
-                    bounds_feedback == (pass == 0
-                                            ? vk::ImageAspectFlagBits::eDepth
-                                            : vk::ImageAspectFlags{}) &&
+                    !bounds_depth.load_clear_aspects && !bounds_feedback &&
                     bounds_rendering.depth_stencil_attachment.image_layout == expected_layout &&
-                    bounds_rendering.depth_stencil_attachment.depth_clear == (pass == 0) &&
+                    !bounds_rendering.depth_stencil_attachment.depth_clear &&
                     vertex_depth.image_id == depth_only.image_id &&
                     pixel_depth.image_id == depth_only.image_id &&
                     MakeImageInfo(vertex_depth).imageLayout == expected_layout &&
                     MakeImageInfo(pixel_depth).imageLayout == expected_layout,
-                "a deferred clear sampled by vertex and pixel stages missed depth feedback");
+                "sampling a depth target cleared through its HTile words needed a feedback layout");
         scheduler.Current().BeginRendering(bounds_rendering);
         scheduler.EndRendering();
         RenderExecutorTestAccess::ResetBindings(executor);
@@ -19237,7 +19474,7 @@ public:
       registers.SetDepthRenderTarget(depth_only_target);
       registers.SetDepthControl({});
       registers.SetRenderControl({.depth_compress_disable = true});
-      (void)texture_cache.ClearMeta(depth_only_htile_address);
+      context.GetBufferCache().FillHtile(depth_only_htile_address, 0x8000, 0xfffffff0u);
       RenderDepthInfo decompress_depth{};
       RenderExecutorTestAccess::ResolveRenderDepthTarget(
           executor, scheduler.Current(), decompress_depth);
@@ -19252,8 +19489,9 @@ public:
           executor, scheduler.Current(), uncompressed_depth);
       Require(name, "in-place depth decompress",
               decompress_depth.image_id == depth_only.image_id &&
-                  decompress_rendering.depth_stencil_attachment.depth_clear &&
-                  !texture_cache.IsMetaCleared(depth_only_htile_address, 0) &&
+                  decompress_rendering.depth_stencil_attachment.image_view != nullptr &&
+                  TextureCacheTestAccess::HtileExpanded(context.GetBufferCache(),
+                                                        depth_only_htile_address, 0x8000) &&
                   !uncompressed_depth.image_id,
               "a compression-disabled pass did not expand its pending HTile clear");
 
@@ -19277,9 +19515,11 @@ public:
                   high_slice.desc.view_info.base_layer == 86 &&
                   high_slice.desc.view_info.layer_count == 1 &&
                   high_slice.desc.info.data.End() <= base + 0xe00000 &&
-                  high_slice.desc.info.metadata.range.End() <= base + 0x800000 &&
-                  texture_cache.ClearMeta(high_slice_target.htile_data_base_addr),
+                  high_slice.desc.info.metadata.range.End() <= base + 0x800000,
               "single high slice was rejected or changed the backing layer layout");
+      const auto high_slice_htile = high_slice.desc.info.metadata.range;
+      context.GetBufferCache().FillHtile(high_slice_htile.address, high_slice_htile.size,
+                                         0xfffffff0u);
       auto high_slice_readback = CreateHostBuffer(
           name, 4 * sizeof(uint32_t), vk::BufferUsageFlagBits::eTransferDst, {});
       for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -19295,10 +19535,12 @@ public:
             executor, scheduler.Current(), &no_color, 0, acquired_high_slice);
         Require(name, "high HTile slice clear consumption",
                 acquired_high_slice.image_id == high_slice.image_id &&
-                    static_cast<bool>(acquired_high_slice.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) == (pass == 0) &&
-                    rendering.depth_stencil_attachment.depth_clear == (pass == 0) &&
-                    !texture_cache.IsMetaCleared(high_slice_target.htile_data_base_addr, 86) &&
-                    texture_cache.IsMetaCleared(high_slice_target.htile_data_base_addr, 85),
+                    !rendering.depth_stencil_attachment.depth_clear &&
+                    TextureCacheTestAccess::HtileExpanded(
+                        context.GetBufferCache(), high_slice_htile.address + 86 * 0x8000, 0x8000) &&
+                    context.GetBufferCache().KnownHtileClears(
+                        high_slice_htile.address + 85 * 0x8000, 0x8000) ==
+                        vk::ImageAspectFlagBits::eDepth,
                 "high slice was cleared repeatedly or consumed its neighbor's state");
         scheduler.Current().BeginRendering(rendering);
         scheduler.EndRendering();
@@ -21483,6 +21725,7 @@ public:
     registers.SetRenderTargetMask(0xf);
     registers.SetShaderMask(0xf);
     scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
     auto &resources = context;
     auto &cache = context.GetTextureCache();
     auto &executor = context.GetRenderExecutor();
@@ -22408,11 +22651,9 @@ public:
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
               {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
                0, 1, 0, 1}, zero);
-          Require(name, "pending stencil-pass HTile clear",
-                  clear_mode == 2
-                      ? cache.TouchMeta(stencil_target.htile_data_base_addr, 0, false)
-                      : cache.ClearMeta(stencil_target.htile_data_base_addr),
-                  "the stencil pass did not retain its HTile metadata");
+          constexpr std::array htile_words{0xfffc0000u, 0xfffff0f0u, 0xfffff3ffu};
+          const auto htile = depth.desc.info.metadata.range;
+          context.GetBufferCache().FillHtile(htile.address, htile.size, htile_words[clear_mode]);
           RenderExecutorTestAccess::DrawAuto(
               executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
           const auto depth_pixels = ReadCachedTexel(name, context, depth.image_id,
@@ -22427,7 +22668,8 @@ public:
                   std::ranges::all_of(stencil, [=](u32 v) { return v == expected; }),
                   "a stale color target clipped stencil coverage or the NULL-export shader was skipped");
           Require(name, "HTile clear consumed once",
-                  !cache.IsMetaCleared(stencil_target.htile_data_base_addr, 0),
+                  TextureCacheTestAccess::HtileExpanded(context.GetBufferCache(), htile.address,
+                                                        htile.size),
                   "the draw retained a pending metadata clear");
           if (clear_mode == 1 && discard == 1) {
             zero.depthStencil.stencil = 9;
@@ -59547,7 +59789,7 @@ int main(int argc, char **argv) {
     CheckDynamicRenderingState();
     CheckPs5GameExampleImageClearRuntimeShape();
     VulkanHarness vulkan;
-    vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckEmptyDispatch();
     vulkan.CheckNativeIndirectDispatch();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -59668,6 +59910,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-transition-only") == 0) {
     VulkanHarness vulkan;
     CheckImageTransitionState(vulkan.RuntimeRenderer());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-words-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileWords();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-rebind-only") == 0) {
@@ -59888,6 +60135,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckHtileWords();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();

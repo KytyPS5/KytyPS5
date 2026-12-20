@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
 
@@ -262,6 +263,16 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_resolve_cache.Invalidate();
 }
 
+static uint32_t ExpandedHtileWord(const ImageMetadataInfo& metadata, bool stencil_cleared = false) {
+	constexpr uint32_t EXPANDED_DEPTH                 = 0xfffc000fu;
+	constexpr uint32_t EXPANDED_DEPTH_STENCIL         = 0xfffff3ffu;
+	constexpr uint32_t EXPANDED_DEPTH_CLEARED_STENCIL = 0xfffff0ffu;
+	if (!metadata.stencil_compressed) {
+		return EXPANDED_DEPTH;
+	}
+	return stencil_cleared ? EXPANDED_DEPTH_CLEARED_STENCIL : EXPANDED_DEPTH_STENCIL;
+}
+
 void TextureCache::DeleteImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (!image.registered) {
@@ -276,13 +287,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
-	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
-		// Only the last image to acquire an HTile range releases its clear state.
-		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
-		if (metadata != m_surface_metas.end() && metadata->second.owner == id) {
-			m_surface_metas.erase(metadata);
-		}
-	}
+	std::erase_if(m_drawn_htile, [&](const auto& drawn) { return drawn.second.image == id; });
 	UnregisterImage(id);
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
@@ -686,26 +691,19 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		info.guest_format = cached.info.guest_format;
 		info.metadata     = cached.info.metadata;
 	}
-	info.htile_initial_clear  = false;
 	const auto replacement_id = InsertImage(info);
 	auto&      replacement    = m_slot_images[replacement_id];
 	replacement.usage         = cached.usage;
 	if (cached.binding.is_bound || cached.binding.is_target) {
 		cached.binding.needs_rebind = true;
 	}
-	// The last depth image to acquire an HTile range holds its pending clears. A texel alias has no
-	// HTile and may write only some tiles before the next depth bind, so a single-subresource owner
-	// first applies the clear that bind would load. Array clears may be stale or outside the HTile.
-	const auto metadata  = m_surface_metas.find(cached.info.metadata.range.address);
-	const bool owns_meta = metadata != m_surface_metas.end() && metadata->second.owner == cached_id;
-	if (owns_meta && metadata->second.clear_mask.test(0) && !info.IsDepth() &&
+	if (cached.info.metadata.kind == ImageMetadataKind::Htile && !info.IsDepth() &&
 	    cached.info.resources == ImageSubresources {} &&
 	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
-		vk::ClearValue clear {};
-		clear.depthStencil.depth =
-		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word));
-		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
-		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+		(void)ClearHtile(
+		    cached_id, cached.info.metadata, cached.info.metadata.range, 0,
+		    {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
+		    {std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word)), 0});
 	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
@@ -736,9 +734,12 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
 		           cached.backing.samples, replacement.backing.samples);
 	}
-	if (grow_depth && owns_meta) {
-		// The grown image keeps the pending HTile clears of every slice.
-		metadata->second.owner = replacement_id;
+	if (replacement.info.IsDepth()) {
+		for (auto& [address, drawn]: m_drawn_htile) {
+			if (drawn.image == cached_id && drawn.layer < replacement.info.resources.layers) {
+				drawn.image = replacement_id;
+			}
+		}
 	}
 	FreeImage(cached_id);
 	return replacement_id;
@@ -1056,8 +1057,6 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		std::scoped_lock lock {m_lock};
 		auto& image         = m_slot_images[id];
 		image.info.metadata = desc.info.metadata;
-		// Native color metadata must not retain a reused HTile clear flag.
-		m_surface_metas.erase(range.address);
 		if (range.size == 0 || view.level_count != 1) {
 			return;
 		}
@@ -1561,16 +1560,6 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		image.info.stencil = desc.info.stencil;
 	}
 	image.info.metadata = desc.info.metadata;
-	if (desc.info.HasMetadata()) {
-		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
-		if (inserted) {
-			m_resolve_cache.Invalidate();
-		}
-		if (inserted && image.info.htile_initial_clear) {
-			metadata->second.clear_mask.set();
-		}
-		metadata->second.owner = id;
-	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
 	if (image.info.HasSeparateStencil()) {
@@ -1897,7 +1886,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	     copy_size != image.info.data.size)) {
 		return false;
 	}
-	ForgetColorMetadataChecks(image.info.data.address, copy_size);
+	ForgetMetadataChecks(image.info.data.address, copy_size);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	return true;
 }
@@ -1975,6 +1964,7 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
+	(void)TakeDrawnHtile(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
 			return;
@@ -2077,38 +2067,138 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	}
 }
 
-bool TextureCache::IsMeta(uint64_t address) {
+void TextureCache::ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer,
+                                    const vk::ClearDepthStencilValue& clear, bool writes_depth) {
+	const auto& metadata = desc.info.metadata;
+	if (metadata.kind != ImageMetadataKind::Htile) {
+		return;
+	}
+	const auto&      view       = desc.view_info;
+	const auto       slice_size = metadata.range.size / desc.info.resources.layers;
 	std::scoped_lock lock {m_lock};
-	const auto       found = m_surface_metas.find(address);
-	return found != m_surface_metas.end();
+	const bool       cleared = ClearHtile(
+	    id, metadata,
+	    {metadata.range.address + slice_size * metadata_base_layer, slice_size * view.layer_count},
+	    metadata_base_layer,
+	    {view.aspect & (metadata.stencil_compressed
+	                        ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
+	                        : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}),
+	     0, 1, view.base_layer, view.layer_count},
+	    clear);
+	if (!(cleared || writes_depth) || !(view.aspect & vk::ImageAspectFlagBits::eDepth)) {
+		return;
+	}
+	auto layout = BlitHelper::HtileLayout::DepthOnly;
+	if (metadata.stencil_compressed) {
+		layout = metadata.htile_lowest_base ? BlitHelper::HtileLayout::LowestBase
+		                                    : BlitHelper::HtileLayout::HighestBase;
+	}
+	for (uint32_t layer = 0; layer < view.layer_count; layer++) {
+		const auto       slice = metadata_base_layer + layer;
+		const auto       words = metadata.range.address + slice_size * slice;
+		const DrawnHtile drawn {id, view.base_layer + layer, slice, slice_size, layout};
+		if (m_buffer_cache.HoldsHtileRanges(words, slice_size)) {
+			m_buffer_cache.FillHtile(words, slice_size, ExpandedHtileWord(metadata));
+		}
+		if (const auto found = m_drawn_htile.find(words);
+		    found == m_drawn_htile.end() || found->second != drawn) {
+			(void)TakeDrawnHtile(words, slice_size);
+			m_drawn_htile.emplace(words, drawn);
+		}
+	}
 }
 
-bool TextureCache::IsMetaCleared(uint64_t address, uint32_t slice) {
-	std::scoped_lock lock {m_lock};
-	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end() || slice >= found->second.clear_mask.size()) {
-		return false;
+std::map<uint64_t, TextureCache::DrawnHtile> TextureCache::TakeDrawnHtile(uint64_t address,
+                                                                          uint64_t size) {
+	std::map<uint64_t, DrawnHtile> taken;
+	auto                           it = m_drawn_htile.lower_bound(address);
+	if (it != m_drawn_htile.begin() &&
+	    std::prev(it)->first + std::prev(it)->second.size > address) {
+		--it;
 	}
-	return found->second.clear_mask.test(slice);
+	while (it != m_drawn_htile.end() && it->first < address + size) {
+		taken.insert(m_drawn_htile.extract(it++));
+	}
+	return taken;
 }
 
-bool TextureCache::ClearMeta(uint64_t address) {
+void TextureCache::RefreshHtile(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end()) {
-		return false;
+	if (size == 0) {
+		return;
 	}
-	found->second.clear_mask.set();
-	return true;
+	for (const auto& [words, drawn]: TakeDrawnHtile(address, size)) {
+		const auto known  = m_buffer_cache.KnownHtileClears(words, drawn.size);
+		auto&      image  = m_slot_images[drawn.image];
+		auto       clears = known.value_or(vk::ImageAspectFlagBits::eDepth);
+		if (drawn.layout == BlitHelper::HtileLayout::DepthOnly) {
+			clears &= vk::ImageAspectFlagBits::eDepth;
+		}
+		if (clears || image.backing.samples != 1 ||
+		    !m_scheduler.Context().IsMapped(words, drawn.size)) {
+			continue;
+		}
+		RefreshImage(drawn.image);
+		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words, drawn.size, true);
+		m_blit_helper.WriteHtileRanges(image, drawn.layer,
+		                               {buffer->Handle(),
+		                                offset,
+		                                drawn.size,
+		                                {image.info.extent.width, image.info.extent.height},
+		                                drawn.slice},
+		                               drawn.layout);
+		m_buffer_cache.MarkHtileRanges(words, drawn.size);
+	}
 }
 
-bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
-	std::scoped_lock lock {m_lock};
-	const auto       found = m_surface_metas.find(address);
-	if (found == m_surface_metas.end() || slice >= found->second.clear_mask.size()) {
+bool TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
+                              uint32_t first_slice, vk::ImageSubresourceRange range,
+                              const vk::ClearDepthStencilValue& clear) {
+	const auto known = m_buffer_cache.KnownHtileClears(words.address, words.size);
+	if ((known && !(*known & range.aspectMask)) ||
+	    !m_scheduler.Context().IsMapped(words.address, words.size)) {
 		return false;
 	}
-	found->second.clear_mask.set(slice, is_clear);
+	const bool keeps_stencil =
+	    metadata.stencil_compressed && !(range.aspectMask & vk::ImageAspectFlagBits::eStencil);
+	auto& image = m_slot_images[id];
+	if (known) {
+		range.aspectMask &= *known;
+		vk::ClearValue value {};
+		value.depthStencil = clear;
+		ClearImage(m_scheduler.Current(), id, image.backing.format, range, value);
+	} else {
+		TrackImage(id);
+		RefreshImage(id);
+		const auto slice_size       = words.size / range.layerCount;
+		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words.address, words.size, false);
+		for (uint32_t layer = 0; layer < range.layerCount; layer++) {
+			m_blit_helper.ClearHtileTiles(image, range.baseArrayLayer + layer,
+			                              {buffer->Handle(),
+			                               offset + slice_size * layer,
+			                               slice_size,
+			                               {image.info.extent.width, image.info.extent.height},
+			                               first_slice + layer},
+			                              range.aspectMask, clear);
+		}
+		CommitGpuWrite(image);
+		if (image.info.HasSeparateStencil() &&
+		    (range.aspectMask & vk::ImageAspectFlagBits::eStencil)) {
+			const auto stencil_id = AssociateStencil(id, image.info.stencil);
+			TrackImage(stencil_id);
+			CommitGpuWrite(m_slot_images[stencil_id]);
+		}
+	}
+	if (keeps_stencil && !known) {
+		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words.address, words.size, true);
+		m_blit_helper.ExpandHtileDepth(
+		    {.buffer = buffer->Handle(), .offset = offset, .size = words.size});
+		return true;
+	}
+	const bool stencil_cleared =
+	    keeps_stencil && static_cast<bool>(*known & vk::ImageAspectFlagBits::eStencil);
+	m_buffer_cache.FillHtile(words.address, words.size,
+	                         ExpandedHtileWord(metadata, stencil_cleared));
 	return true;
 }
 
@@ -2124,8 +2214,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	m_surface_metas.erase(m_surface_metas.lower_bound(address),
-	                      m_surface_metas.lower_bound(address + size));
+	(void)TakeDrawnHtile(address, size);
 	Common::SmallVector<ImageId, 16> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	for (const auto id: deleted_images) {

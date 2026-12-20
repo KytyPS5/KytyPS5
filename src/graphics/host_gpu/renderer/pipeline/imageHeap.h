@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -88,6 +89,7 @@ private:
 		uint64_t                     limit   = 0; // Probes a key domain allows, if fewer.
 		ImageResource                root;
 		std::vector<uint32_t>        slots; // Plus a trailing null slot.
+		std::unordered_set<uint32_t> converted;
 		std::vector<uint32_t>        kind_keys;
 		std::vector<DescriptorValue> kinds; // One representative per kind_keys entry.
 		std::unique_ptr<Buffer>      buffer;

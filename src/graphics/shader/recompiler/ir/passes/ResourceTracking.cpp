@@ -498,8 +498,13 @@ public:
 					const auto dynamic = emit(ValueOpcode::BitwiseAnd32, {read.Arg(1), Value(~3u)});
 					if (m_sources[indirect.table_source].dword_count == 2u) {
 						// An address table's heap starts at key 0's slot.
-						offset = emit(ValueOpcode::ISub32, {dynamic, Value(indirect.table_offset)});
-						valid = emit(ValueOpcode::ULessThanEqual32, {Value(indirect.table_offset), dynamic});
+						const bool counted = !indirect.heap_count.IsEmpty();
+						offset = emit(ValueOpcode::ISub32,
+						              {dynamic, Value(counted ? indirect.heap_offset
+						                                      : indirect.table_offset)});
+						if (!counted)
+							valid = emit(ValueOpcode::ULessThanEqual32,
+							             {Value(indirect.table_offset), dynamic});
 					} else {
 						offset = emit(ValueOpcode::IAdd32, {dynamic, Value(memory.offset & ~3u)});
 						valid = emit(ValueOpcode::ULessThanEqual32, {dynamic, offset});
@@ -1121,7 +1126,11 @@ private:
 				     !EquivalentValue(m_program, a.selector_first, b.selector_first)) ||
 				    a.selector_mask.IsEmpty() != b.selector_mask.IsEmpty() ||
 				    (!a.selector_mask.IsEmpty() &&
-				     !EquivalentValue(m_program, a.selector_mask, b.selector_mask))) continue;
+				     !EquivalentValue(m_program, a.selector_mask, b.selector_mask)) ||
+				    a.heap_count.IsEmpty() != b.heap_count.IsEmpty() ||
+				    (!a.heap_count.IsEmpty() &&
+				     !EquivalentValue(m_program, a.heap_count, b.heap_count)))
+					continue;
 			}
 			bool same = true;
 			for (uint32_t i = 0; i < descriptor.dword_count; i++) {
@@ -3429,10 +3438,28 @@ private:
 					}
 				}
 			}
-			if (indirect.key_count.IsEmpty() &&
-			    !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Global) &&
-			    !MatchUniformizedMaterialKey(key, handle, indirect, material_source, MaterialKey::Indexed) &&
-			    !MatchReversedImageRange(key, indirect) && !MatchWorkgroupKey(key, indirect)) {
+			const bool samples_only =
+			    !sampler && std::ranges::all_of(handle.Uses(), [](const Use& use) {
+				    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
+			    });
+			if (!indirect.key_count.IsEmpty() ||
+			    MatchUniformizedMaterialKey(key, handle, indirect, material_source,
+			                                MaterialKey::Global) ||
+			    MatchUniformizedMaterialKey(key, handle, indirect, material_source,
+			                                MaterialKey::Indexed)) {
+			} else if (MatchReversedImageRange(key, indirect)) {
+				if (samples_only && descriptor.dword_count == 8u) {
+					const auto slots_before =
+					    std::min(table_offset / table_stride, indirect.key_count.U32() - 1u);
+					auto& count = m_program.value_storage.emplace_back(ValueOpcode::IAdd32);
+					count.SetArg(0, key.ResolveInstruction()->Arg(0));
+					count.SetArg(1, Value(slots_before + 1u));
+					indirect.heap_count  = Value(&count);
+					indirect.heap_offset = table_offset - slots_before * table_stride;
+					plan.table_read      = plan.reads[0];
+					plan.retain_reads    = true;
+				}
+			} else if (!MatchWorkgroupKey(key, indirect)) {
 				auto maximum = SelectorMaximum(key);
 				if (maximum >= MaxIndirectDescriptorProbes) {
 					// Each image access bounds the key on the lanes it executes.
@@ -3450,10 +3477,7 @@ private:
 					maximum = ClampedTableMaximum(key, table_source, indirect);
 				// A static key range can cover other operations' slots, so samples keep their GPU key
 				// over an image heap, which reads slots of another type or invalid T#s as null.
-				if (maximum < MaxIndirectDescriptorProbes && !sampler &&
-				    std::ranges::all_of(handle.Uses(), [](const Use& use) {
-					    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
-				    })) {
+				if (maximum < MaxIndirectDescriptorProbes && samples_only) {
 					indirect.table_maximum = maximum;
 					indirect.table_scalar = true;
 					plan.table_read = plan.reads[0];

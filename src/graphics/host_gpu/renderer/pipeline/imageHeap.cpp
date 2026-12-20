@@ -203,9 +203,10 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	if (std::ranges::find(m_active, view->get()) == m_active.end()) m_active.push_back(view->get());
 	const auto& selected = **view;
-	result = {.slots      = selected.buffer->BufferDeviceAddress(),
-	          .slot_count = static_cast<uint32_t>(selected.slots.size() - 1u),
-	          .kinds      = selected.kinds};
+	result               = {.slots            = selected.buffer->BufferDeviceAddress(),
+	                        .slot_count       = static_cast<uint32_t>(selected.slots.size() - 1u),
+	                        .needs_conversion = !selected.converted.empty(),
+	                        .kinds            = selected.kinds};
 	return true;
 }
 
@@ -306,6 +307,11 @@ void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	std::copy_n(words.begin() + offset,
 	            std::min<size_t>(key.r128 ? 4u : 8u, words.size() - offset),
 	            key.value.dwords.begin());
+	if (IR::ImageHeapNeedsConversion(view.root, key.value)) {
+		view.converted.insert(offset);
+	} else {
+		view.converted.erase(offset);
+	}
 	// A buried word stays null in every view until its descriptor changes.
 	auto& dead = view.memory.dead;
 	if (const auto found = dead.find(offset); found != dead.end()) {
@@ -479,7 +485,9 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	for (auto& view: memory.views) {
 		const auto count = std::min(view->limit, Probes(size, view->first, view->step));
 		for (auto probe = count; probe < view->count; ++probe) {
-			Assign(*view, (view->first + probe * view->step) / 4u, 0u);
+			const auto slot = static_cast<uint32_t>((view->first + probe * view->step) / 4u);
+			Assign(*view, slot, 0u);
+			view->converted.erase(slot);
 		}
 		view->count       = count;
 		const auto slots  = view->slots.size();

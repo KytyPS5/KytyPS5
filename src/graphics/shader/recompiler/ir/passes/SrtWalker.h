@@ -25,6 +25,7 @@ struct ImageHeapRequest {
 struct ImageHeapView {
 	uint64_t                         slots      = 0; // Device address of one slot per heap dword.
 	uint32_t                         slot_count = 0; // Keys past it select a trailing null slot.
+	bool                             needs_conversion = false;
 	std::span<const DescriptorValue> kinds; // One representative descriptor per kind.
 };
 

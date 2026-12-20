@@ -527,10 +527,9 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	    (video_out->slave_count != 0) != (flip_mode == VIDEO_OUT_FLIP_MODE_MASTER)) {
 		return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
 	}
-	// The headset port can flip before its reprojection buffers are registered; those show blank.
 	if (!video_out->opened ||
 	    (!IsSpecialBufferIndex(index) && !video_out->buffers[index].Occupied() &&
-	     video_out->bus != VIDEO_OUT_BUS_TYPE_HMD2_MAIN)) {
+	     source != FlipRequestSource::GpuEop && video_out->bus != VIDEO_OUT_BUS_TYPE_HMD2_MAIN)) {
 		return VIDEO_OUT_ERROR_INVALID_INDEX;
 	}
 	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_arg, source, request_id)) {
@@ -990,14 +989,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		Common::LockGuard lock(cfg->mutex);
 		current = cfg->generation == generation;
 		headset = cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
-		special = special || (headset && !cfg->buffers[index].Occupied());
+		special = special || !cfg->buffers[index].Occupied();
 		if (current && !special) {
 			const auto& surface = cfg->buffers[index];
-			if (!surface.Occupied()) {
-				EXIT("cannot prepare flip from an unregistered surface, id=%" PRIu64
-				     " index=%d\n",
-				     request_id, index);
-			}
 			const auto& group   = cfg->groups[surface.group_index];
 			source_info         = group.ImageInfo(surface);
 			video_out_format    = group.attribute.pixel_format;

@@ -19,6 +19,7 @@ uint32_t              guest_buttons = 0;
 bool                  guest_touch   = false;
 Uint64                now           = 1000;
 Sint32                wait_timeout  = 0;
+Uint32                queued_event  = 0;
 
 struct Touch {
 	bool  down;
@@ -45,6 +46,9 @@ bool WaitEventTimeout(SDL_Event*, Sint32 timeout) {
 	wait_timeout = timeout;
 	return false;
 }
+bool HasEvent(Uint32 type) {
+	return type == queued_event;
+}
 bool HideCursor() {
 	return true;
 }
@@ -61,6 +65,7 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #define SDL_GetGamepadAxis   Fake::GetGamepadAxis
 #define SDL_GetTicks         Fake::GetTicks
 #define SDL_WaitEventTimeout Fake::WaitEventTimeout
+#define SDL_HasEvent         Fake::HasEvent
 #define SDL_HideCursor       Fake::HideCursor
 #define SDL_ShowCursor       Fake::ShowCursor
 #define SDL_GetMouseState    Fake::GetMouseState
@@ -69,6 +74,7 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #undef SDL_GetGamepadAxis
 #undef SDL_GetTicks
 #undef SDL_WaitEventTimeout
+#undef SDL_HasEvent
 #undef SDL_HideCursor
 #undef SDL_ShowCursor
 #undef SDL_GetMouseState
@@ -337,6 +343,37 @@ void TestPadShortcuts() {
 		      "a release that did not reach the guest left the quit hold running");
 		HostInputPadButton(3, SDL_GAMEPAD_BUTTON_SOUTH, false);
 		HostInputPadShortcutButton(3, SDL_GAMEPAD_BUTTON_GUIDE, false);
+
+		now = 5000;
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "quit fired on press instead of after 1 s");
+		queued_event = SDL_EVENT_GAMEPAD_BUTTON_UP;
+		now          = 6000;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "quit fired while a button release was still queued");
+		Check(WaitAt(6000) == 0, "the window loop would not take the queued release at once");
+		queued_event = 0;
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "a release queued before the deadline did not cancel the quit hold");
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, false);
+
+		now = 7000;
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, true);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "quit fired on press instead of after 1 s");
+		queued_event = SDL_EVENT_GAMEPAD_REMOVED;
+		now          = 8000;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::None,
+		      "quit fired while a gamepad removal was still queued");
+		queued_event = 0;
+		Check(HostInputPollPadShortcut() == HostInputShortcut::Quit,
+		      "quit did not fire once the queued event was not a chord release");
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
+		HostInputPadShortcutButton(1, SDL_GAMEPAD_BUTTON_GUIDE, false);
 
 		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_BACK, true);
 		HostInputPadButton(2, SDL_GAMEPAD_BUTTON_START, true);

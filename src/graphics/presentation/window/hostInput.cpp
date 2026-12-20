@@ -180,7 +180,7 @@ class PadChord {
 public:
 	PadChord(uint32_t buttons, uint64_t hold_ms): m_buttons(buttons), m_hold_ms(hold_ms) {}
 
-	bool Update(uint32_t held, uint64_t now_ms) {
+	bool Update(uint32_t held, uint64_t now_ms, bool can_fire = true) {
 		if (m_buttons == 0 || (held & m_buttons) != m_buttons) {
 			m_held  = false;
 			m_fired = false;
@@ -190,7 +190,7 @@ public:
 			m_held     = true;
 			m_start_ms = now_ms;
 		}
-		if (m_fired || now_ms - m_start_ms < m_hold_ms) {
+		if (m_fired || !can_fire || now_ms - m_start_ms < m_hold_ms) {
 			return false;
 		}
 		m_fired = true;
@@ -1149,10 +1149,15 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 }
 
 HostInputShortcut HostInputPollPadShortcut() {
-	const auto now_ms   = SDL_GetTicks();
-	auto       shortcut = HostInputShortcut::None;
+	if (g_pad_shortcuts.empty()) {
+		return HostInputShortcut::None;
+	}
+	const auto now_ms = SDL_GetTicks();
+	const bool release_queued =
+	    SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_UP) || SDL_HasEvent(SDL_EVENT_GAMEPAD_REMOVED);
+	auto shortcut = HostInputShortcut::None;
 	for (auto& [id, pad]: g_pad_shortcuts) {
-		const bool quit       = pad.quit.Update(pad.held, now_ms);
+		const bool quit       = pad.quit.Update(pad.held, now_ms, !release_queued);
 		const bool fullscreen = pad.fullscreen.Update(pad.held, now_ms);
 		if (quit) {
 			shortcut = HostInputShortcut::Quit;

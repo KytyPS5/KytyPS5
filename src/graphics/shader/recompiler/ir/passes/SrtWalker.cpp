@@ -502,6 +502,7 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 		for (const auto source: indirect->sources) add(source);
 		AddOutput(indirect->key_count, root);
 		AddOutput(indirect->selector_first, root);
+		AddOutput(indirect->heap_count, root);
 		AddOutput(indirect->selector_mask, root);
 	};
 	for (const auto& buffer: m_plan.info.buffers) consume(buffer.source);

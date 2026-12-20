@@ -6656,6 +6656,18 @@ public:
                   filtered.slots[64] != 0u && shadow.slots[64] != 0u && shadow.slots[64] != filtered.slots[64],
               "comparison sampling must share color views, exclude integers and keep D32 separate from R32");
       draw();
+      Require(name, "conversion report",
+              acquire(sampled) && !view.needs_conversion && acquire(unfiltered) && view.needs_conversion,
+              "the heap did not report the textures it reads as null for lack of a conversion");
+      draw();
+      write(9, {});
+      Require(name, "conversion gone", acquire(unfiltered) && !view.needs_conversion,
+              "the heap still reported a texture that was replaced");
+      draw();
+      write(9, raw_depth);
+      Require(name, "conversion again", acquire(sampled) && acquire(unfiltered) && view.needs_conversion,
+              "the heap missed a new texture that needs conversion");
+      draw();
 
       // Only leaving the read state queues a change of a resident image.
       auto &image = textures.GetImage(resident);

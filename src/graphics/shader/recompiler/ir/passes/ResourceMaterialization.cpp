@@ -592,7 +592,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto* selector = indirect.selector ? &*indirect.selector : nullptr;
 	const bool byte_keys = IsBoundedDescriptorTable(program, indirect);
 	const bool buffer_selector = validate_buffer_keys != nullptr && byte_keys && selector != nullptr;
-	const bool absolute_offsets = byte_keys && !buffer_selector;
+	const bool  counted_heap     = !indirect.heap_count.IsEmpty();
+	const bool  absolute_offsets = counted_heap || (byte_keys && !buffer_selector);
 	auto* selector_keys = selector != nullptr
 	    ? &program.selector_keys[program.selector_groups[source_index]] : nullptr;
 	auto& keys = selector_keys != nullptr ? selector_keys->values : program.material_keys;
@@ -610,6 +611,36 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			specializations.push_back(child);
 		}
 		return ordinal;
+	};
+	const auto use_heap = [&](uint64_t base, uint64_t size, uint64_t step, uint64_t first,
+	                          uint64_t count) {
+		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+			const auto&   image = program.info.images[resource_index];
+			ImageHeapView view;
+			if (runtime.image_heap == nullptr ||
+			    image.resource_class != ImageResourceClass::Sampled ||
+			    image.mip_mode == ImageMipMode::Dynamic ||
+			    !runtime.image_heap->Acquire({base, size, step, first, count, &image}, view) ||
+			    (counted_heap && (view.needs_conversion || view.slot_count < size / 4u))) {
+				return false;
+			}
+			snapshot.specialization_reads.emplace_back(base, size);
+			if (view.kinds.empty()) return true;
+			auto root                       = root_resource;
+			root.indirect_root              = resource_index;
+			root.indirect_mapping_offset    = static_cast<uint32_t>(snapshot.flattened_srt.size());
+			root.heap                       = true;
+			specializations[resource_index] = root;
+			snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
+			                              {view.slot_count, static_cast<uint32_t>(view.slots),
+			                               static_cast<uint32_t>(view.slots >> 32u)});
+			for (const auto& kind: view.kinds) {
+				descriptors.push_back(kind);
+				specializations.push_back(root);
+			}
+			return true;
+		}
+		return false;
 	};
 	uint64_t table_base = 0;
 	uint64_t table_size = UINT64_MAX; // Scalar addresses have no buffer descriptor bounds.
@@ -655,13 +686,20 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			table_base = (static_cast<uint64_t>(table_value.dwords[1]) << 32u) | table_value.dwords[0];
 			// A bounded address table's heap spans the slots of keys 0 through its maximum.
 			if (byte_keys) {
-				uint32_t rows = UINT32_MAX;
-				if (!indirect.key_count.IsEmpty() &&
-				    !EvaluateIndirectCount(program, indirect, runtime, rows))
-					return false;
 				table_base += uint64_t {indirect.table_offset} + (indirect.table_immediate & ~3u);
-				table_size = std::min(uint64_t {*indirect.table_maximum} + 1u, uint64_t {rows}) *
-				             indirect.table_stride;
+				table_size = (uint64_t {*indirect.table_maximum} + 1u) * indirect.table_stride;
+			}
+			if (counted_heap) {
+				uint32_t rows = 0;
+				if (!WalkedValue(program, indirect.heap_count, rows)) return false;
+				descriptors[resource_index] = {.dword_count = dword_count};
+				const auto heap_size        = uint64_t {rows} * indirect.table_stride;
+				if (heap_size > indirect.table_offset - indirect.heap_offset &&
+				    rows <= MaxIndirectDescriptorProbes &&
+				    indirect.heap_offset + heap_size <= UINT32_MAX &&
+				    use_heap(table_base + indirect.heap_offset + (indirect.table_immediate & ~3u),
+				             heap_size, indirect.table_stride, 0u, rows))
+					return true;
 			}
 		} else if (DecodeBufferDescriptor(table_value, table)) {
 			table_base = table.Base48();
@@ -671,7 +709,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		if (byte_keys && table_size > UINT32_MAX) return failed("table geometry");
 		bool use_selector = selector != nullptr;
-		if (absolute_offsets && selector != nullptr) {
+		if (absolute_offsets && !counted_heap && selector != nullptr) {
 			ShaderBufferResource material;
 			if (!DecodeBufferDescriptor(material_value, material)) return false;
 			use_selector = CanReadIndexedSelector(material, selector->offset);
@@ -739,36 +777,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		if (byte_keys && !use_selector) {
 			descriptors[resource_index] = {.dword_count = dword_count};
-			if (image_heap && count == 0u) return true;
-			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
-				const auto& image = program.info.images[resource_index];
-				// A resident heap maps slot words instead of materializing its entries.
-				ImageHeapView view;
-				if (image_heap && runtime.image_heap != nullptr &&
-				    image.resource_class == ImageResourceClass::Sampled &&
-				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire(
-				        {table_base, table_size, step, first, count, &image}, view) &&
-				    (indirect.key_count.IsEmpty() || view.slot_count >= table_size / 4u)) {
-					snapshot.specialization_reads.emplace_back(table_base, table_size);
-					if (view.kinds.empty()) return true;
-					auto root = root_resource;
-					root.indirect_root = resource_index;
-					root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
-					root.heap = true;
-					specializations[resource_index] = root;
-					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
-					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
-					for (const auto& kind: view.kinds) {
-						descriptors.push_back(kind);
-						specializations.push_back(root);
-					}
-					return true;
-				}
-			}
-			if (!indirect.key_count.IsEmpty() && count > MaxIndirectDescriptorProbes)
-				return failed("candidate count",
-				              fmt::format("rows={} limit={}", count, MaxIndirectDescriptorProbes));
+			if (image_heap && use_heap(table_base, table_size, step, first, count)) return true;
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
 			auto& heap_words = program.material_keys;
@@ -861,12 +870,15 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		if (absolute_offsets) {
 			// Keep cached selector values independent of each destination table's
 			// U32 arithmetic, and use the same byte keys as the full-heap GPU path.
-			byte_offsets.clear();
-			byte_offsets.reserve(keys.size());
-			for (const auto key: keys) {
-				const auto offset = uint64_t {(key * indirect.table_stride + indirect.table_offset) & ~3u} +
-				                    (indirect.table_immediate & ~3u);
-				byte_offsets.push_back(offset <= UINT32_MAX ? static_cast<uint32_t>(offset) : UINT32_MAX);
+			byte_offsets = keys;
+			for (auto& key: byte_offsets) {
+				const auto dynamic = (key * indirect.table_stride + indirect.table_offset) & ~3u;
+				if (counted_heap) {
+					key = dynamic - indirect.heap_offset;
+					continue;
+				}
+				const auto offset = uint64_t {dynamic} + (indirect.table_immediate & ~3u);
+				key = offset <= UINT32_MAX ? static_cast<uint32_t>(offset) : UINT32_MAX;
 			}
 			std::ranges::sort(byte_offsets);
 			byte_offsets.erase(std::unique(byte_offsets.begin(), byte_offsets.end()), byte_offsets.end());
@@ -885,9 +897,13 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		DescriptorValue candidate;
 		candidate.dword_count = dword_count;
 		if (sources.empty()) {
-			table_offset = absolute_offsets ? key
-			    : uint64_t {(key * indirect.table_stride + indirect.table_offset) & ~3u} +
-			          (indirect.table_immediate & ~3u);
+			table_offset =
+			    counted_heap
+			        ? uint64_t {key + indirect.heap_offset} + (indirect.table_immediate & ~3u)
+			    : absolute_offsets
+			        ? key
+			        : uint64_t {(key * indirect.table_stride + indirect.table_offset) & ~3u} +
+			              (indirect.table_immediate & ~3u);
 			if (!(absolute_offsets && key == UINT32_MAX) &&
 			    !ReadScalarTable(table_base, table_size, table_offset, runtime,
 			                     std::span(candidate.dwords).first(read_dwords))) {
@@ -1531,6 +1547,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			target.indirect_descriptor->key_count = Clone(target.indirect_descriptor->key_count);
 			target.indirect_descriptor->selector_first =
 			    Clone(target.indirect_descriptor->selector_first);
+			target.indirect_descriptor->heap_count = Clone(target.indirect_descriptor->heap_count);
 			target.indirect_descriptor->selector_mask =
 			    Clone(target.indirect_descriptor->selector_mask);
 		}
@@ -1866,20 +1883,27 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
+bool ImageHeapNeedsConversion(const ImageResource& root, const DescriptorValue& value) {
+	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
+	const auto tile   = static_cast<Prospero::TileMode>((value.dwords[3] >> 20u) & 0x1fu);
+	return !NullImageDescriptor(value) && ValidImageDescriptor(value, root.r128) &&
+	       DescriptorDimension(value, root.dimension) == root.dimension &&
+	       (format == Prospero::BufferFormat::k11_11_10UNorm ||
+	        ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid ||
+	        (root.unfiltered_access_only && format == Prospero::BufferFormat::k16UInt &&
+	         tile == Prospero::TileMode::kDepth));
+}
+
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
 	// Mirrors BuildResourceSpecialization for sampled roots: entries it would reject, entries of
 	// another dimension and entries that need shader-side conversion read as null instead of
 	// failing the draw.
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
-	const auto tile = static_cast<Prospero::TileMode>((value.dwords[3] >> 20u) & 0x1fu);
 	const auto numeric_class =
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	if (NullImageDescriptor(value) || !ValidImageDescriptor(value, root.r128) ||
 	    DescriptorDimension(value, root.dimension) != root.dimension ||
-	    Prospero::IsFmaskTextureFormat(format) || format == Prospero::BufferFormat::k11_11_10UNorm ||
-	    ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid ||
-	    (root.unfiltered_access_only && format == Prospero::BufferFormat::k16UInt &&
-	     tile == Prospero::TileMode::kDepth) ||
+	    Prospero::IsFmaskTextureFormat(format) || ImageHeapNeedsConversion(root, value) ||
 	    numeric_class == Prospero::TextureNumericClass::Unsupported ||
 	    (root.depth_compare && numeric_class != Prospero::TextureNumericClass::Float)) {
 		value.dwords.fill(0u);

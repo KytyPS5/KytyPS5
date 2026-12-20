@@ -648,6 +648,7 @@ struct DescriptorSource {
 		uint32_t table_offset    = 0;
 		uint32_t table_immediate = 0;
 		uint32_t table_stride    = 0;
+		uint32_t                    heap_offset        = 0;
 		uint32_t table_record_bytes = 0;
 		bool     table_scalar = false;
 		bool     indexed = false;
@@ -661,6 +662,7 @@ struct DescriptorSource {
 		// range.
 		Value                 selector_first;
 		Value    selector_mask;
+		Value                 heap_count;
 		std::vector<uint32_t> sources;
 
 		bool operator==(const IndirectDescriptor& other) const = default;

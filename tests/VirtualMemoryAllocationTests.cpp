@@ -432,6 +432,22 @@ void ExpectUnmapped(const char* test, uint64_t addr) {
 	}
 }
 
+void TestRedZoneProtectionHint() {
+	const char*        test           = "RedZoneProtectionHint";
+	constexpr uint64_t guest_code     = 0x900000000u;
+	constexpr uint64_t guest_code_end = guest_code + 0x10000000u;
+	Check(test, Loader::RedZoneProtectionMayHelp(guest_code, guest_code_end, false),
+	      "no hint at the start of the game's code");
+	Check(test, Loader::RedZoneProtectionMayHelp(guest_code_end - 1, guest_code_end, false),
+	      "no hint at the end of the game's code");
+	Check(test, !Loader::RedZoneProtectionMayHelp(guest_code, guest_code_end, true),
+	      "hint although the protection is on");
+	Check(test, !Loader::RedZoneProtectionMayHelp(guest_code - 1, guest_code_end, false),
+	      "hint before the game's code");
+	Check(test, !Loader::RedZoneProtectionMayHelp(guest_code_end, guest_code_end, false),
+	      "hint past the game's code");
+}
+
 void TestProsperoArgumentAndInfoSizeContracts() {
 	const char* test = "ProsperoArgumentAndInfoSizeContracts";
 	void*       addr = nullptr;
@@ -6439,6 +6455,7 @@ int main(int argc, char** argv) {
 #endif
 	if (argc == 2 && std::strcmp(argv[1], "--red-zone-patcher-only") == 0) {
 		RunTest(TestWindowsGuestRedZoneStaticPatcher);
+		RunTest(TestRedZoneProtectionHint);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 
@@ -6455,6 +6472,7 @@ int main(int argc, char** argv) {
 	RunTest(TestTimeStampCounterPatches);
 #endif
 	RunTest(TestWindowsGuestRedZoneStaticPatcher);
+	RunTest(TestRedZoneProtectionHint);
 	RunTest(TestProsperoArgumentAndInfoSizeContracts);
 	RunTest(TestGuestAddressSpaceOwnsReservationsBeforeBacking);
 	RunTest(TestSparseBackingReadPreservesResidency);

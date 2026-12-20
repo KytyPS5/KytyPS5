@@ -210,11 +210,21 @@ bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRu
 	return revision != call_source->revision;
 }
 
+void PipelineCache::Program::RefreshResources(const ShaderRecompiler::IR::SrtRuntime& runtime) {
+	if (ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
+	                                               specialization)) {
+		return;
+	}
+	const auto reason = ShaderRecompiler::IR::LastMaterializationFailure();
+	EXIT("ShaderRecompiler %s hash=0x%016" PRIx64 ": resources could not be resolved: %.*s\n",
+	     ShaderRecompiler::StageName(resource_plan.stage), resource_plan.shader_hash,
+	     static_cast<int>(reason.size()), reason.data());
+}
+
 template <bool HasCalls>
 ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
-	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-	                                                    specialization));
+	RefreshResources(runtime);
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
@@ -381,8 +391,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
-		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-		    program.resource_plan, runtime, program.resources, program.specialization));
+		program.RefreshResources(runtime);
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {

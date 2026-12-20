@@ -14,6 +14,8 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -30,7 +32,11 @@ namespace {
 
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
+thread_local std::string last_failure;
+
 bool SpecializationFail(std::string_view message) {
+	if (!last_failure.empty()) last_failure += "; ";
+	last_failure += message;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -1639,10 +1645,16 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
+std::string_view LastMaterializationFailure() {
+	return last_failure;
+}
+
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	last_failure.clear();
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete)
+		return SpecializationFail("resource tracking is incomplete");
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1664,7 +1676,9 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
+			               observed, workgroup_counts))
+				return SpecializationFail(fmt::format("workgroup counts at 0x{:x} cannot be read",
+				                                      runtime.indirect_args_address));
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}

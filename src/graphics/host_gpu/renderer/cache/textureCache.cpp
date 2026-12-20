@@ -546,7 +546,38 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 	}
 }
 
+void TextureCache::CopyStencilPlane(ImageId destination_id, ImageId plane_id) {
+	RefreshImage(plane_id);
+	auto& destination = m_slot_images[destination_id];
+	auto& plane       = m_slot_images[plane_id];
+	auto& depth       = m_slot_images[plane.depth_id];
+	if (!plane.SafeToDownload() || depth.backing.samples != 1 || destination.backing.samples != 1) {
+		return;
+	}
+	const auto                       linear = m_tiler.GetScratchBuffer(plane.info.LinearSize());
+	auto                             reads  = plane.info.BufferCopies(linear.offset);
+	std::vector<vk::BufferImageCopy> writes;
+	for (auto& read: reads) {
+		if (read.imageSubresource.mipLevel < destination.backing.mip_levels) {
+			auto& write                       = writes.emplace_back(read);
+			write.imageSubresource.aspectMask = ImageAspectMask(destination.backing.format);
+			write.imageSubresource.layerCount =
+			    std::min(write.imageSubresource.layerCount, destination.backing.layers);
+		}
+		read.imageSubresource.baseArrayLayer += plane.stencil_subresources.base_layer;
+	}
+	TrackImage(destination_id);
+	destination.RefreshComplete();
+	depth.Download(reads, linear.buffer, linear.offset, linear.size);
+	destination.Upload(writes, linear.buffer, linear.offset, linear.size);
+	destination.MarkGpuModified();
+}
+
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
+	if (m_slot_images[source_id].depth_id) {
+		CopyStencilPlane(destination_id, source_id);
+		return;
+	}
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];

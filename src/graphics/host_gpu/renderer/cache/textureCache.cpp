@@ -558,11 +558,18 @@ void TextureCache::CopyStencilPlane(ImageId destination_id, ImageId plane_id) {
 	auto                             reads  = plane.info.BufferCopies(linear.offset);
 	std::vector<vk::BufferImageCopy> writes;
 	for (auto& read: reads) {
-		if (read.imageSubresource.mipLevel < destination.backing.mip_levels) {
-			auto& write                       = writes.emplace_back(read);
+		const auto mip   = read.imageSubresource.mipLevel;
+		const auto layer = read.imageSubresource.baseArrayLayer;
+		if (mip < destination.backing.mip_levels && layer < destination.backing.layers) {
+			const auto& extent                = destination.backing.extent;
+			auto&       write                 = writes.emplace_back(read);
 			write.imageSubresource.aspectMask = ImageAspectMask(destination.backing.format);
 			write.imageSubresource.layerCount =
-			    std::min(write.imageSubresource.layerCount, destination.backing.layers);
+			    std::min(read.imageSubresource.layerCount, destination.backing.layers - layer);
+			write.imageExtent.width =
+			    std::min(read.imageExtent.width, std::max(extent.width >> mip, 1u));
+			write.imageExtent.height =
+			    std::min(read.imageExtent.height, std::max(extent.height >> mip, 1u));
 		}
 		read.imageSubresource.baseArrayLayer += plane.stencil_subresources.base_layer;
 	}

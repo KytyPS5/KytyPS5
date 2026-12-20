@@ -571,6 +571,12 @@ void TestFailedMaterializationRejectsStage() {
   ResourceSpecialization specialization;
   Check(!MaterializeResources(plan, {}, snapshot, specialization),
         "missing runtime user data did not reject the cached stage");
+  Check(LastMaterializationFailure().find("user_data=0") != std::string_view::npos,
+        "a rejected stage did not name its reason");
+  constexpr std::array<uint32_t, 4> user_data{0x1000u, 0u, 64u, 0u};
+  Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+            LastMaterializationFailure().empty(),
+        "a resolved stage kept the reason of an earlier failure");
 }
 
 void TestSharedControlPredicates() {

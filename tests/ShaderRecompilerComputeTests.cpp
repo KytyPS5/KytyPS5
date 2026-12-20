@@ -15708,6 +15708,22 @@ public:
         Require(test.name, "first level", std::ranges::all_of(first_level, [=](uint32_t value) {
                   return value == std::bit_cast<uint32_t>(guest_depth);
                 }), "the HTile words of a smaller level cleared the first level");
+        auto combined = level;
+        combined.z_info.htile_acceleration = false;
+        combined.stencil_info.format = Prospero::StencilFormat::k8UInt;
+        combined.z_read_base_addr = combined.z_write_base_addr = chain_address;
+        combined.size = {level_width * 2 - 1, level_height * 2 - 1, true};
+        registers.SetDepthRenderTarget(combined);
+        RenderDepthInfo single_level{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(),
+                                                           single_level);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        textures.RefreshHtile(htile_address, htile_bytes);
+        Require(test.name, "level of a replaced image", single_level.image_id != chain_id &&
+                textures.GetImage(single_level.image_id).info.resources.levels == 1,
+                "a target with stencil did not replace the two-level image");
+        expect_words("words of a level that is gone",
+                     std::vector<uint32_t>(slice_words * layers, expanded));
         registers.SetDepthRenderTarget(target);
         bind();
       }

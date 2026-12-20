@@ -741,7 +741,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	}
 	if (replacement.info.IsDepth()) {
 		for (auto& [address, drawn]: m_drawn_htile) {
-			if (drawn.image == cached_id && drawn.layer < replacement.info.resources.layers) {
+			if (drawn.image == cached_id && drawn.level < replacement.info.resources.levels &&
+			    drawn.layer < replacement.info.resources.layers) {
 				drawn.image = replacement_id;
 			}
 		}

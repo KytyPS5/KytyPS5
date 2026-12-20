@@ -289,6 +289,7 @@ void BlitHelper::ClearHtileTiles(Image& depth, uint32_t layer, const HtileSlice&
 	view_info.format      = format;
 	view_info.type        = vk::ImageViewType::e2D;
 	view_info.aspect      = ImageAspectMask(format);
+	view_info.base_level  = htile.level;
 	view_info.base_layer  = layer;
 	view_info.usage       = vk::ImageUsageFlagBits::eDepthStencilAttachment;
 	const auto     view   = depth.FindView(view_info);
@@ -415,6 +416,7 @@ void BlitHelper::WriteHtileRanges(Image& depth, uint32_t layer, const HtileSlice
 	view_info.format      = depth.backing.format;
 	view_info.type        = vk::ImageViewType::e2D;
 	view_info.aspect      = vk::ImageAspectFlagBits::eDepth;
+	view_info.base_level  = htile.level;
 	view_info.base_layer  = layer;
 	view_info.usage       = vk::ImageUsageFlagBits::eSampled;
 	const auto     view   = depth.FindView(view_info);

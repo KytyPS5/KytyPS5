@@ -96,6 +96,7 @@ public:
 private:
 	struct DrawnHtile {
 		ImageId                 image;
+		uint32_t                level = 0;
 		uint32_t                layer = 0;
 		uint32_t                slice = 0;
 		uint64_t                size  = 0;

@@ -31,6 +31,7 @@ public:
 		uint64_t     size   = 0;
 		vk::Extent2D extent;
 		uint32_t     slice = 0;
+		uint32_t     level = 0;
 	};
 
 	enum class HtileLayout : uint32_t { DepthOnly, LowestBase, HighestBase };

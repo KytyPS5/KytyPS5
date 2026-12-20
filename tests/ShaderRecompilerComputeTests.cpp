@@ -15260,6 +15260,7 @@ public:
     constexpr float guest_depth = 0.875f;
     constexpr uint8_t clear_stencil = 5;
     constexpr uint8_t prior_stencil = 2;
+    constexpr uint8_t earlier_stencil = 3;
     constexpr int any_stencil = -1;
     struct Case {
       const char *name;
@@ -15294,6 +15295,15 @@ public:
         &mapped, allocation_size, 0x33, 0x10, physical, 0x10000) == 0 &&
         mapped == reinterpret_cast<void *>(base), "HTile mapping failed");
     for (const auto &test : cases) {
+      vk::ImageFormatProperties properties{};
+      if (m_runtime_context.GetImageFormatProperties(
+              vk::Format::eD32Sfloat, vk::ImageType::e2D, vk::ImageTiling::eOptimal,
+              vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled, {},
+              &properties) != vk::Result::eSuccess ||
+          !(properties.sampleCounts & static_cast<vk::SampleCountFlagBits>(1u << test.samples_log2))) {
+        SkipRasterizationCases(1);
+        continue;
+      }
       const auto layers = test.last_layer + 1;
       const auto pitch_blocks = (test.width + 1023) / 1024;
       const auto slice_words = htile_slice_words * pitch_blocks * ((test.height + 511) / 512);
@@ -15438,10 +15448,29 @@ public:
                 "a depth bind left cleared words behind or changed another layer's words");
       };
 
+      if (test.stencil) {
+        auto plane = target;
+        plane.z_info.format = Prospero::DepthFormat::kInvalid;
+        plane.z_info.htile_acceleration = false;
+        plane.z_read_base_addr = plane.z_write_base_addr = 0;
+        registers.SetDepthRenderTarget(plane);
+        const auto control = registers.GetDepthControl();
+        registers.SetDepthControl({.stencil_enable = true,
+                                   .stencilfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+        RenderDepthInfo standalone{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), standalone);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        vk::ClearValue earlier{};
+        earlier.depthStencil.stencil = earlier_stencil;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), standalone.image_id,
+            {vk::ImageAspectFlagBits::eStencil, 0, 1, 0, layers}, earlier);
+        registers.SetDepthControl(control);
+        registers.SetDepthRenderTarget(target);
+      }
       bind();
       if (test.samples_log2 == 0) {
-        expect("words older than the image", guest_depth, any_stencil, depth_cleared,
-               stencil_cleared);
+        expect("words older than the image", guest_depth, test.stencil ? earlier_stencil : any_stencil,
+               depth_cleared, stencil_cleared);
       }
       expect_words("words after the first bind", tile_words);
       Require(test.name, "cleared stencil plane",
@@ -15637,6 +15666,48 @@ public:
         bind();
         expect("depth copy of cleared tiles", prior_depth, any_stencil, depth_cleared, never);
         target.z_read_base_addr = target.z_write_base_addr = base;
+        registers.SetDepthRenderTarget(target);
+        bind();
+
+        constexpr uint32_t level_width = 256, level_height = 128;
+        constexpr uint64_t chain_address = moved_address + 0x400000;
+        auto chain = depth.desc;
+        chain.type = BindingType::Texture;
+        chain.info.data = {chain_address, 0};
+        chain.info.extent = {level_width * 2, level_height * 2, 1};
+        chain.info.pitch = 0;
+        chain.info.resources.levels = 2;
+        chain.info.metadata = {};
+        chain.info.UpdateSize();
+        chain.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+        const auto chain_id = textures.FindImage(chain);
+        textures.UpdateImage(chain_id);
+        auto level = target;
+        level.z_read_base_addr = level.z_write_base_addr =
+            chain_address + textures.GetImage(chain_id).info.mip_layout[1].offset;
+        level.size = {level_width - 1, level_height - 1, true};
+        registers.SetDepthRenderTarget(level);
+        buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+        bind();
+        Require(test.name, "second level", depth.image_id == chain_id &&
+                depth.desc.view_info.base_level == 1,
+                "the target did not bind the second level of the cached depth image");
+        const auto second_level = ReadCachedTexel(name, context, chain_id, {},
+                                           {level_width, level_height, 1}, 0, 1);
+        const auto first_level = ReadCachedTexel(name, context, chain_id, {},
+                                           {level_width * 2, level_height * 2, 1});
+        uint32_t wrong = 0;
+        for (uint32_t y = 0; y < level_height; y++) {
+          for (uint32_t x = 0; x < level_width; x++) {
+            wrong += second_level[y * level_width + x] !=
+                     std::bit_cast<uint32_t>(depth_cleared(x, y, 0) ? clear_depth : guest_depth);
+          }
+        }
+        Require(test.name, "second level tiles", wrong == 0,
+                "the HTile words did not select the cleared tiles of a smaller level");
+        Require(test.name, "first level", std::ranges::all_of(first_level, [=](uint32_t value) {
+                  return value == std::bit_cast<uint32_t>(guest_depth);
+                }), "the HTile words of a smaller level cleared the first level");
         registers.SetDepthRenderTarget(target);
         bind();
       }

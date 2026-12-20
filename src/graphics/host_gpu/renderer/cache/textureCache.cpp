@@ -273,6 +273,11 @@ static uint32_t ExpandedHtileWord(const ImageMetadataInfo& metadata, bool stenci
 	return stencil_cleared ? EXPANDED_DEPTH_CLEARED_STENCIL : EXPANDED_DEPTH_STENCIL;
 }
 
+static vk::Extent2D LevelExtent(const Image& image, uint32_t level) {
+	return {std::max(image.info.extent.width >> level, 1u),
+	        std::max(image.info.extent.height >> level, 1u)};
+}
+
 void TextureCache::DeleteImage(ImageId id) {
 	auto& image = m_slot_images[id];
 	if (!image.registered) {
@@ -2083,7 +2088,7 @@ void TextureCache::ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t 
 	    {view.aspect & (metadata.stencil_compressed
 	                        ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
 	                        : vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth}),
-	     0, 1, view.base_layer, view.layer_count},
+	     view.base_level, 1, view.base_layer, view.layer_count},
 	    clear);
 	if (!(cleared || writes_depth) || !(view.aspect & vk::ImageAspectFlagBits::eDepth)) {
 		return;
@@ -2096,7 +2101,8 @@ void TextureCache::ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t 
 	for (uint32_t layer = 0; layer < view.layer_count; layer++) {
 		const auto       slice = metadata_base_layer + layer;
 		const auto       words = metadata.range.address + slice_size * slice;
-		const DrawnHtile drawn {id, view.base_layer + layer, slice, slice_size, layout};
+		const DrawnHtile drawn {id,    view.base_level, view.base_layer + layer,
+		                        slice, slice_size,      layout};
 		if (m_buffer_cache.HoldsHtileRanges(words, slice_size)) {
 			m_buffer_cache.FillHtile(words, slice_size, ExpandedHtileWord(metadata));
 		}
@@ -2141,11 +2147,8 @@ void TextureCache::RefreshHtile(uint64_t address, uint64_t size) {
 		RefreshImage(drawn.image);
 		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words, drawn.size, true);
 		m_blit_helper.WriteHtileRanges(image, drawn.layer,
-		                               {buffer->Handle(),
-		                                offset,
-		                                drawn.size,
-		                                {image.info.extent.width, image.info.extent.height},
-		                                drawn.slice},
+		                               {buffer->Handle(), offset, drawn.size,
+		                                LevelExtent(image, drawn.level), drawn.slice, drawn.level},
 		                               drawn.layout);
 		m_buffer_cache.MarkHtileRanges(words, drawn.size);
 	}
@@ -2168,24 +2171,27 @@ bool TextureCache::ClearHtile(ImageId id, const ImageMetadataInfo& metadata, Gue
 		value.depthStencil = clear;
 		ClearImage(m_scheduler.Current(), id, image.backing.format, range, value);
 	} else {
+		const auto extent = LevelExtent(image, range.baseMipLevel);
 		TrackImage(id);
 		RefreshImage(id);
+		ImageId stencil_id {};
+		if (image.info.HasSeparateStencil() &&
+		    (range.aspectMask & vk::ImageAspectFlagBits::eStencil)) {
+			stencil_id = AssociateStencil(id, image.info.stencil);
+			TrackImage(stencil_id);
+			RefreshImage(stencil_id);
+		}
 		const auto slice_size       = words.size / range.layerCount;
 		const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(words.address, words.size, false);
 		for (uint32_t layer = 0; layer < range.layerCount; layer++) {
-			m_blit_helper.ClearHtileTiles(image, range.baseArrayLayer + layer,
-			                              {buffer->Handle(),
-			                               offset + slice_size * layer,
-			                               slice_size,
-			                               {image.info.extent.width, image.info.extent.height},
-			                               first_slice + layer},
+			m_blit_helper.ClearHtileTiles(m_slot_images[id], range.baseArrayLayer + layer,
+			                              {buffer->Handle(), offset + slice_size * layer,
+			                               slice_size, extent, first_slice + layer,
+			                               range.baseMipLevel},
 			                              range.aspectMask, clear);
 		}
-		CommitGpuWrite(image);
-		if (image.info.HasSeparateStencil() &&
-		    (range.aspectMask & vk::ImageAspectFlagBits::eStencil)) {
-			const auto stencil_id = AssociateStencil(id, image.info.stencil);
-			TrackImage(stencil_id);
+		CommitGpuWrite(m_slot_images[id]);
+		if (stencil_id) {
 			CommitGpuWrite(m_slot_images[stencil_id]);
 		}
 	}

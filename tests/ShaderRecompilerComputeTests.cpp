@@ -48430,25 +48430,39 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
         if (!fetch) compiled.program.info.samplers.pop_back();
         const auto plain = std::pair{typed.conversion_format, typed.shader_swizzle};
         typed.conversion_format = Prospero::BufferFormat::k8_8UScaled;
-        typed.shader_swizzle = 05454u;
+        typed.shader_swizzle = 04545u;
         compiled.program.shader_info_complete = false;
         CollectShaderInfo(compiled.program, {.compute = &compute});
         compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(compiled.program, {.compute = &compute});
         ValidateSpirv("IndirectImageMixedConversion", compiled.spirv);
+        constexpr float channel_step = 20.0f;
+        const auto channels = [&](u32 texels, float red) {
+          std::vector<u32> pixels;
+          for (u32 word = 0; word < texels * 4u; ++word)
+            pixels.push_back(std::bit_cast<u32>(red + float(word % 4u) * channel_step));
+          return pixels;
+        };
+        const auto rows = mode == Access::Fetch1D ? 1u : 2u;
+        auto scaled_textures = textures;
+        scaled_textures[3] = vulkan.CreateImageMips(test.name, 2, rows, vk::Format::eR32G32B32A32Sfloat,
+            vk::ImageUsageFlagBits::eSampled, {channels(2u * rows, 3.0f), channels(1u, 13.0f)},
+            4u, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageType::e2D,
+            vk::ImageViewType::e2D, 1u);
         auto scaled = test;
         for (u32 lane = 0; lane < ordinals.size(); ++lane) {
           if (selected_resources[compiled.resources.flattened_srt[1u + lane]] == 3u)
             scaled.expected[lane] = std::bit_cast<u32>(
-                std::bit_cast<float>(test.expected[lane]) * 255.0f);
+                (std::bit_cast<float>(test.expected[lane]) + channel_step) * 255.0f);
         }
         Require(test.name, "converted entry is selected", scaled.expected != test.expected,
                 "no lane selects the converted entry");
         auto scaled_buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
         vulkan.Dispatch(scaled, compiled, scaled_buffer, nullptr, nullptr, nullptr, nullptr,
-                        fetch ? vk::Sampler{} : native_sampler, textures);
+                        fetch ? vk::Sampler{} : native_sampler, scaled_textures);
         const auto scaled_actual =
             vulkan.ReadBuffer(test.name, scaled_buffer, scaled.expected.size());
         vulkan.DestroyBuffer(&scaled_buffer);
+        vulkan.DestroyImage(&scaled_textures[3]);
         CompareWords(scaled, "entry with its own conversion", scaled.expected, scaled_actual);
         std::tie(typed.conversion_format, typed.shader_swizzle) = plain;
         compiled.program.shader_info_complete = false;

@@ -742,13 +742,20 @@ void TestExactUnfilteredImageCandidates() {
     plan.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
     second[1] = uint32_t(F::k11_11_10UInt) << 20u;
     fill();
-    Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-          "mixed-dimension acceptance discarded conversion compatibility");
-    if (access == ValueOpcode::ImageRead) {
+    const bool sampled = access == ValueOpcode::ImageRead;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization) == sampled,
+          "only a sampled table converts its candidates one by one");
+    if (sampled) {
+      Check(specialization.images[0].conversion_format == F::kInvalid &&
+                specialization.images[1].conversion_format == F::k11_11_10UInt,
+            "a sampled candidate lost its own conversion");
       first[1] = second[1];
       fill();
-      Check(!MaterializeResources(plan, runtime, snapshot, specialization),
-            "sampled converted candidates accepted different shader swizzles");
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                specialization.images[0].conversion_format == F::k11_11_10UInt &&
+                specialization.images[1].conversion_format == F::k11_11_10UInt &&
+                specialization.images[0].shader_swizzle != specialization.images[1].shader_swizzle,
+            "sampled converted candidates lost their own shader swizzles");
       first[1] = placeholder[1];
     }
     second[1] = placeholder[1];

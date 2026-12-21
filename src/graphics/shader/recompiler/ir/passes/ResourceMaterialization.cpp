@@ -1132,6 +1132,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		const auto& base = program.info.images[root_index];
 		const bool storage_swizzle = base.unfiltered_access_only &&
 		    base.resource_class == ImageResourceClass::Storage;
+		const bool decodes_per_candidate =
+		    base.resource_class != ImageResourceClass::Storage && !base.depth_compare;
 		const auto is_2d = [](Decoder::ImageDimension dimension) {
 			return dimension == Decoder::ImageDimension::Dim2D ||
 			       dimension == Decoder::ImageDimension::Dim2DArray;
@@ -1183,8 +1185,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    leading_coordinates && leading(image.dimension, snapshot.images[candidate]);
 			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
-			    image.conversion_format != image_class.conversion_format ||
-			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
+			    (!decodes_per_candidate &&
+			     (image.conversion_format != image_class.conversion_format ||
+			      (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)))) {
 				return SpecializationFail(
 				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
 				                program.info.images[root_index].first_use_pc));

@@ -1468,6 +1468,49 @@ void TestIndirectImageSamplerClasses(bool mixed) {
   }
 }
 
+void TestIndirectImageConversions() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::BufferFormat;
+  constexpr uint32_t swizzle = 0x22cu;
+  for (const bool depth_compare : {false, true}) {
+    auto program = MixedSamplerProgram();
+    auto &plain = program.descriptor_sources[0];
+    auto &scaled = program.descriptor_sources[1];
+    const auto type = scaled.dwords[3].U32() & 0xf0000000u;
+    plain.dwords[0] = Value(0x100u);
+    plain.dwords[1] = Value(static_cast<uint32_t>(BufferFormat::k8_8UNorm) << 20u);
+    plain.dwords[3] = scaled.dwords[3] = Value(type | swizzle);
+    scaled.dwords[1] = Value(static_cast<uint32_t>(BufferFormat::k8_8UScaled) << 20u);
+    DescriptorSource root;
+    root.dword_count = 8;
+    root.dwords.fill(Value(0u));
+    root.indirect_descriptor.emplace(DescriptorSource::IndirectDescriptor{}).sources = {0, 1};
+    program.info.images.resize(1);
+    program.info.images[0].source = static_cast<uint32_t>(program.descriptor_sources.size());
+    program.info.images[0].depth_compare = depth_compare;
+    program.descriptor_sources.push_back(root);
+    program.info.samplers.resize(1);
+    program.info.sampled_pairs.resize(1);
+    const auto plan = Extract(program);
+    std::array<uint32_t, 1> user_data{0x11111111u};
+    uint32_t reads = 0;
+    const SrtRuntime runtime{.user_data = user_data, .userdata = &reads,
+                             .read_specialization_memory = RejectSpecializationRead};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    const bool accepted = MaterializeResources(plan, runtime, snapshot, specialization);
+    if (depth_compare) {
+      Check(!accepted, "depth comparison accepted a table entry the shader has to convert");
+      continue;
+    }
+    Check(accepted && specialization.images.size() == 2u &&
+              specialization.images[0].conversion_format == BufferFormat::kInvalid &&
+              specialization.images[1].conversion_format == BufferFormat::k8_8UScaled &&
+              specialization.images[1].shader_swizzle == swizzle,
+          "a table with one converted entry was refused or lost the entry's own conversion");
+  }
+}
+
 void TestShaderCacheRecords() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   // Equivalent selector domains share one key group, which a load rebuilds.
@@ -1546,6 +1589,7 @@ int main() {
   TestSignedStorageSpecialization();
   for (const bool atomic64 : {false, true}) TestUnreachedImageIgnoresSharedDescriptor(atomic64);
   for (const bool mixed : {false, true}) TestIndirectImageSamplerClasses(mixed);
+  TestIndirectImageConversions();
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;

@@ -40,6 +40,15 @@ uint32_t MeshPrimitiveType(EmitterState& state) {
 	return size == 1u ? TypeU32(state) : TypeU32Vector(state, size);
 }
 
+uint32_t MeshLayerBlockType(EmitterState& state) {
+	return state.builder.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInLayer}},
+	     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}},
+	     {spv::OpDecorate, {spv::DecorationBlock}}},
+	    TypeU32(state));
+}
+
 } // namespace
 
 void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
@@ -49,39 +58,35 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		const auto type = MeshOutputType(state, output.kind);
 		const bool clip = output.kind == IR::StageOutputKind::ClipDistance;
 		const bool cull = output.kind == IR::StageOutputKind::CullDistance;
+		const bool layer    = output.kind == IR::StageOutputKind::Layer;
 		auto& variable = clip ? state.clip_distance_variable
 		                 : cull ? state.cull_distance_variable : output.variable_id;
 		if (variable == 0) {
-			const auto element_type = clip || cull
-			                              ? state.builder.Type(spv::OpTypeArray, type,
-			                                                   ConstantU32(state, clip ? clip_distance_count
-			                                                                           : cull_distance_count))
-			                              : type;
+			const auto element_type =
+			    clip || cull ? state.builder.Type(spv::OpTypeArray, type,
+			                                      ConstantU32(state, clip ? clip_distance_count
+			                                                              : cull_distance_count))
+			    : layer      ? MeshLayerBlockType(state)
+			                 : type;
 			variable = MeshArray(state, spv::StorageClassOutput, element_type,
-			                     output.kind == IR::StageOutputKind::Layer ? mesh.max_primitives
-			                                                             : mesh.max_vertices);
+			                     layer ? mesh.max_primitives : mesh.max_vertices);
 			state.interface_variables.push_back(variable);
 			state.builder.AddName(variable, output.debug_name.c_str());
 			if (output.kind == IR::StageOutputKind::Parameter) {
 				state.builder.AddAnnotation(spv::OpDecorate, variable,
 				                            spv::DecorationLocation, output.location);
-			} else {
-				const auto builtin = clip ? spv::BuiltInClipDistance
+			} else if (!layer) {
+				const auto builtin = clip   ? spv::BuiltInClipDistance
 				                     : cull ? spv::BuiltInCullDistance
-				                     : output.kind == IR::StageOutputKind::Layer ? spv::BuiltInLayer
-				                                                                 : spv::BuiltInPosition;
+				                            : spv::BuiltInPosition;
 				state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationBuiltIn, builtin);
-			}
-			if (output.kind == IR::StageOutputKind::Layer) {
-				state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationPerPrimitiveEXT);
 			}
 		}
 		output.variable_id = variable;
 		// Only Layer is read by another invocation, through the primitive's provoking vertex.
-		const bool shared = output.kind == IR::StageOutputKind::Layer;
 		output.mesh_data_variable =
-		    MeshArray(state, shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
-		              shared ? mesh.max_vertices : state.lane_count);
+		    MeshArray(state, layer ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
+		              layer ? mesh.max_vertices : state.lane_count);
 	}
 	state.mesh_allocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
 	state.mesh_primitive_data[0] =
@@ -240,8 +245,10 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				const auto layer = MeshLoad(state, output.mesh_data_variable,
 				                            spv::StorageClassWorkgroup, TypeU32(state),
 				                            vertex[state.input_info.vertex->mesh.provoking_vertex]);
-				const auto pointer = MeshElement(state, output.variable_id, spv::StorageClassOutput,
-				                                 TypeU32(state), index);
+				const auto pointer = state.builder.AllocateId();
+				state.builder.AddFunction(
+				    spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeU32(state)),
+				    pointer, output.variable_id, index, ConstantU32(state, 0));
 				state.builder.AddFunction(spv::OpStore, pointer, layer);
 			}
 		});

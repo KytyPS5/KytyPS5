@@ -15778,15 +15778,18 @@ public:
                                   (moved_address - base) / sizeof(float)}, guest_depth);
       context.MapMemory(base, moved_address - base);
       buffers.FillBuffer(htile_address, htile_bytes, expanded, false);
-      auto first_slice = target;
-      first_slice.depth_view.slice_start = first_slice.depth_view.slice_max = 0;
-      registers.SetDepthRenderTarget(first_slice);
-      RenderDepthInfo smaller{};
-      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), smaller);
-      RenderExecutorTestAccess::ResetBindings(executor);
+      for (const uint32_t slice : {0u, test.last_layer}) {
+        auto one_slice = target;
+        one_slice.depth_view.slice_start = one_slice.depth_view.slice_max = slice;
+        registers.SetDepthRenderTarget(one_slice);
+        RenderDepthInfo drawn{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), drawn);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        textures.MarkGpuWritten(drawn.image_id);
+      }
       registers.SetDepthRenderTarget(target);
       bind();
-      expect("new image at the address of a freed one", guest_depth, any_stencil, always, never);
+      expect("new image at the address of a freed one", guest_depth, any_stencil, always, always);
 
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();

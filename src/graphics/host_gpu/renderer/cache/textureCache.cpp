@@ -773,6 +773,7 @@ bool Publish(TextureCache& cache, Image& image) {
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
+	cache.MarkDirtyIfEdgesModified(cached);
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
@@ -794,7 +795,8 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
-                                                         ImageId merged_id, bool exact_format) {
+                                                         ImageId merged_id, bool exact_format,
+                                                         bool heap) {
 	auto& cached = m_slot_images[cached_id];
 	if (!cached.registered) {
 		return {merged_id};
@@ -816,8 +818,26 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
-	if (requested.data.address == cached.info.data.address &&
-	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
+	const bool     compatible_format =
+	    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format);
+	const bool other_extent =
+	    requested.type == cached.info.type && requested.extent != cached.info.extent &&
+	    compatible_format && requested.IsBlock() == cached.info.IsBlock() &&
+	    requested.resources == cached.info.resources &&
+	    (requested.IsVolume() || requested.data.size == cached.info.data.size);
+	const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
+	                          cached.binding.is_bound || cached.binding.is_target;
+	const bool maybe_stale  = cached.IsGpuModified() && cached.IsMaybeCpuDirty();
+	const bool own_extent = !merged_id && other_extent && !shared_image && !maybe_stale &&
+	                        (binding == BindingType::Texture || binding == BindingType::Storage) &&
+	                        CanDownload(cached);
+	const bool other_height = own_extent && !requested.IsVolume() && !requested.IsDepth() &&
+	                          !cached.info.IsDepth() && !cached.depth_id &&
+	                          requested.pitch == cached.info.pitch &&
+	                          requested.tile_mode == cached.info.tile_mode &&
+	                          requested.GetColorTransform() == cached.info.GetColorTransform();
+	if (requested.data.address == cached.info.data.address && requested_block == cached_block &&
+	    (requested.BlockExtent() == cached.info.BlockExtent() || other_height)) {
 		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id)) {
 			return {depth_id};
 		}
@@ -858,8 +878,6 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		// PPSA08394
 		// A view cannot change the native image type or grow its extent.
-		const bool compatible_format =
-		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format);
 		if (requested.data.size == cached.info.data.size &&
 		    requested.resources == cached.info.resources && compatible_format &&
 		    (requested.type != cached.info.type
@@ -885,6 +903,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		if (requested.type != cached.info.type) {
 			return {merged_id};
+		}
+		if (own_extent) {
+			BcAlias::Resolve(*this, cached_id, {});
+			return {};
 		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
@@ -1365,7 +1387,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			// only a new view replaces the view's mip and layer.
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
-				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
+				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result,
+				                                         exact_format, desc.heap);
 				if (overlap.image) {
 					result = overlap.image;
 				}

@@ -15265,15 +15265,15 @@ public:
     struct Case {
       const char *name;
       uint32_t width, height, first_layer, last_layer, samples_log2;
-      bool stencil;
+      bool stencil, drawn_stencil;
     };
     constexpr std::array cases{
-        Case{"HtileWords", 1100, 600, 0, 0, 0, true},
-        Case{"HtileWordsDepthOnly", 264, 136, 0, 0, 0, false},
-        Case{"HtileWordsArray", 264, 136, 1, 2, 0, true},
-        Case{"HtileWordsHighLayer", 264, 136, 13, 13, 0, true},
-        Case{"HtileWordsMs4", 264, 136, 1, 1, 2, false},
-        Case{"HtileWordsMs8", 264, 136, 3, 3, 3, false}};
+        Case{"HtileWords", 1100, 600, 0, 0, 0, true, true},
+        Case{"HtileWordsDepthOnly", 264, 136, 0, 0, 0, false, false},
+        Case{"HtileWordsArray", 264, 136, 1, 2, 0, true, false},
+        Case{"HtileWordsHighLayer", 264, 136, 13, 13, 0, true, true},
+        Case{"HtileWordsMs4", 264, 136, 1, 1, 2, false, false},
+        Case{"HtileWordsMs8", 264, 136, 3, 3, 3, false, false}};
     std::vector<uint32_t> reader;
     AppendVop3(&reader, 0x346u, 1, 8, InlineU32(6), Vgpr(0));
     reader.push_back(EncodeMubuf0(0x0cu, 0, true, false));
@@ -15448,7 +15448,7 @@ public:
                 "a depth bind left cleared words behind or changed another layer's words");
       };
 
-      if (test.stencil) {
+      if (test.drawn_stencil) {
         auto plane = target;
         plane.z_info.format = Prospero::DepthFormat::kInvalid;
         plane.z_info.htile_acceleration = false;
@@ -15468,10 +15468,10 @@ public:
         registers.SetDepthRenderTarget(target);
       }
       bind();
-      if (test.samples_log2 == 0) {
-        expect("words older than the image", guest_depth, test.stencil ? earlier_stencil : any_stencil,
-               depth_cleared, stencil_cleared);
-      }
+      expect("new image", guest_depth, test.drawn_stencil ? earlier_stencil : any_stencil, always,
+             [&](uint32_t x, uint32_t y, uint32_t z) {
+               return !test.drawn_stencil || stencil_cleared(x, y, z);
+             });
       expect_words("words after the first bind", tile_words);
       Require(test.name, "cleared stencil plane",
               std::ranges::all_of(textures.GetImage(depth.image_id).stencil_ids, [&](ImageId plane) {
@@ -15692,6 +15692,12 @@ public:
         Require(test.name, "second level", depth.image_id == chain_id &&
                 depth.desc.view_info.base_level == 1,
                 "the target did not bind the second level of the cached depth image");
+        vk::ClearValue prior{};
+        prior.depthStencil.depth = prior_depth;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), chain_id,
+            {vk::ImageAspectFlagBits::eDepth, 1, 1, 0, 1}, prior);
+        buffers.CopyBuffer(htile_address, source_address, htile_bytes, false, false);
+        bind();
         const auto second_level = ReadCachedTexel(name, context, chain_id, {},
                                            {level_width, level_height, 1}, 0, 1);
         const auto first_level = ReadCachedTexel(name, context, chain_id, {},
@@ -15700,7 +15706,7 @@ public:
         for (uint32_t y = 0; y < level_height; y++) {
           for (uint32_t x = 0; x < level_width; x++) {
             wrong += second_level[y * level_width + x] !=
-                     std::bit_cast<uint32_t>(depth_cleared(x, y, 0) ? clear_depth : guest_depth);
+                     std::bit_cast<uint32_t>(depth_cleared(x, y, 0) ? clear_depth : prior_depth);
           }
         }
         Require(test.name, "second level tiles", wrong == 0,
@@ -15766,6 +15772,21 @@ public:
                  [&](uint32_t x, uint32_t y, uint32_t z) { return whole || stencil_cleared(x, y, z); });
         }
       }
+
+      context.UnmapMemory(base, moved_address - base);
+      std::ranges::fill(std::span{reinterpret_cast<float *>(base),
+                                  (moved_address - base) / sizeof(float)}, guest_depth);
+      context.MapMemory(base, moved_address - base);
+      buffers.FillBuffer(htile_address, htile_bytes, expanded, false);
+      auto first_slice = target;
+      first_slice.depth_view.slice_start = first_slice.depth_view.slice_max = 0;
+      registers.SetDepthRenderTarget(first_slice);
+      RenderDepthInfo smaller{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), smaller);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      registers.SetDepthRenderTarget(target);
+      bind();
+      expect("new image at the address of a freed one", guest_depth, any_stencil, always, never);
 
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();

@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <bitset>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -94,6 +95,13 @@ public:
 	void RunGarbageCollector();
 
 private:
+	struct NewHtile {
+		static constexpr size_t MAX_SLICES = 8192;
+		std::bitset<MAX_SLICES> uncleared_slices;
+		vk::ImageAspectFlags    clear_aspects;
+		ImageId                 owner;
+	};
+
 	struct DrawnHtile {
 		ImageId                 image;
 		uint32_t                level = 0;
@@ -249,6 +257,8 @@ private:
 	bool ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
 	                uint32_t first_slice, vk::ImageSubresourceRange range,
 	                const vk::ClearDepthStencilValue& clear);
+	bool ClearNewHtileSlices(ImageId id, const ImageMetadataInfo& metadata, uint32_t first_slice,
+	                         const ImageViewInfo& view, const vk::ClearDepthStencilValue& clear);
 	std::map<uint64_t, DrawnHtile> TakeDrawnHtile(uint64_t address, uint64_t size);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
@@ -284,6 +294,7 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
+	std::map<uint64_t, NewHtile>                      m_new_htile;
 	std::map<uint64_t, DrawnHtile>                    m_drawn_htile;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;

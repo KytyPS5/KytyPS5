@@ -14062,6 +14062,173 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckHtileDispatches() {
+    constexpr const char *name = "HtileDispatches";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x400000;
+    constexpr uint64_t htile_address = base + 0x200000;
+    constexpr uint32_t htile_words = 0x4000;
+    constexpr uint64_t htile_bytes = htile_words * sizeof(uint32_t);
+    constexpr uint32_t width = 1100, height = 136;
+    constexpr uint32_t prior_word = 0xfffc000fu;
+    constexpr uint32_t cleared = 0xfffffff0u;
+    constexpr float clear_depth = 0.375f;
+    constexpr float prior_depth = 0.625f;
+    constexpr uint32_t repeated_clears = 8;
+    struct Case {
+      const char *name;
+      bool masked_index;
+      uint32_t words, operand;
+      uint32_t Word(uint32_t index) const {
+        return index >= words ? prior_word : masked_index ? index & operand : operand;
+      }
+    };
+    constexpr std::array cases{Case{"half fill", false, htile_words / 2, cleared},
+                               Case{"half fill with another word", false, htile_words / 2, 5},
+                               Case{"small buffer", true, 64, 0x3u},
+                               Case{"larger fill", false, htile_words * 2, cleared},
+                               Case{"larger buffer", true, htile_words * 2, 0xff0u},
+                               Case{"whole surface", true, htile_words, 0xff0u},
+                               Case{"whole fill", false, htile_words, cleared}};
+    std::array<std::vector<uint32_t>, 2> shader_code;
+    for (const bool masked_index : {false, true}) {
+      auto &code = shader_code[masked_index];
+      AppendVop3(&code, 0x346u, 2, 5, InlineU32(6), Vgpr(0));
+      code.push_back(masked_index ? EncodeVop2(0x1b, 1, 4, 2) : EncodeVop1(0x01, 1, 4));
+      code.push_back(EncodeMubuf0(masked_index ? 0x1cu : 0x04u, 0, true, false));
+      code.push_back(EncodeMubuf1(1, 0, 2));
+      AppendEnd(&code);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(uint32_t))});
+    }
+
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+        &physical) == 0, "HTile allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, allocation_size, 0x33, 0x10, physical, 0x10000) == 0 &&
+        mapped == reinterpret_cast<void *>(base), "HTile mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    auto &scheduler = context.GetCommandScheduler();
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, allocation_size);
+    auto &textures = context.GetTextureCache();
+    auto &buffers = context.GetBufferCache();
+    auto &executor = context.GetRenderExecutor();
+    HW::DepthRenderTarget target{};
+    target.z_info = HW::DepthZInfo::Decode(0x22900983u);
+    target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
+    target.stencil_info.format = Prospero::StencilFormat::kInvalid;
+    target.stencil_info.htile_stencil_disabled = true;
+    target.z_read_base_addr = target.z_write_base_addr = base;
+    target.htile_data_base_addr = htile_address;
+    target.size = {width - 1, height - 1, true};
+    registers.SetDepthRenderTarget(target);
+    registers.SetDepthControl({.z_enable = true,
+                               .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+    registers.SetDepthClearValue(clear_depth);
+
+    const auto pass = [&] {
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      RenderColorInfo no_color{};
+      const auto rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+          executor, scheduler.Current(), &no_color, 0, depth);
+      scheduler.Current().BeginRendering(rendering);
+      scheduler.Current().EndRendering();
+      RenderExecutorTestAccess::ResetBindings(executor);
+      Require(name, "depth target", depth.image_id &&
+              depth.desc.info.metadata.range == GuestRange{htile_address, htile_bytes},
+              "the target does not have the HTile surface this test writes");
+      return depth.image_id;
+    };
+    const auto seed = [&] {
+      buffers.FillBuffer(htile_address, 2 * htile_bytes, prior_word, false);
+      vk::ClearValue prior{};
+      prior.depthStencil.depth = prior_depth;
+      TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), pass(),
+          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, prior);
+    };
+    const auto dispatch = [&](const Case &test) {
+      shaders.SetCsShader(
+          {.data_addr = reinterpret_cast<uint64_t>(shader_code[test.masked_index].data()),
+           .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+           .wave_size = 64, .user_sgpr = 5, .tgid_x_en = true});
+      const ShaderBufferResource descriptor{
+          {static_cast<uint32_t>(htile_address),
+           static_cast<uint32_t>(htile_address >> 32u) | (4u << 16u), test.words,
+           DstSel(4, 5, 6, 7) |
+               (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u)}};
+      uint32_t sgpr = 0;
+      for (const auto field : descriptor.fields) shaders.SetCsUserSgpr(sgpr++, field);
+      shaders.SetCsUserSgpr(sgpr, test.operand);
+      executor.DispatchDirect(scheduler.Current(), test.words / 64, 1, 1, 0x41u, false);
+    };
+    const auto depth_cleared = [&] {
+      return std::ranges::all_of(
+          ReadCachedTexel(name, context, pass(), {}, {width, height, 1}),
+          [=](uint32_t value) { return value == std::bit_cast<uint32_t>(clear_depth); });
+    };
+
+    uint32_t failed = 0;
+    for (const auto &test : cases) {
+      seed();
+      dispatch(test);
+      buffers.ReadMemory(htile_address, 2 * htile_bytes);
+      std::vector<uint32_t> words(2 * htile_words);
+      Require(name, test.name,
+              LibKernel::Memory::TryReadBacking(htile_address, words.data(), 2 * htile_bytes),
+              "HTile words could not be read");
+      uint32_t lost = 0;
+      for (uint32_t i = 0; i < words.size(); i++) lost += words[i] != test.Word(i);
+      const bool whole = test.words == htile_words;
+      const bool clear_kept = test.words < htile_words || depth_cleared();
+      if ((!whole && lost != 0) || !clear_kept) {
+        failed++;
+        std::printf("%s %s: %u of %u words lost, clear %s\n", name, test.name, lost, test.words,
+                    clear_kept ? "kept" : "lost");
+      }
+    }
+
+    namespace Counters = Common::DebugCounters;
+    Counters::SetEnabled(true);
+    const auto dispatches = Counters::Get(Counters::Counter::Dispatches);
+    uint32_t cleared_surfaces = 0;
+    for (uint32_t i = 0; i < repeated_clears; i++) {
+      seed();
+      dispatch(cases[cases.size() - 1 - i % 2]);
+      cleared_surfaces += depth_cleared();
+    }
+    const auto ran = Counters::Get(Counters::Counter::Dispatches) - dispatches;
+    Counters::SetEnabled(false);
+    std::printf("%s: %u of %u clears of the whole surface kept, %llu ran as a dispatch\n", name,
+                cleared_surfaces, repeated_clears, static_cast<unsigned long long>(ran));
+    Require(name, "whole clears", cleared_surfaces == repeated_clears && ran == 0,
+            "a clear of the whole surface was lost or ran as a dispatch");
+    Require(name, "other writes", failed == 0,
+            "a dispatch that does not write exactly the HTile was dropped, or its clear was lost");
+
+    context.UnmapMemory(base, allocation_size);
+    scheduler.Finish();
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "HTile unmapping failed");
+    Require(name, "release",
+            LibKernel::Memory::KernelReleaseDirectMemory(physical, allocation_size) == 0,
+            "HTile release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckNativeIndirectDispatch() {
     constexpr const char *name = "NativeIndirectDispatch";
     constexpr uintptr_t base = 0x0000000204600000ull;
@@ -59633,6 +59800,11 @@ int main(int argc, char **argv) {
     vulkan.CheckUnifiedTextureCacheFlow();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-dispatches-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileDispatches();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -59643,6 +59815,7 @@ int main(int argc, char **argv) {
     CheckPs5GameExampleImageClearRuntimeShape();
     VulkanHarness vulkan;
     vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckHtileDispatches();
     vulkan.CheckNativeIndirectDispatch();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();

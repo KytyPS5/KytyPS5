@@ -516,6 +516,11 @@ void WindowContext::ProcessEvent(double time_s) {
 			default: break;
 		}
 	}
+	if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+	    event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+		HostInputPadShortcutButton(static_cast<int>(event->gbutton.which), event->gbutton.button,
+		                           event->gbutton.down);
+	}
 	if (ProcessSystemOverlayInput(*event)) {
 		return;
 	}
@@ -777,10 +782,14 @@ void WindowContext::Run() {
 			title_frames = frames;
 		}
 		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
-		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
-			continue;
+		if (HostInputWaitEvent(&loop.event, wait_ms)) {
+			ProcessEvent(timer.GetTimeS());
 		}
-		ProcessEvent(timer.GetTimeS());
+		switch (HostInputPollPadShortcut()) {
+			case HostInputShortcut::Quit: GameEventQuit(loop); break;
+			case HostInputShortcut::ToggleFullscreen: ToggleDesktopFullscreen(); break;
+			default: break;
+		}
 	}
 }
 

@@ -1153,8 +1153,10 @@ HostInputShortcut HostInputPollPadShortcut() {
 		return HostInputShortcut::None;
 	}
 	const auto now_ms = SDL_GetTicks();
-	const bool release_queued =
-	    SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_UP) || SDL_HasEvent(SDL_EVENT_GAMEPAD_REMOVED);
+	const bool quit_due = std::ranges::any_of(
+	    g_pad_shortcuts, [now_ms](const auto& entry) { return entry.second.quit.Wait(now_ms) == 0; });
+	const bool release_queued = quit_due && (SDL_HasEvent(SDL_EVENT_GAMEPAD_BUTTON_UP) ||
+	                                         SDL_HasEvent(SDL_EVENT_GAMEPAD_REMOVED));
 	auto shortcut = HostInputShortcut::None;
 	for (auto& [id, pad]: g_pad_shortcuts) {
 		const bool quit       = pad.quit.Update(pad.held, now_ms, !release_queued);

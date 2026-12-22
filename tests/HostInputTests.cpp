@@ -20,6 +20,7 @@ bool                  guest_touch   = false;
 Uint64                now           = 1000;
 Sint32                wait_timeout  = 0;
 Uint32                queued_event  = 0;
+int                   queue_scans   = 0;
 
 struct Touch {
 	bool  down;
@@ -47,6 +48,7 @@ bool WaitEventTimeout(SDL_Event*, Sint32 timeout) {
 	return false;
 }
 bool HasEvent(Uint32 type) {
+	queue_scans++;
 	return type == queued_event;
 }
 bool HideCursor() {
@@ -324,6 +326,7 @@ void TestPadShortcuts() {
 		Check(WaitAt(1400) == 600, "the window loop would not wake when the quit hold ends");
 		now = 1999;
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None, "quit fired before 1 s");
+		Check(queue_scans == 0, "the event queue was searched with no quit hold due");
 		now = 2000;
 		Check(HostInputPollPadShortcut() == HostInputShortcut::Quit, "quit did not fire after 1 s");
 		Check(HostInputPollPadShortcut() == HostInputShortcut::None, "quit fired twice");

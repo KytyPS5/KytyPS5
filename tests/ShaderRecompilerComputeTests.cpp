@@ -15773,23 +15773,29 @@ public:
         }
       }
 
-      context.UnmapMemory(base, moved_address - base);
-      std::ranges::fill(std::span{reinterpret_cast<float *>(base),
-                                  (moved_address - base) / sizeof(float)}, guest_depth);
-      context.MapMemory(base, moved_address - base);
-      buffers.FillBuffer(htile_address, htile_bytes, expanded, false);
-      for (const uint32_t slice : {0u, test.last_layer}) {
-        auto one_slice = target;
-        one_slice.depth_view.slice_start = one_slice.depth_view.slice_max = slice;
-        registers.SetDepthRenderTarget(one_slice);
-        RenderDepthInfo drawn{};
-        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), drawn);
-        RenderExecutorTestAccess::ResetBindings(executor);
-        textures.MarkGpuWritten(drawn.image_id);
+      for (const bool drawn : {false, true}) {
+        context.UnmapMemory(base, moved_address - base);
+        std::ranges::fill(std::span{reinterpret_cast<float *>(base),
+                                    (moved_address - base) / sizeof(float)}, guest_depth);
+        context.MapMemory(base, moved_address - base);
+        buffers.FillBuffer(htile_address, htile_bytes, expanded, false);
+        for (const uint32_t slice : drawn ? std::vector{0u, test.last_layer} : std::vector{0u}) {
+          auto one_slice = target;
+          one_slice.depth_view.slice_start = one_slice.depth_view.slice_max = slice;
+          registers.SetDepthRenderTarget(one_slice);
+          RenderDepthInfo smaller{};
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), smaller);
+          RenderExecutorTestAccess::ResetBindings(executor);
+          if (drawn) {
+            textures.MarkGpuWritten(smaller.image_id);
+          }
+        }
+        registers.SetDepthRenderTarget(target);
+        bind();
+        expect(drawn ? "drawn slices of a new image at the address of a freed one"
+                     : "new image at the address of a freed one",
+               guest_depth, any_stencil, always, always);
       }
-      registers.SetDepthRenderTarget(target);
-      bind();
-      expect("new image at the address of a freed one", guest_depth, any_stencil, always, always);
 
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();

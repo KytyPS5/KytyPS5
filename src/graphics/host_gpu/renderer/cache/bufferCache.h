@@ -14,6 +14,7 @@
 #include <array>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -89,6 +90,11 @@ public:
 	// until a GPU write or download.
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
+	[[nodiscard]] std::optional<vk::ImageAspectFlags> KnownHtileClears(uint64_t vaddr,
+	                                                                   uint64_t size) const;
+	void               FillHtile(uint64_t vaddr, uint64_t size, uint32_t word);
+	void               MarkHtileRanges(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HoldsHtileRanges(uint64_t vaddr, uint64_t size) const;
 	void               ProcessFaultBuffer();
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.
 	void SynchronizeBda(const RangeSet& mapped);
@@ -147,7 +153,7 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
-	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	void               ForgetMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
@@ -161,6 +167,8 @@ private:
 	RangeSet                                          m_gpu_modified_ranges;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
+	static constexpr uint32_t                         HTILE_RANGES_STATE = 4;
+	std::array<RangeSet, HTILE_RANGES_STATE + 1>      m_htile_clears;
 	MemoryTracker                                     m_memory_tracker;
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;

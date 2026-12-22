@@ -1,0 +1,51 @@
+#version 450 core
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) writeonly buffer Htile {
+	uint words[];
+} htile;
+
+layout(binding = 1) uniform texture2D depth_image;
+
+layout(push_constant) uniform Parameters {
+	uint  first_word;
+	uint  pitch_blocks;
+	uint  slice_xor;
+	uint  layout_kind;
+	uvec2 extent;
+} parameters;
+
+#include "gpu_htile.inc"
+
+const uint  TILE_SIZE          = 8u;
+const uint  LAYOUT_DEPTH_ONLY  = 0u;
+const uint  LAYOUT_LOWEST_BASE = 1u;
+const float HIGHEST_CODE       = 16383.0;
+const uint  EXPANDED_DEPTH     = 0xfu;
+const uint  EXPANDED_STENCIL   = 0x3f3ffu;
+
+void main() {
+	const uvec2 origin = gl_GlobalInvocationID.xy * TILE_SIZE;
+	if (any(greaterThanEqual(origin, parameters.extent))) {
+		return;
+	}
+	float lowest  = 1.0;
+	float highest = 0.0;
+	for (uint i = 0u; i < TILE_SIZE * TILE_SIZE; i++) {
+		const uvec2 pixel = min(origin + uvec2(i % TILE_SIZE, i / TILE_SIZE), parameters.extent - 1u);
+		const float depth = clamp(texelFetch(depth_image, ivec2(pixel), 0).r, 0.0, 1.0);
+		lowest            = min(lowest, depth);
+		highest           = max(highest, depth);
+	}
+	const uint low  = uint(floor(lowest * HIGHEST_CODE));
+	const uint high = uint(ceil(highest * HIGHEST_CODE));
+	uint       word = (high << 18u) | (low << 4u) | EXPANDED_DEPTH;
+	if (parameters.layout_kind != LAYOUT_DEPTH_ONLY) {
+		word = ((parameters.layout_kind == LAYOUT_LOWEST_BASE ? low : high) << 18u) | EXPANDED_STENCIL;
+	}
+	htile.words[WordIndex(origin, parameters.first_word, parameters.pitch_blocks,
+	                      parameters.slice_xor)] = word;
+}

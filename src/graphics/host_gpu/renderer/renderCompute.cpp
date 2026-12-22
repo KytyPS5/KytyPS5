@@ -51,42 +51,11 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 	return true;
 }
 
-bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
-                                                const CommandBuffer&          buffer) {
-	const auto& program   = input.stage.module->info;
-	const auto& resources = *input.stage.resources;
-	if (resources.buffers.size() != program.info.buffers.size()) {
-		EXIT("compute runtime buffer count does not match shader metadata\n");
+static void RefreshAccessedHtile(RenderContext& context, const ShaderStageRuntime& stage) {
+	for (const auto& buffer: stage.resources->buffers) {
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(buffer);
+		context.GetTextureCache().RefreshHtile(descriptor.Base48(), descriptor.GetSize());
 	}
-	// A whole-surface clear needs no XOR-swizzled tile addresses, and image and address writes
-	// reach memory other than metadata.
-	if (program.info.has_bitwise_xor || program.has_address_writes ||
-	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; })) {
-		return false;
-	}
-	auto& cache = buffer.GetContext().GetTextureCache();
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource   = program.info.buffers[i];
-		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		const bool  meta       = cache.IsMeta(descriptor.Base48());
-		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
-		// fully overwritten, and writes to other memory must still happen.
-		if (resource.written != meta || (meta && resource.read)) {
-			return false;
-		}
-	}
-
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource = program.info.buffers[i];
-		if (resource.written) {
-			const auto descriptor =
-			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			if (cache.ClearMeta(descriptor.Base48())) {
-				return true;
-			}
-		}
-	}
-	return false;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
@@ -361,9 +330,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	if (resources.specialization_reads.empty() &&
-	    (TryConsumeComputeMetaClear(input_info, buffer) ||
-	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
-	                           thread_group_z, mode))) {
+	    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y, thread_group_z,
+	                          mode)) {
 		ResetBindings();
 		return;
 	}
@@ -377,6 +345,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
+	RefreshAccessedHtile(m_context, input_info.stage);
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
@@ -519,6 +488,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
+	RefreshAccessedHtile(m_context, input_info.stage);
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);

@@ -1,0 +1,20 @@
+#version 450 core
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Htile {
+	uint words[];
+} htile;
+
+layout(push_constant) uniform Parameters {
+	uint first_word;
+} parameters;
+
+const uint EXPANDED_DEPTH = 0xfffff00fu;
+
+void main() {
+	const uint word = parameters.first_word + gl_GlobalInvocationID.x;
+	if (word < htile.words.length()) {
+		htile.words[word] |= EXPANDED_DEPTH;
+	}
+}

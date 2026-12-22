@@ -208,6 +208,8 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 		desc.info.metadata.kind  = ImageMetadataKind::Htile;
 		desc.info.metadata.stencil_compressed =
 		    has_stencil && !z.stencil_info.htile_stencil_disabled;
+		desc.info.metadata.htile_lowest_base =
+		    z.z_info.z_compare_base == Prospero::ZCompareBase::kZMin;
 	}
 	desc.info.pixel_format    = format;
 	desc.info.guest_format    = guest_format;
@@ -311,6 +313,9 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 			r.stencil_back = r.stencil_front;
 		}
 	}
+	m_context.GetTextureCache().ApplyHtileClears(r.image_id, r.desc, z.depth_view.slice_start,
+	                                             {r.depth_clear_value, r.stencil_clear_value},
+	                                             r.depth_write_enable || r.depth_clear_enable);
 	BindRenderTarget(r.image_id);
 }
 
@@ -340,6 +345,9 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	BindRenderTarget(read_id);
 	const auto write_id = cache.FindImage(write_desc);
 	BindRenderTarget(write_id);
+	const vk::ClearDepthStencilValue clear {hw.GetDepthClearValue(), hw.GetStencilClearValue()};
+	cache.ApplyHtileClears(read_id, read_desc, z.depth_view.slice_start, clear, false);
+	cache.ApplyHtileClears(write_id, write_desc, z.depth_view.slice_start, clear, depth_copy);
 	cache.UpdateImage(read_id);
 	cache.UpdateImage(write_id);
 	cache.MarkGpuWritten(write_id);

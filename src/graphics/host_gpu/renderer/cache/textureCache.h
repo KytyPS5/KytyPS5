@@ -81,10 +81,9 @@ public:
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 
-	[[nodiscard]] bool IsMeta(uint64_t address);
-	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
-	[[nodiscard]] bool ClearMeta(uint64_t address);
-	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	void ApplyHtileClears(ImageId id, const ImageDesc& desc, uint32_t metadata_base_layer,
+	                      const vk::ClearDepthStencilValue& clear, bool writes_depth);
+	void RefreshHtile(uint64_t address, uint64_t size);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -96,11 +95,22 @@ public:
 	void RunGarbageCollector();
 
 private:
-	struct MetaDataInfo {
-		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.
-		std::bitset<8192> clear_mask;
-		// The depth image that last acquired this HTile range.
-		ImageId owner;
+	struct NewHtile {
+		static constexpr size_t MAX_SLICES = 8192;
+		std::bitset<MAX_SLICES> uncleared_slices;
+		vk::ImageAspectFlags    clear_aspects;
+		ImageId                 owner;
+	};
+
+	struct DrawnHtile {
+		ImageId                 image;
+		uint32_t                level = 0;
+		uint32_t                layer = 0;
+		uint32_t                slice = 0;
+		uint64_t                size  = 0;
+		BlitHelper::HtileLayout layout {};
+
+		bool operator==(const DrawnHtile&) const = default;
 	};
 
 	struct OverlapResult {
@@ -244,6 +254,12 @@ private:
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
+	bool ClearHtile(ImageId id, const ImageMetadataInfo& metadata, GuestRange words,
+	                uint32_t first_slice, vk::ImageSubresourceRange range,
+	                const vk::ClearDepthStencilValue& clear);
+	bool ClearNewHtileSlices(ImageId id, const ImageMetadataInfo& metadata, uint32_t first_slice,
+	                         const ImageViewInfo& view, const vk::ClearDepthStencilValue& clear);
+	std::map<uint64_t, DrawnHtile> TakeDrawnHtile(uint64_t address, uint64_t size);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
 	// Caller holds m_lock and ends rendering. Begins rendering `layers` layers of one color mip
@@ -278,7 +294,8 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
-	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::map<uint64_t, NewHtile>                      m_new_htile;
+	std::map<uint64_t, DrawnHtile>                    m_drawn_htile;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;

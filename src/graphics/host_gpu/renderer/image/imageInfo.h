@@ -35,6 +35,7 @@ struct ImageMetadataInfo {
 	uint64_t            clear_word           = 0;
 	VideoOutCompression compression          = VideoOutCompression::Uncompressed;
 	bool                stencil_compressed   = false;
+	bool                htile_lowest_base    = false;
 	bool                clear_register_valid = false;
 	bool                dcc_alpha_msb        = true;
 };

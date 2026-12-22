@@ -15799,6 +15799,38 @@ public:
                     texel(large.depth) == std::vector<u32>{std::bit_cast<u32>(paint)},
                 "a deeper texture got a view of the smaller image or lost its contents");
       }
+      if (large.depth == 1) {
+        constexpr std::array<vk::Extent3D, 4> steps{{{11, 7, 1}, {10, 8, 1}, {8, 5, 1}, {5, 7, 1}}};
+        std::array<std::array<u32, 11>, 8> memory{};
+        const auto fill = [&](vk::Extent3D extent, u32 value) {
+          const auto id = find(BindingType::Storage, extent, false, true);
+          Require(name, "tile mask extent", cache.GetImage(id).backing.extent == extent,
+                  "a mask was written through an image of another extent");
+          vk::ClearValue written_value{};
+          written_value.color.uint32[0] = value;
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, written_value);
+          for (u32 y = 0; y < extent.height; ++y)
+            std::fill_n(memory[y].begin(), extent.width, value);
+        };
+        fill({11, 8, 1}, 0);
+        for (u32 pass = 0; pass < 12; ++pass) {
+          fill(steps[pass % steps.size()], pass + 1);
+          if (pass % 3 == 0)
+            continue;
+          for (const auto &extent : steps) {
+            std::vector<u32> expected;
+            for (u32 y = 0; y < extent.height; ++y)
+              expected.insert(expected.end(), memory[y].begin(), memory[y].begin() + extent.width);
+            const auto id = find(BindingType::Texture, extent, false, true);
+            Require(name, "tile mask contents",
+                    cache.GetImage(id).backing.extent == extent &&
+                        ReadCachedTexel(name, context, id, {}, extent) == expected,
+                    "pass " + std::to_string(pass) + ": a " + std::to_string(extent.width) + "x" +
+                        std::to_string(extent.height) + " mask lacks texels written at another extent");
+          }
+        }
+      }
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
       context.ShutdownGpu();

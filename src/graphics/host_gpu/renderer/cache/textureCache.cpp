@@ -818,8 +818,26 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
-	if (requested.data.address == cached.info.data.address &&
-	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
+	const bool     compatible_format =
+	    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format);
+	const bool other_extent =
+	    requested.type == cached.info.type && requested.extent != cached.info.extent &&
+	    compatible_format && requested.IsBlock() == cached.info.IsBlock() &&
+	    requested.resources == cached.info.resources &&
+	    (requested.IsVolume() || requested.data.size == cached.info.data.size);
+	const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
+	                          cached.binding.is_bound || cached.binding.is_target;
+	const bool maybe_stale  = cached.IsGpuModified() && cached.IsMaybeCpuDirty();
+	const bool own_extent = !merged_id && other_extent && !shared_image && !maybe_stale &&
+	                        (binding == BindingType::Texture || binding == BindingType::Storage) &&
+	                        CanDownload(cached);
+	const bool other_height = own_extent && !requested.IsVolume() && !requested.IsDepth() &&
+	                          !cached.info.IsDepth() && !cached.depth_id &&
+	                          requested.pitch == cached.info.pitch &&
+	                          requested.tile_mode == cached.info.tile_mode &&
+	                          requested.GetColorTransform() == cached.info.GetColorTransform();
+	if (requested.data.address == cached.info.data.address && requested_block == cached_block &&
+	    (requested.BlockExtent() == cached.info.BlockExtent() || other_height)) {
 		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id)) {
 			return {depth_id};
 		}
@@ -860,8 +878,6 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		// PPSA08394
 		// A view cannot change the native image type or grow its extent.
-		const bool compatible_format =
-		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format);
 		if (requested.data.size == cached.info.data.size &&
 		    requested.resources == cached.info.resources && compatible_format &&
 		    (requested.type != cached.info.type
@@ -888,17 +904,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (requested.type != cached.info.type) {
 			return {merged_id};
 		}
-		const bool other_extent =
-		    requested.extent != cached.info.extent && compatible_format &&
-		    requested.IsBlock() == cached.info.IsBlock() &&
-		    requested.resources == cached.info.resources &&
-		    (requested.IsVolume() || requested.data.size == cached.info.data.size);
-		const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
-		                          cached.binding.is_bound || cached.binding.is_target;
-		const bool maybe_stale  = cached.IsGpuModified() && cached.IsMaybeCpuDirty();
-		if (!merged_id && other_extent && !shared_image && !maybe_stale &&
-		    (binding == BindingType::Texture || binding == BindingType::Storage) &&
-		    CanDownload(cached)) {
+		if (own_extent) {
 			BcAlias::Resolve(*this, cached_id, {});
 			return {};
 		}

@@ -14192,7 +14192,7 @@ public:
       uint32_t lost = 0;
       for (uint32_t i = 0; i < words.size(); i++) lost += words[i] != test.Word(i);
       const bool whole = test.words == htile_words;
-      const bool clear_kept = test.words < htile_words || depth_cleared();
+      const bool clear_kept = depth_cleared();
       if ((!whole && lost != 0) || !clear_kept) {
         failed++;
         std::printf("%s %s: %u of %u words lost, clear %s\n", name, test.name, lost, test.words,

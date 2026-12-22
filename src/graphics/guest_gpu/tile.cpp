@@ -824,7 +824,7 @@ static_assert(Depth64KB32XOffsetBytes(2) == 0x0010u);
 static_assert(Depth64KB32YOffsetBytes(1) == 0x0008u);
 static_assert((Depth64KB32XOffsetBytes(3) ^ Depth64KB32YOffsetBytes(5)) == 0x009cu);
 
-static bool TileGetHtileSize(uint32_t width, uint32_t height, TileSizeAlign& htile_size) {
+bool TileGetHtileSize(uint32_t width, uint32_t height, TileSizeAlign& htile_size) {
 	htile_size = {};
 	if (width == 0 || width > 16384 || height == 0 || height > 16384) {
 		return false;

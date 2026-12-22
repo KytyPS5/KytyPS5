@@ -489,10 +489,21 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  static void RegisterHtileMeta(TextureCache &cache, ImageInfo depth,
+                                GuestRange range) {
+    depth.metadata.kind = ImageMetadataKind::Htile;
+    depth.metadata.range = range;
     std::lock_guard lock(cache.m_lock);
-    auto &metadata = cache.m_surface_metas[address];
+    auto &metadata = cache.m_surface_metas[range.address];
     metadata.clear_mask.reset();
+    metadata.owner = cache.InsertImage(depth);
+  }
+
+  static void MoveHtileOwner(TextureCache &cache, uint64_t address,
+                             uint64_t new_address) {
+    std::lock_guard lock(cache.m_lock);
+    const auto owner = cache.m_surface_metas.at(address).owner;
+    cache.m_slot_images[owner].info.metadata.range.address = new_address;
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -7051,6 +7062,14 @@ public:
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
     constexpr uint64_t mixed_meta = 0x0000000204202200ull;
+    constexpr uint64_t single_meta = 0x0000000204202400ull;
+    constexpr uint64_t layered_meta = 0x0000000204202500ull;
+    constexpr uint64_t moved_meta = 0x0000000204202600ull;
+    constexpr uint64_t paired_meta = 0x0000000204202700ull;
+    constexpr uint64_t layer_size = 0x8000;
+    constexpr uint32_t layer_records = layer_size / 16;
+    constexpr uint32_t image_layers = 3;
+    constexpr uint32_t viewed_layers = 2;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -7059,10 +7078,31 @@ public:
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
     auto &texture_cache = context.GetTextureCache();
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
+    ImageInfo depth{};
+    depth.data = {0x0000000204210000ull, 0x10000};
+    depth.pixel_format = vk::Format::eD16Unorm;
+    depth.guest_format = Prospero::BufferFormat::k16UNorm;
+    depth.type = Prospero::ImageType::kColor2D;
+    depth.extent = {256, 128, 1};
+    depth.resources = {1, 1};
+    depth.pitch = 256;
+    depth.bytes_per_block = 2;
+    depth.samples = 1;
+    depth.tile_mode = Prospero::TileMode::kDepth;
+    depth.UpdateSize();
+    for (const auto address : {read_only_meta, read_write_meta, write_only_meta,
+                               mixed_meta, single_meta, moved_meta,
+                               paired_meta}) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                                {address, layer_size});
+    }
+    TextureCacheTestAccess::MoveHtileOwner(texture_cache, moved_meta,
+                                           moved_meta + layer_size);
+    depth.data.size *= image_layers;
+    depth.resources.layers = image_layers;
+    depth.UpdateSize();
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                              {layered_meta, layer_size * viewed_layers});
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -7087,7 +7127,8 @@ public:
 
     const auto MakeInput = [](uint64_t address, bool read, bool written,
                               ShaderModule &module,
-                              ShaderRecompiler::IR::ResourceSnapshot &snapshot) {
+                              ShaderRecompiler::IR::ResourceSnapshot &snapshot,
+                              uint32_t records = layer_records) {
       auto &program = module.info;
       program.stage = ShaderType::Compute;
       ShaderRecompiler::IR::BufferResource resource{};
@@ -7099,7 +7140,7 @@ public:
       ShaderBufferResource descriptor{};
       descriptor.UpdateAddress48(address);
       descriptor.fields[1] |= 16u << 16u;
-      descriptor.fields[2] = 8;
+      descriptor.fields[2] = records;
       descriptor.fields[3] =
           DstSel(4, 5, 6, 7) |
           (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt)
@@ -7153,6 +7194,60 @@ public:
             write_only_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
+
+    const auto ConsumesFill = [&](uint64_t address, uint32_t records) {
+      ShaderModule program;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      const auto input =
+          MakeInput(address, false, true, program, snapshot, records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      Require(name, "clear kept", texture_cache.IsMetaCleared(address, 0),
+              "a fill at an HTile base did not mark a pending clear");
+      (void)texture_cache.TouchMeta(address, 0, false);
+      return consumed;
+    };
+    Require(name, "part of a layer preserved",
+            !ConsumesFill(single_meta, layer_records / 4),
+            "a fill smaller than an HTile layer was dropped");
+    Require(name, "write past the layers preserved",
+            !ConsumesFill(single_meta, layer_records * 2) &&
+                !ConsumesFill(layered_meta, layer_records * (image_layers + 1)),
+            "a fill larger than the image's HTile was dropped");
+    Require(name, "moved owner preserved",
+            !ConsumesFill(moved_meta, layer_records),
+            "a fill of a range its depth image left was dropped");
+    Require(name, "whole layers consumed",
+            ConsumesFill(layered_meta, layer_records) &&
+                ConsumesFill(layered_meta, layer_records * image_layers),
+            "a fill of whole HTile layers was not consumed");
+
+    const auto ConsumesFills = [&](uint32_t first_records,
+                                   uint32_t second_records) {
+      ShaderModule program;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(single_meta, false, true, program, snapshot,
+                      first_records);
+      const auto input = MakeInput(paired_meta, false, true, program, snapshot,
+                                   second_records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      const bool first = texture_cache.IsMetaCleared(single_meta, 0);
+      const bool second = texture_cache.IsMetaCleared(paired_meta, 0);
+      (void)texture_cache.TouchMeta(single_meta, 0, false);
+      (void)texture_cache.TouchMeta(paired_meta, 0, false);
+      return std::array{consumed, first, second};
+    };
+    Require(name, "two whole ranges consumed",
+            ConsumesFills(layer_records, layer_records) ==
+                std::array{true, true, true},
+            "a dispatch that fills two HTile ranges did not clear both");
+    Require(name, "second range kept",
+            ConsumesFills(layer_records, layer_records / 4) ==
+                std::array{false, true, true},
+            "a dispatch that fills part of a second range was dropped");
 
     // PPSA20955 reuses a depth target's memory for counters, so a dispatch
     // clearing them writes a plain buffer at a stale HTile base.
@@ -13964,6 +14059,173 @@ public:
     Require(name, "release",
             LibKernel::Memory::KernelReleaseDirectMemory(physical, size) == 0,
             "ordered dispatch release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckHtileDispatches() {
+    constexpr const char *name = "HtileDispatches";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x400000;
+    constexpr uint64_t htile_address = base + 0x200000;
+    constexpr uint32_t htile_words = 0x4000;
+    constexpr uint64_t htile_bytes = htile_words * sizeof(uint32_t);
+    constexpr uint32_t width = 1100, height = 136;
+    constexpr uint32_t prior_word = 0xfffc000fu;
+    constexpr uint32_t cleared = 0xfffffff0u;
+    constexpr float clear_depth = 0.375f;
+    constexpr float prior_depth = 0.625f;
+    constexpr uint32_t repeated_clears = 8;
+    struct Case {
+      const char *name;
+      bool masked_index;
+      uint32_t words, operand;
+      uint32_t Word(uint32_t index) const {
+        return index >= words ? prior_word : masked_index ? index & operand : operand;
+      }
+    };
+    constexpr std::array cases{Case{"half fill", false, htile_words / 2, cleared},
+                               Case{"half fill with another word", false, htile_words / 2, 5},
+                               Case{"small buffer", true, 64, 0x3u},
+                               Case{"larger fill", false, htile_words * 2, cleared},
+                               Case{"larger buffer", true, htile_words * 2, 0xff0u},
+                               Case{"whole surface", true, htile_words, 0xff0u},
+                               Case{"whole fill", false, htile_words, cleared}};
+    std::array<std::vector<uint32_t>, 2> shader_code;
+    for (const bool masked_index : {false, true}) {
+      auto &code = shader_code[masked_index];
+      AppendVop3(&code, 0x346u, 2, 5, InlineU32(6), Vgpr(0));
+      code.push_back(masked_index ? EncodeVop2(0x1b, 1, 4, 2) : EncodeVop1(0x01, 1, 4));
+      code.push_back(EncodeMubuf0(masked_index ? 0x1cu : 0x04u, 0, true, false));
+      code.push_back(EncodeMubuf1(1, 0, 2));
+      AppendEnd(&code);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(uint32_t))});
+    }
+
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+        &physical) == 0, "HTile allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, allocation_size, 0x33, 0x10, physical, 0x10000) == 0 &&
+        mapped == reinterpret_cast<void *>(base), "HTile mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    auto &scheduler = context.GetCommandScheduler();
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, allocation_size);
+    auto &textures = context.GetTextureCache();
+    auto &buffers = context.GetBufferCache();
+    auto &executor = context.GetRenderExecutor();
+    HW::DepthRenderTarget target{};
+    target.z_info = HW::DepthZInfo::Decode(0x22900983u);
+    target.stencil_info = HW::DepthStencilInfo::Decode(0x00100980u);
+    target.stencil_info.format = Prospero::StencilFormat::kInvalid;
+    target.stencil_info.htile_stencil_disabled = true;
+    target.z_read_base_addr = target.z_write_base_addr = base;
+    target.htile_data_base_addr = htile_address;
+    target.size = {width - 1, height - 1, true};
+    registers.SetDepthRenderTarget(target);
+    registers.SetDepthControl({.z_enable = true,
+                               .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+    registers.SetDepthClearValue(clear_depth);
+
+    const auto pass = [&] {
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      RenderColorInfo no_color{};
+      const auto rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+          executor, scheduler.Current(), &no_color, 0, depth);
+      scheduler.Current().BeginRendering(rendering);
+      scheduler.Current().EndRendering();
+      RenderExecutorTestAccess::ResetBindings(executor);
+      Require(name, "depth target", depth.image_id &&
+              depth.desc.info.metadata.range == GuestRange{htile_address, htile_bytes},
+              "the target does not have the HTile surface this test writes");
+      return depth.image_id;
+    };
+    const auto seed = [&] {
+      buffers.FillBuffer(htile_address, 2 * htile_bytes, prior_word, false);
+      vk::ClearValue prior{};
+      prior.depthStencil.depth = prior_depth;
+      TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), pass(),
+          {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, prior);
+    };
+    const auto dispatch = [&](const Case &test) {
+      shaders.SetCsShader(
+          {.data_addr = reinterpret_cast<uint64_t>(shader_code[test.masked_index].data()),
+           .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+           .wave_size = 64, .user_sgpr = 5, .tgid_x_en = true});
+      const ShaderBufferResource descriptor{
+          {static_cast<uint32_t>(htile_address),
+           static_cast<uint32_t>(htile_address >> 32u) | (4u << 16u), test.words,
+           DstSel(4, 5, 6, 7) |
+               (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u)}};
+      uint32_t sgpr = 0;
+      for (const auto field : descriptor.fields) shaders.SetCsUserSgpr(sgpr++, field);
+      shaders.SetCsUserSgpr(sgpr, test.operand);
+      executor.DispatchDirect(scheduler.Current(), test.words / 64, 1, 1, 0x41u, false);
+    };
+    const auto depth_cleared = [&] {
+      return std::ranges::all_of(
+          ReadCachedTexel(name, context, pass(), {}, {width, height, 1}),
+          [=](uint32_t value) { return value == std::bit_cast<uint32_t>(clear_depth); });
+    };
+
+    uint32_t failed = 0;
+    for (const auto &test : cases) {
+      seed();
+      dispatch(test);
+      buffers.ReadMemory(htile_address, 2 * htile_bytes);
+      std::vector<uint32_t> words(2 * htile_words);
+      Require(name, test.name,
+              LibKernel::Memory::TryReadBacking(htile_address, words.data(), 2 * htile_bytes),
+              "HTile words could not be read");
+      uint32_t lost = 0;
+      for (uint32_t i = 0; i < words.size(); i++) lost += words[i] != test.Word(i);
+      const bool whole = test.words == htile_words;
+      const bool clear_kept = depth_cleared();
+      if ((!whole && lost != 0) || !clear_kept) {
+        failed++;
+        std::printf("%s %s: %u of %u words lost, clear %s\n", name, test.name, lost, test.words,
+                    clear_kept ? "kept" : "lost");
+      }
+    }
+
+    namespace Counters = Common::DebugCounters;
+    Counters::SetEnabled(true);
+    const auto dispatches = Counters::Get(Counters::Counter::Dispatches);
+    uint32_t cleared_surfaces = 0;
+    for (uint32_t i = 0; i < repeated_clears; i++) {
+      seed();
+      dispatch(cases[cases.size() - 1 - i % 2]);
+      cleared_surfaces += depth_cleared();
+    }
+    const auto ran = Counters::Get(Counters::Counter::Dispatches) - dispatches;
+    Counters::SetEnabled(false);
+    std::printf("%s: %u of %u clears of the whole surface kept, %llu ran as a dispatch\n", name,
+                cleared_surfaces, repeated_clears, static_cast<unsigned long long>(ran));
+    Require(name, "whole clears", cleared_surfaces == repeated_clears && ran == 0,
+            "a clear of the whole surface was lost or ran as a dispatch");
+    Require(name, "other writes", failed == 0,
+            "a dispatch that does not write exactly the HTile was dropped, or its clear was lost");
+
+    context.UnmapMemory(base, allocation_size);
+    scheduler.Finish();
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "HTile unmapping failed");
+    Require(name, "release",
+            LibKernel::Memory::KernelReleaseDirectMemory(physical, allocation_size) == 0,
+            "HTile release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -59538,6 +59800,11 @@ int main(int argc, char **argv) {
     vulkan.CheckUnifiedTextureCacheFlow();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-dispatches-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileDispatches();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -59548,6 +59815,7 @@ int main(int argc, char **argv) {
     CheckPs5GameExampleImageClearRuntimeShape();
     VulkanHarness vulkan;
     vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckHtileDispatches();
     vulkan.CheckNativeIndirectDispatch();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();

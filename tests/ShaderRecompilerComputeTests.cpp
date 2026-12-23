@@ -42632,6 +42632,16 @@ TestCase Wave64PartialMultidimensionalWorkgroup() {
   return test;
 }
 
+TestCase Wave64PartialMultidimensionalLaneRead() {
+  auto test = Wave64PartialMultidimensionalWorkgroup();
+  test.name = "Wave64PartialMultidimensionalLaneRead";
+  std::vector<u32> read;
+  AppendVop3(&read, 0x360, 6, Vgpr(0), InlineU32(63));
+  test.code.insert(test.code.begin(), read.begin(), read.end());
+  test.opcodes.push_back(ShaderOpcode::V_READLANE_B32);
+  return test;
+}
+
 TestCase Wave64AppendConsumeHighHalf() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -49752,16 +49762,19 @@ constexpr std::array kWaveReductions{kWaveMinimum,
     WaveReduction{"ComputeWave64Xor", nullptr, "OpGroupNonUniformBitwiseXor",
         ShaderOpcode::V_XOR_B32, ShaderOpcode::S_XOR_B32, 0x1du, 0x12u, 0u}};
 
-// Reduces v13 into v0.
-void AppendWave64Reduction(std::vector<u32> &code, const WaveReduction &op) {
+void AppendRowScan(std::vector<u32> &code, u32 vector_op, u32 identity) {
   code.insert(code.end(), {EncodeSop1(0x04, 24, 126), // Save contributing lanes.
                           EncodeSop1(0x28, 106, 126)});
-  AppendSMovLiteral(&code, 26, op.identity);
+  AppendSMovLiteral(&code, 26, identity);
   AppendVop3(&code, 0x101, 13, 26, Vgpr(13), 24);
   for (u32 shift : {1u, 2u, 4u, 8u}) {
-    code.push_back(EncodeVop2(op.vector_op, 13, 250, 13));
+    code.push_back(EncodeVop2(vector_op, 13, 250, 13));
     code.push_back(EncodeVop2Dpp(13, 0x110u + shift));
   }
+}
+
+void AppendWave64Reduction(std::vector<u32> &code, const WaveReduction &op) {
+  AppendRowScan(code, op.vector_op, op.identity);
   // RDNA2 wave64 reduction from PS 964747887d898821, PCs 0x224..0x244.
   code.insert(code.end(), {0xd778100cu, 0x0305830du,
       EncodeVop2(op.vector_op, 13, Vgpr(13), 12), EncodeSop1(0x04, 126, 106),
@@ -49838,6 +49851,103 @@ TestCase ComputeWave64Reduction(const WaveReduction &op, bool masked = false) {
   test.opcodes = Wave64ReductionOpcodes(op);
   test.required_spirv = {op.spirv};
   return test;
+}
+
+TestCase PartialWaveFloatMinimum(u32 wave_size) {
+  using O = ShaderOpcode;
+  constexpr u32 min_f32 = 0x0f, infinity = 0x7f800000u;
+  const u32 threads = wave_size / 2;
+  TestCase test;
+  test.name = wave_size == 64 ? "PartialWave64FloatMinimum" : "PartialWave32FloatMinimum";
+  auto &code = test.code;
+  code = {EncodeVop2(0x1a, 20, InlineU32(3), 1), EncodeVop2(0x25, 20, Vgpr(20), 0)};
+  AppendVMovU32(&code, 13, 100);
+  code.push_back(EncodeVop2(0x26, 13, Vgpr(13), 20));
+  code.push_back(EncodeVop1(0x06, 13, Vgpr(13)));
+  AppendRowScan(code, min_f32, infinity);
+  if (wave_size == 64) {
+    code.insert(code.end(), {0xd778100cu, 0x0305830du, EncodeVop2(min_f32, 13, Vgpr(13), 12)});
+  }
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  AppendVop3(&code, 0x360, 6, Vgpr(13), InlineU32(threads - 1));
+  AppendVop3(&code, 0x360, 7, Vgpr(13), InlineU32(wave_size - 1));
+  AppendVop3(&code, 0x100 + min_f32, 2, 6, 7);
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 0);
+  AppendVMovU32(&code, 3, 1);
+  AppendVMovU32(&code, 4, threads);
+  code.push_back(EncodeVop2(0x25, 4, Vgpr(20), 4));
+  code.push_back(EncodeVop2(0x1a, 4, InlineU32(2), 4));
+  AppendBufferStoreOpcode(&code, 0x32, 3, 4, false);
+  AppendEnd(&code);
+  test.expected.assign(threads, std::bit_cast<u32>(static_cast<float>(101 - threads)));
+  test.expected.insert(test.expected.end(), threads, 1u);
+  test.initial.resize(test.expected.size());
+  test.opcodes = {O::S_ORN2_SAVEEXEC_B64, O::V_MIN_F32, O::V_READLANE_B32,
+                  O::BUFFER_STORE_DWORD, O::BUFFER_ATOMIC_ADD};
+  test.compute_info.threads_num[0] = 8;
+  test.compute_info.threads_num[1] = threads / 8;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 2;
+  test.compute_info.wave_size = wave_size;
+  test.has_compute_info = true;
+  return test;
+}
+
+struct LaneShare {
+  const char *name;
+  ShaderOpcode opcode;
+  u32 word;
+  u32 operands;
+  u32 partner;
+};
+
+constexpr std::array kLaneShares{
+    LaneShare{"PartialWaveSwizzle", ShaderOpcode::DS_SWIZZLE_B32, 0xd8d47c1fu, 0x0a000005u, 31u},
+    LaneShare{"PartialWaveBpermute", ShaderOpcode::DS_BPERMUTE_B32, 0xdacc0000u, 0x0a000506u, 16u},
+    LaneShare{"PartialWavePermute", ShaderOpcode::DS_PERMUTE_B32, 0xdac80000u, 0x0a000506u, 8u}};
+
+TestCase PartialWaveDataShare(const LaneShare &share, u32 wave_size) {
+  constexpr u32 threads = 8;
+  TestCase test;
+  test.name = share.name;
+  auto &code = test.code;
+  code = {EncodeSop1(0x04, 24, 126), EncodeSop1(0x04, 126, 193)};
+  AppendVop3(&code, 0x365, 8, 193, InlineU32(0));
+  if (wave_size == 64) AppendVop3(&code, 0x366, 8, 193, Vgpr(8));
+  AppendVMovU32(&code, 5, 100);
+  code.push_back(EncodeVop2(0x25, 5, Vgpr(8), 5));
+  code.push_back(EncodeVop2(0x1d, 6, InlineU32(share.partner), 8));
+  code.push_back(EncodeVop2(0x1a, 6, InlineU32(2), 6));
+  code.insert(code.end(), {share.word, share.operands, EncodeSop1(0x04, 126, 24)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 10, 0, 0);
+  AppendEnd(&code);
+  for (u32 lane = 0; lane < threads; ++lane) test.expected.push_back(100 + (lane ^ share.partner));
+  test.initial.resize(threads);
+  test.opcodes = {share.opcode, ShaderOpcode::BUFFER_STORE_DWORD};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.has_compute_info = true;
+  return test;
+}
+
+void CheckPartialWaveWorkgroups() {
+  const auto check = [](TestCase test, u32 host_subgroup_size, const char *local_size) {
+    test.required_spirv = {local_size};
+    CompileCase(test, host_subgroup_size);
+  };
+  check(PartialWaveFloatMinimum(64), 64, "LocalSize 64 1 1");
+  check(PartialWaveFloatMinimum(64), 32, "LocalSize 32 1 1");
+  check(PartialWaveFloatMinimum(32), 64, "LocalSize 32 1 1");
+  check(PartialWaveFloatMinimum(32), 32, "LocalSize 32 1 1");
+  for (const auto &share : kLaneShares) {
+    check(PartialWaveDataShare(share, 64), 64, "LocalSize 64 1 1");
+    check(PartialWaveDataShare(share, 32), 32, "LocalSize 32 1 1");
+  }
+  check(Wave64PartialMultidimensionalWorkgroup(), 64, "LocalSize 8 3 4");
+  check(Wave64PartialMultidimensionalLaneRead(), 64, "LocalSize 128 1 1");
 }
 
 GraphicsCase GraphicsInterpolationExport() {
@@ -50737,6 +50847,10 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(VectorReadFirstLaneExecMasks(32));
   cases.push_back(VectorReadFirstLaneExecMasks(64));
   for (const auto &op : kWaveReductions) cases.push_back(ComputeWave64Reduction(op));
+  for (const u32 wave_size : {32u, 64u}) {
+    cases.push_back(PartialWaveFloatMinimum(wave_size));
+    for (const auto &share : kLaneShares) cases.push_back(PartialWaveDataShare(share, wave_size));
+  }
   cases.push_back(ComputeWave64Reduction(kWaveMinimum, true));
   AddCase(VectorDppBankMaskPreservesDestination);
   for (const bool row_shift : {false, true})
@@ -58594,8 +58708,18 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--partial-wave-compile") == 0) {
+    CheckPartialWaveWorkgroups();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {
+    CheckPartialWaveWorkgroups();
     VulkanHarness vulkan;
+    for (const u32 wave_size : {32u, 64u}) {
+      RunCase(&vulkan, PartialWaveFloatMinimum(wave_size));
+      for (const auto &share : kLaneShares) RunCase(&vulkan, PartialWaveDataShare(share, wave_size));
+    }
+    RunCase(&vulkan, Wave64PartialMultidimensionalLaneRead());
     for (const auto &op : kWaveReductions) {
       if (op.graphics_name != nullptr) RunGraphicsCase(&vulkan, GraphicsSparseWaveReduction(op));
       RunCase(&vulkan, ComputeWave64Reduction(op));

@@ -12955,6 +12955,137 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckDisabledColorTargetFormat() {
+    constexpr const char *name = "DisabledColorTargetFormat";
+    constexpr uintptr_t base = 0x0000000209400000ull;
+    constexpr uint64_t disabled_target = base + 0x100000;
+    constexpr uint32_t extent = 64;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t allocation_size = 0x200000;
+    EnsureRuntimeContext();
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                allocation_alignment, 0, &direct_offset) == 0,
+            "color target direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                     direct_offset, allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "color target fixed mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    static const auto vertex_code = [] {
+      std::vector<u32> code;
+      AppendVMovLiteral(&code, 1, 0xbf800000u);
+      AppendVMovLiteral(&code, 2, 0x40400000u);
+      code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+      code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+      code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+      code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+      AppendVMovU32(&code, 0, 0);
+      AppendVMovLiteral(&code, 6, 0x3f800000u);
+      code.push_back(EncodeExp0(0x0c, 0xf));
+      code.push_back(EncodeExp1(3, 4, 0, 6));
+      AppendEnd(&code);
+      return code;
+    }();
+    static const auto pixel_code = [] {
+      std::vector<u32> code;
+      AppendVMovLiteral(&code, 0, 0x3f800000u);
+      code.push_back(EncodeExp0(0x01, 0xf, false, false));
+      code.push_back(EncodeExp1(0, 0, 0, 0));
+      code.push_back(EncodeExp0(0x00, 0xf));
+      code.push_back(EncodeExp1(0, 0, 0, 0));
+      AppendEnd(&code);
+      return code;
+    }();
+    static ShaderUserData user_data{};
+    const auto vertex_address = reinterpret_cast<uint64_t>(vertex_code.data());
+    const auto pixel_address = reinterpret_cast<uint64_t>(pixel_code.data());
+    ShaderMapUserData(vertex_address,
+                      {.type = Prospero::ShaderBinaryType::kGs,
+                       .user_data = &user_data,
+                       .code_size_bytes = static_cast<u32>(vertex_code.size() * sizeof(u32))});
+    ShaderMapUserData(pixel_address,
+                      {.type = Prospero::ShaderBinaryType::kPs,
+                       .code_size_bytes = static_cast<u32>(pixel_code.size() * sizeof(u32))});
+
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, extent, extent);
+      registers.SetWindowScissor(0, 0, extent, extent, false);
+      registers.SetGenericScissor(0, 0, extent, extent, false);
+      registers.SetRenderTargetMask(0xff);
+      registers.SetShaderMask(0xff);
+      for (uint32_t slot = 0; slot < 2; ++slot) {
+        registers.SetTargetOutputMode(slot, 9);
+        registers.SetColorAttrib2(slot, {.height = extent - 1, .width = extent - 1});
+        registers.SetColorAttrib3(slot,
+                                  {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+      }
+      registers.SetColorBase(0, {.addr = base});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k8_8_8_8,
+                                 .channel_type = Prospero::ChannelType::kUNorm,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorBase(1, {.addr = disabled_target});
+      registers.SetColorInfo(1, {.format = Prospero::ChannelLayout::kInvalid});
+      user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      shaders.SetEsShaderBase(vertex_address);
+      shaders.SetPsShaderBase(pixel_address);
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &executor = context.GetRenderExecutor();
+
+      Require(name, "draw",
+              RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                                 {.vertex_count = 3, .instance_count = 1}),
+              "a disabled color slot stopped the draw");
+      RenderColorInfo target{};
+      RenderColorInfo disabled{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), disabled,
+                                                         1);
+      Require(name, "target contents",
+              ReadCachedTexel(name, context, target.image_id, {}, {extent, extent, 1}) ==
+                  std::vector<u32>(extent * extent, 0xffffffffu),
+              "the enabled color slot lost the draw");
+      Require(name, "disabled slot",
+              !disabled.image_id && TextureCacheTestAccess::FindImages(context.GetTextureCache(),
+                                                                       disabled_target, 1)
+                                        .empty(),
+              "a color slot with COLOR_INVALID got an image");
+      registers.SetColorControl({.mode = 3});
+      Require(name, "resolve",
+              !RenderExecutorTestAccess::ResolveColorTargets(executor, scheduler.Current()),
+              "a resolve into a disabled color slot was consumed");
+
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+
+    Require(name, "unmap direct backing",
+            LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "color target direct-memory release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckRenderExecutorColorVolumeDiscovery() {
     constexpr const char *name = "RenderExecutorColorVolumeDiscovery";
     constexpr uintptr_t base = 0x0000000203e00000ull;
@@ -59570,6 +59701,11 @@ int main(int argc, char **argv) {
     vulkan.CheckZeroStrideBufferBinding();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--disabled-color-target-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDisabledColorTargetFormat();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--layered-image-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedImageViewCache();
@@ -59884,6 +60020,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
     vulkan.CheckColorResolvePlacedTarget();
+    vulkan.CheckDisabledColorTargetFormat();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();

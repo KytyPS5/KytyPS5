@@ -98,6 +98,10 @@ struct RenderTarget {
 	ColorClearWord0 clear_word0;
 	ColorClearWord1 clear_word1;
 	ColorDccAddr    dcc_addr;
+
+	[[nodiscard]] bool Bound() const {
+		return base.addr != 0 && info.format != Prospero::ChannelLayout::kInvalid;
+	}
 };
 
 struct DepthZInfo {

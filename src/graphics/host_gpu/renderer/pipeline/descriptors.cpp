@@ -772,8 +772,9 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			auto& source = prepared.buffer_sources[metadata.descriptor_index];
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
-			auto size = BufferBindingSize(metadata, descriptor);
-			if (address == 0 || size == 0) {
+			auto       size =
+			    std::min(BufferBindingSize(metadata, descriptor), GuestRange::Available(address));
+			if (size == 0) {
 				source = {};
 				continue;
 			}

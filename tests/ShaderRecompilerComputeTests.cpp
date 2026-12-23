@@ -17402,6 +17402,30 @@ public:
                 "leading sparse page reservation release failed");
       }
 
+      for (const u32 records : {0x100u, UINT32_MAX}) {
+        constexpr uint64_t address = 0xbbd00029df0ull;
+        const auto program = make_buffer_program(ShaderType::Compute, {.read = true});
+        ShaderRecompiler::IR::ResourceSnapshot snapshot;
+        auto &value = snapshot.buffers.emplace_back();
+        value.dword_count = 4;
+        value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32), records};
+        ShaderStageRuntime runtime{&program, &snapshot};
+        PreparedBindings bindings;
+        executor.PrepareBindings(runtime, bindings);
+        std::array<PreparedBindings *, 1> stages{&bindings};
+        executor.FindBuffers(stages);
+        executor.RebindBuffers(bindings);
+        Require(name, "buffer descriptor outside guest memory",
+                !bindings.buffers[0].buffer && bindings.buffer_sources[0].size == 0,
+                "an unmappable buffer descriptor was not bound as null");
+      }
+
+      static_assert(GuestRange::Available(0) == 0 &&
+                    GuestRange::Available(LOWER_ADDRESS_SIZE - 0x10u) == 0x10u &&
+                    GuestRange::Available(LOWER_ADDRESS_SIZE) == 0 &&
+                    GuestRange::Available(LibKernel::Memory::kExtendedMemoryBase +
+                                          LibKernel::Memory::kExtendedMemorySize - 1u) == 1u);
+
       {
         const auto buffer_program = make_buffer_program(ShaderType::Compute, {.read = true});
 

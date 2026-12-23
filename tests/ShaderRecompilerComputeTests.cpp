@@ -57759,13 +57759,15 @@ void CheckPm4Flip() {
           "the flips were not delivered");
 
   // Vblanks while the event is undelivered count in that one event.
+  EventQueue::KernelEqueue vblanks = EventQueue::KERNEL_EQUEUE_INVALID;
   Require(name, "vblank event",
-          VideoOut::VideoOutAddVblankEvent(flips, handle, nullptr) == 0,
+          EventQueue::KernelCreateEqueue(&vblanks, "vblanks") == 0 &&
+              VideoOut::VideoOutAddVblankEvent(vblanks, handle, nullptr) == 0,
           "vblank event registration failed");
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   timeout = 0;
   Require(name, "vblank count",
-          EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0 &&
+          EventQueue::KernelWaitEqueue(vblanks, &event, 1, &count, &timeout) == 0 &&
               VideoOut::VideoOutGetEventCount(&event) >= 2,
           "undelivered vblanks were queued as separate events");
 
@@ -57831,6 +57833,7 @@ void CheckPm4Flip() {
           VideoOut::VideoOutClose(headset) == 0 &&
               VideoOut::VideoOutClose(handle) == 0,
           "video-out close failed");
+  EventQueue::KernelDeleteEqueue(vblanks);
   EventQueue::KernelDeleteEqueue(flips);
   renderer.ShutdownGpu();
   VideoOut::VideoOutShutdown();

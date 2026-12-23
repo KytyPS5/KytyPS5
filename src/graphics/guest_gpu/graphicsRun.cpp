@@ -541,6 +541,7 @@ bool GuestGpu::Process(Submission& submission) {
 	}
 	if (m_flips_since_suspend_point > std::max(flips_before, MaxFlipsPerFrame)) {
 		m_renderer.RunGarbageCollector();
+		cp.BufferFlush();
 	}
 
 	return complete;

@@ -363,6 +363,8 @@ void JobsRunWhenBatchStarts() {
 	      "initialize for two users");
 	result.stream.size_produced = -1;
 	add();
+	Check(AjmFinalize(contexts[0] + 1) == AJM_ERROR_INVALID_CONTEXT,
+	      "finalize accepted an unknown context");
 	AjmFinalize(contexts[0]);
 	f.Start();
 	Check(result.stream.size_produced != -1, "one user's finalize dropped the batch of another");

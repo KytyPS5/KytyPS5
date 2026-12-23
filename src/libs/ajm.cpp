@@ -200,7 +200,7 @@ struct AjmInstanceState {
 	AjmResampler                resampler;
 };
 
-static std::mutex                                     g_ajm_instances_mutex;
+static std::recursive_mutex                           g_ajm_instances_mutex;
 static std::unordered_map<uint32_t, AjmInstanceState> g_ajm_instances;
 
 static bool AjmCodecIsSupported(uint32_t codec) {
@@ -682,6 +682,9 @@ int KYTY_SYSV_ABI AjmInitialize(int64_t reserved, uint32_t* context) {
 int KYTY_SYSV_ABI AjmFinalize(uint32_t context) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 "\n", context);
+	if (context != 1) {
+		return AJM_ERROR_INVALID_CONTEXT;
+	}
 	std::scoped_lock lock(g_ajm_batches_mutex);
 	if (g_ajm_users > 0 && --g_ajm_users == 0) {
 		g_ajm_batches.clear();
@@ -975,8 +978,9 @@ int KYTY_SYSV_ABI AjmBatchJobGetCodecInfo(AjmBatchInfo* info, uint32_t instance,
 	LOGF("\t instance = 0x%08" PRIx32 ", result_size = 0x%016" PRIx64 "\n", instance,
 	     static_cast<uint64_t>(result_size));
 	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "get-codec-info", [=] {
-		AjmDecodeResult decode_result {};
-		AjmDecoder*     decoder = nullptr;
+		std::scoped_lock lock(g_ajm_instances_mutex);
+		AjmDecodeResult  decode_result {};
+		AjmDecoder*      decoder = nullptr;
 		(void)AjmGetInstanceFormat(instance, &decode_result, &decoder);
 		AjmWriteResult(result, result_size, decode_result);
 		AjmWriteCodecInfo(decoder, result, result_size, decode_result);
@@ -1114,7 +1118,8 @@ int KYTY_SYSV_ABI AjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t
 	     static_cast<uint64_t>(data_input_size), reinterpret_cast<uint64_t>(data_output),
 	     static_cast<uint64_t>(data_output_size));
 	return AjmAppendJob(info, AJM_JOB_RUN_SIZE, "run", [=] {
-		auto decode_result =
+		std::scoped_lock lock(g_ajm_instances_mutex);
+		auto             decode_result =
 		    AjmDecodeInstance(instance, data_input, data_input_size, data_output, data_output_size,
 		                      (flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0);
 		AjmDecoder*      decoder = nullptr;
@@ -1134,7 +1139,8 @@ int KYTY_SYSV_ABI AjmBatchJobRunSplit(AjmBatchInfo* info, uint32_t instance, uin
 	const auto inputs  = AjmCopyInput(input_buffers, input_buffers_num);
 	const auto outputs = AjmCopyInput(output_buffers, output_buffers_num);
 	return AjmAppendJob(info, 16 * (input_buffers_num + output_buffers_num) + 32, "run-split", [=] {
-		auto decode_result =
+		std::scoped_lock lock(g_ajm_instances_mutex);
+		auto             decode_result =
 		    AjmDecodeSplitInstance(instance, inputs.data(), inputs.size(), outputs.data(),
 		                           outputs.size(), (flags & AJM_FLAG_RUN_MULTIPLE_FRAMES) != 0);
 		AjmDecoder*      decoder = nullptr;

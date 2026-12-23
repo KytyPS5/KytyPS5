@@ -766,6 +766,7 @@ struct Program: ResourcePlan {
 	uint32_t                      wave_size      = 64;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
+	bool                          whole_wave_workgroup = false;
 	// The first identity removal keeps only the folded U32 constant of the SetScalarRegister.
 	struct ScalarWrite {
 		uint32_t    pc;

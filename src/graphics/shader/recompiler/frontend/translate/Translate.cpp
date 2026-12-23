@@ -988,6 +988,18 @@ void ValidateTranslateOptions(const TranslateOptions& options) {
 	}
 }
 
+bool ReadsOtherLanes(const Decoder::Instruction& inst) {
+	switch (inst.opcode) {
+		case Decoder::Opcode::V_READLANE_B32:
+		case Decoder::Opcode::V_PERMLANE16_B32:
+		case Decoder::Opcode::V_PERMLANEX16_B32:
+		case Decoder::Opcode::DS_SWIZZLE_B32:
+		case Decoder::Opcode::DS_BPERMUTE_B32:
+		case Decoder::Opcode::DS_PERMUTE_B32: return true;
+		default: return inst.src0.dpp || inst.src1.dpp;
+	}
+}
+
 } // namespace
 
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
@@ -1036,7 +1048,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
-	uint32_t vector_limit = 1u;
+	uint32_t vector_limit      = 1u;
+	bool     reads_other_lanes = false;
 	for (const auto& cfg_block: cfg.blocks) {
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			if (index >= decoded.instructions.size()) {
@@ -1048,6 +1061,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				continue;
 			}
 			IncludeInstructionVectorRegisters(instruction, vector_limit);
+			reads_other_lanes |= ReadsOtherLanes(instruction);
 			if (instruction.opcode == Decoder::Opcode::V_WRITELANE_B32) {
 				auto& first = lane_spills[instruction.dst.reg].first;
 				first       = std::min(first, instruction.pc);
@@ -1143,8 +1157,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			total_threads = std::max(workgroup->threads_num[0], 1u) *
 			                std::max(workgroup->threads_num[1], 1u) *
 			                std::max(workgroup->threads_num[2], 1u);
-			if (options.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
-			    total_threads % 64u != 0u) {
+			const bool split_wave =
+			    options.wave_size == 64u && workgroup->host_subgroup_size == 32u;
+			result.whole_wave_workgroup =
+			    total_threads % options.wave_size != 0u && (split_wave || reads_other_lanes);
+			if (result.whole_wave_workgroup) {
 				initial_exec = entry_ir.ULessThan(builtin(IR::StageInputKind::LocalInvocationIndex),
 				                                  IR::U32(IR::Value(total_threads)));
 			}

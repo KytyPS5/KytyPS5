@@ -388,6 +388,9 @@ uint32_t EmitVertexParameterComponentU32(EmitterState& state, const InputBinding
 uint32_t EmitInputComponentU32(EmitterState& state, IR::StageInputKind kind, uint32_t component);
 
 uint32_t EmitLocalInvocationIndex(EmitterState& state);
+inline bool HasLinearWorkgroup(const EmitterState& state) {
+	return state.lane_count == 2 || state.program.whole_wave_workgroup;
+}
 
 uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t ballot, uint32_t lane);
 

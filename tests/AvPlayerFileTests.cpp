@@ -69,6 +69,46 @@ void CheckStream(FileStreamer& stream, const std::vector<uint8_t>& data) {
 	          std::equal(bytes.begin(), bytes.end(), data.begin() + 123), "FFmpeg seeks reset buffered reads");
 }
 
+template <typename Wait, typename Notify>
+void CheckStopWakesWaiter(Wait wait, Notify notify, const char* message) {
+	constexpr unsigned rounds = 20000;
+	constexpr unsigned delays = 400;
+	std::atomic_bool   stop {false};
+	std::atomic_uint   started {0};
+	std::atomic_uint   finished {0};
+	std::thread waiter([&] {
+		for (unsigned round = 1; round <= rounds; ++round) {
+			while (started < round) {
+			}
+			wait(stop);
+			finished = round;
+		}
+	});
+	for (unsigned round = 1; round <= rounds; ++round) {
+		stop    = false;
+		started = round;
+		for (volatile unsigned i = 0; i < round % delays; i = i + 1) {
+		}
+		stop = true;
+		notify();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (finished < round) {
+			Check(std::chrono::steady_clock::now() < deadline, message);
+		}
+	}
+	waiter.join();
+}
+
+void CheckNotifyIsNotLost() {
+	const std::atomic_bool finished {false};
+	PacketQueue            packets(AVPLAYER_DEMUX_BUFFER_MIN);
+	CheckStopWakesWaiter([&](const std::atomic_bool& stop) { packets.WaitPop(stop, finished); },
+	                     [&] { packets.Notify(); }, "stop wakes a packet queue waiter");
+	WorkQueue<int> work;
+	CheckStopWakesWaiter([&](const std::atomic_bool& stop) { work.WaitPop(stop); },
+	                     [&] { work.Notify(); }, "stop wakes a work queue waiter");
+}
+
 struct Callbacks {
 	const std::vector<uint8_t>& data;
 	unsigned opens = 0;
@@ -191,6 +231,7 @@ int main() {
 		Check(archive.Init("/app0/assets/subdir/data.bin"), "open archived stream");
 		CheckStream(archive, payload);
 	}
+	CheckNotifyIsNotLost();
 	Callbacks callbacks {payload};
 	const AvPlayerFileReplacement replacement {&callbacks, Open, Close, Read, Size};
 	{

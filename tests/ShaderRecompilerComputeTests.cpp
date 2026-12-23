@@ -22934,7 +22934,8 @@ public:
             {0, 1, 0, 0, 0}, {9, 1, 0, 7, 5}, {3, 2, 6, 7, 4}, {3, 1, 6, 100, 50}};
         // Auto: empty; vertices 6..8 plus base 1 in the second subgroup.
         const vk::DrawIndirectCommand auto_records[]{{0, 1, 0, 0}, {9, 1, 1, 5}, {3, 2, 7, 4},
-                                                     {3, 3, 7, 2}, {6, 70000, 4, 5u - 69999u}};
+                                                     {3, 3, 7, 2}, {6, 70000, 4, 5u - 69999u},
+                                                     {15, 2, 7u - 12u, 4}};
         std::memcpy(reinterpret_cast<void *>(mesh_indices_address), mesh_indices.data(),
                     sizeof(mesh_indices));
         for (u32 i = 0; i < 4; i++) {
@@ -22948,7 +22949,7 @@ public:
         // Larger than a caching page, so the arguments are cached instead of streamed.
         (void)context.GetBufferCache().ObtainBuffer(
             mesh_indices_address, BufferCache::CACHING_PAGESIZE * 2, false);
-        const std::array<u32, 9 * stride / 4> zeros{};
+        const std::array<u32, 10 * stride / 4> zeros{};
         Require("GpuMeshIndirectDraw", "CPU backing",
                 LibKernel::Memory::TryWriteBacking(mesh_args_address, zeros.data(),
                                                    sizeof(zeros)),
@@ -23027,6 +23028,8 @@ public:
         check("wrapped indexed groups", true, 1, 1, {0, 1});
         set_limits(4, 1, 2);
         check("wrapped instances", false, 6, 1, {0, 1});
+        set_limits(2, 8, 8);
+        check("row ending inside an instance", false, 9, 1, {0, 1});
         set_limits(2, 2, 8);
         check("surplus grid cells", false, 7, 1, {0, 1}, 9, false);
         set_limits(1, 8, 1);

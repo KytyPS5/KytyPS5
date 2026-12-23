@@ -116,11 +116,37 @@ void CheckShutdownWakesPriorityThread(Device& device) {
 		WaitFor(finished, round, "a shutdown returns");
 	}
 }
+
+void CheckPriorityOperationReachesItsThread(Device& device) {
+	CommandScheduler scheduler(device.Context(), device.graphics);
+	scheduler.Begin(device.registers, device.user_config, device.shaders);
+	std::atomic<int> queued {0};
+	std::atomic<int> ran {0};
+	std::atomic<int> returned {0};
+	std::jthread     waiter([&] {
+        for (int round = 1; round <= Rounds; round++) {
+            while (queued.load() != round) {
+            }
+            Spin(round % DelaySteps);
+            scheduler.WaitPriorityOperations(scheduler.CurrentTick());
+            returned = round;
+        }
+    });
+	for (int round = 1; round <= Rounds; round++) {
+		Spin(DelaySteps);
+		queued = round;
+		Spin(DelaySteps / 2);
+		scheduler.DeferPriorityOperation([&ran, round] { ran = round; });
+		WaitFor(ran, round, "a priority operation runs");
+		WaitFor(returned, round, "a waiter of a priority operation returns");
+	}
+}
 } // namespace
 
 int main() {
 	InstallFakeDevice();
 	Device device;
 	CheckShutdownWakesPriorityThread(device);
+	CheckPriorityOperationReachesItsThread(device);
 	std::puts("Command scheduler tests passed");
 }

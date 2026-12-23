@@ -208,7 +208,7 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 		queue.push({std::move(operation), CurrentTick()});
 		lock.unlock();
 		if (priority) {
-			m_operation_available.notify_one();
+			m_operation_available.notify_all();
 		}
 		return;
 	}

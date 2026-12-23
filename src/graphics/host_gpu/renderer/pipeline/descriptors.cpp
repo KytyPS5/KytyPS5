@@ -772,8 +772,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			auto& source = prepared.buffer_sources[metadata.descriptor_index];
 			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
-			auto       size =
-			    std::min(BufferBindingSize(metadata, descriptor), GuestRange::Available(address));
+			const auto requested = BufferBindingSize(metadata, descriptor);
+			auto       size      = std::min(requested, GuestRange::Available(address));
 			if (size == 0) {
 				source = {};
 				continue;
@@ -799,7 +799,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				    (graphics.StorageMinAlignment() - 1);
 				size = Libs::LibKernel::Memory::ClampRangeSize(
 				    address, std::min({size, uint64_t {256} * 1024 * 1024, limit}));
-			} else if (size >= (uint64_t {1} << 30u)) {
+			} else if (requested >= (uint64_t {1} << 30u)) {
 				//  PPSA18026
 				// Finite descriptors can span sparse PRT holes; oversized pool windows are mapped
 				// in pieces, so they end at their last committed range.

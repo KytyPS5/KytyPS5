@@ -133,20 +133,9 @@ vk::Sampler SamplerCache::GetSampler(const ShaderSamplerResource& r, bool intege
 	sampler_info.minLod                  = min_lod;
 	sampler_info.maxLod                  = max_lod;
 	sampler_info.borderColor             = border;
-	sampler_info.unnormalizedCoordinates = (r.ForceUnormCoords() ? VK_TRUE : VK_FALSE);
-
-	if (r.ForceUnormCoords()) {
-		sampler_info.addressModeU     = vk::SamplerAddressMode::eClampToEdge;
-		sampler_info.addressModeV     = vk::SamplerAddressMode::eClampToEdge;
-		sampler_info.addressModeW     = vk::SamplerAddressMode::eClampToEdge;
-		sampler_info.mipmapMode       = vk::SamplerMipmapMode::eNearest;
-		sampler_info.minLod           = 0.0f;
-		sampler_info.maxLod           = 0.0f;
-		sampler_info.anisotropyEnable = VK_FALSE;
-		sampler_info.maxAnisotropy    = 1.0f;
-		sampler_info.compareEnable    = VK_FALSE;
-		sampler_info.mipLodBias       = 0.0f;
-	}
+	// Shaders divide unnormalized coordinates by the size of the level they sample: host samplers
+	// that take them reach only the first level.
+	sampler_info.unnormalizedCoordinates = VK_FALSE;
 
 	// FILTER_MODE 0-2 equal VkSamplerReductionMode; 3 is undefined, compare samplers average.
 	vk::SamplerReductionModeCreateInfo reduction {};

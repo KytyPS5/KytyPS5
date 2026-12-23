@@ -1839,6 +1839,8 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				if (!evaluate(source, snapshot.samplers[i])) return false;
 			}
 		}
+		specialization.samplers[i].unnormalized =
+		    (snapshot.samplers[i].dwords[0] & (1u << 15u)) != 0u;
 		if (program.info.samplers[base_index].gather_lod) {
 			const auto control = snapshot.samplers[i].dwords[2];
 			const auto filter = (control >> 26u) & 3u;
@@ -1971,6 +1973,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		samplers[index].indirect_root = source.indirect_root;
 		samplers[index].indirect_mapping_offset = source.indirect_mapping_offset;
 		samplers[index].indirect_search_iterations = source.indirect_search_iterations;
+		samplers[index].unnormalized               = source.unnormalized;
 	}
 	for (uint32_t index = 0; index < samplers.size(); ++index) {
 		const auto root = samplers[index].indirect_root;

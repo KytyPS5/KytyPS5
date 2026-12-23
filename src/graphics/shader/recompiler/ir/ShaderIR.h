@@ -215,6 +215,7 @@ struct SamplerResource {
 	bool     depth_compare         = false;
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
+	bool                  unnormalized = false; // Coordinates are texels of the level sampled.
 
 	bool operator==(const SamplerResource& other) const = default;
 };

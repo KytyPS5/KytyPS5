@@ -849,7 +849,6 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		}
 	}
 
-	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
 		if (!indexed) {
@@ -866,9 +865,13 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
 		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
 		                         args.firstInstance, args.firstIndex, i);
-		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),
-		                                     .index_addr  = IndexAddress(args.firstIndex),
-		                                     .instance_count      = args.instanceCount,
+		const auto available =
+		    m_index_buffer_size != 0
+		        ? m_index_buffer_size - std::min(args.firstIndex, m_index_buffer_size)
+		        : UINT32_MAX;
+		executor.DrawIndex(CurrentBuffer(), {.index_count    = std::min(args.indexCount, available),
+		                                     .index_addr     = IndexAddress(args.firstIndex),
+		                                     .instance_count = args.instanceCount,
 		                                     .index_type_and_size = m_index_type_and_size,
 		                                     .base_vertex         = args.vertexOffset,
 		                                     .first_instance      = args.firstInstance,

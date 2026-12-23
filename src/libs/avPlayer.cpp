@@ -68,6 +68,7 @@ constexpr int32_t  AVPLAYER_TRICK_SPEED_MAX        = 3200;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_DEFAULT   = 4 * 1024 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MIN       = 128 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MAX       = 32 * 1024 * 1024;
+constexpr uint32_t AVPLAYER_DEMUX_STARVED_MAX      = 256 * 1024 * 1024;
 constexpr int      AVPLAYER_AUDIO_BUFFERS          = 8;
 
 enum AvPlayerUriType : uint32_t { AvPlayerUriTypeSource = 0 };
@@ -413,15 +414,24 @@ struct DemuxPacket {
 	uint64_t timestamp_offset = 0;
 };
 
+struct PacketMonitor {
+	std::mutex              mutex;
+	std::condition_variable available;
+};
+
 class PacketQueue {
 public:
-	explicit PacketQueue(size_t byte_capacity): capacity(byte_capacity) {}
-	bool Push(DemuxPacket value, const std::atomic_bool& stop) {
+	PacketQueue(PacketMonitor& shared_monitor, size_t byte_capacity)
+	    : mutex(shared_monitor.mutex), available(shared_monitor.available),
+	      capacity(byte_capacity) {}
+	bool Push(DemuxPacket value, const PacketQueue* other, const std::atomic_bool& stop) {
 		const auto size =
 		    value.packet == nullptr ? 0u : static_cast<size_t>(std::max(value.packet->size, 0));
 		std::unique_lock lock(mutex);
 		available.wait(lock, [&] {
-			return stop || bytes + size <= capacity || (queue.empty() && bytes == 0);
+			const bool   other_starves = other != nullptr && other->queue.empty();
+			const size_t limit         = other_starves ? AVPLAYER_DEMUX_STARVED_MAX : capacity;
+			return stop || bytes + size <= limit || (queue.empty() && bytes == 0);
 		});
 		if (stop) {
 			return false;
@@ -455,11 +465,11 @@ public:
 	void Notify() { available.notify_all(); }
 
 private:
-	std::mutex              mutex;
-	std::condition_variable available;
-	std::deque<DemuxPacket> queue;
-	size_t                  bytes    = 0;
-	size_t                  capacity = 0;
+	std::mutex&              mutex;
+	std::condition_variable& available;
+	std::deque<DemuxPacket>  queue;
+	size_t                   bytes    = 0;
+	size_t                   capacity = 0;
 };
 
 class GuestBuffer {
@@ -681,9 +691,11 @@ public:
 	      max_video_buffers(std::clamp(video_buffers <= 0 ? 2 : video_buffers, 2, 16)),
 	      use_vdec2(vdec2),
 	      video_packets(
+	          packet_monitor,
 	          std::clamp(demux_buffer_size == 0 ? AVPLAYER_DEMUX_BUFFER_DEFAULT : demux_buffer_size,
 	                     AVPLAYER_DEMUX_BUFFER_MIN, AVPLAYER_DEMUX_BUFFER_MAX)),
 	      audio_packets(
+	          packet_monitor,
 	          std::clamp(demux_buffer_size == 0 ? AVPLAYER_DEMUX_BUFFER_DEFAULT : demux_buffer_size,
 	                     AVPLAYER_DEMUX_BUFFER_MIN, AVPLAYER_DEMUX_BUFFER_MAX)) {}
 	~Source() { Close(); }
@@ -1274,6 +1286,14 @@ private:
 				loop_period = std::max(loop_period, Duration(fmt->streams[audio_id.value()]));
 			}
 		}
+		const auto push_video = [&](Packet packet) {
+			return video_packets.Push({std::move(packet), video_offset},
+			                          audio_id ? &audio_packets : nullptr, worker_stop);
+		};
+		const auto push_audio = [&](Packet packet) {
+			return audio_packets.Push({std::move(packet), audio_offset},
+			                          video_id ? &video_packets : nullptr, worker_stop);
+		};
 		while (!worker_stop) {
 			Packet packet(av_packet_alloc());
 			if (packet == nullptr) {
@@ -1285,8 +1305,7 @@ private:
 				if (result == AVERROR_EOF && loop) {
 					video_offset += loop_period;
 					audio_offset += loop_period;
-					if ((video_id && !video_packets.Push({nullptr, video_offset}, worker_stop)) ||
-					    (audio_id && !audio_packets.Push({nullptr, audio_offset}, worker_stop))) {
+					if ((video_id && !push_video(nullptr)) || (audio_id && !push_audio(nullptr))) {
 						break;
 					}
 					int stream = video_id.value_or(audio_id.value_or(-1));
@@ -1302,11 +1321,11 @@ private:
 				break;
 			}
 			if (video_id && packet->stream_index == video_id.value()) {
-				if (!video_packets.Push({std::move(packet), video_offset}, worker_stop)) {
+				if (!push_video(std::move(packet))) {
 					break;
 				}
 			} else if (audio_id && packet->stream_index == audio_id.value()) {
-				if (!audio_packets.Push({std::move(packet), audio_offset}, worker_stop)) {
+				if (!push_audio(std::move(packet))) {
 					break;
 				}
 			}
@@ -1663,6 +1682,7 @@ private:
 	int                                      sws_src_format = AV_PIX_FMT_NONE;
 	std::optional<int>                       video_id;
 	std::optional<int>                       audio_id;
+	PacketMonitor                            packet_monitor;
 	PacketQueue                              video_packets;
 	PacketQueue                              audio_packets;
 	WorkQueue<std::unique_ptr<GuestBuffer>>  video_buffers;

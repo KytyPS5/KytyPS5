@@ -112,7 +112,9 @@ void KYTY_SYSV_ABI Deallocate(void* object, void* data) {
 	::operator delete(data, std::align_val_t(0x100));
 }
 
-void CheckVideoReadAhead(const std::filesystem::path& root) {
+constexpr unsigned FILM_FRAMES = 90;
+
+std::array<uint8_t, 50> VideoFrame(unsigned index) {
 	// A 16x16 red MPEG-4 intra frame at 30 Hz; repeat it with increasing VOP times.
 	std::array<uint8_t, 50> frame {
 	    0x00, 0x00, 0x01, 0xb0, 0x01, 0x00, 0x00, 0x01, 0xb5, 0x89,
@@ -120,12 +122,17 @@ void CheckVideoReadAhead(const std::filesystem::path& root) {
 	    0xc4, 0x8d, 0x88, 0x00, 0xf5, 0x00, 0x84, 0x02, 0x14, 0x63,
 	    0x00, 0x00, 0x01, 0xb3, 0x00, 0x10, 0x07, 0x00, 0x00, 0x01,
 	    0xb6, 0x10, 0x60, 0x51, 0x85, 0x06, 0xd8, 0x2c, 0x81, 0xe0};
+	frame[41] = static_cast<uint8_t>(0x10 + index / 2);
+	frame[42] = index % 2 == 0 ? 0x60 : 0xe0;
+	return frame;
+}
+
+void CheckVideoReadAhead(const std::filesystem::path& root) {
 	{
 		Common::File output;
 		Check(output.Create(root / "movie.m4v"), "create video fixture");
 		for (unsigned i = 0; i < 24; ++i) {
-			frame[41] = static_cast<uint8_t>(0x10 + i / 2);
-			frame[42] = i % 2 == 0 ? 0x60 : 0xe0;
+			const auto frame = VideoFrame(i);
 			output.Write(frame.data(), frame.size());
 		}
 	}
@@ -162,6 +169,152 @@ void CheckVideoReadAhead(const std::filesystem::path& root) {
 	      "restart preserves output until the next successful video get");
 	Check(source.Stop() == 0 && memory.allocations == memory.deallocations,
 	      "stop releases all video buffers");
+}
+
+void WriteFilm(const std::filesystem::path& path) {
+	constexpr uint32_t frame_bytes = 8192;
+	constexpr uint32_t sound_bytes = 48000 / 30 * 2;
+	std::vector<uint8_t> film;
+	const auto text = [&](const char* value) { film.insert(film.end(), value, value + 4); };
+	const auto numbers = [&](std::initializer_list<uint32_t> values, int bytes) {
+		for (const auto value: values) {
+			for (int i = 0; i < bytes; ++i) {
+				film.push_back(static_cast<uint8_t>(value >> (8 * i)));
+			}
+		}
+	};
+	const auto chunk = [&](const char* name, const auto& body) {
+		text(name);
+		const auto start = film.size();
+		numbers({0}, 4);
+		body();
+		const auto size = static_cast<uint32_t>(film.size() - start - 4);
+		for (int i = 0; i < 4; ++i) {
+			film[start + i] = static_cast<uint8_t>(size >> (8 * i));
+		}
+	};
+	chunk("RIFF", [&] {
+		text("AVI ");
+		chunk("LIST", [&] {
+			text("hdrl");
+			chunk("avih", [&] {
+				numbers({33333, 0, 0, 0, FILM_FRAMES, 0, 2, 0, 16, 16, 0, 0, 0, 0}, 4);
+			});
+			chunk("LIST", [&] {
+				text("strl");
+				chunk("strh", [&] {
+					text("vids");
+					text("FMP4");
+					numbers({0, 0, 0, 1, 30, 0, FILM_FRAMES, frame_bytes, 0, 0, 0, 0}, 4);
+				});
+				chunk("strf", [&] {
+					numbers({40, 16, 16}, 4);
+					numbers({1, 24}, 2);
+					text("FMP4");
+					numbers({768, 0, 0, 0, 0}, 4);
+				});
+			});
+			chunk("LIST", [&] {
+				text("strl");
+				chunk("strh", [&] {
+					text("auds");
+					numbers({0, 0, 0, 0, 2, 96000, 0, FILM_FRAMES * sound_bytes / 2, sound_bytes, 0,
+					         2, 0, 0}, 4);
+				});
+				chunk("strf", [&] {
+					numbers({1, 1}, 2);
+					numbers({48000, 96000}, 4);
+					numbers({2, 16}, 2);
+				});
+			});
+		});
+		chunk("LIST", [&] {
+			text("movi");
+			for (unsigned i = 0; i < FILM_FRAMES; ++i) {
+				chunk("00dc", [&] {
+					const auto frame = VideoFrame(0);
+					film.insert(film.end(), frame.begin(), frame.end());
+					film.resize(film.size() + frame_bytes - frame.size());
+				});
+				chunk("01wb", [&] { film.resize(film.size() + sound_bytes); });
+			}
+		});
+	});
+	Common::File output;
+	Check(output.Create(path), "create film fixture");
+	output.Write(film.data(), static_cast<uint32_t>(film.size()));
+}
+
+template <typename Info>
+void TakeWholeStream(Source& source, bool (Source::*take)(Info*), const char* message) {
+	constexpr uint64_t last_ms = (FILM_FRAMES - 1) * 1000 / 30;
+	Info info {};
+	do {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!(source.*take)(&info)) {
+			Check(std::chrono::steady_clock::now() < deadline, message);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	} while (info.time_stamp < last_ms);
+}
+
+void CheckStreamsAreIndependent(const std::filesystem::path& root) {
+	WriteFilm(root / "film.avi");
+	VideoMemory memory;
+	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	const auto open = [&](Source& source) {
+		Check(source.Init("/app0/film.avi", AvPlayerSourceFileMp4) == 0, "open film fixture");
+		source.SetSync(1);
+		Check(source.Start() == 0, "start film workers");
+	};
+	{
+		Source source(allocator, {}, {}, 6, false, AVPLAYER_DEMUX_BUFFER_MIN);
+		open(source);
+		TakeWholeStream(source, &Source::Audio, "sound arrives while no picture is taken");
+		TakeWholeStream(source, &Source::Video, "the pictures arrive after the sound");
+	}
+	{
+		Source source(allocator, {}, {}, 6, false, AVPLAYER_DEMUX_BUFFER_MIN);
+		open(source);
+		TakeWholeStream(source, &Source::Video, "pictures arrive while no sound is taken");
+		TakeWholeStream(source, &Source::Audio, "the sound arrives after the pictures");
+	}
+}
+
+void CheckPacketLimits() {
+	constexpr int packet_bytes = 1000;
+	const auto packet = [](int size) {
+		Packet value(av_packet_alloc());
+		value->size = size;
+		return DemuxPacket {std::move(value)};
+	};
+	std::atomic_bool stop     = false;
+	std::atomic_bool finished = false;
+	PacketMonitor monitor;
+	PacketQueue   video(monitor, packet_bytes);
+	PacketQueue   audio(monitor, packet_bytes);
+	Check(audio.Push(packet(1), &video, stop) && video.Push(packet(packet_bytes), &audio, stop),
+	      "fill the video queue");
+	const auto push_in_thread = [&](int size, std::atomic_bool& pushed) {
+		return std::thread([&, size] { pushed = video.Push(packet(size), &audio, stop); });
+	};
+	const auto stays_blocked = [](const std::atomic_bool& pushed) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		return !pushed;
+	};
+	std::atomic_bool second = false;
+	auto             thread = push_in_thread(packet_bytes, second);
+	Check(stays_blocked(second), "a full queue waits while the other stream has packets");
+	Check(audio.WaitPop(stop, finished).has_value(), "drain the other stream");
+	thread.join();
+	Check(second, "a full queue grows once the other stream is empty");
+	std::atomic_bool third = false;
+	thread = push_in_thread(AVPLAYER_DEMUX_STARVED_MAX, third);
+	Check(stays_blocked(third), "a starved stream does not lift the upper limit");
+	stop = true;
+	video.Notify();
+	thread.join();
+	Check(!third, "stop ends the wait");
 }
 }
 
@@ -210,6 +363,8 @@ int main() {
 	}
 	content_root = root;
 	CheckVideoReadAhead(root);
+	CheckStreamsAreIndependent(root);
+	CheckPacketLimits();
 	std::error_code error;
 	std::filesystem::remove_all(root, error);
 	Check(!error, "release all archive handles");

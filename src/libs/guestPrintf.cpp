@@ -14,8 +14,10 @@
 #include "common/stringUtils.h"
 #include "libs/vaContext.h"
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace Libs {
@@ -773,8 +775,11 @@ static int kyty_printf_internal(bool sn, char* sn_s, size_t sn_n, const char* fo
 	out(static_cast<char>(0), &buffer, idx < maxlen ? idx : maxlen - 1U, maxlen);
 
 	if (sn) {
-		int s = snprintf(sn_s, sn_n, "%s", buffer.data());
-		EXIT_NOT_IMPLEMENTED(static_cast<size_t>(s) >= sn_n);
+		if (sn_n != 0) {
+			const auto copied = std::min(idx, sn_n - 1U);
+			std::memcpy(sn_s, buffer.data(), copied);
+			sn_s[copied] = '\0';
+		}
 	} else {
 		LOGF_COLOR(Log::Color::BrightMagenta, "%s", buffer.data());
 	}

@@ -688,7 +688,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		    target_export_mapping {};
 		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 			const auto& rt = context.GetRenderTarget(slot);
-			if ((color_output_mask & (1u << slot)) != 0 && rt.base.addr != 0) {
+			if ((color_output_mask & (1u << slot)) != 0 && rt.Bound()) {
 				target_export_mapping[slot] =
 				    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
 				                                 rt.info.channel_order)
@@ -702,7 +702,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
 			const auto& rt = context.GetRenderTarget(slot);
 			const auto target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
-			if (rt.base.addr == 0 || target_mask == 0u) continue;
+			if (!rt.Bound() || target_mask == 0u) continue;
 			if (rt.info.channel_type == Prospero::ChannelType::kUInt) {
 				pixel_info.target_uint_mask |= 1u << export_index;
 			} else if (rt.info.channel_type == Prospero::ChannelType::kSInt) {

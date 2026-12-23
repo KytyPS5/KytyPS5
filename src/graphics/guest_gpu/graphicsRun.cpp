@@ -514,7 +514,8 @@ bool GuestGpu::Process(Submission& submission) {
 	auto& cp = GetProcessor(submission.queue_id);
 
 	cp.BufferInit();
-	bool complete = true;
+	bool       complete     = true;
+	const auto flips_before = m_flips_since_suspend_point;
 
 	switch (submission.type) {
 		case SubmissionType::Commands:
@@ -530,12 +531,16 @@ bool GuestGpu::Process(Submission& submission) {
 		case SubmissionType::SuspendPoint:
 			// Age caches at the frame boundary, not once per command list.
 			m_renderer.RunGarbageCollector();
+			m_flips_since_suspend_point = 0;
 			cp.BufferFlush();
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
 			m_suspend_point_ready.release();
 			break;
+	}
+	if (m_flips_since_suspend_point > std::max(flips_before, MaxFlipsPerFrame)) {
+		m_renderer.RunGarbageCollector();
 	}
 
 	return complete;
@@ -1080,6 +1085,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 	m_renderer.GetOcclusionQueries().Publish();
+	m_renderer.GetGpu().m_flips_since_suspend_point++;
 
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
@@ -1089,6 +1095,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	m_renderer.GetGpu().m_flips_since_suspend_point++;
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(

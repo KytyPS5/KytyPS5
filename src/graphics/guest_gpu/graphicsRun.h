@@ -50,6 +50,7 @@ private:
 	static constexpr uint32_t ComputeQueueCount    = ComputePipeCount * QueuesPerComputePipe;
 	static constexpr uint32_t ComputeQueueBase     = 0x20;
 	static constexpr uint32_t QueueCount           = 1 + ComputeQueueCount;
+	static constexpr uint32_t MaxFlipsPerFrame     = 4;
 
 	enum class SubmissionType { Commands, FlipPreparation, SuspendPoint };
 
@@ -88,6 +89,7 @@ private:
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
 
 	std::atomic_int m_done_num = 0;
+	uint32_t        m_flips_since_suspend_point = 0;
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;

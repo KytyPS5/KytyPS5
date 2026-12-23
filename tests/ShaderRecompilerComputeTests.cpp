@@ -57726,6 +57726,38 @@ void CheckPm4Flip() {
               flipped_arg == compute_arg,
           "the compute flip packet is not the native one or did not flip");
 
+  const auto cache_ticks = [&](uint32_t frames, uint32_t flips_per_frame,
+                               bool suspend) {
+    const auto tick = [&] {
+      uint64_t value = 0;
+      gpu.WaitForIdle();
+      gpu.SendCommandSync([&] {
+        value = TextureCacheTestAccess::GcTick(renderer.GetTextureCache());
+      });
+      return value;
+    };
+    const auto first = tick();
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+      for (uint32_t i = 0; i < flips_per_frame; ++i) {
+        gpu.Submit(std::span<const uint32_t>(begin, 64));
+      }
+      if (suspend) {
+        gpu.SuspendPoint();
+      }
+    }
+    return tick() - first;
+  };
+  Require(name, "cache age with suspend points",
+          cache_ticks(1, 1, true) == 1 && cache_ticks(8, 2, true) == 8,
+          "flips between suspend points aged the caches");
+  Require(name, "cache age without suspend points",
+          cache_ticks(16, 1, false) >= 8,
+          "flips without suspend points did not age the caches");
+  timeout = 2'000'000;
+  Require(name, "cache age flips",
+          EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0,
+          "the flips were not delivered");
+
   // Vblanks while the event is undelivered count in that one event.
   Require(name, "vblank event",
           VideoOut::VideoOutAddVblankEvent(flips, handle, nullptr) == 0,

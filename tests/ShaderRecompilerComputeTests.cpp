@@ -22685,10 +22685,15 @@ public:
                   "the packet's instance count, index buffer or index count was misread");
         }
 
-        const vk::DrawIndexedIndirectCommand record{3, 2, 3, 0, 0};
+        const vk::DrawIndexedIndirectCommand record{4, 2, 3, 0, 0};
         processor.SetDrawIndirectArgsBaseAddress(reinterpret_cast<uint64_t>(&record));
         processor.SetIndexBaseAddress(index_address - record.firstIndex * sizeof(u32));
-        for (const u32 index_buffer_size : {6u, 3u}) {
+        for (const auto [primitive, index_buffer_size, covered] :
+             {std::tuple{Prospero::PrimitiveType::kTriList, 6u, true},
+              std::tuple{Prospero::PrimitiveType::kTriList, 3u, false},
+              std::tuple{Prospero::PrimitiveType::kQuadListLegacy, 6u, false},
+              std::tuple{Prospero::PrimitiveType::kTriList, 0u, true}}) {
+          user_config.SetPrimitiveType(primitive);
           processor.SetIndexBufferSize(index_buffer_size);
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
@@ -22703,7 +22708,7 @@ public:
                                               {}, {extent, extent, 1});
           const bool drawn = std::ranges::any_of(pixels, [](u32 word) { return word != 0; });
           Require("DrawIndexIndirect", "first index and index buffer size",
-                  complete && drawn == (index_buffer_size == 6),
+                  complete && drawn == covered,
                   "a record's index range did not end at the index buffer size");
         }
       }

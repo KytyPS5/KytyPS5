@@ -49,6 +49,8 @@ struct NpWebApi2Request {
 	size_t      read_offset = 0;
 };
 
+static std::mutex g_np_webapi2_request_mutex;
+
 static std::map<int64_t, NpWebApi2Request>& NpWebApi2Requests() {
 	static std::map<int64_t, NpWebApi2Request> requests;
 	return requests;
@@ -136,6 +138,7 @@ static int KYTY_SYSV_ABI NpWebApi2CreateRequest(int user_context_id, const char*
 	static int64_t next_request_id = 1000;
 
 	if (request_id != nullptr) {
+		std::lock_guard lock(g_np_webapi2_request_mutex);
 		*request_id = next_request_id++;
 		NpWebApi2Request request {};
 		request.api_group                = (api_group != nullptr ? api_group : "");
@@ -152,6 +155,7 @@ static int KYTY_SYSV_ABI NpWebApi2AbortRequest(int64_t request_id) {
 
 	LOGF("\t request_id = %" PRIi64 "\n", request_id);
 
+	std::lock_guard lock(g_np_webapi2_request_mutex);
 	return (NpWebApi2Requests().find(request_id) == NpWebApi2Requests().end()
 	            ? NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND
 	            : 0);
@@ -168,6 +172,7 @@ NpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size,
 	LOGF("\t response_info_option = 0x%016" PRIx64 "\n",
 	     reinterpret_cast<uint64_t>(response_info_option));
 
+	std::lock_guard lock(g_np_webapi2_request_mutex);
 	auto request = NpWebApi2Requests().find(request_id);
 	if (request == NpWebApi2Requests().end()) {
 		return NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
@@ -199,6 +204,7 @@ static int KYTY_SYSV_ABI NpWebApi2ReadData(int64_t request_id, void* data, size_
 		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
 	}
 
+	std::lock_guard lock(g_np_webapi2_request_mutex);
 	auto request = NpWebApi2Requests().find(request_id);
 	if (request == NpWebApi2Requests().end()) {
 		return NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
@@ -219,6 +225,7 @@ static int KYTY_SYSV_ABI NpWebApi2DeleteRequest(int64_t request_id) {
 
 	LOGF("\t request_id = %" PRIi64 "\n", request_id);
 
+	std::lock_guard lock(g_np_webapi2_request_mutex);
 	NpWebApi2Requests().erase(request_id);
 
 	return 0;
@@ -247,6 +254,7 @@ static int KYTY_SYSV_ABI NpWebApi2GetHttpResponseHeaderValueLength(int64_t     r
 	if (field_name == nullptr || value_length == nullptr) {
 		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
 	}
+	std::lock_guard lock(g_np_webapi2_request_mutex);
 	if (NpWebApi2Requests().find(request_id) == NpWebApi2Requests().end()) {
 		return NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
 	}
@@ -272,6 +280,7 @@ static int KYTY_SYSV_ABI NpWebApi2GetHttpResponseHeaderValue(int64_t     request
 	if (field_name == nullptr || value == nullptr || value_size == 0) {
 		return NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
 	}
+	std::lock_guard lock(g_np_webapi2_request_mutex);
 	if (NpWebApi2Requests().find(request_id) == NpWebApi2Requests().end()) {
 		return NP_WEBAPI2_ERROR_REQUEST_NOT_FOUND;
 	}

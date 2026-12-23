@@ -1225,7 +1225,18 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				return entry_ir.ISub(lhs, minimum(lhs, rhs));
 			};
 			const auto local = builtin(IR::StageInputKind::LocalInvocationIndex);
-			const auto group = builtin(IR::StageInputKind::WorkgroupId, 0);
+			const bool indirect = options.input_info.vertex->indirect_draw;
+			IR::U32    group;
+			IR::U32    instance;
+			if (indirect) {
+				const auto index  = draw(IR::PushData::MeshTaskGroupIndexDword);
+				const auto groups = draw(IR::PushData::MeshTaskInstanceGroupsDword);
+				instance = IR::U32(entry_ir.Emit(IR::ValueOpcode::UDiv32, {index, groups}));
+				group    = entry_ir.ISub(index, entry_ir.IMul(instance, groups));
+			} else {
+				group    = builtin(IR::StageInputKind::WorkgroupId, 0);
+				instance = builtin(IR::StageInputKind::WorkgroupId, 1);
+			}
 			const auto primitive_chunk = mesh.fast_launch ? group :
 			    entry_ir.IMul(group, u32(mesh.primitives_per_group));
 			const auto step  = u32(mesh.InputPrimitiveStep());
@@ -1259,8 +1270,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			// Instance IDs exclude the start instance, which shaders add from user data. An
 			// indirect record's bases reach only the user SGPRs its packet patches; NGG user
 			// SGPRs start at s8.
-			const bool  indirect = options.input_info.vertex->indirect_draw;
-			const auto& offsets  = options.input_info.vertex->indirect_offsets;
+			const auto& offsets = options.input_info.vertex->indirect_offsets;
 			for (const auto [slot, parameter]:
 			     {std::pair {offsets.vertex, 1u},
 			      std::pair {offsets.instance, IR::PushData::MeshDrawDwordCount}}) {
@@ -1274,8 +1284,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			if (mesh.fast_launch) {
 				// Fast launch broadcasts the subgroup's base vertex and instance to every lane.
 				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5), vertex_index(group));
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(6),
-				                      builtin(IR::StageInputKind::WorkgroupId, 1));
+				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(6), instance);
 			} else {
 				// GS adjacency addresses local ES records in LDS. Fans retain the draw's
 				// center in every subgroup; strip winding follows the global primitive.
@@ -1328,8 +1337,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				     entry_ir.IMul(index_bytes, u32(8))}));
 				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 				                      vertex_index(entry_ir.Select(indexed, index, input_vertex)));
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
-				                      builtin(IR::StageInputKind::WorkgroupId, 1));
+				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8), instance);
 			}
 		} else if (options.stage == ShaderType::Local) {
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), active_lane_count());

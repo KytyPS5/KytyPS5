@@ -600,6 +600,8 @@ struct DrawIndexBufferSource {
 	uint32_t    guest_element_size = 0;
 };
 
+constexpr uint32_t RequiredMeshGroupCount = 65535;
+
 // The task shader's inputs for an indirect mesh draw: Params in gpu_mesh_indirect.task.
 struct MeshTaskParams {
 	vk::DeviceAddress records        = 0;
@@ -1140,7 +1142,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    .index_limit    = draw.index_count,
 		    .primitive_size = mesh.InputPrimitiveSize(),
 		    .group_step     = mesh.primitives_per_group * mesh.InputPrimitiveStep(),
-		    .max_groups     = limits.maxMeshWorkGroupCount[0],
+		    .max_groups     = std::min(limits.maxMeshWorkGroupCount[0], RequiredMeshGroupCount),
 		    .max_instances  = limits.maxMeshWorkGroupCount[1],
 		    .max_total      = limits.maxMeshWorkGroupTotalCount,
 		};

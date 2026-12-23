@@ -8403,6 +8403,72 @@ void TestMeshInputAssembly() {
   }
 }
 
+void TestMeshTaskLaunchGrid() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+  struct Case {
+    uint32_t groups, instances;
+  };
+  const Case cases[] = {{65535, 64}, {7, 65535}, {173400, 1}, {65536, 64}, {4194304, 1},
+                        {1, 76426},  {3, 70000}, {5, 3},      {1, 1}};
+  for (const auto &test : cases) {
+    const uint32_t last_group = test.groups - 1u;
+    const uint32_t last_instance = test.instances - 1u;
+    for (const auto &[group, instance] :
+         {std::pair{0u, 0u}, std::pair{last_group, 0u}, std::pair{0u, last_instance},
+          std::pair{last_group / 2u, last_instance / 2u}, std::pair{last_group, last_instance}}) {
+      for (const bool fast_launch : {false, true}) {
+        ShaderVertexInputInfo input{};
+        input.indirect_draw = true;
+        auto &mesh = input.mesh;
+        mesh.input_primitive = static_cast<uint32_t>(Prospero::PrimitiveType::kPointList);
+        mesh.wave_size = 64;
+        mesh.fast_launch = fast_launch;
+        mesh.primitives_per_group = mesh.vertices_per_group = fast_launch ? 1 : 12;
+        mesh.threads_num[0] = 64;
+        mesh.threads_num[1] = mesh.threads_num[2] = 1;
+        Decoder::Program decoded;
+        CFG::Graph graph;
+        CFG::BasicBlock block;
+        block.id = 0;
+        block.terminator.kind = CFG::TerminatorKind::Return;
+        graph.blocks.push_back(std::move(block));
+        graph.entry_block = 0;
+        Frontend::TranslateOptions options{};
+        options.stage = ShaderType::Mesh;
+        options.wave_size = mesh.wave_size;
+        options.user_data_count = 0;
+        options.input_info.vertex = &input;
+        auto program = Frontend::TranslateProgram(decoded, graph, options);
+        std::array<uint32_t, PushData::MeshTaskGroupIndexDword + 1u> payload{};
+        payload[0] = test.groups * mesh.vertices_per_group;
+        payload[PushData::MeshTaskInstanceGroupsDword] = test.groups;
+        payload[PushData::MeshTaskGroupIndexDword] = instance * test.groups + group;
+        for (auto &inst : *program.blocks.front()) {
+          if (inst.GetOpcode() == ValueOpcode::MeshDrawParameter) {
+            inst.ReplaceUsesWith(Value(payload.at(inst.Arg(0).U32())));
+          } else if (inst.GetOpcode() == ValueOpcode::GetBuiltin) {
+            Check(static_cast<StageInputKind>(inst.Arg(0).U32()) != StageInputKind::WorkgroupId,
+                  "an indirect mesh prolog read the host grid's coordinates");
+            inst.ReplaceUsesWith(Value(0u));
+          } else if (inst.GetOpcode() == ValueOpcode::LoadDeviceAddressU32) {
+            inst.ReplaceUsesWith(Value(0u));
+          }
+        }
+        ConstantPropagationPass(program.blocks);
+        std::array<uint32_t, 9> vgprs{};
+        for (const auto &inst : *program.blocks.front()) {
+          if (inst.GetOpcode() == ValueOpcode::SetVectorRegister) {
+            vgprs[RegIndex(inst.Arg(0).VectorRegister())] = inst.Arg(1).Resolve().U32();
+          }
+        }
+        Check(vgprs[5] == group * mesh.vertices_per_group && vgprs[fast_launch ? 6 : 8] == instance,
+              "a wrapped mesh launch changed the record's vertex or instance ID");
+      }
+    }
+  }
+}
+
 void TestNewShaderRecompilerSetpcJumpTable() {
   const uint32_t shader[] = {
       EncodeSop2(0x07, 0, 0, 129), // s_min_u32 s0, s0, 1
@@ -13809,6 +13875,7 @@ int main() {
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();
   TestMeshInputAssembly();
+  TestMeshTaskLaunchGrid();
   TestEmbeddedFetchPreservesSharedScalarLoad();
   TestEmbeddedVertexFormatSwizzle();
   TestNewShaderRecompilerSetpcJumpTable();

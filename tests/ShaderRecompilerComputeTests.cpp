@@ -22933,21 +22933,22 @@ public:
         const vk::DrawIndexedIndirectCommand indexed_records[]{
             {0, 1, 0, 0, 0}, {9, 1, 0, 7, 5}, {3, 2, 6, 7, 4}, {3, 1, 6, 100, 50}};
         // Auto: empty; vertices 6..8 plus base 1 in the second subgroup.
-        const vk::DrawIndirectCommand auto_records[]{{0, 1, 0, 0}, {9, 1, 1, 5}};
+        const vk::DrawIndirectCommand auto_records[]{{0, 1, 0, 0}, {9, 1, 1, 5}, {3, 2, 7, 4},
+                                                     {3, 3, 7, 2}, {6, 70000, 4, 5u - 69999u}};
         std::memcpy(reinterpret_cast<void *>(mesh_indices_address), mesh_indices.data(),
                     sizeof(mesh_indices));
         for (u32 i = 0; i < 4; i++) {
           std::memcpy(reinterpret_cast<void *>(mesh_args_address + i * stride),
                       &indexed_records[i], sizeof(indexed_records[i]));
         }
-        for (u32 i = 0; i < 2; i++) {
+        for (u32 i = 0; i < std::size(auto_records); i++) {
           std::memcpy(reinterpret_cast<void *>(mesh_args_address + (4 + i) * stride),
                       &auto_records[i], sizeof(auto_records[i]));
         }
         // Larger than a caching page, so the arguments are cached instead of streamed.
         (void)context.GetBufferCache().ObtainBuffer(
             mesh_indices_address, BufferCache::CACHING_PAGESIZE * 2, false);
-        const std::array<u32, 6 * stride / 4> zeros{};
+        const std::array<u32, 9 * stride / 4> zeros{};
         Require("GpuMeshIndirectDraw", "CPU backing",
                 LibKernel::Memory::TryWriteBacking(mesh_args_address, zeros.data(),
                                                    sizeof(zeros)),
@@ -23013,6 +23014,24 @@ public:
         check("auto subgroups", false, 4, 2, {0, 1});
         // Index reads stop at INDEX_BUFFER_SIZE: two of the record's three indices remain.
         check("index buffer size", true, 2, 1, {0, 1}, 8, false);
+        check("instances past the host limit", false, 8, 1, {0, 1});
+        auto &mesh_limits = m_runtime_context.mesh_shader_properties;
+        const auto host_mesh_limits = mesh_limits;
+        const auto set_limits = [&](u32 groups, u32 instances, u32 total) {
+          mesh_limits.maxMeshWorkGroupCount[0] = groups;
+          mesh_limits.maxMeshWorkGroupCount[1] = instances;
+          mesh_limits.maxMeshWorkGroupTotalCount = total;
+        };
+        set_limits(1, 8, 8);
+        check("wrapped groups", false, 5, 1, {0, 1});
+        check("wrapped indexed groups", true, 1, 1, {0, 1});
+        set_limits(4, 1, 2);
+        check("wrapped instances", false, 6, 1, {0, 1});
+        set_limits(2, 2, 8);
+        check("surplus grid cells", false, 7, 1, {0, 1}, 9, false);
+        set_limits(1, 8, 1);
+        check("groups past the host total", false, 5, 1, {0, 1}, 9, false);
+        mesh_limits = host_mesh_limits;
         LibKernel::Memory::InstallGpuResources(nullptr);
       }
 

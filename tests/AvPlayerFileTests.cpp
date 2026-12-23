@@ -279,6 +279,7 @@ void CheckStreamsAreIndependent(const std::filesystem::path& root) {
 		TakeWholeStream(source, &Source::Video, "pictures arrive while no sound is taken");
 		TakeWholeStream(source, &Source::Audio, "the sound arrives after the pictures");
 	}
+	Check(memory.allocations == memory.deallocations, "both sources release their buffers");
 }
 
 void CheckPacketLimits() {
@@ -308,13 +309,20 @@ void CheckPacketLimits() {
 	Check(audio.WaitPop(stop, finished).has_value(), "drain the other stream");
 	thread.join();
 	Check(second, "a full queue grows once the other stream is empty");
+	Check(audio.Push(packet(1), &video, stop), "refill the other stream");
 	std::atomic_bool third = false;
-	thread = push_in_thread(AVPLAYER_DEMUX_STARVED_MAX, third);
-	Check(stays_blocked(third), "a starved stream does not lift the upper limit");
+	thread = push_in_thread(1, third);
+	Check(stays_blocked(third), "a grown queue waits again once the other stream has packets");
+	Check(audio.WaitPop(stop, finished).has_value(), "drain the other stream again");
+	thread.join();
+	Check(third, "a grown queue goes on growing while the other stream is empty");
+	std::atomic_bool fourth = false;
+	thread = push_in_thread(AVPLAYER_DEMUX_STARVED_MAX, fourth);
+	Check(stays_blocked(fourth), "a starved stream does not lift the upper limit");
 	stop = true;
 	video.Notify();
 	thread.join();
-	Check(!third, "stop ends the wait");
+	Check(!fourth, "stop ends the wait");
 }
 }
 

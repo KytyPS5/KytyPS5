@@ -484,7 +484,7 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
-	if (state.lane_count == 2) {
+	if (HasLinearWorkgroup(state)) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
 			    return input.kind == IR::StageInputKind::GlobalInvocationId;
@@ -874,8 +874,10 @@ void DefineModule(EmitterState& state) {
 		local_x             = cs->threads_num[0] != 0u ? cs->threads_num[0] : local_x;
 		local_y             = cs->threads_num[1] != 0u ? cs->threads_num[1] : local_y;
 		local_z             = cs->threads_num[2] != 0u ? cs->threads_num[2] : local_z;
-		if (state.lane_count == 2) {
-			local_x = ((local_x * local_y * local_z + 63u) / 64u) * 32u;
+		if (HasLinearWorkgroup(state)) {
+			const auto wave_size = state.program.wave_size;
+			const auto waves     = (local_x * local_y * local_z + wave_size - 1u) / wave_size;
+			local_x              = waves * wave_size / state.lane_count;
 			local_y = local_z = 1u;
 			if (state.program.info.compute_derivatives) {
 				local_y = local_x / 2u;

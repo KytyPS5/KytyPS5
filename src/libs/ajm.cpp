@@ -678,6 +678,8 @@ int KYTY_SYSV_ABI AjmInitialize(int64_t reserved, uint32_t* context) {
 int KYTY_SYSV_ABI AjmFinalize(uint32_t context) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 "\n", context);
+	std::scoped_lock lock(g_ajm_batches_mutex);
+	g_ajm_batches.clear();
 	return OK;
 }
 

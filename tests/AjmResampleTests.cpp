@@ -42,14 +42,21 @@ struct Fixture {
 	~Fixture() { AjmInstanceDestroy(1, instance); }
 
 	AjmBatchInfo* Batch() {
-		batch = {batch_data.data(), 0, batch_data.size(), nullptr, nullptr};
+		Check(AjmBatchInitialize(batch_data.data(), batch_data.size(), &batch) == OK,
+		      "initialize batch");
 		return &batch;
+	}
+
+	void Start() {
+		uint32_t id = 0;
+		Check(AjmBatchStart(1, &batch, 0, nullptr, &id) == OK, "start batch");
 	}
 
 	void Initialize(int32_t expected = OK) {
 		AjmDecOpusInitializeParameters params {channels, 48000, mapping_family};
 		AjmSidebandResult              result {};
 		AjmBatchJobInitialize(Batch(), instance, &params, sizeof(params), &result);
+		Start();
 		Check(result.result == expected, "initialize Opus instance");
 	}
 
@@ -60,6 +67,7 @@ struct Fixture {
 		} else {
 			AjmBatchJobSetResampleParameters(Batch(), instance, ratio, flags, &result);
 		}
+		Start();
 		Check(result.result == OK, "set resampling parameters");
 	}
 
@@ -69,6 +77,7 @@ struct Fixture {
 			AjmSidebandResampleInfo info;
 		} result {};
 		AjmBatchJobGetResampleInfo(Batch(), instance, &result);
+		Start();
 		Check(result.result.result == OK, "get resampling info");
 		return result.info;
 	}
@@ -77,12 +86,14 @@ struct Fixture {
 		AjmSidebandGaplessDecode params {samples, skip, 0};
 		AjmSidebandResult        result {};
 		AjmBatchJobSetGaplessDecode(Batch(), instance, &params, 1, &result);
+		Start();
 		Check(result.result == OK, "set gapless parameters");
 	}
 
 	DecodeResult Decode(const void* input, size_t size, void* output, size_t capacity) {
 		DecodeResult result {};
 		AjmBatchJobDecode(Batch(), instance, input, size, output, capacity, &result);
+		Start();
 		Check((result.result.result & ~(AJM_RESULT_NOT_ENOUGH_ROOM | AJM_RESULT_PARTIAL_INPUT)) ==
 		          0,
 		      "decode returned unexpected error");
@@ -282,9 +293,70 @@ void UnbufferedAndSplit(const std::vector<uint8_t>& packet) {
 	AjmBuffer    output[] {{pcm.data(), 257}, {pcm.data() + 257, 767}};
 	DecodeResult result {};
 	AjmBatchJobDecodeSplit(f.Batch(), f.instance, input, 2, output, 2, &result);
+	f.Start();
 	Check(result.stream.size_produced == 1024 &&
 	          result.stream.size_consumed == static_cast<int>(packet.size()),
 	      "split buffers retain PCM across jobs");
+}
+
+void JobsRunWhenBatchStarts() {
+	const auto                stream = Encode(1, 2);
+	Fixture                   reference;
+	std::array<uint8_t, 3840> expected {};
+	reference.Decode(stream.data(), stream.size(), expected.data(), expected.size());
+
+	Fixture                   f;
+	std::vector<uint8_t>      input(stream.size());
+	std::array<uint8_t, 3840> pcm {};
+	DecodeResult              result {};
+	const size_t              first_packet = 2u + stream[0] + (stream[1] << 8u);
+	const auto                add          = [&] {
+		AjmBuffer buffers[] {{input.data(), first_packet},
+		                     {input.data() + first_packet, input.size() - first_packet},
+		                     {pcm.data(), pcm.size()}};
+		Check(AjmBatchJobDecodeSplit(f.Batch(), f.instance, buffers, 2, buffers + 2, 1, &result) ==
+		          OK,
+		      "add a decode job");
+		std::fill(std::begin(buffers), std::end(buffers), AjmBuffer {});
+	};
+	result.stream.size_produced = -1;
+	add();
+	Check(result.stream.size_produced == -1, "a job ran before its batch started");
+	std::copy(stream.begin(), stream.end(), input.begin());
+	f.Start();
+	Check(result.result.result == OK && result.frames.num_frames == 2 && pcm == expected,
+	      "a job did not decode the input its batch started with");
+
+	pcm.fill(0x5a);
+	const auto kept = pcm;
+	add();
+	f.Batch();
+	f.Start();
+	Check(pcm == kept, "a job outlived the batch it was added to");
+
+	AjmSidebandGaplessDecode set[] {{960, 312, 0}, {480, 100, 0}};
+	AjmSidebandResult        set_result[2] {};
+	struct {
+		AjmSidebandResult        result;
+		AjmSidebandGaplessDecode gapless;
+	} read[2] {};
+	auto* batch = f.Batch();
+	for (int i = 0; i < 2; ++i) {
+		AjmBatchJobSetGaplessDecode(batch, f.instance, &set[i], 1, &set_result[i]);
+		AjmBatchJobGetGaplessDecode(batch, f.instance, &read[i]);
+	}
+	std::fill(std::begin(set), std::end(set), AjmSidebandGaplessDecode {});
+	f.Start();
+	Check(set_result[0].result == OK && set_result[1].result == OK &&
+	          read[0].gapless.total_samples == 960 && read[1].gapless.total_samples == 480,
+	      "the jobs of a batch did not run in the order they were added");
+
+	batch       = f.Batch();
+	batch->size = 1;
+	Check(AjmBatchJobDecode(batch, f.instance, input.data(), input.size(), pcm.data(), pcm.size(),
+	                        &result) == AJM_ERROR_JOB_CREATION,
+	      "a full batch accepted a job");
+	Check(pcm == kept, "a job that did not fit its batch ran");
 }
 
 void FormatChangeRequiresReset() {
@@ -297,6 +369,7 @@ void FormatChangeRequiresReset() {
 	f.Initialize();
 	DecodeResult result {};
 	AjmBatchJobDecode(f.Batch(), f.instance, nullptr, 0, pcm.data(), pcm.size(), &result);
+	f.Start();
 	Check(result.result.result == AJM_RESULT_INVALID_PARAMETER && result.stream.size_produced == 0,
 	      "format change cannot reinterpret retained PCM with a different channel stride");
 	f.Parameters(1, 3);
@@ -466,6 +539,7 @@ int main(int argc, char** argv) {
 	}
 	RatesAndControls(packet);
 	UnbufferedAndSplit(packet);
+	JobsRunWhenBatchStarts();
 	ChunkedRates(Encode(1, 6), 5328, 312);
 	LoopBoundaries();
 	FormatChangeRequiresReset();

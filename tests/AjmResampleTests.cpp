@@ -357,6 +357,20 @@ void JobsRunWhenBatchStarts() {
 	                        &result) == AJM_ERROR_JOB_CREATION,
 	      "a full batch accepted a job");
 	Check(pcm == kept, "a job that did not fit its batch ran");
+
+	uint32_t contexts[2] {};
+	Check(AjmInitialize(0, &contexts[0]) == OK && AjmInitialize(0, &contexts[1]) == OK,
+	      "initialize for two users");
+	result.stream.size_produced = -1;
+	add();
+	AjmFinalize(contexts[0]);
+	f.Start();
+	Check(result.stream.size_produced != -1, "one user's finalize dropped the batch of another");
+	result.stream.size_produced = -1;
+	add();
+	AjmFinalize(contexts[1]);
+	f.Start();
+	Check(result.stream.size_produced == -1, "a job outlived the last finalize");
 }
 
 void FormatChangeRequiresReset() {

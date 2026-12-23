@@ -263,6 +263,7 @@ using AjmJobs = std::map<size_t, std::function<void()>>;
 
 static std::mutex                               g_ajm_batches_mutex;
 static std::unordered_map<const void*, AjmJobs> g_ajm_batches;
+static uint32_t                                 g_ajm_users = 0;
 
 template <typename T>
 static std::vector<T> AjmCopyInput(const T* data, size_t count) {
@@ -672,6 +673,9 @@ int KYTY_SYSV_ABI AjmInitialize(int64_t reserved, uint32_t* context) {
 
 	*context = 1;
 
+	std::scoped_lock lock(g_ajm_batches_mutex);
+	g_ajm_users++;
+
 	return OK;
 }
 
@@ -679,7 +683,9 @@ int KYTY_SYSV_ABI AjmFinalize(uint32_t context) {
 	PRINT_NAME();
 	LOGF("\t context = %" PRIu32 "\n", context);
 	std::scoped_lock lock(g_ajm_batches_mutex);
-	g_ajm_batches.clear();
+	if (g_ajm_users > 0 && --g_ajm_users == 0) {
+		g_ajm_batches.clear();
+	}
 	return OK;
 }
 

@@ -1025,6 +1025,17 @@ void DecodeVop2Sdwa(uint32_t pc, std::span<const uint32_t> code, uint32_t word_i
 	FinalizeVop2Instruction(code, word_index, inst);
 }
 
+bool SelectsVop2DppLaneOfSrc1(Opcode opcode) {
+	switch (opcode) {
+		case Opcode::V_SUBREV_NC_U32:
+		case Opcode::V_SUBREV_CO_CI_U32:
+		case Opcode::V_LSHLREV_B32:
+		case Opcode::V_LSHRREV_B32:
+		case Opcode::V_ASHRREV_I32: return true;
+		default: return false;
+	}
+}
+
 void DecodeVop2Dpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index,
                    uint32_t opcode, uint32_t vdst, uint32_t vsrc1, Instruction& inst) {
 	const auto modifier = code[word_index + 1u];
@@ -1034,8 +1045,11 @@ void DecodeVop2Dpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_in
 	DecodeVectorGpr(vdst, inst.dst);
 	DecodeVectorGpr(vsrc1, inst.src1);
 	DecodeScalarSource(src0 + 256u, pc, inst.src0);
-	ApplyDppModifier(inst.src0, modifier, code[word_index] & 0x1ffu);
-	if (!inst.src0.dpp8) {
+	auto& selected = SelectsVop2DppLaneOfSrc1(inst.opcode) ? inst.src1 : inst.src0;
+	ApplyDppModifier(selected, modifier, code[word_index] & 0x1ffu);
+	if (!selected.dpp8) {
+		inst.src0.negate   = ((modifier >> 20u) & 0x1u) != 0u;
+		inst.src0.absolute = ((modifier >> 21u) & 0x1u) != 0u;
 		inst.src1.negate   = ((modifier >> 22u) & 0x1u) != 0u;
 		inst.src1.absolute = ((modifier >> 23u) & 0x1u) != 0u;
 	}

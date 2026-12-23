@@ -32485,6 +32485,45 @@ TestCase VectorDppRowXmask() {
   return test;
 }
 
+TestCase VectorDppReversedSource1() {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 8, swap_quads = 0x164, dpp16 = 250, dpp8 = 233;
+  constexpr u32 swap_quads_dpp8 = 0x688facu;
+  TestCase test;
+  test.name = "VectorDppReversedSource1";
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 100);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));
+  code.push_back(EncodeVop1(0x37, 2, Vgpr(1)));
+  code.push_back(EncodeSop1(0x04, 106, 193));
+  code.insert(code.end(), {EncodeVop2(0x27, 3, dpp16, 1), EncodeVop2Dpp(0, swap_quads),
+                           EncodeVop2(0x2a, 4, dpp16, 1), EncodeVop2Dpp(0, swap_quads),
+                           EncodeVop2(0x1a, 5, dpp16, 1), EncodeVop2Dpp(0, swap_quads),
+                           EncodeVop2(0x16, 6, dpp16, 1), EncodeVop2Dpp(0, swap_quads),
+                           EncodeVop2(0x18, 7, dpp16, 2), EncodeVop2Dpp(0, swap_quads),
+                           EncodeVop2(0x1a, 8, dpp8, 1), swap_quads_dpp8 << 8u});
+  for (u32 result = 0; result < 6; ++result)
+    AppendStoreVgprAtLaneDwordOffset(&code, 3 + result, 0, result * threads);
+  AppendEnd(&code);
+  test.expected.resize(6 * threads);
+  for (u32 lane = 0; lane < threads; ++lane) {
+    const u32 selected = 100 + (lane ^ 4u);
+    const u32 results[] = {selected - lane, selected - lane - 1u, selected << lane, selected >> lane,
+                           static_cast<u32>(static_cast<int32_t>(~selected) >> lane), selected << lane};
+    for (u32 result = 0; result < 6; ++result)
+      test.expected[result * threads + lane] = results[result];
+  }
+  test.initial.resize(test.expected.size());
+  test.opcodes = {O::V_SUBREV_NC_U32, O::V_SUBREV_CO_CI_U32, O::V_LSHLREV_B32, O::V_LSHRREV_B32,
+                  O::V_ASHRREV_I32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
 TestCase VectorDppRowShare(u32 wave_size) {
   using O = ShaderOpcode;
   constexpr u32 sentinel = 0xaaaaaaaau;
@@ -50730,6 +50769,7 @@ std::vector<TestCase> MakeCases() {
       cases.push_back(VectorDpp8Captured(true, wave_size, fi));
   AddCase(VectorDppQuadPermuteReverse);
   AddCase(VectorDppRowXmask);
+  AddCase(VectorDppReversedSource1);
   cases.push_back(VectorDppRowShare(32));
   cases.push_back(VectorDppRowShare(64));
   cases.push_back(VectorDppMirrorAndRotate(32));
@@ -58607,6 +58647,7 @@ int main(int argc, char **argv) {
         RunCase(&vulkan, VectorDpp8Captured(true, wave_size, fi));
     RunCase(&vulkan, VectorDppQuadPermuteReverse());
     RunCase(&vulkan, VectorDppRowXmask());
+    RunCase(&vulkan, VectorDppReversedSource1());
     RunCase(&vulkan, VectorDppRowShare(32));
     RunCase(&vulkan, VectorDppRowShare(64));
     RunCase(&vulkan, VectorDppMirrorAndRotate(32));

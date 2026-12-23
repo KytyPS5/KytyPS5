@@ -1096,6 +1096,7 @@ int KYTY_SYSV_ABI AjmBatchJobControl(AjmBatchInfo* info, uint32_t instance, uint
 	     static_cast<uint64_t>(sideband_input_size), reinterpret_cast<uint64_t>(sideband_output),
 	     static_cast<uint64_t>(sideband_output_size));
 	return AjmAppendJob(info, AJM_JOB_CONTROL_SIZE, "control", [=] {
+		std::scoped_lock lock(g_ajm_instances_mutex);
 		AjmDecoder*      decoder = nullptr;
 		AjmGaplessState* gapless = nullptr;
 		const auto       decode_result =

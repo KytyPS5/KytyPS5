@@ -1384,33 +1384,27 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                 IR::StageInputKind::BaryCoordSmoothSample);
 			barycentric_pair(ps->ps_perspective_centroid_vgpr,
 			                 IR::StageInputKind::BaryCoordSmoothCentroid);
-			uint32_t reg = ps->ps_system_input_base;
-			if (ps->ps_pos_x) {
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
-				                      builtin(IR::StageInputKind::FragCoord, 0));
-			}
-			if (ps->ps_pos_y) {
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
-				                      builtin(IR::StageInputKind::FragCoord, 1));
-			}
-			if (ps->ps_pos_z) {
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
-				                      builtin(IR::StageInputKind::FragCoord, 2));
-			}
-			if (ps->ps_pos_w) {
+			uint32_t   reg          = ps->ps_system_input_base;
+			uint32_t   unloaded     = ps->ps_unloaded_system_inputs;
+			const auto system_input = [&](bool loaded, const auto& value) {
+				if (loaded) {
+					entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg), value());
+				}
+				reg += loaded || (unloaded & 1u) != 0 ? 1u : 0u;
+				unloaded >>= 1u;
+			};
+			system_input(ps->ps_pos_x, [&] { return builtin(IR::StageInputKind::FragCoord, 0); });
+			system_input(ps->ps_pos_y, [&] { return builtin(IR::StageInputKind::FragCoord, 1); });
+			system_input(ps->ps_pos_z, [&] { return builtin(IR::StageInputKind::FragCoord, 2); });
+			system_input(ps->ps_pos_w, [&] {
 				const auto reciprocal_w = entry_ir.BitCastF32(builtin(IR::StageInputKind::FragCoord, 3));
-				const auto w = IR::F32(entry_ir.Emit(IR::ValueOpcode::FPRecip32, {reciprocal_w}));
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
-				                      entry_ir.BitCastU32(w));
-			}
-			if (ps->ps_front_face) {
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
-				                      builtin(IR::StageInputKind::FrontFacing));
-			}
-			if (ps->ps_ancillary) {
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg),
-				                      builtin(IR::StageInputKind::PackedAncillary));
-			}
+				return entry_ir.BitCastU32(
+				    IR::F32(entry_ir.Emit(IR::ValueOpcode::FPRecip32, {reciprocal_w})));
+			});
+			system_input(ps->ps_front_face,
+			             [&] { return builtin(IR::StageInputKind::FrontFacing); });
+			system_input(ps->ps_ancillary,
+			             [&] { return builtin(IR::StageInputKind::PackedAncillary); });
 		} else if (options.stage == ShaderType::Vertex) {
 			// Vulkan owns primitive assembly; each vertex subgroup is one NGG wave.
 			// ESVertCount describes input vertices, independently of lane ordinals.

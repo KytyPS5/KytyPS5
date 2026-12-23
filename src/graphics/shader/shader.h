@@ -194,6 +194,7 @@ struct ShaderPixelInputInfo {
 	uint32_t                                       wave_size                    = 64;
 	uint8_t                                        float_mode                   = 0xc0;
 	uint32_t                                       ps_system_input_base         = 0;
+	uint32_t                                       ps_unloaded_system_inputs     = 0;
 	uint32_t                                       custom_interpolation_mask    = 0;
 	uint32_t                                       ps_perspective_center_vgpr   = UINT32_MAX;
 	uint32_t                                       ps_perspective_sample_vgpr   = UINT32_MAX;

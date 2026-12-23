@@ -3987,6 +3987,56 @@ void TestPerspectiveSampleInputs() {
   }
 }
 
+ShaderPixelInputInfo PreparePixelInputs(const std::vector<uint32_t> &shader,
+                                        uint32_t enabled, uint32_t addressed) {
+  HW::PixelShaderInfo regs{};
+  regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader.data());
+  ShaderMappedData mapped{};
+  mapped.code_size_bytes = shader.size() * sizeof(uint32_t);
+  ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+  HW::ShaderRegisters sh{};
+  sh.ps_input_ena = enabled;
+  sh.ps_input_addr = addressed;
+  sh.m_cbShaderMask = 0xf;
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  ShaderPixelInputInfo pixel{};
+  (void)PrepareProgram(regs, sh, mappings, pixel);
+  return pixel;
+}
+
+void TestPixelInputAddressLayout() {
+  using namespace ShaderRecompiler::IR;
+  const std::vector<uint32_t> empty = {EncodeSopp(0x01)};
+  const auto documented = PreparePixelInputs(empty, 0x303u, 0x3cfu);
+  Check(documented.ps_perspective_sample_vgpr == 0u &&
+            documented.ps_perspective_center_vgpr == 2u &&
+            documented.ps_perspective_centroid_vgpr == UINT32_MAX &&
+            documented.ps_system_input_base == 12u && documented.ps_pos_x &&
+            documented.ps_pos_y,
+        "SPI_PS_INPUT_ADDR terms without SPI_PS_INPUT_ENA lost their VGPRs");
+  Check(PreparePixelInputs(empty, 0x2u, 0x3u).ps_perspective_center_vgpr == 2u &&
+            PreparePixelInputs(empty, 0x4u, 0x7u).ps_perspective_centroid_vgpr == 4u,
+        "an unloaded perspective pair did not move the pairs after it");
+
+  constexpr uint32_t ancillary_vgpr = 5;
+  const std::vector<uint32_t> shader = {
+      EncodeVop3Word0(0x148, 6),
+      EncodeVop3Word1(ancillary_vgpr + 256, 128 + 16, 128 + 11),
+      EncodeExp0(0x00, 0x1), EncodeExp1(6, 0, 0, 0), EncodeSopp(0x01)};
+  auto pixel = PreparePixelInputs(shader, 0x2102u, 0x3302u);
+  Check(pixel.ps_pos_x && !pixel.ps_pos_y && !pixel.ps_front_face && pixel.ps_ancillary,
+        "an input without SPI_PS_INPUT_ENA was loaded");
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &pixel;
+  const auto result = RecompileForTest(shader, options);
+  Check(ProgramHasInput(result.program, StageInputKind::Layer),
+        "the ancillary VGPR did not follow the unloaded Y and front-face VGPRs");
+  CheckSpirvBinaryValidates(result.spirv);
+  Check(MakeStageStaticKey(pixel) !=
+            MakeStageStaticKey(PreparePixelInputs(shader, 0x2102u, 0x2302u)),
+        "the VGPR layout of unloaded inputs is missing from the shader key");
+}
+
 void TestPsInputCountRegisterDecode() {
   HW::Context context;
   // NUM_INTERP is 3 while bit 14 is an independent control flag that must be
@@ -13867,6 +13917,7 @@ int main() {
   TestVop3F16InterpolationTranslation();
   TestPerspectiveCentroidInputs();
   TestPerspectiveSampleInputs();
+  TestPixelInputAddressLayout();
   TestGraphicsCreateInterpolantMapping();
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();

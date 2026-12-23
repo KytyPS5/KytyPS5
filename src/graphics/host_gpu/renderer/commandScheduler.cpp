@@ -109,7 +109,10 @@ void CommandScheduler::Shutdown() {
 	m_master.Wait(CurrentTick() - 1);
 	PopPendingOperations();
 	DrainPriorityOperations();
-	m_priority_thread.request_stop();
+	{
+		std::lock_guard lock(m_operation_mutex);
+		m_priority_thread.request_stop();
+	}
 	m_operation_available.notify_all();
 	if (m_priority_thread.joinable()) {
 		m_priority_thread.join();

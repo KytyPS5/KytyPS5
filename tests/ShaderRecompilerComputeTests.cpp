@@ -22684,6 +22684,28 @@ public:
                   complete && drawn == (instances != 0),
                   "the packet's instance count, index buffer or index count was misread");
         }
+
+        const vk::DrawIndexedIndirectCommand record{3, 2, 3, 0, 0};
+        processor.SetDrawIndirectArgsBaseAddress(reinterpret_cast<uint64_t>(&record));
+        processor.SetIndexBaseAddress(index_address - record.firstIndex * sizeof(u32));
+        for (const u32 index_buffer_size : {6u, 3u}) {
+          processor.SetIndexBufferSize(index_buffer_size);
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          const std::array<uint32_t, 5> packet{
+              KYTY_PM4(5, Pm4::IT_DRAW_INDEX_INDIRECT, 0), 0,
+              Pm4::SH_NOP | ((Pm4::SPI_SHADER_USER_DATA_GS_0 + 15u) << 16u),
+              Pm4::SH_NOP | (1u << 28u), 0};
+          Pm4Execution execution;
+          const bool complete =
+              processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+          const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                              {}, {extent, extent, 1});
+          const bool drawn = std::ranges::any_of(pixels, [](u32 word) { return word != 0; });
+          Require("DrawIndexIndirect", "first index and index buffer size",
+                  complete && drawn == (index_buffer_size == 6),
+                  "a record's index range did not end at the index buffer size");
+        }
       }
 
       // Indirect records come from the GPU copy; the CPU backing holds zeros. Embedded

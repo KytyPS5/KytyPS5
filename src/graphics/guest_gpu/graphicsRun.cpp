@@ -866,9 +866,10 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
 		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
 		                         args.firstInstance, args.firstIndex, i);
-		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),
-		                                     .index_addr  = IndexAddress(args.firstIndex),
-		                                     .instance_count      = args.instanceCount,
+		const auto available = max_indices - std::min(args.firstIndex, max_indices);
+		executor.DrawIndex(CurrentBuffer(), {.index_count    = std::min(args.indexCount, available),
+		                                     .index_addr     = IndexAddress(args.firstIndex),
+		                                     .instance_count = args.instanceCount,
 		                                     .index_type_and_size = m_index_type_and_size,
 		                                     .base_vertex         = args.vertexOffset,
 		                                     .first_instance      = args.firstInstance,

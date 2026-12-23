@@ -163,6 +163,86 @@ void CheckVideoReadAhead(const std::filesystem::path& root) {
 	Check(source.Stop() == 0 && memory.allocations == memory.deallocations,
 	      "stop releases all video buffers");
 }
+
+void WriteSilentWave(const std::filesystem::path& path) {
+	constexpr uint32_t sample_rate = 48000;
+	constexpr uint32_t data_size   = sample_rate * 2 * 3;
+	std::vector<uint8_t> wave;
+	const auto text = [&](const char* value) { wave.insert(wave.end(), value, value + 4); };
+	const auto number = [&](uint32_t value, int bytes) {
+		for (int i = 0; i < bytes; ++i) {
+			wave.push_back(static_cast<uint8_t>(value >> (8 * i)));
+		}
+	};
+	text("RIFF");
+	number(36 + data_size, 4);
+	text("WAVE");
+	text("fmt ");
+	number(16, 4);
+	number(1, 2);
+	number(1, 2);
+	number(sample_rate, 4);
+	number(sample_rate * 2, 4);
+	number(2, 2);
+	number(16, 2);
+	text("data");
+	number(data_size, 4);
+	wave.resize(wave.size() + data_size);
+	Common::File output;
+	Check(output.Create(path), "create audio fixture");
+	output.Write(wave.data(), static_cast<uint32_t>(wave.size()));
+}
+
+uint64_t PullAudio(Source& source) {
+	AvPlayerFrameInfo info {};
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!source.Audio(&info)) {
+		Check(std::chrono::steady_clock::now() < deadline, "decode audio");
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	return info.time_stamp;
+}
+
+void CheckAudioClock(const std::filesystem::path& root) {
+	constexpr uint64_t early_ms = 2000;
+	WriteSilentWave(root / "sound.wav");
+	VideoMemory memory;
+	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	const auto open = [&](Source& source, uint32_t sync_mode) {
+		Check(source.Init("/app0/sound.wav", AvPlayerSourceFileMp4) == 0, "open audio fixture");
+		source.SetSync(sync_mode);
+		Check(source.Start() == 0, "start audio workers");
+	};
+	{
+		Source source(allocator, {}, {}, 6, false, 0);
+		const auto start = std::chrono::steady_clock::now();
+		open(source, 1);
+		while (PullAudio(source) < early_ms) {
+		}
+		const auto time    = source.CurrentTime();
+		const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                         std::chrono::steady_clock::now() - start).count();
+		Check(time <= static_cast<uint64_t>(elapsed), "early audio leaves the no-sync clock alone");
+	}
+	{
+		Source source(allocator, {}, {}, 6, false, 0);
+		open(source, 1);
+		PullAudio(source);
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		const auto before = source.CurrentTime();
+		PullAudio(source);
+		Check(source.CurrentTime() < before, "late audio pulls the no-sync clock back");
+	}
+	{
+		Source source(allocator, {}, {}, 6, false, 0);
+		open(source, 0);
+		uint64_t time_stamp = 0;
+		while (time_stamp < early_ms) {
+			time_stamp = PullAudio(source);
+		}
+		Check(source.CurrentTime() >= time_stamp, "default sync clock follows the audio");
+	}
+}
 }
 
 int main() {
@@ -210,6 +290,7 @@ int main() {
 	}
 	content_root = root;
 	CheckVideoReadAhead(root);
+	CheckAudioClock(root);
 	std::error_code error;
 	std::filesystem::remove_all(root, error);
 	Check(!error, "release all archive handles");

@@ -69,6 +69,8 @@ constexpr uint32_t AVPLAYER_DEMUX_BUFFER_DEFAULT   = 4 * 1024 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MIN       = 128 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MAX       = 32 * 1024 * 1024;
 constexpr int      AVPLAYER_AUDIO_BUFFERS          = 8;
+constexpr uint32_t AVPLAYER_SYNC_MODE_DEFAULT      = 0;
+constexpr uint64_t AVPLAYER_NO_SYNC_AUDIO_LAG_MS   = 50;
 
 enum AvPlayerUriType : uint32_t { AvPlayerUriTypeSource = 0 };
 enum AvPlayerSourceType : uint32_t {
@@ -1013,9 +1015,13 @@ public:
 		out->details.audio.size          = current_audio->info.details.audio.size;
 		std::memcpy(out->details.audio.language_code,
 		            current_audio->info.details.audio.language_code, 4);
-		start_time_ms = current_audio->info.time_stamp + current_audio->timestamp_offset;
-		clock_start   = std::chrono::steady_clock::now();
-		paused_extra  = {};
+		const auto audio_time = current_audio->info.time_stamp + current_audio->timestamp_offset;
+		if (sync_mode == AVPLAYER_SYNC_MODE_DEFAULT ||
+		    CurrentTimeNoLock() > audio_time + AVPLAYER_NO_SYNC_AUDIO_LAG_MS) {
+			start_time_ms = audio_time;
+			clock_start   = std::chrono::steady_clock::now();
+			paused_extra  = {};
+		}
 		RecordLoopBoundary(*current_audio);
 		return true;
 	}

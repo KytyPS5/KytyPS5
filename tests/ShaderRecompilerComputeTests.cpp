@@ -21663,6 +21663,12 @@ public:
       cmd.updateBuffer(m_bda_pagetable_buffer.buffer,
                        BufferCache::BDA_FORMATS_OFFSET, sizeof(formats),
                        formats.data());
+      const std::array missing{m_missing_pages.device_address,
+                               m_missing_pages.device_address + BufferCache::CACHING_PAGESIZE};
+      cmd.updateBuffer(m_bda_pagetable_buffer.buffer, BufferCache::BDA_MISSING_OFFSET,
+                       sizeof(missing), missing.data());
+      // A mapping can replace pages of an earlier one: writes of one entry would need a barrier.
+      std::map<uint64_t, vk::DeviceAddress> entries;
       for (const auto &[guest_base, backing] : test.bda_mappings) {
         const auto page_offset = guest_base &
                                  (BufferCache::CACHING_PAGESIZE - 1);
@@ -21676,12 +21682,13 @@ public:
         auto address = buffer.device_address + backing - page_offset;
         auto page = BufferCache::PageIndex(guest_base);
         for (uint64_t mapped = 0; mapped < pages; mapped++) {
-          cmd.updateBuffer(m_bda_pagetable_buffer.buffer,
-                           (page + mapped) * sizeof(vk::DeviceAddress),
-                           sizeof(address), &address);
+          entries[page + mapped] = address;
           address += BufferCache::CACHING_PAGESIZE;
         }
       }
+      for (const auto &[page, address] : entries)
+        cmd.updateBuffer(m_bda_pagetable_buffer.buffer, page * sizeof(vk::DeviceAddress),
+                         sizeof(address), &address);
       barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
       cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                           vk::PipelineStageFlagBits::eComputeShader, {}, 0,
@@ -25676,6 +25683,7 @@ private:
     if (m_device != nullptr) {
       RequireVulkanSuccess(m_device.waitIdle(), "vkDeviceWaitIdle");
       DestroyBuffer(&m_fault_buffer);
+      DestroyBuffer(&m_missing_pages);
       DestroyBuffer(&m_bda_pagetable_buffer);
       if (m_runtime_context.allocator != nullptr) {
         m_renderer.reset();
@@ -25903,6 +25911,9 @@ private:
         CreateDeviceBuffer(shader_name, BufferCache::BDA_PAGETABLE_SIZE, usage);
     m_fault_buffer = CreateDeviceBuffer(
         shader_name, BufferCache::CACHING_NUMPAGES / 8, usage | vk::BufferUsageFlagBits::eTransferSrc);
+    std::vector<u32> missing(2 * BufferCache::CACHING_PAGESIZE / sizeof(u32));
+    std::fill(missing.begin() + missing.size() / 2, missing.end(), ~0u);
+    m_missing_pages = CreateStorageBuffer(shader_name, missing, missing.size(), true);
   }
 
   Buffer CreateHostBuffer(const char *shader_name, vk::DeviceSize size,
@@ -25980,6 +25991,7 @@ private:
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
+  Buffer m_missing_pages; // BufferCache::BDA_MISSING_OFFSET
   GraphicContext m_runtime_context{};
   std::unique_ptr<RenderContext> m_renderer;
 };
@@ -41271,6 +41283,40 @@ TestCase GlobalLoadRecordsUnbackedPage() {
   return test;
 }
 
+// Loads that share their page lookups, of which the last page has no buffer: the others keep theirs.
+TestCase ScalarLoadsKeepBackedPage() {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 words = BufferCache::CACHING_PAGESIZE / sizeof(u32);
+  std::vector<u32> code;
+  AppendVMovU32(&code, 5, 0);
+  code.insert(code.end(), {EncodeMubuf0(0x0c, 16), EncodeMubuf1(4, 0, 5), EncodeSopp(0x0c, 0),
+                           EncodeVop1(0x02, 0, Vgpr(4))}); // An address only the GPU knows.
+  AppendSMovLiteral(&code, 1, static_cast<u32>(GuestBase >> 32u));
+  code.insert(code.end(), {EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeSopp(0x0c, 0)});
+  for (u32 i = 0; i < 4; ++i) {
+    code.push_back(EncodeVop1(0x01, i, 4 + i));
+    AppendStoreVgpr(&code, i, i);
+  }
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ScalarLoadsKeepBackedPage";
+  test.code = std::move(code);
+  test.initial.assign(words, 0xfeedfaceu);
+  test.initial[4] = static_cast<u32>(GuestBase + BufferCache::CACHING_PAGESIZE - 8);
+  test.initial[words - 2] = 0x11111111u;
+  test.initial[words - 1] = 0x22222222u;
+  test.expected = {0x11111111u, 0x22222222u, 0u, 0u};
+  test.bda_mappings = {{GuestBase, 0}};
+  const auto missing = GuestBase + BufferCache::CACHING_PAGESIZE;
+  test.faults = {missing, {1u << (BufferCache::PageIndex(missing) & 31u)}};
+  test.opcodes = {O::S_MOV_B32,        O::V_MOV_B32,           O::BUFFER_LOAD_DWORD,
+                  O::S_WAITCNT,        O::V_READFIRSTLANE_B32, O::S_LOAD_DWORDX4,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 TestCase FlatSegmentIgnoresSaddrAndMasksOffsetMsb() {
   using O = ShaderOpcode;
 
@@ -51492,6 +51538,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(FlatVirtualAddressRebasesGuestAllocation);
   AddCase(GlobalSignedImmediateRebasesBeforeSaddr);
   AddCase(GlobalLoadRecordsUnbackedPage);
+  AddCase(ScalarLoadsKeepBackedPage);
   AddCase(FlatSegmentIgnoresSaddrAndMasksOffsetMsb);
   AddCase(ScratchIsPrivatePerInvocation);
   cases.push_back(FlatStackApertures(32));
@@ -59418,6 +59465,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
     RunCase(&vulkan, GlobalSignedImmediateRebasesBeforeSaddr());
     RunCase(&vulkan, GlobalLoadRecordsUnbackedPage());
+    RunCase(&vulkan, ScalarLoadsKeepBackedPage());
     RunCase(&vulkan, FlatSegmentIgnoresSaddrAndMasksOffsetMsb());
     RunCase(&vulkan, ScratchIsPrivatePerInvocation());
     return 0;

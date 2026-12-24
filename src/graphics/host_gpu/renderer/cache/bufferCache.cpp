@@ -240,6 +240,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
+      m_missing_pages(graphics, scheduler, MemoryUsage::DeviceLocal, 0,
+                      AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+                      2 * CACHING_PAGESIZE),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
@@ -261,6 +264,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		formats[format] = ShaderRecompiler::Format::GetIndirectFormat(format);
 	}
 	WriteDataBuffer(m_bda_pagetable_buffer, BDA_FORMATS_OFFSET, formats.data(), sizeof(formats));
+	m_missing_pages.Fill(0, CACHING_PAGESIZE, 0);
+	m_missing_pages.Fill(CACHING_PAGESIZE, CACHING_PAGESIZE, ~0u);
+	const auto                             missing = m_missing_pages.BufferDeviceAddress();
+	const std::array<vk::DeviceAddress, 2> missing_pages {missing, missing + CACHING_PAGESIZE};
+	WriteDataBuffer(m_bda_pagetable_buffer, BDA_MISSING_OFFSET, missing_pages.data(),
+	                sizeof(missing_pages));
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);

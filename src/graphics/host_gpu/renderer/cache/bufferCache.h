@@ -39,9 +39,12 @@ public:
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
 	// The formats of buffer descriptors that shaders read from GPU memory are behind the pages.
 	static constexpr uint64_t BDA_FORMATS_OFFSET = CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
-	static constexpr uint64_t BDA_PAGETABLE_SIZE =
+	// Then the addresses of two pages that stand for one without a buffer: all zeros, all ones.
+	static constexpr uint64_t BDA_MISSING_OFFSET =
 	    BDA_FORMATS_OFFSET + ShaderRecompiler::Format::IndirectFormat::Count *
 	                             sizeof(ShaderRecompiler::Format::IndirectFormat);
+	static constexpr uint64_t BDA_PAGETABLE_SIZE =
+	    BDA_MISSING_OFFSET + 2 * sizeof(vk::DeviceAddress);
 
 	static constexpr uint64_t PageIndex(uint64_t address) {
 		return (address < LOWER_ADDRESS_SIZE
@@ -177,6 +180,7 @@ private:
 	FaultManager                                      m_fault_manager;
 	Buffer                                            m_gds_buffer;
 	Buffer                                            m_bda_pagetable_buffer;
+	Buffer                                             m_missing_pages; // See BDA_MISSING_OFFSET.
 	Common::SlotVector<Buffer>                        m_slot_buffers;
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;

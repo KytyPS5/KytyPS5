@@ -229,10 +229,10 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	                                     [&]() { return LoadHostDword(state, bda, coherent); });
 }
 
-// Where the host has less than a page of guest memory, from a dword on.
+// Where the host has less than a page of guest memory, from a dword on. A page that has no buffer
+// reads as MissingDword.
 struct HostRange {
 	std::array<uint32_t, 2> host {}; // The first dword, by its page and by that of the last one.
-	uint32_t                present = 0;
 	uint32_t                in_page = 0;
 };
 
@@ -247,12 +247,10 @@ HostRange FindHostRange(EmitterState& state, uint32_t address, uint32_t span) {
 		host[i] = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeExtract, u64, host[i], hosts, i);
 	}
-	const auto present =
-	    Binary(state, spv::OpINotEqual, TypeBool(state), host[0], ConstantU64(state, 0));
 	const auto in_page = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
 	                            Unary(state, spv::OpUConvert, TypeU32(state), address),
 	                            ConstantU32(state, BufferCache::CACHING_PAGESIZE - 1u));
-	return {host, present, in_page};
+	return {host, in_page};
 }
 
 // The dword at a distance from the first one, which can depend on the lane.
@@ -279,8 +277,8 @@ bool MayWriteMemory(IR::ValueOpcode op) {
 // SMEM loads reach the emitter as one load per dword, and a shader reads the fields of a structure
 // with several of them. Each alone looks its page up, records a fault and guards its load, blocks
 // drivers take minutes for once a shader has a thousand. The loads a block makes from one base
-// before it may write memory span two pages at most: they share the lookups and the guard. False
-// when `first` is alone.
+// before it may write memory span two pages at most: they share the lookups. False when `first` is
+// alone.
 bool LoadScalarRange(ValueEmitContext& ctx, const IR::Inst& first) {
 	constexpr uint32_t max_span = 4096;
 	auto&              state    = ctx.state;
@@ -307,18 +305,12 @@ bool LoadScalarRange(ValueEmitContext& ctx, const IR::Inst& first) {
 	}
 	if (loads.size() < 2u) return false;
 
-	auto base                           = memory;
-	base.offset                         = low;
-	const auto span                     = high - low;
-	const auto u64                      = TypeU64(state);
-	const auto address                  = GuestAddress(ctx, first, base);
-	const auto [host, present, in_page] = FindHostRange(state, address, ConstantU32(state, span));
-	const auto from                     = state.current_label;
-	const auto load                     = state.builder.AllocateId();
-	const auto merge                    = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
-	state.builder.AddFunction(spv::OpBranchConditional, present, load, merge);
-	EmitLabel(state, load);
+	auto base                  = memory;
+	base.offset                = low;
+	const auto span            = high - low;
+	const auto u64             = TypeU64(state);
+	const auto address         = GuestAddress(ctx, first, base);
+	const auto [host, in_page] = FindHostRange(state, address, ConstantU32(state, span));
 	std::map<uint32_t, uint32_t> values; // By offset: two loads can read one dword.
 	for (const auto* inst: loads) {
 		const auto delta = offset(*inst) - low;
@@ -336,14 +328,6 @@ bool LoadScalarRange(ValueEmitContext& ctx, const IR::Inst& first) {
 		    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), page),
 		    spv::MemoryAccessAlignedMask, 4u);
 		values.emplace(delta, value);
-	}
-	state.builder.AddFunction(spv::OpBranch, merge);
-	EmitLabel(state, merge);
-	const auto missing = MissingDword(state);
-	for (auto& [delta, value]: values) {
-		const auto merged = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpPhi, TypeU32(state), merged, value, load, missing, from);
-		value = merged;
 	}
 	for (const auto* inst: loads) {
 		ctx.Define(*inst, values.at(offset(*inst) - low));
@@ -1207,30 +1191,16 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& b
 			                  span);
 		    }
 		    const auto              range = FindHostRange(state, base, span);
-		    std::array<uint32_t, 4> missing {}, values {};
-		    for (uint32_t component = 0; component < components; ++component) {
-			    missing[component] = component == 0u ? MissingDword(state)
-			                                         : Select(state, type, inside[component],
-			                                                  MissingDword(state), zero);
+		    std::array<uint32_t, 4> values {LoadHostDword(state, range.host[0], coherent)};
+		    for (uint32_t component = 1; component < components; ++component) {
+			    // One outside reads the first dword, which is there, for nothing.
+			    const auto distance = Select(state, type, inside[component],
+			                                 ConstantU32(state, component * 4u), zero);
+			    values[component]   = Select(
+			        state, type, inside[component],
+			        LoadHostDword(state, HostAddress(state, range, distance), coherent), zero);
 		    }
-		    return EmitValueOrDefaultIfCondition(
-		        state, range.present, TypeU32Composite(state, components),
-		        ConstructU32Composite(state, components, missing), [&]() {
-			        for (uint32_t component = 0; component < components; ++component) {
-				        if (component == 0u) {
-					        values[0] = LoadHostDword(state, range.host[0], coherent);
-					        continue;
-				        }
-				        // One outside reads the first dword, which is there, for nothing.
-				        const auto distance = Select(state, type, inside[component],
-				                                     ConstantU32(state, component * 4u), zero);
-				        values[component]   = Select(
-				            state, type, inside[component],
-				            LoadHostDword(state, HostAddress(state, range, distance), coherent),
-				            zero);
-			        }
-			        return ConstructU32Composite(state, components, values);
-		        });
+		    return ConstructU32Composite(state, components, values);
 	    });
 }
 
@@ -1257,17 +1227,14 @@ uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& bu
 			if (info.byte_size <= 4u) {
 				word = LoadBdaDword(ctx, base, mem.coherent);
 			} else {
-				if (range.present == 0u) {
+				if (range.in_page == 0u) {
 					range = FindHostRange(state, base, ConstantU32(state, info.byte_size - 4u));
 				}
-				word = EmitValueOrDefaultIfCondition(
-				    state, range.present, TypeU32(state), MissingDword(state), [&] {
-					    return LoadHostDword(
-					        state,
-					        slot == 0u ? range.host[0]
-					                   : HostAddress(state, range, ConstantU32(state, slot * 4u)),
-					        mem.coherent);
-				    });
+				word = LoadHostDword(state,
+				                     slot == 0u
+				                         ? range.host[0]
+				                         : HostAddress(state, range, ConstantU32(state, slot * 4u)),
+				                     mem.coherent);
 			}
 			if (info.byte_size < 4u) {
 				const auto byte = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
@@ -1414,17 +1381,10 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 			                               count);
 			    distance[output]  = EmitAddU32(
 			        state, byte, Binary(state, spv::OpIMul, type, component[output], spacing));
-			    words[output] = MissingDword(state);
+			    words[output] = LoadHostDword(
+			        state, HostAddress(state, range, dword(distance[output])), coherent);
 		    }
-		    const auto raw = EmitValueOrDefaultIfCondition(
-		        state, range.present, composite, ConstructU32Composite(state, components, words),
-		        [&]() {
-			        for (uint32_t output = 0; output < components; ++output) {
-				        words[output] = LoadHostDword(
-				            state, HostAddress(state, range, dword(distance[output])), coherent);
-			        }
-			        return ConstructU32Composite(state, components, words);
-		        });
+		    const auto raw   = ConstructU32Composite(state, components, words);
 		    const auto plain = Binary(state, spv::OpUGreaterThanEqual, boolean, layout,
 		                              ConstantU32(state, Format::IndirectFormat::Plain));
 		    return EmitValueOrDefaultIfCondition(
@@ -1696,7 +1656,8 @@ std::pair<uint32_t, uint32_t> LoadPageEntry(EmitterState& state, uint32_t addres
 
 // Given a guest address and a span of less than a page, the host address of `address` by the page
 // it is on, and by the page of address + span: that page's own host address of it, less the span.
-// Both are zero, and the faults recorded, when a page has no buffer. Emitted once a load called it.
+// A page that has no buffer records a fault, and one of the pages behind the table, whose dwords
+// are all MissingDword, stands for it. Emitted once a load called it.
 void DefineGetBdaRange(EmitterState& state) {
 	if (state.bda_range_function == 0) return;
 	const auto u64     = TypeU64(state);
@@ -1712,16 +1673,16 @@ void DefineGetBdaRange(EmitterState& state) {
 	EmitLabel(state, state.builder.AllocateId());
 	const auto              span64 = Unary(state, spv::OpUConvert, u64, span);
 	const std::array        ends {address, Binary(state, spv::OpIAdd, u64, address, span64)};
-	std::array<uint32_t, 2> pages {}, unbacked {}, hosts {};
+	std::array<uint32_t, 2> pages {}, unbacked {}, places {}, hosts {};
 	for (uint32_t i = 0; i < 2u; ++i) {
 		const auto [page, entry] = LoadPageEntry(state, ends[i]);
 		pages[i]                 = page;
 		unbacked[i] = Binary(state, spv::OpIEqual, TypeBool(state), entry, ConstantU64(state, 0));
-		hosts[i]    = Binary(state, spv::OpIAdd, u64, entry,
-		                     Binary(state, spv::OpBitwiseAnd, u64, ends[i],
-		                            ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1)));
+		places[i]   = Binary(state, spv::OpBitwiseAnd, u64, ends[i],
+		                     ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1));
+		if (i == 1u) places[i] = Binary(state, spv::OpISub, u64, places[i], span64);
+		hosts[i] = Binary(state, spv::OpIAdd, u64, entry, places[i]);
 	}
-	hosts[1]           = Binary(state, spv::OpISub, u64, hosts[1], span64);
 	const auto missing = Binary(state, spv::OpLogicalOr, TypeBool(state), unbacked[0], unbacked[1]);
 	const auto fault_label = state.builder.AllocateId();
 	const auto merge_label = state.builder.AllocateId();
@@ -1730,10 +1691,23 @@ void DefineGetBdaRange(EmitterState& state) {
 	EmitLabel(state, fault_label);
 	for (uint32_t i = 0; i < 2u; ++i)
 		RecordBdaFault(state, Select(state, TypeU32(state), unbacked[i], pages[i], pages[1u - i]));
-	const auto none = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpCompositeConstruct, pair, none, ConstantU64(state, 0),
-	                          ConstantU64(state, 0));
-	state.builder.AddFunction(spv::OpReturnValue, none);
+	const auto stand_in_pointer = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpAccessChain, TypeStorageBufferElementPointer(state, 64), stand_in_pointer,
+	    state.bda_pagetable_variable, ConstantU32(state, 0),
+	    ConstantU32(state, static_cast<uint32_t>(BufferCache::BDA_MISSING_OFFSET / 8u) +
+	                           (MissingDword(state) == ConstantU32(state, 0) ? 0u : 1u)));
+	const auto stand_in = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u64, stand_in, stand_in_pointer);
+	std::array<uint32_t, 2> found_or_not {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		found_or_not[i] = Select(state, u64, unbacked[i],
+		                         Binary(state, spv::OpIAdd, u64, stand_in, places[i]), hosts[i]);
+	}
+	const auto partial = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, pair, partial, found_or_not[0],
+	                          found_or_not[1]);
+	state.builder.AddFunction(spv::OpReturnValue, partial);
 	EmitLabel(state, merge_label);
 	const auto found = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeConstruct, pair, found, hosts[0], hosts[1]);

@@ -2891,6 +2891,15 @@ public:
         std::ranges::find(blocked_handles, scheduler.Current().Handle()) !=
             blocked_handles.end(),
         "completed command buffers were not reused after timeline progress");
+    // Work goes to a GPU that ran out of it, a few draws or dispatches at a time.
+    scheduler.Wait(scheduler.CurrentTick() - 1);
+    const auto idle_tick = scheduler.CurrentTick();
+    for (uint32_t pass = 1; pass <= 8; ++pass) {
+      scheduler.CountPass();
+      scheduler.FlushForIdle();
+      Require("SchedulerTimeline", "idle GPU", scheduler.CurrentTick() == idle_tick + pass / 8,
+              "pass " + std::to_string(pass) + " was submitted at the wrong time");
+    }
     scheduler.Shutdown();
 
     CommandScheduler draining(Renderer(), m_runtime_context);
@@ -17635,9 +17644,10 @@ public:
         ShaderStageRuntime runtime{&module, &snapshot};
         PreparedBindings bindings;
         executor.PrepareBindings(runtime, bindings);
+        // Both stay over memory that only the guest wrote; over the GPU's depth the last one replaces.
         Require(name, "overlapping dimension discovery",
-                !texture_cache.GetImage(bindings.images[0].image_id).registered,
-                "the 2D descriptor did not replace its earlier 3D alias");
+                texture_cache.GetImage(bindings.images[0].image_id).registered == (expected == texel),
+                "the 2D descriptor replaced its 3D alias of guest memory, or kept that of the GPU's");
         executor.RebindImages(bindings);
         auto output = CreateHostBuffer(name, 8, vk::BufferUsageFlagBits::eTransferDst, {0, 0});
         constexpr std::array image_types{vk::ImageType::e3D, vk::ImageType::e2D};
@@ -17708,6 +17718,45 @@ public:
                     texture_cache.GetImage(array_id).info.resources.layers == 6,
                 "a smaller volume alias displaced the selected array owner");
         (void)texture_cache.FindTexture(subarray_id, subarray_desc);
+      }
+
+      for (const bool same_draw : {false, true}) {
+        // A write to one of two textures over the guest's memory leaves no stale one beside it.
+        const auto address = base + 0xe50000 + same_draw * 0x10000;
+        auto flat_desc = MakeLinearDesc(address, 256, vk::Format::eR8Unorm,
+            Prospero::BufferFormat::k8UNorm, Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 1, 1);
+        auto volume_desc = flat_desc;
+        volume_desc.info.type = Prospero::ImageType::kColor3D;
+        volume_desc.view_info.type = vk::ImageViewType::e3D;
+        auto storage_desc = flat_desc;
+        storage_desc.type = TextureCache::BindingType::Storage;
+        storage_desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        const auto flat_id = texture_cache.FindImage(flat_desc);
+        (void)texture_cache.FindTexture(flat_id, flat_desc);
+        if (same_draw) {
+          texture_cache.GetImage(flat_id).binding.shader_write = true;
+          const auto volume_id = texture_cache.FindImage(volume_desc);
+          Require(name, "texture beside a bound write",
+                  volume_id != flat_id && !texture_cache.GetImage(flat_id).registered,
+                  "a texture stayed beside an image the same draw writes");
+          continue;
+        }
+        const auto volume_id = texture_cache.FindImage(volume_desc);
+        (void)texture_cache.FindTexture(volume_id, volume_desc);
+        Require(name, "textures of two types",
+                volume_id != flat_id && texture_cache.GetImage(flat_id).registered,
+                "a texture replaced one of another type over the guest's memory");
+        texture_cache.GetImage(volume_id).binding.is_bound = true;
+        const auto written_id = texture_cache.FindImage(storage_desc);
+        Require(name, "stale texture of another type",
+                written_id == flat_id && !texture_cache.GetImage(volume_id).registered &&
+                    texture_cache.GetImage(volume_id).binding.needs_rebind,
+                "a write to one texture left another type of it with the old contents");
+        (void)texture_cache.FindTexture(written_id, storage_desc);
+        const auto reread_id = texture_cache.FindImage(volume_desc);
+        Require(name, "texture of a written image",
+                reread_id != volume_id && texture_cache.GetImage(reread_id).IsGpuModified(),
+                "a texture of another type missed what the GPU wrote");
       }
 
       constexpr auto stencil_format = Prospero::BufferFormat::k8UInt;

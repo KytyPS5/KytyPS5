@@ -25,6 +25,10 @@ public:
 	void           EndRendering() { m_command.EndRendering(); }
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
+	// After a draw or dispatch: submits what is recorded when the GPU runs out of work, so that it
+	// does not wait for the end of a long command buffer.
+	void           FlushForIdle();
+	void           CountPass() noexcept { ++m_passes; } // A draw or dispatch was recorded.
 	void           Finish();
 	CommandBuffer& BeginCommand();
 	uint64_t       Submit(SubmitInfo submit = {});
@@ -97,6 +101,8 @@ private:
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
+	uint32_t                     m_passes               = 0; // In the current command buffer.
+	uint32_t                     m_next_look = 0; // The passes at which to look at the GPU again.
 	OperationState               m_operation_state      = OperationState::Open;
 };
 

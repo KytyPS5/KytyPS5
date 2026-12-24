@@ -146,6 +146,16 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 	BeginNext();
 }
 
+void CommandScheduler::FlushForIdle() {
+	constexpr uint32_t Step = 8, Enough = 48;
+	if (m_passes < m_next_look) return;
+	m_next_look = m_passes + Step;
+	m_master.Refresh();
+	const auto known = m_master.KnownGpuTick(), last = CurrentTick() - 1;
+	// Idle, or at work on the last command buffer it has.
+	if (known >= last || (known + 1 == last && m_passes >= Enough)) Flush();
+}
+
 void CommandScheduler::Finish() {
 	CheckActive();
 	if (!m_command.IsInvalid()) {
@@ -297,6 +307,8 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
+	m_passes    = 0;
+	m_next_look = 8;
 	return m_command;
 }
 

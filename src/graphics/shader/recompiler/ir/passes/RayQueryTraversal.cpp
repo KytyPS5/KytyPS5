@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cinttypes>
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -1145,6 +1147,485 @@ void RewriteWalk(Program& program, Walk& w) {
 	w.leave->SetArg(0, leave(Op::SelectU1, {valid, leave(Op::LogicalNot, {any}), w.leave->Arg(0)}));
 }
 
+// A walk that takes TLAS and BLAS nodes off stacks its wave shares, in one loop per level or two
+// (one more where a pop starts over), whose triangle tests keep the closest hit in one block and
+// whose latch leaves when the stack is empty. Every value read after it is kept from before it or
+// committed with a hit, so a loop over the query's candidates replaces it whole.
+struct ClosestWalk: Loop {
+	// A value the walk keeps: from before it, then what each hit commits.
+	struct State {
+		Value entry;
+		Value committed; // Empty for a value no hit changes.
+	};
+	Block* vote   = nullptr; // Leaves the walk; every value read after it is its phi.
+	Block* exit   = nullptr;
+	Block* test   = nullptr;           // Branches to the commits.
+	Inst*  bvh    = nullptr;           // The triangle intersection.
+	Inst*  commit = nullptr;           // Whether a lane commits.
+	std::vector<const Inst*> required; // Its conjuncts, which hold for every hit kept.
+	Value                    lanes;    // The lanes that trace.
+	std::array<Value, 7>     ray {};   // World origin xyz, direction xyz, t_max.
+	std::array<uint32_t, 2>  tlas {};
+	Value                    blas_low, blas_high; // Words 0 and 1 of the prim records' V#.
+	std::vector<Value>       conditions;          // What branches on the way to the commits test.
+	std::vector<State>       states;
+	std::unordered_map<const Inst*, int32_t> phi_states;
+	std::vector<std::pair<Inst*, int32_t>> outs; // Vote phis read outside and their states, or -1.
+};
+
+// The words of the lane mask whose bit for this lane `value` is, if it is one.
+std::optional<std::array<Value, 2>> MaskWords(Value value) {
+	const auto* test  = Producer(value, ValueOpcode::INotEqual32);
+	const auto* bit   = test != nullptr && Immediate(test->Arg(1)) == 0u
+	                        ? Producer(test->Arg(0), ValueOpcode::BitwiseAnd32)
+	                        : nullptr;
+	const auto* shift = bit != nullptr && Immediate(bit->Arg(1)) == 1u
+	                        ? Producer(bit->Arg(0), ValueOpcode::ShiftRightLogical32)
+	                        : nullptr;
+	const auto* word = shift != nullptr ? Producer(shift->Arg(0), ValueOpcode::SelectU32) : nullptr;
+	const auto* lane =
+	    shift != nullptr ? Producer(shift->Arg(1), ValueOpcode::BitwiseAnd32) : nullptr;
+	const auto* half = word != nullptr ? Producer(word->Arg(0), ValueOpcode::ULessThan32) : nullptr;
+	if (lane == nullptr || half == nullptr || Immediate(lane->Arg(1)) != 31u ||
+	    Immediate(half->Arg(1)) != 32u || Producer(lane->Arg(0), ValueOpcode::LaneId) == nullptr ||
+	    Producer(half->Arg(0), ValueOpcode::LaneId) == nullptr) {
+		return std::nullopt;
+	}
+	return std::array {word->Arg(1).Resolve(), word->Arg(2).Resolve()};
+}
+
+// The mask M when `word` is a word of ballot(M), or nothing.
+Value BallotWord(Value word) {
+	const auto* extract = Producer(word, ValueOpcode::CompositeExtractU32x4);
+	const auto* ballot =
+	    extract != nullptr ? Producer(extract->Arg(0), ValueOpcode::Ballot) : nullptr;
+	return ballot != nullptr ? ballot->Arg(0).Resolve() : Value {};
+}
+
+// The state a value carried through the walk's phis holds, or -1 when it comes from anything but
+// one value from before the walk and one commit.
+int32_t StateOf(ClosestWalk& w, Value value) {
+	ClosestWalk::State              state;
+	std::unordered_set<const Inst*> seen;
+	std::vector<Value>              pending {value}, words;
+	const auto                      merge = [](Value& known, Value found) {
+		if (!known.IsEmpty() && known != found) return false;
+		known = found;
+		return true;
+	};
+	while (!pending.empty()) {
+		const auto  next = pending.back().Resolve();
+		const auto* inst = next.TryInstruction();
+		pending.pop_back();
+		if (std::ranges::find(words, next) != words.end()) {
+			// A word of a lane mask: EXEC keeps the bits of lanes the host has, ballot(true).
+			if (inst == nullptr || !seen.insert(inst).second) continue;
+			if (const auto mask = BallotWord(next); !mask.IsEmpty()) {
+				if (mask != Value(true)) pending.push_back(mask);
+			} else if (inst->GetOpcode() == ValueOpcode::Phi ||
+			           inst->GetOpcode() == ValueOpcode::BitwiseAnd32) {
+				for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+					if (inst->Arg(arg).Resolve().IsImmediate()) return -1;
+					words.push_back(inst->Arg(arg).Resolve());
+					pending.push_back(words.back());
+				}
+			} else {
+				return -1;
+			}
+			continue;
+		}
+		if (inst == nullptr || !Inside(w, inst->Parent())) {
+			if (!merge(state.entry, next)) return -1;
+			continue;
+		}
+		if (!seen.insert(inst).second) continue;
+		if (inst->GetOpcode() == ValueOpcode::Phi || inst->GetOpcode() == ValueOpcode::LogicalAnd) {
+			// Lanes that are both in a set and in itself are that set.
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
+				pending.push_back(inst->Arg(arg));
+		} else if (inst->GetOpcode() == ValueOpcode::SelectU32 && w.commit != nullptr &&
+		           inst->Parent() == w.test->terminator.true_block &&
+		           inst->Arg(0) == Value(w.commit)) {
+			if (!merge(state.committed, inst->Arg(1).Resolve())) return -1;
+			pending.push_back(inst->Arg(2));
+		} else if (const auto mask = MaskWords(next)) {
+			words.insert(words.end(), mask->begin(), mask->end());
+			pending.insert(pending.end(), mask->begin(), mask->end());
+		} else {
+			return -1;
+		}
+	}
+	if (state.entry.IsEmpty()) return -1;
+	const auto found = std::ranges::find_if(w.states, [&](const auto& other) {
+		return other.entry == state.entry && other.committed == state.committed;
+	});
+	if (found != w.states.end()) return static_cast<int32_t>(found - w.states.begin());
+	w.states.push_back(state);
+	return static_cast<int32_t>(w.states.size() - 1);
+}
+
+// Which word (0 or 1) of the address of the instance the TLAS leaf names `value` is, or -1. A phi
+// may take another address from before the walk, for the root.
+int32_t InstanceWord(const ClosestWalk& w, Value value) {
+	const auto* inst = value.Resolve().TryInstruction();
+	if (inst == nullptr || !Inside(w, inst->Parent())) return -1;
+	if (inst->GetOpcode() == ValueOpcode::Phi && inst->Parent() != w.header) {
+		int32_t word = -1;
+		for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+			const auto* from = inst->Arg(arg).Resolve().TryInstruction();
+			if (from == nullptr || !Inside(w, from->Parent())) continue;
+			if (from->GetOpcode() == ValueOpcode::Phi) return -1;
+			const auto found = InstanceWord(w, inst->Arg(arg));
+			if (found < 0 || (word >= 0 && word != found)) return -1;
+			word = found;
+		}
+		return word;
+	}
+	if (inst->GetOpcode() != ValueOpcode::IAdd32) return -1;
+	if (InstanceArray(*inst, w.tlas[0])) return 0;
+	// High word: the array's plus the scaled index's plus the carry of the low words' sum.
+	for (uint32_t arg = 0; arg < 2; ++arg) {
+		const auto* sum   = Producer(inst->Arg(arg), ValueOpcode::IAdd32);
+		const auto* carry = Producer(inst->Arg(1 - arg), ValueOpcode::SelectU32);
+		const auto* wraps =
+		    carry != nullptr ? Producer(carry->Arg(0), ValueOpcode::ULessThan32) : nullptr;
+		const auto* low = wraps != nullptr ? Producer(wraps->Arg(0), ValueOpcode::IAdd32) : nullptr;
+		if (sum == nullptr || low == nullptr || Immediate(carry->Arg(1)) != 1u ||
+		    Immediate(carry->Arg(2)) != 0u || !InstanceArray(*low, w.tlas[0])) {
+			continue;
+		}
+		for (uint32_t side = 0; side < 2; ++side) {
+			const auto* high = Producer(sum->Arg(side), ValueOpcode::CompositeExtractU64);
+			if (high == nullptr || Immediate(high->Arg(1)) != 1u) continue;
+			for (uint32_t part = 0; part < 2; ++part) {
+				const auto* index = Producer(low->Arg(part), ValueOpcode::CompositeExtractU64);
+				if (index != nullptr && index->Arg(0) == high->Arg(0)) return 1;
+			}
+		}
+	}
+	return -1;
+}
+
+// Which word (0 or 1) of the prim record the triangle test runs on `value` is, or -1.
+int32_t RecordWord(const Program& program, const ClosestWalk& w, Value value) {
+	std::vector<Value>              pending {value};
+	std::unordered_set<const Inst*> seen;
+	int32_t                         word = -1;
+	while (!pending.empty()) {
+		const auto* inst = pending.back().Resolve().TryInstruction();
+		pending.pop_back();
+		if (inst == nullptr || !Inside(w, inst->Parent())) return -1;
+		if (!seen.insert(inst).second) continue;
+		if (inst->GetOpcode() == ValueOpcode::Phi) {
+			if (seen.size() > 8) return -1;
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
+				pending.push_back(inst->Arg(arg));
+			continue;
+		}
+		if (inst->GetOpcode() != ValueOpcode::ReadConstBuffer) return -1;
+		const auto* buffer = Producer(inst->Arg(0), ValueOpcode::GetBufferResource);
+		const auto  offset = program.memory_info[inst->Flags<MemoryFlags>().index].offset;
+		if (buffer == nullptr || buffer->Arg(0) != w.blas_low || buffer->Arg(1) != w.blas_high ||
+		    (offset != 0u && offset != 4u) ||
+		    (word >= 0 && word != static_cast<int32_t>(offset / 4u))) {
+			return -1;
+		}
+		word = static_cast<int32_t>(offset / 4u);
+	}
+	return word;
+}
+
+// The candidate's values, once the query runs.
+struct ClosestCandidate {
+	const Inserter*      at = nullptr;
+	std::array<Value, 4> result {}; // The intersection's words.
+	std::array<Value, 2> instance {};
+	std::array<Value, 2> record {};
+	std::vector<Value>   states;
+	std::function<Value(const std::array<Value, 2>&, uint32_t)> load;
+};
+
+// What the triangle test computes for `value` on a candidate, or without one `value` itself; empty
+// unless it depends only on the candidate, the kept hit and values from before the walk.
+Value CopyClosest(const Program& program, ClosestWalk& w, Value value,
+                  std::unordered_map<const Inst*, Value>& copies,
+                  const ClosestCandidate*                 candidate) {
+	value            = value.Resolve();
+	auto* const inst = value.TryInstruction();
+	if (inst == nullptr || !Inside(w, inst->Parent())) return value;
+	if (const auto found = copies.find(inst); found != copies.end()) return found->second;
+	const auto recurse = [&](Value next) {
+		return CopyClosest(program, w, next, copies, candidate);
+	};
+	const auto leaf = [&](auto native) { return candidate != nullptr ? native() : value; };
+	const auto op   = inst->GetOpcode();
+	copies.emplace(inst, Value {}); // A cycle depends on more than the candidate.
+	Value copy;
+	if (op == ValueOpcode::CompositeExtractU32x4 && inst->Arg(0) == Value(w.bvh)) {
+		copy = leaf([&] { return candidate->result[*Immediate(inst->Arg(1))]; });
+	} else if (inst == w.bvh->Arg(2).Resolve().TryInstruction()) {
+		copy = Value(true); // Selects of the test's lanes: every candidate is one.
+	} else if (const auto word = RecordWord(program, w, value); word >= 0) {
+		copy = leaf([&] { return candidate->record[word]; });
+	} else if (const auto half = InstanceWord(w, value); half >= 0) {
+		copy = leaf([&] { return candidate->instance[half]; });
+	} else if (op == ValueOpcode::LoadAddressU32) {
+		const auto& memory  = program.memory_info[inst->Flags<MemoryFlags>().index];
+		const auto* address = Producer(inst->Arg(0), ValueOpcode::GetAddressResource);
+		if (memory.kind == ResourceKind::ScalarAddress && address != nullptr &&
+		    Immediate(inst->Arg(1)) == 0u && InstanceWord(w, address->Arg(0)) == 0 &&
+		    InstanceWord(w, address->Arg(1)) == 1) {
+			copy = leaf([&] { return candidate->load(candidate->instance, memory.offset); });
+		}
+	} else if (op == ValueOpcode::ConditionRef) {
+		copy = recurse(inst->Arg(0));
+	} else if (op == ValueOpcode::Phi) {
+		// Found while matching: the rewrite changes what the phis merge.
+		auto matched = w.phi_states.find(inst);
+		EXIT_IF(candidate != nullptr && matched == w.phi_states.end());
+		if (matched == w.phi_states.end())
+			matched = w.phi_states.emplace(inst, StateOf(w, value)).first;
+		if (const auto state = matched->second; state >= 0) {
+			copy = leaf([&] { return candidate->states[state]; });
+		} else if (inst->NumArgs() == 2) {
+			// The merge of a branch: its condition selects the value of the side taken.
+			const auto* merge  = inst->Parent();
+			const auto  branch = std::ranges::find_if(w.loop, [&](const Block* block) {
+				return block->terminator.kind == CFG::TerminatorKind::ConditionalBranch &&
+				       !block->terminator.loop_header && block->terminator.merge_block == merge;
+			});
+			if (branch != w.loop.end()) {
+				const auto& term = (*branch)->terminator;
+				const auto  side = [&](const Block* from) {
+					if (from == *branch) return term.true_block == merge;
+					const auto at = BlockIndex(program, from);
+					const auto t  = BlockIndex(program, term.true_block),
+					           f  = BlockIndex(program, term.false_block);
+					return term.false_block == merge ||
+					       (term.true_block != merge && (t < f ? at < f : at >= t));
+				};
+				const bool first = side(inst->PhiBlock(0));
+				if (first != side(inst->PhiBlock(1))) {
+					const auto condition = recurse((*branch)->Condition());
+					const auto taken     = recurse(inst->Arg(first ? 0 : 1)),
+					           other     = recurse(inst->Arg(first ? 1 : 0));
+					if (!condition.IsEmpty() && !taken.IsEmpty() && !other.IsEmpty()) {
+						const auto select = inst->GetType() == Type::U1 ? ValueOpcode::SelectU1
+						                                                : ValueOpcode::SelectU32;
+						copy              = leaf(
+						    [&] { return (*candidate->at)(select, {condition, taken, other}); });
+					}
+				}
+			}
+		}
+	} else {
+		const auto u64  = [](Type type) { return type == Type::U64; };
+		bool       wide = u64(TypeOf(op)) && NumArgsOf(op) != 0 && !HasSideEffects(op) &&
+		                  SharedAccessOf(op) == SharedAccess::None;
+		wide            = wide || op == ValueOpcode::CompositeExtractU64;
+		for (size_t arg = 0; wide && arg < NumArgsOf(op); ++arg) {
+			const auto type = ArgTypeOf(op, arg);
+			wide            = u64(type) || type == Type::U32 || type == Type::U1;
+		}
+		if (PerLane(op) || wide) {
+			// The value a select keeps for lanes outside the test, or that fail a test a hit must
+			// pass, is never read for a hit kept.
+			const bool lanes =
+			    (op == ValueOpcode::SelectU32 || op == ValueOpcode::SelectU1) &&
+			    (std::ranges::find(w.required, inst->Arg(0).Resolve().TryInstruction()) !=
+			         w.required.end() ||
+			     recurse(inst->Arg(0)) == Value(true));
+			std::vector<Value> args;
+			for (size_t arg = 0; !lanes && arg < inst->NumArgs(); ++arg)
+				args.push_back(recurse(inst->Arg(arg)));
+			if (lanes) {
+				copy = recurse(inst->Arg(1));
+			} else if (std::ranges::none_of(args, &Value::IsEmpty)) {
+				copy = leaf([&] { return (*candidate->at)(*inst, args); });
+			}
+		}
+	}
+	copies.insert_or_assign(inst, copy);
+	return copy;
+}
+
+bool MatchClosest(const Program& program, Inst& bvh, std::span<Inst* const> intersections,
+                  ClosestWalk& w) {
+	const auto fail = [&](const char* reason) {
+		LOGF("ShaderRecompiler closest-hit walk not replaced: hash=0x%016" PRIx64 " %s\n",
+		     program.shader_hash, reason);
+		return false;
+	};
+	Loop records;
+	if (!Enter(program, EnclosingLoop(program, bvh.Parent()), records)) return false;
+	// The outermost loop around the triangle test that also holds the world ray's intersection.
+	const Inst* world = nullptr;
+	for (auto* header = records.header; header != nullptr;
+	     header       = EnclosingLoop(program, header)) {
+		Loop around;
+		if (!Enter(program, header, around)) return false;
+		const auto held = std::ranges::count_if(intersections, [&](const Inst* other) {
+			return other != &bvh && Inside(around, other->Parent());
+		});
+		if (held >= 2) static_cast<Loop&>(w) = around;
+	}
+	if (w.header == nullptr) return false;
+	w.bvh = &bvh;
+	if (!std::ranges::all_of(bvh.Uses(), [](const Use& use) {
+		    return use.user->GetOpcode() == ValueOpcode::CompositeExtractU32x4 &&
+		           Immediate(use.user->Arg(1)) < 4u;
+	    }))
+		return fail("the intersection has other uses");
+	if (w.latch->ImmPredecessors().size() != 1 ||
+	    w.header->terminator.kind != CFG::TerminatorKind::Branch) {
+		return fail("the outer loop has another shape");
+	}
+	w.vote            = w.latch->ImmPredecessors()[0];
+	const auto& leave = w.vote->terminator;
+	if (leave.kind != CFG::TerminatorKind::ConditionalBranch || leave.false_block != w.latch ||
+	    leave.true_block == nullptr || Inside(w, leave.true_block) || w.vote == w.header) {
+		return fail("its latch does not leave the loop");
+	}
+	w.exit = leave.true_block;
+	for (const auto* block: w.loop) {
+		if (block != w.vote &&
+		    (block->terminator.kind == CFG::TerminatorKind::Return ||
+		     !std::ranges::all_of(block->ImmSuccessors(),
+		                          [&](const Block* next) { return Inside(w, next); }))) {
+			return fail("it leaves from its middle");
+		}
+		for (const auto& inst: *block) {
+			if (HasSideEffects(inst.GetOpcode()) && inst.GetOpcode() != ValueOpcode::Reference) {
+				return fail("it has side effects");
+			}
+		}
+	}
+
+	// The world ray's intersection: rays from before the walk under a T# over the TLAS header.
+	for (const auto* other: intersections) {
+		if (other == &bvh || !Inside(w, other->Parent())) continue;
+		const auto* words = Producer(other->Arg(0), ValueOpcode::CompositeConstructU32x4);
+		const auto* tlas  = words != nullptr ? DescriptorAddress(*words) : nullptr;
+		const auto* ray   = Producer(other->Arg(1), ValueOpcode::MakeImageAddress);
+		const auto  low   = tlas != nullptr ? Slot(tlas->Arg(0)) : std::nullopt;
+		const auto  high  = tlas != nullptr ? Slot(tlas->Arg(1)) : std::nullopt;
+		if (!low || !high || ray == nullptr) continue;
+		if (world != nullptr) return fail("it intersects two TLASes");
+		world  = other;
+		w.tlas = {*low, *high};
+		for (uint32_t arg = 1; arg < 8; ++arg)
+			w.ray[(arg + 5) % 7] = ray->Arg(arg);
+	}
+	if (world == nullptr) return fail("no world ray over an SRT TLAS");
+
+	// The commits: selects on one condition, over the record loop's phis, in the block it guards.
+	for (auto* block: records.loop) {
+		const auto* ref = Producer(block->Condition(), ValueOpcode::ConditionRef);
+		if (ref == nullptr || block->terminator.kind != CFG::TerminatorKind::ConditionalBranch)
+			continue;
+		uint32_t selects = 0;
+		bool     kept    = true;
+		for (auto& inst: *block->terminator.true_block) {
+			if (inst.GetOpcode() != ValueOpcode::SelectU32 || inst.Arg(0) != ref->Arg(0)) continue;
+			kept = kept && HeaderPhi(records, inst.Arg(2)) != nullptr;
+			++selects;
+		}
+		if (selects < 2u || !kept) continue;
+		if (w.commit != nullptr) return fail("it commits in two places");
+		w.commit = ref->Arg(0).Resolve().TryInstruction();
+		w.test   = block;
+	}
+	if (w.commit == nullptr) return fail("no commit block");
+	w.required = {w.commit};
+	for (size_t index = 0; index < w.required.size(); ++index) {
+		const auto* test = w.required[index];
+		if (test->GetOpcode() != ValueOpcode::LogicalAnd) continue;
+		for (uint32_t arg = 0; arg < 2; ++arg) {
+			const auto* part = test->Arg(arg).Resolve().TryInstruction();
+			if (part != nullptr) w.required.push_back(part);
+		}
+	}
+
+	// The prim records' V#: what the record loop reads word 1 of a record through.
+	for (auto* block: records.loop) {
+		for (auto& inst: *block) {
+			const auto* buffer = inst.GetOpcode() == ValueOpcode::ReadConstBuffer
+			                         ? Producer(inst.Arg(0), ValueOpcode::GetBufferResource)
+			                         : nullptr;
+			// A buffer bound by its descriptor has no address words.
+			if (buffer == nullptr || buffer->Arg(0).Resolve().IsImmediate()) continue;
+			if (!w.blas_low.IsEmpty() &&
+			    (w.blas_low != buffer->Arg(0) || w.blas_high != buffer->Arg(1))) {
+				return fail("its records come from two buffers");
+			}
+			w.blas_low  = buffer->Arg(0);
+			w.blas_high = buffer->Arg(1);
+		}
+	}
+	if (w.blas_low.IsEmpty()) return fail("no prim records");
+
+	// Every lane set and the ray are from before the walk.
+	for (auto& inst: *w.header) {
+		if (inst.GetOpcode() != ValueOpcode::Phi || inst.GetType() != Type::U1) continue;
+		const auto state = StateOf(w, Value(&inst));
+		if (state < 0 || !w.states[state].committed.IsEmpty() ||
+		    (!w.lanes.IsEmpty() && w.lanes != w.states[state].entry)) {
+			return fail("its lanes change");
+		}
+		w.lanes = w.states[state].entry;
+	}
+	if (w.lanes.IsEmpty()) return fail("no lanes");
+	for (auto& value: w.ray) {
+		const auto state = StateOf(w, value);
+		if (state < 0 || (!w.states[state].committed.IsEmpty() && &value != &w.ray[6])) {
+			return fail("its ray changes");
+		}
+		value = w.states[state].entry;
+	}
+
+	// Values read after the walk. One no commit sets depends on the order the guest walks nodes in,
+	// so nothing can rely on it: it reads zero.
+	for (auto* block: w.loop) {
+		for (auto& inst: *block) {
+			const bool outside = std::ranges::any_of(
+			    inst.Uses(), [&](const Use& use) { return !Inside(w, use.user->Parent()); });
+			if (!outside) continue;
+			if (block != w.vote || inst.GetOpcode() != ValueOpcode::Phi)
+				return fail("a value escapes its exit");
+			w.outs.emplace_back(&inst, StateOf(w, Value(&inst)));
+		}
+	}
+
+	std::unordered_map<const Inst*, Value> copies;
+	const auto                             copied = [&](Value value) {
+		return !CopyClosest(program, w, value, copies, nullptr).IsEmpty();
+	};
+	if (!copied(Value(w.commit))) return fail("its triangle test needs more than the candidate");
+	if (!copied(w.blas_low) || !copied(w.blas_high))
+		return fail("its BLAS address needs more than the instance");
+	// Tests on the way to the commits that only the candidate decides, such as the instance mask;
+	// the others steer the traversal, which the query replaces.
+	const auto at = BlockIndex(program, w.test);
+	for (const auto* block: w.loop) {
+		const auto& term = block->terminator;
+		const auto  from = BlockIndex(program, block);
+		if (from >= at || term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header ||
+		    term.merge_block == nullptr || BlockIndex(program, term.merge_block) <= at ||
+		    term.false_block != term.merge_block) {
+			continue;
+		}
+		const auto copy = CopyClosest(program, w, block->Condition(), copies, nullptr);
+		if (!copy.IsEmpty() && copy != Value(true)) w.conditions.push_back(block->Condition());
+	}
+	// Committed values may keep other states of their own.
+	for (size_t state = 0; state < w.states.size(); ++state) {
+		const auto committed = w.states[state].committed;
+		if (!committed.IsEmpty() && !copied(committed))
+			return fail("a committed value needs more than the candidate");
+	}
+	return true;
+}
+
 } // namespace
 
 uint32_t TraceTraversalsWithRayQueries(Program& program) {
@@ -1168,6 +1649,12 @@ uint32_t TraceTraversalsWithRayQueries(Program& program) {
 			walked ? RewriteWalk(program, walk) : Rewrite(program, traversal);
 			program.info.ray_query_tlas = tlas;
 			++traced;
+			continue;
+		}
+		ClosestWalk closest;
+		if (nested && traced == 0 && MatchClosest(program, *bvh, intersections, closest)) {
+			LOGF("ShaderRecompiler closest-hit walk recognized: hash=0x%016" PRIx64 "\n",
+			     program.shader_hash);
 		} else if (EnclosingLoop(program, bvh->Parent()) != nullptr) {
 			Log::WriteToConsoleAndLog(
 			    fmt::format("ShaderRecompiler BVH traversal left to emulation: hash=0x{:016x}\n",

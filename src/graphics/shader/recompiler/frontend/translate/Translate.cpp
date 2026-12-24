@@ -187,6 +187,25 @@ IR::U32 Translator::ReadScalarCode(uint32_t code) {
 	}
 }
 
+void Translator::CallState(uint32_t call, bool restore) {
+	// The SGPRs, VCC and M0.
+	for (uint32_t code = 0; code < 125u; ++code) {
+		if (code >= 108u && code != 124u) continue;
+		const auto slot = IR::Value(call * 128u + code);
+		if (!restore) {
+			ir.Emit(IR::ValueOpcode::SetCallScalar, {slot, ReadScalarCode(code)});
+			continue;
+		}
+		const auto value = IR::U32(ir.Emit(IR::ValueOpcode::GetCallScalar, {slot}));
+		switch (code) {
+			case 106u: ir.SetVccLo(value); break;
+			case 107u: ir.SetVccHi(value); break;
+			case 124u: ir.SetM0(value); break;
+			default: ir.SetScalarReg(static_cast<IR::ScalarReg>(code), value); break;
+		}
+	}
+}
+
 IR::U32 Translator::ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value) {
 	if (operand.dpp) {
 		value =
@@ -1464,6 +1483,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  embedded->components,
 				                                  options.input_info.vertex->resources[resource]);
 				continue;
+			}
+			for (auto state = std::ranges::lower_bound(decoded.call_states, instruction.pc, {},
+			                                           &Decoder::Program::CallState::pc);
+			     state != decoded.call_states.end() && state->pc == instruction.pc; ++state) {
+				translator.CallState(state->call, state->restore);
 			}
 			translator.TranslateInstruction(instruction);
 		}

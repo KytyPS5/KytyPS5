@@ -638,6 +638,9 @@ struct DescriptorSource {
 			uint32_t stride = 0;
 			uint32_t count = 1;
 			bool indexed = false; // Parent pointers use raw MUBUF record addressing.
+			// Byte offsets of the pointers read from the row's pointer, each from the one before,
+			// before the descriptor: a record whose data points to more data.
+			std::vector<uint32_t> hops;
 
 			bool operator==(const PointerTable& other) const = default;
 		};

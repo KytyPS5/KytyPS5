@@ -7423,6 +7423,94 @@ void TestGraphicsComputeGetreg() {
 #endif
 }
 
+void TestTableSelectedLeafCalls() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0080000ull;
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+  } memory;
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address + out.size_bytes() > base + m.words.size() * 4u) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  // Records {function, data} of 16 bytes; three leaves that each set s3.
+  const auto leaf = [&](uint32_t word, uint32_t value) {
+    memory.words[word] = EncodeSMovB32(3, 255);
+    memory.words[word + 1] = value;
+    memory.words[word + 2] = EncodeSop1(0x21, 125, 14);
+  };
+  const auto record = [&](uint32_t index, uint32_t word) {
+    memory.words[index * 4] = static_cast<uint32_t>(base) + word * 4u;
+    memory.words[index * 4 + 1] = static_cast<uint32_t>(base >> 32u);
+  };
+  leaf(64, 0x11111111u);
+  leaf(80, 0x22222222u);
+  leaf(96, 0x33333333u);
+  record(0, 64);
+  record(1, 80);
+  record(2, 64);
+  FakeGuestMemory fake(read, &memory);
+  std::array<uint32_t, 4> user_data{static_cast<uint32_t>(base),
+                                    static_cast<uint32_t>(base >> 32u) | 16u << 16u, 4u, 3u << 28u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory, .read_specialization_memory = read};
+  // s4 = readfirstlane(v0) << 4 selects the record; the call reads its first two words.
+  const uint32_t caller[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x1e, 4, 4, 0x84),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  auto source = PrepareShaderSource(caller, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 1 &&
+            source.calls.front().table && source.calls.front().table->field == 0 &&
+            source.calls.front().table->record_bytes == 16,
+        "table-selected call was not recognized with its record size");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  const auto& table = *source.calls.front().table;
+  const auto& call = linked.instructions[source.calls.front().instruction];
+  Check(source.revision == 1 && table.functions.size() == 2 && source.linked->functions.size() == 2 &&
+            call.opcode == Decoder::Opcode::S_SWAPPC_B64 &&
+            call.dst.kind == Decoder::OperandKind::Null && linked.call_states.size() == 3 &&
+            linked.call_states.front().pc == call.pc && !linked.call_states.front().restore,
+        "table call did not link each named function once behind a selector");
+  const auto selector = std::ranges::find(linked.instructions, call.branch_target, &Decoder::Instruction::pc);
+  Check(selector != linked.instructions.end() && selector->opcode == Decoder::Opcode::S_CMP_EQ_U32 &&
+            std::next(selector)->opcode == Decoder::Opcode::S_CBRANCH_SCC0 &&
+            linked.instructions.back().opcode == Decoder::Opcode::S_BRANCH &&
+            linked.instructions.back().branch_target == call.pc + 4u,
+        "table call selector or its skip to the continuation was lost");
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 1, "unchanged table relinked its functions");
+  record(1, 96);
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 2 && source.calls.front().table->functions.size() == 3,
+        "a function new to the table was not added to the ones linked before");
+  memory.words[8] = 0;
+  memory.words[9] = 0xffffffffu; // A record naming no guest address is not linked.
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 2, "a record without a function relinked the table call");
+  auto translated = TranslateProgram(source.linked->decoded, options);
+  (void)translated;
+  // The index is 3 * n + 1, so record 1 is the only one of four the call reaches.
+  user_data[2] = 4u;
+  record(0, 64);
+  record(1, 80);
+  record(2, 96);
+  record(3, 64);
+  const uint32_t scaled[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x26, 4, 4, 131),
+      EncodeSop2(0x00, 4, 4, 129), EncodeSop2(0x1e, 4, 4, 0x84),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  auto stepped = PrepareShaderSource(scaled, options);
+  Check(stepped.calls.size() == 1 && stepped.calls.front().table &&
+            stepped.calls.front().table->steps.size() == 1,
+        "scaled table index lost its step");
+  (void)RefreshShaderSource(stepped, runtime);
+  Check(stepped.calls.front().table->records == 1 && stepped.calls.front().table->functions.size() == 1 &&
+            (stepped.calls.front().table->functions.front() & 0xffffffffu) == static_cast<uint32_t>(base) + 80u * 4u,
+        "scaled table index reached records its step skips");
+}
+
 void TestMemoryFedScalarLeafCall() {
   using namespace ShaderRecompiler;
   constexpr uint64_t base = 0xfe0040000ull;
@@ -7467,17 +7555,20 @@ void TestMemoryFedScalarLeafCall() {
   const auto options = MakeCompileOptions(ShaderType::Compute);
   const uint32_t gpu_callable[] = {EncodeVop1(0x02, 4, 256),
       EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  // A target read from a buffer the SRT describes is a table call (TestTableSelectedLeafCalls).
   const auto skipped = PrepareShaderSource(gpu_callable, options);
-  Check(skipped.unsupported_call_pc == 12u && skipped.calls.empty(),
-        "GPU-buffer callable did not report its unsupported call site");
+  Check(skipped.unsupported_call_pc == UINT32_MAX && skipped.calls.size() == 1 &&
+            skipped.calls.front().table,
+        "GPU-buffer callable was not taken as a table call");
   // The table index s20 is loop-carried, so two definitions reach the call.
   const uint32_t loop_callable[] = {EncodeSmem0(0x08, 20, 0), 0xfa000000u,
       EncodeSmem0(0x09, 14, 0), 20u << 25u, EncodeSop1(0x21, 14, 14),
       EncodeSmem0(0x08, 20, 0), 20u << 25u, EncodeSopc(0x07, 20, 128),
       EncodeSopp(0x05, 0xfff9u), EncodeSopp(0x01)};
   const auto loop_skipped = PrepareShaderSource(loop_callable, options);
-  Check(loop_skipped.unsupported_call_pc == 16u && loop_skipped.calls.empty(),
-        "loop-selected GPU-buffer callable did not report its unsupported call site");
+  Check(loop_skipped.unsupported_call_pc == UINT32_MAX && loop_skipped.calls.size() == 1 &&
+            loop_skipped.calls.front().table && loop_skipped.calls.front().table->record_bytes == 0,
+        "loop-selected GPU-buffer callable was not taken as a table call with an unknown record size");
   auto source = PrepareShaderSource(shader, options);
   Check(source.calls.size() == 1 && source.decoded.has_swap_pc &&
             source.decoded.instructions[source.calls.front().instruction].branch_target == UINT32_MAX,
@@ -13805,6 +13896,7 @@ int main() {
   TestNewShaderRecompilerSetpcLongBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestTableSelectedLeafCalls();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();

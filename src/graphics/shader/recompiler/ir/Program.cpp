@@ -32,6 +32,8 @@ bool IsRegisterStatePseudo(ValueOpcode opcode) {
 		case ValueOpcode::SetVectorRegister:
 		case ValueOpcode::GetGotoVariable:
 		case ValueOpcode::SetGotoVariable:
+		case ValueOpcode::GetCallScalar:
+		case ValueOpcode::SetCallScalar:
 		case ValueOpcode::GetScc:
 		case ValueOpcode::SetScc:
 		case ValueOpcode::GetExec:

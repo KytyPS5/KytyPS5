@@ -777,6 +777,16 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					if (!ReadScalarTable(table_base, table_size, table_offset, runtime, address))
 						return read_failed("parent pointer read", word, 0u, table_base, table_offset, sizeof(address));
 					pointer_base = (uint64_t {address[1]} << 32u) | address[0];
+					// A null or unreadable pointer on the way leaves the row's descriptors null: a
+					// record the shader never selects may hold anything.
+					for (const auto hop: pointer->hops) {
+						if ((pointer_base & AddressMask) == 0u) break;
+						pointer_base =
+						    ReadScalarTable(pointer_base, UINT64_MAX, hop, runtime, address)
+						        ? ((uint64_t {address[1]} << 32u) | address[0]) & AddressMask
+						        : 0u;
+					}
+					if (!pointer->hops.empty() && (pointer_base & AddressMask) == 0u) continue;
 				}
 				for (uint32_t child = 0; child < child_count; ++child) {
 					DescriptorValue candidate {.dword_count = dword_count};

@@ -3208,6 +3208,32 @@ private:
 			// Missing scalar-buffer pointer words are zero-filled. Only the existing
 			// unmapped first page permits omitted rows to map directly to a null image.
 			if (uint64_t {child.offset} + plan.read_dwords * 4u > 0x4000u) return false;
+			// Pointers read from pointers at fixed offsets lead back to the table row.
+			while (pointer != nullptr && pointer->GetOpcode() == ValueOpcode::GetAddressResource) {
+				const auto* low       = pointer->Arg(0).Resolve().TryInstruction();
+				const auto* high      = pointer->Arg(1).Resolve().TryInstruction();
+				uint32_t    low_index = 0, high_index = 0, low_offset = 1u, high_offset = 1u;
+				const auto* low_memory =
+				    low != nullptr ? ScalarReadMemory(*low, low_index) : nullptr;
+				const auto* high_memory =
+				    high != nullptr ? ScalarReadMemory(*high, high_index) : nullptr;
+				if (low_memory == nullptr || high_memory == nullptr ||
+				    low_memory->kind != ResourceKind::ScalarAddress ||
+				    high_memory->kind != ResourceKind::ScalarAddress)
+					break;
+				const auto* parent = low->Arg(0).ResolveInstruction();
+				if (child.hops.size() >= 4u || !ImmediateU32(low->Arg(1), low_offset) ||
+				    low_offset != 0u || !ImmediateU32(high->Arg(1), high_offset) ||
+				    high_offset != 0u || (low_memory->offset & 3u) != 0u ||
+				    low_memory->offset >= 0x4000u ||
+				    high_memory->offset != low_memory->offset + 4u || parent == nullptr ||
+				    parent->GetOpcode() != ValueOpcode::GetAddressResource ||
+				    !EquivalentValue(m_program, low->Arg(0), high->Arg(0)) ||
+				    !AvailableBefore(*low, *pointer) || !AvailableBefore(*high, *pointer))
+					return false;
+				child.hops.insert(child.hops.begin(), low_memory->offset);
+				pointer = parent;
+			}
 			const auto* low = pointer->Arg(0).Resolve().TryInstruction();
 			const auto* high = pointer->Arg(1).Resolve().TryInstruction();
 			uint32_t low_index, high_index;
@@ -3215,17 +3241,20 @@ private:
 			const auto* high_memory = high != nullptr ? ScalarReadMemory(*high, high_index) : nullptr;
 			if (low_memory == nullptr || high_memory == nullptr ||
 			    low_memory->kind != ResourceKind::ScalarBuffer ||
-			    high_memory->kind != ResourceKind::ScalarBuffer ||
-			    low_memory->offset > INT32_MAX || high_memory->offset > INT32_MAX ||
+			    high_memory->kind != ResourceKind::ScalarBuffer || low_memory->offset > INT32_MAX ||
+			    high_memory->offset > INT32_MAX ||
 			    (low_memory->offset & ~3u) + 4u != (high_memory->offset & ~3u) ||
 			    !EquivalentValue(m_program, low->Arg(0), high->Arg(0)) ||
 			    !EquivalentValue(m_program, low->Arg(1), high->Arg(1)) ||
 			    !AvailableBefore(*low, *pointer) || !AvailableBefore(*high, *pointer) ||
 			    !MatchTableOffset(low->Arg(1), key, indirect.table_offset, indirect.table_stride) ||
 			    indirect.table_stride < 8u || (indirect.table_stride & 3u) != 0u ||
-			    !SetExactTableMaximum(key, indirect) ||
 			    (key.TryInstruction() != nullptr && !AvailableBefore(*key.Instruction(), handle)) ||
-			    !MakeRuntimeTableSource(*low, table_source)) return false;
+			    !MakeRuntimeTableSource(*low, table_source))
+				return false;
+			// A key with no known bound selects among every row a V# table holds.
+			if (!SetExactTableMaximum(key, indirect) && table_source.dword_count != 4u)
+				return false;
 			indirect.table_immediate = low_memory->offset & ~3u;
 		} else {
 			if (handle.GetOpcode() != ValueOpcode::GetImageResource ||

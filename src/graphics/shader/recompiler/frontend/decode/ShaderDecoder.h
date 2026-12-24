@@ -899,9 +899,17 @@ struct Instruction {
 };
 
 struct Program {
+	// A call through a table (ShaderCalls.cpp) saves its scalar registers at the call, and each
+	// function it may run starts from them, so that no function sees what another one wrote.
+	struct CallState {
+		uint32_t pc;
+		uint32_t call;
+		bool     restore;
+	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
 	bool                     has_swap_pc = false;
+	std::vector<CallState>    call_states; // By pc.
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

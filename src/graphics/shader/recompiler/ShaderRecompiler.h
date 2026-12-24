@@ -70,13 +70,21 @@ struct ShaderSource {
 		std::array<IR::Value, 2> target;
 		std::bitset<128> preserved_registers;
 		uint64_t address = 0;
+		std::optional<CallTable> table;
 	};
 	struct Linked {
-		struct Function { uint32_t offset; uint32_t size; };
+		// Table functions are code the guest does not rewrite: they are read once, when linked.
+		struct Function {
+			uint32_t offset;
+			uint32_t size;
+			uint64_t address = 0;
+			bool     table   = false;
+		};
 		std::vector<uint32_t> code;
 		Decoder::Program decoded;
 		std::vector<Function> functions;
 		std::vector<uint32_t> observed_function;
+		std::vector<uint32_t> call_functions; // Per scalar call, its entry in functions.
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
@@ -86,6 +94,7 @@ struct ShaderSource {
 	uint32_t wave_size = 64;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
+	uint64_t                                   hash     = 0; // Of the caller, for diagnostics.
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };
 

@@ -37,6 +37,8 @@ public:
 	      float_mode(float_mode) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
+	// Saves the scalar registers of call `call`, or starts a function it runs from them.
+	void CallState(uint32_t call, bool restore);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,

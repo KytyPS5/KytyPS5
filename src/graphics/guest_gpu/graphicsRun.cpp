@@ -753,6 +753,7 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 		args.instance_count = NumInstances();
 	}
 	m_renderer.GetRenderExecutor().DrawIndex(CurrentBuffer(), args);
+	if (m_flush_draws == 0) GetScheduler().FlushForIdle();
 }
 
 const void* CommandProcessor::IndexAddress(uint32_t first_index) const {
@@ -881,6 +882,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
+	GetScheduler().FlushForIdle();
 }
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
@@ -899,6 +901,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
 	                                                IsAsyncComputeQueue());
+	GetScheduler().FlushForIdle();
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
@@ -907,6 +910,7 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 		args.instance_count = NumInstances();
 	}
 	m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
+	if (m_flush_draws == 0) GetScheduler().FlushForIdle();
 }
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {

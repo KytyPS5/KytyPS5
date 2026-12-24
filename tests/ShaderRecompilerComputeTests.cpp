@@ -2891,6 +2891,15 @@ public:
         std::ranges::find(blocked_handles, scheduler.Current().Handle()) !=
             blocked_handles.end(),
         "completed command buffers were not reused after timeline progress");
+    // Work goes to a GPU that ran out of it, a few draws or dispatches at a time.
+    scheduler.Wait(scheduler.CurrentTick() - 1);
+    const auto idle_tick = scheduler.CurrentTick();
+    for (uint32_t pass = 1; pass <= 8; ++pass) {
+      scheduler.CountPass();
+      scheduler.FlushForIdle();
+      Require("SchedulerTimeline", "idle GPU", scheduler.CurrentTick() == idle_tick + pass / 8,
+              "pass " + std::to_string(pass) + " was submitted at the wrong time");
+    }
     scheduler.Shutdown();
 
     CommandScheduler draining(Renderer(), m_runtime_context);

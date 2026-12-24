@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Lists the lanes of a dispatch by the function each one calls (IR::CallQueue): the first program of
+// the dispatch wrote its slot for each. Four passes: Begin finds how many lanes there are, Count how
+// many each slot has, Place where its list begins, and Fill writes the lists.
+
+layout(local_size_x = 256) in;
+
+const uint Slots     = 64;
+const uint MaxGroups = 65536;
+
+struct Queue {
+	uint groups[3]; // The indirect dispatch over the list.
+	uint first;
+	uint end;
+	uint unused[3];
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Groups { uint count[3]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Lanes { uint slot[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Queues {
+	uint  groups[3]; // Of the guest's dispatch.
+	uint  lanes;
+	uint  passes[3]; // The indirect dispatch of Count and Fill.
+	uint  unused[9];
+	Queue queue[Slots];
+	uint  next[Slots]; // Lanes of the slot, then where the next one goes.
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer List { uint lane[]; };
+
+layout(push_constant) uniform Push {
+	uvec2 lanes;
+	uvec2 queues;
+	uvec2 list;
+	uvec2 arguments; // Zero: the workgroups below.
+	uint  groups[3];
+	uint  group_size;
+	uint  number; // Of the dispatch, above the slot in what its lanes wrote.
+	uint  pass_;
+};
+
+shared uint counts[Slots];
+shared uint bases[Slots];
+
+const uint Begin = 0, Count = 1, Place = 2, Fill = 3;
+
+void main() {
+	Queues to = Queues(queues);
+	if (pass_ == Begin) {
+		const uint slot = gl_LocalInvocationIndex;
+		if (slot < Slots) to.next[slot] = 0;
+		if (slot != 0) return;
+		uint count[3] = groups;
+		if (arguments != uvec2(0)) count = Groups(arguments).count;
+		// No size is over 65535, so no product here is too large.
+		const uint plane = min(count[0] * count[1], MaxGroups);
+		const uint all   = min(plane * count[2], MaxGroups) * group_size;
+		to.groups      = count;
+		to.lanes       = all;
+		to.passes      = uint[3]((all + 255) / 256, 1, 1);
+		return;
+	}
+	if (pass_ == Place) {
+		if (gl_LocalInvocationIndex != 0) return;
+		uint first = 0;
+		for (uint slot = 0; slot < Slots; ++slot) {
+			const uint count      = to.next[slot];
+			to.queue[slot].groups = uint[3]((count + group_size - 1) / group_size, 1, 1);
+			to.queue[slot].first  = first;
+			to.queue[slot].end    = first + count;
+			to.next[slot]         = first;
+			first += count;
+		}
+		return;
+	}
+	if (gl_LocalInvocationIndex < Slots) counts[gl_LocalInvocationIndex] = 0;
+	memoryBarrierShared();
+	barrier();
+	const uint lane  = gl_GlobalInvocationID.x;
+	const uint value = lane < to.lanes ? Lanes(lanes).slot[lane] : 0;
+	const bool calls = lane < to.lanes && (value & ~(Slots - 1)) == number;
+	const uint slot  = value & (Slots - 1);
+	uint       place = 0;
+	if (calls) place = atomicAdd(counts[slot], 1);
+	memoryBarrierShared();
+	barrier();
+	if (gl_LocalInvocationIndex < Slots && counts[gl_LocalInvocationIndex] != 0) {
+		bases[gl_LocalInvocationIndex] = atomicAdd(to.next[gl_LocalInvocationIndex], counts[gl_LocalInvocationIndex]);
+	}
+	if (pass_ == Count) return;
+	memoryBarrierShared();
+	barrier();
+	if (calls) List(list).lane[bases[slot] + place] = lane;
+}

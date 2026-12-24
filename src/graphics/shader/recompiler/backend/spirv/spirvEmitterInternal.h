@@ -114,6 +114,10 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// Where the program takes its lanes from a queue: this one's number in its workgroup, and that
+	// one's.
+	uint32_t                queued_lane = 0;
+	std::array<uint32_t, 3> queued_workgroup {};
 	// A wave64 runs as two host subgroups of 32, each the guest wave with one half active.
 	bool                                               wave_split = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};

@@ -215,6 +215,40 @@ bool CanSplitWaves(const Program& program) {
 	});
 }
 
+bool CanMixWorkgroups(const Program& program) {
+	std::vector<const Inst*>        pending;
+	std::unordered_set<const Inst*> seen;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() != ValueOpcode::GetBuiltin) continue;
+			const auto kind = static_cast<StageInputKind>(inst.Arg(0).Resolve().U32());
+			if (kind == StageInputKind::WorkgroupId && seen.insert(&inst).second)
+				pending.push_back(&inst);
+		}
+	}
+	while (!pending.empty()) {
+		const auto* inst = pending.back();
+		pending.pop_back();
+		for (const auto& use: inst->Uses()) {
+			switch (use.user->GetOpcode()) {
+				// A shader makes a value of its lanes one of the wave with this, and loops over
+				// them.
+				case ValueOpcode::ReadFirstLane: continue;
+				case ValueOpcode::GetSrtResource:
+				case ValueOpcode::GetBufferResource:
+				case ValueOpcode::GetBufferResourceIndex:
+				case ValueOpcode::GetImageResource:
+				case ValueOpcode::GetSamplerResource:
+				case ValueOpcode::ReadConst:
+				case ValueOpcode::ReadConstBuffer: return false;
+				default: break;
+			}
+			if (seen.insert(use.user).second) pending.push_back(use.user);
+		}
+	}
+	return true;
+}
+
 void TakeCallFunctionsAsData(Program& program) {
 	if (program.call_functions.empty()) return;
 	for (auto* block: program.blocks) {

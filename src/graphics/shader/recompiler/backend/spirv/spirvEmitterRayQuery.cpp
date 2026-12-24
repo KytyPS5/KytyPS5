@@ -1,5 +1,9 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
 
@@ -82,8 +86,58 @@ uint32_t LoadU32(EmitterState& s, uint32_t pointer) {
 
 } // namespace
 
+uint32_t PointerAt(EmitterState& s, uint32_t base, uint32_t dword) {
+	return Unary(
+	    s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s),
+	    Binary(s, spv::OpIAdd, TypeU64(s), base,
+	           Unary(s, spv::OpUConvert, TypeU64(s),
+	                 EmitBinaryU32(s, spv::OpShiftLeftLogical, dword, ConstantU32(s, 2u)))));
+}
+
+// Takes the lane this one stands for from the program's queue. One past its end leaves: the host
+// then runs a wave without it.
+void TakeQueuedLane(EmitterState& s) {
+	using Queue      = IR::CallQueue;
+	const auto dword = s.program.bindings.call_queue_dword;
+	const auto base =
+	    PackU64(s, EmitShaderDataDwordLoad(s, dword), EmitShaderDataDwordLoad(s, dword + 1u));
+	const auto queue =
+	    EmitAddU32(s,
+	               EmitBinaryU32(s, spv::OpIMul, EmitShaderDataDwordLoad(s, dword + 2u),
+	                             ConstantU32(s, sizeof(Queue) / 4u)),
+	               ConstantU32(s, Queue::HeaderSize / 4u));
+	const auto field = [&](size_t offset) {
+		return LoadU32(
+		    s, PointerAt(s, base,
+		                 EmitAddU32(s, queue, ConstantU32(s, static_cast<uint32_t>(offset / 4u)))));
+	};
+	const auto* cs = ShaderWorkgroupInput(s.program.stage, s.input_info);
+	const auto  lanes =
+	    ConstantU32(s, std::max(cs->threads_num[0], 1u) * std::max(cs->threads_num[1], 1u) *
+	                       std::max(cs->threads_num[2], 1u));
+	const auto place = EmitAddU32(
+	    s, field(offsetof(Queue, first)),
+	    EmitAddU32(s,
+	               EmitBinaryU32(s, spv::OpIMul,
+	                             EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 0),
+	                             lanes),
+	               EmitLocalInvocationIndex(s)));
+	ReturnUnless(s, Binary(s, spv::OpULessThan, TypeBool(s), place, field(offsetof(Queue, end))));
+	const auto lane = LoadU32(
+	    s, PointerAt(s, base, EmitAddU32(s, place, ConstantU32(s, Queue::ListOffset / 4u))));
+	s.queued_lane = EmitBinaryU32(s, spv::OpUMod, lane, lanes);
+	auto group    = EmitBinaryU32(s, spv::OpUDiv, lane, lanes);
+	for (uint32_t axis = 0; axis < 2u; ++axis) {
+		const auto count         = LoadU32(s, PointerAt(s, base, ConstantU32(s, axis)));
+		s.queued_workgroup[axis] = EmitBinaryU32(s, spv::OpUMod, group, count);
+		group                    = EmitBinaryU32(s, spv::OpUDiv, group, count);
+	}
+	s.queued_workgroup[2] = group;
+}
+
 void EmitLeaveWithoutCalls(EmitterState& s) {
 	if (s.program.call_mask == 0u) return;
+	if (s.program.call_queue) return TakeQueuedLane(s);
 	const auto mask_dword = s.program.bindings.call_words_dword +
 	                        static_cast<uint32_t>(s.program.call_functions.size());
 	const auto workgroup  = EmitWorkgroupIndex(s);
@@ -118,6 +172,28 @@ void EmitLeaveUnless(ValueEmitContext& ctx, const IR::Inst& inst) {
 void EmitReportCall(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& s = ctx.state;
 	EmitIfCondition(s, ctx.Arg(inst, 1), [&] {
+		if (s.program.queues_calls) {
+			const auto workgroup = EmitWorkgroupIndex(s);
+			const auto known     = Binary(s, spv::OpULessThan, TypeBool(s), workgroup,
+			                              ConstantU32(s, IR::CallMaskGroups));
+			EmitIfCondition(s, known, [&] {
+				const auto dword = s.program.bindings.call_queue_dword;
+				const auto base  = PackU64(s, EmitShaderDataDwordLoad(s, dword),
+				                           EmitShaderDataDwordLoad(s, dword + 1u));
+				const auto slot  = EmitBinaryU32(s, spv::OpShiftRightLogical,
+				                                 EmitBinaryU32(s, spv::OpIMul, ctx.Arg(inst, 0),
+				                                               ConstantU32(s, IR::CallMaskHash)),
+				                                 ConstantU32(s, IR::CallMaskShift));
+				const auto lane  = EmitAddU32(
+				    s,
+				    EmitBinaryU32(s, spv::OpIMul, workgroup, ConstantU32(s, s.program.wave_size)),
+				    EmitLocalInvocationIndex(s));
+				s.builder.AddFunction(spv::OpStore, PointerAt(s, base, lane),
+				                      EmitBinaryU32(s, spv::OpBitwiseOr,
+				                                    EmitShaderDataDwordLoad(s, dword + 2u), slot),
+				                      spv::MemoryAccessAlignedMask, 4u);
+			});
+		}
 		const auto elected = s.builder.AllocateId();
 		s.builder.AddFunction(spv::OpGroupNonUniformElect, TypeBool(s), elected,
 		                      ConstantU32(s, spv::ScopeSubgroup));

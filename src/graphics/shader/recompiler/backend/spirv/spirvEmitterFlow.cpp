@@ -22,10 +22,12 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t& 
 }
 
 uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
+	const bool queued = state.queued_lane != 0;
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
-		return EmitLocalInvocationIndex(state);
+		return queued ? state.queued_lane : EmitLocalInvocationIndex(state);
 	}
-	if ((state.lane_count == 2 || state.wave_split) &&
+	if (queued && kind == IR::StageInputKind::WorkgroupId) return state.queued_workgroup[component];
+	if ((state.lane_count == 2 || state.wave_split || queued) &&
 	    (kind == IR::StageInputKind::LocalInvocationId ||
 	     kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
@@ -34,13 +36,16 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 			divisor *= std::max(cs->threads_num[axis], 1u);
 		}
 		const auto size    = std::max(cs->threads_num[component], 1u);
-		const auto divided = EmitBinaryU32(state, spv::OpUDiv, EmitLocalInvocationIndex(state),
-		                                   ConstantU32(state, divisor));
+		const auto divided = EmitBinaryU32(
+		    state, spv::OpUDiv, queued ? state.queued_lane : EmitLocalInvocationIndex(state),
+		    ConstantU32(state, divisor));
 		const auto local   = EmitBinaryU32(state, spv::OpUMod, divided, ConstantU32(state, size));
 		if (kind == IR::StageInputKind::LocalInvocationId) {
 			return local;
 		}
-		const auto group = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, component);
+		const auto group =
+		    queued ? state.queued_workgroup[component]
+		           : EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, component);
 		return EmitAddU32(state, local,
 		                  EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, size)));
 	}

@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/callQueues.h"
 #include "graphics/host_gpu/renderer/indirectThreads.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -13,6 +14,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -244,7 +246,12 @@ private:
 	                       const PreparedBindings& bindings);
 	void CloseSplitDispatch(CommandBuffer& buffer);
 	void BindCallMask(const ShaderComputeInputInfo& input, PreparedBindings& bindings);
-	std::unique_ptr<Buffer>               m_call_mask;
+	std::unique_ptr<Buffer> m_call_mask;
+	// Where the lanes of a split dispatch wait for the program that holds the function they call.
+	// Returns the slot of a program that takes them from there.
+	std::optional<uint32_t>               BindCallQueue(const ShaderComputeInputInfo& input,
+	                                                    PreparedBindings&             bindings);
+	std::unique_ptr<CallQueues>           m_call_queues;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -281,6 +282,33 @@ void RenderExecutor::BindCallMask(const ShaderComputeInputInfo& input, PreparedB
 	if (input.call_group == 0) m_call_mask->Fill(0, m_call_mask->Size(), 0);
 }
 
+std::optional<uint32_t> RenderExecutor::BindCallQueue(const ShaderComputeInputInfo& input,
+                                                      PreparedBindings&             bindings) {
+	const auto& program = input.stage.module->info.bindings;
+	const auto  dword   = program.call_queue_dword;
+	if (dword == ShaderRecompiler::IR::PushData::NoStart) return std::nullopt;
+	if (m_call_queues == nullptr) m_call_queues = std::make_unique<CallQueues>(m_context);
+	const bool first = input.call_group == 0;
+	if (first) m_call_queues->Begin();
+	const auto address = first ? m_call_queues->Lanes() : m_call_queues->Queues();
+	std::memcpy(&bindings.shader_data[dword], &address, sizeof(address));
+	if (first) {
+		bindings.shader_data[dword + 2u] = m_call_queues->Number();
+		return std::nullopt;
+	}
+	// The program's one mark: the last of its call words.
+	const auto marks                 = program.call_words.size() - 2u;
+	const auto slot                  = static_cast<uint32_t>(std::countr_zero(
+	    program.call_words[marks] | uint64_t {program.call_words[marks + 1u]} << 32u));
+	bindings.shader_data[dword + 2u] = slot;
+	return slot;
+}
+
+static uint32_t WorkgroupThreads(const ShaderComputeInputInfo& input) {
+	return std::max(input.threads_num[0], 1u) * std::max(input.threads_num[1], 1u) *
+	       std::max(input.threads_num[2], 1u);
+}
+
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings, uint64_t indirect_args = 0) {
 	if (input.stage.module->info.bindings.descriptor_counts[
@@ -480,6 +508,10 @@ RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_gro
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	BindCallReport(input_info, bindings);
 	BindCallMask(input_info, bindings);
+	const auto queue = BindCallQueue(input_info, bindings);
+	if (queue)
+		m_call_queues->Sort(0, {thread_group_x, thread_group_y, thread_group_z},
+		                    WorkgroupThreads(input_info));
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
@@ -577,6 +609,8 @@ RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_gro
 				}
 			}
 		}
+	} else if (queue) {
+		m_call_queues->Dispatch(vk_buffer, *queue);
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
@@ -641,6 +675,7 @@ RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_add
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	const auto& program = input_info.stage.module->info;
+	const auto  queue   = BindCallQueue(input_info, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		EXIT_IF(threads == nullptr);
 		std::memcpy(&bindings.shader_data[program.bindings.dispatch_thread_dword],
@@ -668,8 +703,11 @@ RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_add
 		const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
 		EXIT_IF((args_offset & 3u) != 0);
-		host = {.buffer = args_buffer->Handle(), .offset = args_offset};
+		host = {.buffer  = args_buffer->Handle(),
+		        .offset  = args_offset,
+		        .address = args_buffer->BufferDeviceAddress() + args_offset};
 	}
+	if (queue) m_call_queues->Sort(host.address, {}, WorkgroupThreads(input_info));
 	RebindBuffers(bindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -679,7 +717,11 @@ RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_add
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	vk_buffer.dispatchIndirect(host.buffer, host.offset);
+	if (queue) {
+		m_call_queues->Dispatch(vk_buffer, *queue);
+	} else {
+		vk_buffer.dispatchIndirect(host.buffer, host.offset);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	OpenSplitDispatch(vk_buffer, input_info, bindings);
 	ResetBindings();

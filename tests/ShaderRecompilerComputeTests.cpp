@@ -13730,6 +13730,10 @@ public:
     constexpr u32 records = 8;
     constexpr auto table = base + 0x100;
     constexpr auto output = base + 0x8000;
+    constexpr auto arguments = base + 0x40;
+    // Lanes of several workgroups wait for one function.
+    constexpr std::array<u32, 3> groups{4, 2, 1};
+    constexpr u32 lanes = 64 * groups[0] * groups[1];
     const auto function = [](u32 record) { return base + 0x1000 + record * 0x100; };
     // The words record 2 reads with one base lie on both sides of a caching page boundary.
     const auto data = [](u32 record) { return base + 0x3d00 + record * 0x140; };
@@ -13815,7 +13819,11 @@ public:
     }
 
     std::vector<u32> caller{
-        EncodeSop1(0x04, 32, 126), EncodeVop2(0x1b, 1, InlineU32(records - 1), 0),
+        EncodeVop2(0x1b, 1, InlineU32(records - 1), 0),
+        // v0 becomes the number of the lane in the dispatch.
+        EncodeSop2(0x1e, 13, 13, InlineU32(std::countr_zero(groups[0]))), EncodeSop2(0x00, 12, 12, 13),
+        EncodeSop2(0x1e, 12, 12, InlineU32(6)), EncodeVop2(0x25, 0, 12, 0),
+        EncodeSop1(0x04, 32, 126),
         EncodeVop1(0x06, 2, Vgpr(0)), EncodeVop1(0x01, 6, InlineU32(0)),
         EncodeVop1(0x01, 3, InlineU32(1))};
     const auto loop = caller.size();
@@ -13843,7 +13851,7 @@ public:
       auto& shaders = processor.GetShCtx();
       ShaderBufferResource out{}, calls{};
       out.UpdateAddress48(output);
-      out.fields[2] = 64 * sizeof(float);
+      out.fields[2] = lanes * sizeof(float);
       out.fields[3] = DstSel(4, 5, 6, 7) |
           (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (3u << 28u);
       calls.UpdateAddress48(table);
@@ -13856,10 +13864,13 @@ public:
       std::copy_n(calls.fields, 4, user_data.begin() + 8);
       // Pages the first dispatch would find without a buffer read as zero.
       (void)cache.ObtainBuffer(base, size, false, false);
-      for (const u32 wave_size : {32u, 64u}) {
+      LibKernel::Memory::WriteBacking(arguments, groups.data(), sizeof(groups));
+      Require(name, "arguments", context.InvalidateMemory(arguments, sizeof(groups)), "arguments escaped mapped memory");
+      for (const auto& [wave_size, indirect] : {std::pair{32u, false}, {64u, false}, {64u, true}}) {
         shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(caller.data()),
                              .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
-                             .wave_size = static_cast<uint8_t>(wave_size), .user_sgpr = 12});
+                             .wave_size = static_cast<uint8_t>(wave_size), .user_sgpr = 12,
+                             .tgid_x_en = true, .tgid_y_en = true});
         for (u32 i = 0; i < user_data.size(); ++i) shaders.SetCsUserSgpr(i, user_data[i]);
         const auto expected = [&](u32 lane) {
           const auto record = lane % records;
@@ -13871,15 +13882,16 @@ public:
           default: return value(record, 10) + float(steps);
           }
         };
-        std::array<float, 64> actual{};
+        std::array<float, lanes> actual{};
         u32 wrong = 0;
         for (u32 dispatch = 0; dispatch < 400; ++dispatch) {
           Require(name, "reset output", context.InvalidateMemory(output, sizeof(actual)),
                   "output escaped mapped memory");
           actual.fill(-1.0f);
           LibKernel::Memory::WriteBacking(output, actual.data(), sizeof(actual));
-          processor.DispatchDirect(1, 1, 1, 0x41u |
-              (wave_size == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u));
+          const u32 mode = 0x41u | (wave_size == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u);
+          if (indirect) processor.DispatchIndirect(arguments, mode);
+          else processor.DispatchDirect(groups[0], groups[1], groups[2], mode);
           cache.ReadMemory(output, sizeof(actual));
           Require(name, "read output", LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
                   "output was not readable");
@@ -13893,7 +13905,7 @@ public:
                           std::to_string(actual[lane]) + " expected=" + std::to_string(expected(lane)));
           }
           if (wrong == 0) {
-            std::printf("[gpu]     %-32s wave%u: %u dispatches\n", name, wave_size, dispatch + 1);
+            std::printf("[gpu]     %-32s wave%u%s: %u dispatches\n", name, wave_size, indirect ? " indirect" : "", dispatch + 1);
             break;
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(20));

@@ -275,6 +275,10 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.call_mask_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	if (state.program.queues_calls || state.program.call_queue) {
+		bindings.call_queue_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 3u;
+	}
 	bindings.call_words = state.program.call_functions;
 	if (const auto mask = state.program.call_mask; mask != 0u) {
 		bindings.call_words.push_back(static_cast<uint32_t>(mask));
@@ -504,6 +508,9 @@ void DefineInputs(EmitterState& state) {
 	if (state.program.reports_calls || state.program.call_mask != 0u) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
+	}
+	if (state.program.queues_calls || state.program.call_queue) {
+		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 	}
 	if (state.lane_count == 2 || state.wave_split) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");

@@ -39,6 +39,24 @@ constexpr uint32_t CallMaskWords  = 2u; // For a workgroup.
 constexpr uint32_t CallMaskHash =
     0x9e3779b1u; // The top 6 bits of its product with an address's low word.
 constexpr uint32_t CallMaskShift = 26u;
+// Where the first program of a split dispatch leaves each lane that calls a function to the program
+// that holds it. A dispatch over all workgroups would run the caller's code again for each function
+// a workgroup calls, most lanes idle. Instead the first program writes the function of each lane,
+// by the slot CallMaskHash gives it, a sort (gpu_call_queues.comp) lists the lanes of each slot,
+// and each program runs over its list alone, lanes of any workgroups side by side.
+struct CallQueue {
+	uint32_t groups; // An indirect dispatch: workgroups, 1, 1.
+	uint32_t one[2];
+	uint32_t first; // Of its lanes in the list.
+	uint32_t end;
+	uint32_t unused[3];
+
+	static constexpr uint32_t Slots = 64u;
+	static constexpr uint32_t HeaderSize =
+	    64u; // Bytes: the workgroups of the guest's dispatch first.
+	static constexpr uint32_t ListOffset = 4096u; // Bytes, from the header.
+	static constexpr uint32_t MaxLanes   = CallMaskGroups * 64u;
+};
 
 enum class ResourceKind {
 	None,
@@ -529,6 +547,10 @@ struct Bindings {
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
 	uint32_t call_report_dword     = PushData::NoStart; // Device address of CallGroups::report.
 	uint32_t call_mask_dword = PushData::NoStart; // Device address of the marks of workgroups.
+	// Device address of the lanes' functions and the dispatch's number, where the program writes
+	// them, or of the header of the queues (CallQueue) and its slot, where it takes its lanes from
+	// one.
+	uint32_t call_queue_dword = PushData::NoStart;
 	// Program::call_functions, then Program::call_mask if the program has one.
 	uint32_t              call_words_dword = PushData::NoStart;
 	std::vector<uint32_t> call_words;
@@ -816,6 +838,8 @@ struct Program: ResourcePlan {
 	bool                          table_calls        = false; // Holds functions of a call table.
 	bool                          reports_calls      = false; // Has a ReportCall.
 	uint64_t                      call_mask = 0; // Marks of the functions it is for, if reported.
+	bool queues_calls = false;                   // Writes the function each lane calls (CallQueue).
+	bool call_queue   = false;                   // Takes its lanes from a queue.
 	// The low words of the addresses it compares a call's target with. A game loads its code
 	// elsewhere each run: the program takes them as data, so that the driver's cache knows it
 	// again.
@@ -835,6 +859,9 @@ void  ValidateProgram(const Program& program);
 // of other lanes and shared memory without a barrier can tell. The code is half as long as two
 // lanes per invocation, which counts for the functions of a call table.
 bool CanSplitWaves(const Program& program);
+// Whether lanes of different workgroups can run side by side: nothing the shader takes from the
+// number of its workgroup, one value for all its lanes there, has to be one value here.
+bool CanMixWorkgroups(const Program& program);
 // Compares with Program::call_functions instead of the constants the resources were tracked with.
 void  TakeCallFunctionsAsData(Program& program);
 bool  EquivalentValue(const ResourcePlan& program, Value left, Value right);

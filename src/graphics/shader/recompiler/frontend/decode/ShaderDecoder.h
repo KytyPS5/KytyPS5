@@ -925,6 +925,7 @@ struct Program {
 		uint64_t                mask =
 		    0; // IR::CallMask bits of its functions, when the first program reports calls.
 		std::vector<uint32_t> functions; // The low words of its functions' addresses.
+		bool queued = false; // Runs the lanes the first program queued for it (IR::CallQueue).
 	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;

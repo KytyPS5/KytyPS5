@@ -23,6 +23,7 @@ public:
 	struct Arguments {
 		vk::Buffer        buffer;
 		uint64_t          offset  = 0;
+		vk::DeviceAddress address = 0; // Of the two together.
 		vk::DeviceAddress threads = 0; // Where the shader finds the size in threads.
 	};
 	// Records the conversion of the three sizes at guest_address.

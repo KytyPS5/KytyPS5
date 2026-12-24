@@ -648,6 +648,15 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		together.lane_group.apart = false;
 		return TranslateProgram(together, options);
 	}
+	// One wave per workgroup, whole: a lane's number tells its workgroup.
+	const bool whole_wave = options.stage == ShaderType::Compute && workgroup != nullptr &&
+	                        uint64_t {std::max(workgroup->threads_num[0], 1u)} *
+	                                std::max(workgroup->threads_num[1], 1u) *
+	                                std::max(workgroup->threads_num[2], 1u) ==
+	                            options.wave_size;
+	ir.queues_calls       = decoded.lane_group.queued && ir.reports_calls && whole_wave;
+	ir.call_queue =
+	    decoded.lane_group.queued && ir.call_mask != 0u && whole_wave && IR::CanMixWorkgroups(ir);
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
 	result.program = std::move(ir);

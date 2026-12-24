@@ -996,6 +996,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			linked.decoded.lane_group.first      = source.group == 0;
 			linked.decoded.lane_group.caller_end = call_end;
 			linked.decoded.lane_group.apart      = apart;
+			linked.decoded.lane_group.queued =
+			    source.groups->report != nullptr &&
+			    (source.group == 0 || (apart && table.functions.size() == 1u));
 			if (source.groups->report != nullptr && source.group == 0)
 				linked.decoded.lane_group.report = call.dst.reg;
 			if (apart) {

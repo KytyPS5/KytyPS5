@@ -75,7 +75,8 @@ IndirectThreads::Arguments IndirectThreads::Convert(uint64_t                    
 	command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
 	command.dispatch(1, 1, 1);
 	command.pipelineBarrier2(dependency);
-	return {m_arguments.Handle(), offset, m_arguments.BufferDeviceAddress() + offset + ThreadsAt};
+	const auto address = m_arguments.BufferDeviceAddress() + offset;
+	return {m_arguments.Handle(), offset, address, address + ThreadsAt};
 }
 
 } // namespace Libs::Graphics

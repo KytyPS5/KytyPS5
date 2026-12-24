@@ -44421,6 +44421,48 @@ TestCase ImageGatherExplicitLod() {
   return test;
 }
 
+// Texel coordinates count the texels of the level sampled, as a hull shader reads a depth pyramid.
+template <bool by_sampler> TestCase ImageSampleTexelCoordinates() {
+  using O = ShaderOpcode;
+  constexpr float samples[][3] = {
+      {2.5f, 3.5f, 0.0f}, {1.5f, 0.5f, 1.0f}, {0.5f, 1.5f, 1.0f}, {0.5f, 0.5f, 7.0f}};
+  std::vector<u32> code;
+  for (u32 i = 0; i < std::size(samples); ++i) {
+    for (u32 component = 0; component < 3u; ++component)
+      AppendVMovLiteral(&code, 20 + component, std::bit_cast<u32>(samples[i][component]));
+    code.push_back(EncodeMimg0(0x24, 0x1) | (by_sampler ? 0u : 1u << 12u));
+    code.push_back(EncodeMimg1(i, 20, 0, 2));
+  }
+  for (u32 i = 0; i < std::size(samples); ++i) AppendStoreVgpr(&code, i, i);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = by_sampler ? "ImageSampleTexelCoordinatesSampler" : "ImageSampleTexelCoordinates";
+  test.code = std::move(code);
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_SAMPLE, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.sampled_image_rgba_mips = {{}, {}};
+  for (u32 mip = 0; mip < 2u; ++mip) {
+    const u32 texels = mip == 0u ? 16u : 4u;
+    for (u32 texel = 0; texel < texels; ++texel)
+      for (u32 component = 0; component < 4u; ++component)
+        test.sampled_image_rgba_mips[mip].push_back(std::bit_cast<u32>(float(100u * mip + texel)));
+  }
+  for (const float value : {14.0f, 101.0f, 102.0f, 100.0f})
+    test.expected.push_back(std::bit_cast<u32>(value));
+  test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32_32_32_32Float);
+  test.user_data[1] |= 3u << 30u;
+  test.user_data[2] = 3u << 14u;
+  test.user_data[3] |= 1u << 16u;
+  test.user_data[8] = 0x92u | (by_sampler ? 1u << 15u : 0u);
+  test.user_data[9] = 0xfff000u;
+  test.user_data[10] = 0x05000000u;
+  test.user_data[50] = test.expected.size() * sizeof(u32);
+  test.user_data[51] = 3u << 28u;
+  test.has_user_data = true;
+  test.required_spirv = {"OpImageSampleExplicitLod", "OpImageQuerySizeLod"};
+  return test;
+}
+
 TestCase ImageSampleLodClamp() {
   using O = ShaderOpcode;
 
@@ -48625,10 +48667,11 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
       {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)});
   auto &sampler = block->AppendNewInst(ValueOpcode::GetSamplerResource,
                                        {Value(&ordinal), Value(0u), Value(0u), Value(0u)});
-  // LOD 16 clamps to each sampler's maxLod, so sampler N reads mip N.
+  // LOD 16 clamps to each sampler's maxLod, so sampler N reads mip N. The first coordinate is the
+  // second texel of every mip, or its last one once clamped to 1.
   auto &address = block->AppendNewInst(
       ValueOpcode::MakeImageAddress,
-      {Value(0u), Value(0u), Value(std::bit_cast<u32>(16.0f)), Value(0u), Value(0u), Value(0u),
+      {Value(std::bit_cast<u32>(1.5f)), Value(0u), Value(std::bit_cast<u32>(16.0f)), Value(0u), Value(0u), Value(0u),
        Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)});
   MemoryInfo memory{};
   memory.kind = ResourceKind::Image;
@@ -48670,7 +48713,9 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
   std::vector<vk::Sampler> native_samplers;
   for (u32 mip = 0; mip < sampler_count; ++mip) {
     const auto size = 32u >> mip;
-    mips.emplace_back(size * size, std::bit_cast<u32>(float(10u + mip)));
+    auto &texels = mips.emplace_back(size * size);
+    for (u32 texel = 0; texel < texels.size(); ++texel)
+      texels[texel] = std::bit_cast<u32>(float((texel % size == 1u ? 10u : 20u) + mip));
     native_samplers.push_back(vulkan.CreateSampler(name, mip + 1u));
   }
   std::array textures{vulkan.CreateImageMips(
@@ -48687,9 +48732,17 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
   // A table consecutive from ordinal 1 selects without a switch; a single candidate and a table
   // with a gap keep it.
   const std::array<std::vector<u32>, 3> tables{{{3u, 0u, 1u}, {2u}, {0u, 2u, 1u}}};
-  for (size_t case_index = 0; case_index < 2u * tables.size(); ++case_index) {
+  // A bit for each sampler that takes coordinates in texels: none, all, or some of a table.
+  constexpr std::array<u32, 3> texel_samplers{0u, 0xfu, 0x9u};
+  for (size_t case_index = 0; case_index < 2u * tables.size() * texel_samplers.size(); ++case_index) {
     const auto &table = tables[case_index % tables.size()];
-    const bool mapped = case_index >= tables.size();
+    const bool mapped = case_index / tables.size() % 2u != 0u;
+    const auto texels = texel_samplers[case_index / (2u * tables.size())];
+    for (u32 index = 0; index < sampler_count; ++index)
+      program.info.samplers[index].unnormalized = (texels >> index & 1u) != 0u;
+    // MAX_LOD of the native samplers.
+    for (u32 index = 0; index < sampler_count; ++index)
+      program.info.samplers[index].texel_lods = index * 256u << 12u;
     sampler.SetArg(0, mapped ? Value(&sampler_key) : Value(&ordinal));
     auto &root = program.info.samplers[0];
     root.indirect_root = mapped ? 0u : SamplerResource::NoIndirectSampler;
@@ -48721,8 +48774,8 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
       const auto index = selected < table.size()
                              ? (mapped ? table.size() - 1u - selected : selected)
                              : 0u;
-      test.expected[lane_index] =
-          std::bit_cast<u32>(float(10u + table[index]));
+      const bool texel = (texels >> table[index] & 1u) != 0u;
+      test.expected[lane_index] = std::bit_cast<u32>(float((texel ? 10u : 20u) + table[index]));
     }
     auto buffer = vulkan.CreateStorageBuffer(name, test.initial, test.initial.size());
     vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, nullptr, nullptr, textures,
@@ -51139,6 +51192,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageCubeGradientsPreserveDerivatives);
   AddCase(ImageGatherExplicitLod);
   AddCase(ImageSampleLodClamp);
+  AddCase(ImageSampleTexelCoordinates<false>);
+  AddCase(ImageSampleTexelCoordinates<true>);
   AddCase(ImageGatherLodPerLane<0>);
   AddCase(ImageGatherLodPerLane<1>);
   AddCase(ImageGatherLodPerLane<2>);
@@ -58979,6 +59034,8 @@ int main(int argc, char **argv) {
     vulkan.CheckComparisonDepthTexture();
     RunCase(&vulkan, ImageGatherExplicitLod());
     RunCase(&vulkan, ImageSampleLodClamp());
+    RunCase(&vulkan, ImageSampleTexelCoordinates<false>());
+    RunCase(&vulkan, ImageSampleTexelCoordinates<true>());
     RunCase(&vulkan, ImageGatherLodPerLane<0>());
     RunCase(&vulkan, ImageGatherLodPerLane<1>());
     RunCase(&vulkan, ImageGatherLodPerLane<2>());

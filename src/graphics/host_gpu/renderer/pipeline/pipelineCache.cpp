@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/hostStats.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -220,6 +221,12 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
                                                  ShaderRecompiler::IR::PushData::Window push_data) {
 	EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 	                                                    specialization));
+	return MatchModule<HasCalls>(push_data);
+}
+
+template <bool HasCalls>
+ShaderModule*
+PipelineCache::Program::MatchModule(ShaderRecompiler::IR::PushData::Window push_data) {
 	for (auto& candidate: modules) {
 		const auto& layout = candidate.info.bindings;
 		if (layout.push_data_start_dword !=
@@ -332,14 +339,15 @@ bool AsyncPipelinesEnabled() {
 
 } // namespace
 
-PipelineWorkers::PipelineWorkers(uint32_t count) {
+PipelineWorkers::PipelineWorkers(uint32_t count, bool background) {
 	m_threads.reserve(count);
 	for (uint32_t i = 0; i < count; i++) {
-		m_threads.emplace_back([this](std::stop_token stop) {
+		m_threads.emplace_back([this, background](std::stop_token stop) {
+			if (background) Common::Thread::RunInBackground();
 			std::unique_lock lock(m_mutex);
 			while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
 				const auto job = std::move(m_jobs.front());
-				m_jobs.pop();
+				m_jobs.pop_front();
 				lock.unlock();
 				job();
 				lock.lock();
@@ -351,7 +359,7 @@ PipelineWorkers::PipelineWorkers(uint32_t count) {
 PipelineWorkers::~PipelineWorkers() {
 	{
 		std::scoped_lock lock(m_mutex);
-		m_jobs = {};
+		m_jobs.clear();
 	}
 	for (auto& thread: m_threads) {
 		thread.request_stop();
@@ -359,12 +367,44 @@ PipelineWorkers::~PipelineWorkers() {
 	m_threads.clear();
 }
 
-void PipelineWorkers::Submit(Common::UniqueFunction<void>&& job) {
+void PipelineWorkers::Submit(Common::UniqueFunction<void>&& job, bool urgent) {
 	{
 		std::scoped_lock lock(m_mutex);
-		m_jobs.push(std::move(job));
+		if (urgent) {
+			m_jobs.push_front(std::move(job));
+		} else {
+			m_jobs.push_back(std::move(job));
+		}
 	}
 	m_ready.notify_one();
+}
+
+void CompileGate::Enter(size_t words, bool alone) {
+	// What a compile may take per SPIR-V word (five of 170000 words or so left none of 54 GB, the
+	// guest's memory included), and a margin for the rest of the system.
+	constexpr uint64_t WordCommit = 32ull << 10u, SystemCommit = 4ull << 30u;
+	std::unique_lock   lock(m_mutex);
+	if (alone) m_alone++;
+	while (m_running != 0) {
+		const auto commit = Common::AvailableHostMemory().commit;
+		if (m_alone == 0 &&
+		    (commit == 0 || commit >= (m_words + words) * WordCommit + SystemCommit))
+			break;
+		// Memory comes back without notice.
+		m_left.wait_for(lock, std::chrono::seconds(1));
+	}
+	m_running++;
+	m_words += words;
+}
+
+void CompileGate::Leave(size_t words, bool alone) {
+	{
+		std::scoped_lock lock(m_mutex);
+		m_running--;
+		m_words -= words;
+		if (alone) m_alone--;
+	}
+	m_left.notify_all();
 }
 
 struct PipelineCache::PendingShader {
@@ -714,6 +754,11 @@ PipelineCache::AsyncCallProgram(Program& program, const ShaderParams& params,
 				program.planned_code  = job->function_code;
 				program.call_next     = nullptr;
 			}
+			if (job->pipeline.pipeline == nullptr) {
+				DropCallJob(*job);
+				program.failed = job->revision;
+				return nullptr;
+			}
 			const auto& module =
 			    InstallModule(program, job->key, job->options, std::move(job->build));
 			m_compute_pipelines.try_emplace(module.id, job->pipeline);
@@ -721,11 +766,26 @@ PipelineCache::AsyncCallProgram(Program& program, const ShaderParams& params,
 		}
 	}
 	const ShaderModule* module = nullptr;
+	// The table's data may not suit a function yet, or ever: leave the dispatch out until it does.
+	const auto materialize = [&](const ShaderRecompiler::IR::ResourcePlan&     plan,
+	                             ShaderRecompiler::IR::ResourceSnapshot&       resources,
+	                             ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+		if (ShaderRecompiler::IR::MaterializeResources(plan, runtime, resources, specialization))
+			return true;
+		if (!std::exchange(program.reported, true)) {
+			PipelineCacheLog("Calls: shader {:016x} group {} is left out: its resources above",
+			                 params.hash, source.group);
+		}
+		return false;
+	};
+	bool usable = true;
 	if (program.planned != UINT64_MAX) {
 		program.resource_plan.source_reads = source.reads;
-		module                             = program.FindModule<true>(runtime, push_data);
+		usable = materialize(program.resource_plan, program.resources, program.specialization);
+		if (usable) module = program.MatchModule<true>(push_data);
 	}
-	if (program.call_job != nullptr || (module != nullptr && program.planned == source.revision))
+	if (program.call_job != nullptr || program.failed == source.revision ||
+	    ((module != nullptr || !usable) && program.planned == source.revision))
 		return module;
 
 	// Next: the link translated last if it has no module yet, then the newest link, and for the
@@ -742,8 +802,7 @@ PipelineCache::AsyncCallProgram(Program& program, const ShaderParams& params,
 		job->function_code = linked->function_code;
 		ShaderRecompiler::IR::ResourceSnapshot resources;
 		program.next_plan.source_reads = source.reads;
-		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(program.next_plan, runtime, resources,
-		                                                    job->specialization));
+		if (!materialize(program.next_plan, resources, job->specialization)) return module;
 	} else {
 		job->revision            = source.revision;
 		job->code                = source.linked->code;
@@ -767,21 +826,48 @@ PipelineCache::AsyncCallProgram(Program& program, const ShaderParams& params,
 		job->pretranslated = true;
 	}
 	program.call_job = job;
-	m_call_workers->Submit([job, reads = source.reads, &graphics = m_graphics,
-	                        cache = m_driver_cache] {
-		if (!job->pretranslated) {
-			job->translated = ShaderRecompiler::TranslateProgram(job->decoded, job->options);
-			job->translated.program.source_reads = reads;
-		}
-		if (!job->new_program) {
-			job->build = BuildModule(graphics, job->key, job->options, std::move(job->translated),
-			                         job->specialization, job->function_code, job->push_data);
-			const ShaderModule built {
-			    .id = job->build.id, .module = job->build.module, .info = job->build.info};
-			CreatePipelineInternal(graphics, job->pipeline, built, cache);
-		}
-		job->done.store(true, std::memory_order_release);
-	});
+	// Translations are short and what the next steps wait for; a BVH walk is one shader where the
+	// functions of materials are many.
+	const bool urgent = job->new_program || program.next_plan.info.ray_query ||
+	                    program.resource_plan.info.ray_query;
+	m_call_workers->Submit(
+	    [job, reads = source.reads, group = source.group, &graphics = m_graphics,
+	     cache = m_driver_cache, &gate = m_call_gate] {
+		    if (!job->pretranslated) {
+			    job->translated = ShaderRecompiler::TranslateProgram(job->decoded, job->options);
+			    job->translated.program.source_reads = reads;
+		    }
+		    if (!job->new_program) {
+			    job->build =
+			        BuildModule(graphics, job->key, job->options, std::move(job->translated),
+			                    job->specialization, job->function_code, job->push_data);
+			    const ShaderModule built {
+			        .id = job->build.id, .module = job->build.module, .info = job->build.info};
+			    auto result = vk::Result::eNotReady;
+			    // A driver out of memory fails; the second time nothing else compiles.
+			    for (const bool alone: {false, true}) {
+				    gate.Enter(job->build.spirv.size(), alone);
+				    result = CreatePipelineInternal(graphics, job->pipeline, built, cache);
+				    gate.Leave(job->build.spirv.size(), alone);
+				    if (result == vk::Result::eSuccess || result == vk::Result::eErrorDeviceLost)
+					    break;
+				    std::printf(
+				        "Calls: shader %016llx group %u failed to compile: %s, %llu MB left\n",
+				        static_cast<unsigned long long>(job->key.hash), group,
+				        vk::to_string(result).c_str(),
+				        static_cast<unsigned long long>(Common::AvailableHostMemory().commit >>
+				                                        20u));
+				    if (alone) break;
+				    graphics.device.destroyPipelineLayout(job->pipeline.pipeline_layout, nullptr);
+				    graphics.device.destroyDescriptorSetLayout(job->pipeline.descriptor_set_layout,
+				                                               nullptr);
+				    job->pipeline = {};
+			    }
+			    EXIT_NOT_IMPLEMENTED(result == vk::Result::eErrorDeviceLost);
+		    }
+		    job->done.store(true, std::memory_order_release);
+	    },
+	    urgent);
 	return module;
 }
 
@@ -801,7 +887,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		                AsyncShadersEnabled() ? ", asynchronous graphics shaders" : "",
 		                AsyncPipelinesEnabled() ? ", asynchronous graphics pipelines" : ""));
 		if (AsyncPipelinesEnabled()) {
-			m_call_workers = std::make_unique<PipelineWorkers>(3u);
+			m_call_workers = std::make_unique<PipelineWorkers>(4u, true);
 		}
 	}
 }
@@ -1518,7 +1604,8 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		EXIT_NOT_IMPLEMENTED(CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache) !=
+		                     vk::Result::eSuccess);
 	}
 	CheckpointDriverCache();
 

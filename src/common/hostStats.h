@@ -65,6 +65,15 @@ struct HostStats {
 	std::optional<uint64_t> gpu_recoveries; // GPU resets since boot.
 };
 
+// What the host can still give in all: memory a process commits counts, used or not. Zero when
+// the platform does not say.
+struct HostMemory {
+	uint64_t commit   = 0;
+	uint64_t physical = 0;
+	uint64_t process  = 0; // What this process has committed.
+};
+[[nodiscard]] HostMemory AvailableHostMemory();
+
 // May block for a few milliseconds (thread enumeration, OS registry reads), so call it off the
 // render thread. The first sample has no rates.
 class HostStatsSampler final {

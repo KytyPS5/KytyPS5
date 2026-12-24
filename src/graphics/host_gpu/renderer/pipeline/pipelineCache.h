@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -183,18 +184,36 @@ private:
 // Runs jobs on a fixed set of threads (KYTY_ASYNC_SHADERS, KYTY_ASYNC_PIPELINES).
 class PipelineWorkers {
 public:
-	explicit PipelineWorkers(uint32_t count);
+	explicit PipelineWorkers(uint32_t count, bool background = false);
 	// Drops the jobs not started yet and joins the threads.
 	~PipelineWorkers();
 	KYTY_CLASS_NO_COPY(PipelineWorkers);
-	void Submit(Common::UniqueFunction<void>&& job);
+	// An urgent job goes before those not started yet.
+	void Submit(Common::UniqueFunction<void>&& job, bool urgent = false);
 
 private:
 	std::mutex                               m_mutex;
 	std::condition_variable_any              m_ready;
-	std::queue<Common::UniqueFunction<void>> m_jobs;
+	std::deque<Common::UniqueFunction<void>> m_jobs;
 	// Declared last, so the threads stop before the queue is destroyed.
 	std::vector<std::jthread> m_threads;
+};
+
+// Limits the driver compiles of long shaders to those the host has memory for: one takes gigabytes,
+// and several at once can leave none for the rest of the system.
+class CompileGate {
+public:
+	// Returns once a compile of so many SPIR-V words may start: no other runs or, unless `alone`,
+	// memory is left for it.
+	void Enter(size_t words, bool alone);
+	void Leave(size_t words, bool alone);
+
+private:
+	std::mutex              m_mutex;
+	std::condition_variable m_left;
+	uint32_t                m_running = 0;
+	uint64_t                m_words   = 0; // Of the compiles that run.
+	uint32_t                m_alone   = 0; // Compiles that run or wait to run alone.
 };
 
 // The owning renderer serializes access, including saves while the GPU is running.
@@ -254,12 +273,18 @@ private:
 		std::shared_ptr<PendingShader>     call_job;
 		std::shared_ptr<PendingShader>     call_next;
 		ShaderRecompiler::IR::ResourcePlan next_plan;
+		bool                               reported = false; // Its resources did not materialize.
+		// The link the driver could not compile, not tried again.
+		std::optional<uint64_t> failed;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		// The module of the resources materialized last.
+		template <bool HasCalls>
+		ShaderModule* MatchModule(ShaderRecompiler::IR::PushData::Window push_data);
 	};
 
 	struct ProgramKey {
@@ -354,6 +379,7 @@ private:
 	// Null unless an asynchronous mode is on; reset first when the cache is destroyed.
 	std::unique_ptr<PipelineWorkers> m_workers;
 	// Programs with calls are large: few at once, apart from the others.
+	CompileGate                      m_call_gate;
 	std::unique_ptr<PipelineWorkers> m_call_workers;
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
@@ -385,8 +411,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache);
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache);
+// Leaves a null pipeline when the driver could not compile the module.
+[[nodiscard]] vk::Result CreatePipelineInternal(GraphicContext&          graphics,
+                                                PipelineCache::Pipeline& pipeline,
+                                                const ShaderModule&      module,
+                                                vk::PipelineCache        driver_cache);
 
 } // namespace Libs::Graphics
 

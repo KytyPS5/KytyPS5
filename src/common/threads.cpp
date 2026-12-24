@@ -226,6 +226,12 @@ bool Thread::IsMainThread() {
 	return g_main_thread == std::this_thread::get_id();
 }
 
+void Thread::RunInBackground() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+}
+
 int Thread::ReserveCoreForCurrentThread() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	return ReserveCore();

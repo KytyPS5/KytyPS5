@@ -44,6 +44,27 @@ struct CompileResult {
 
 // Decoded source and typed scalar call queries are retained once per cache source.
 struct ShaderSource {
+	// A call whose target the GPU loads from a table of records in a buffer (a call per material,
+	// say). Every function the table names is linked, and the call site compares the target with
+	// their addresses; a target none matches skips the call.
+	struct CallTable {
+		std::array<IR::Value, 4> descriptor; // The table's V#.
+		uint32_t                 field = 0;  // Byte offset of the target in a record.
+		uint32_t                 record_bytes =
+		    0; // Record spacing the offset is known to keep; 0 takes the stride.
+		// The byte offset is `start` plus multiples of the `steps`, which the SRT gives: a shader
+		// that scales a material by the functions per material and adds its own function's place
+		// reaches that function of each only. No steps: the spacing above.
+		IR::Value              start;
+		std::vector<IR::Value> steps;
+		// Record values linked so far, sorted. They only grow, so a program settles on what the
+		// table held over time instead of following each rewrite of it.
+		std::vector<uint64_t> functions;
+		std::vector<uint64_t> rejected;    // Not leaf functions this linker can inline.
+		uint32_t              records = 0; // Of the last read.
+		uint64_t              base    = 0; // Where the last read found the table, and its size.
+		uint64_t              bytes   = 0;
+	};
 	struct Call {
 		uint32_t instruction;
 		std::array<IR::Value, 2> target;

@@ -1936,8 +1936,9 @@ bool MatchClosest(const Program& program, Inst& bvh, std::span<Inst* const> inte
 		value = w.states[state].entry;
 	}
 
-	// Values read after the walk. One no commit sets depends on the order the guest walks nodes in,
-	// so nothing can rely on it: it reads zero.
+	// Values read after the walk. One no commit sets, a count of nodes say, is not known here. The
+	// guest may only carry it along, in lanes that write the register before they read it: it reads
+	// zero there.
 	for (auto* block: w.loop) {
 		for (auto& inst: *block) {
 			const bool outside = std::ranges::any_of(
@@ -1945,7 +1946,19 @@ bool MatchClosest(const Program& program, Inst& bvh, std::span<Inst* const> inte
 			if (!outside) continue;
 			if (block != w.vote || inst.GetOpcode() != ValueOpcode::Phi)
 				return fail("a value escapes its exit");
-			w.outs.emplace_back(&inst, StateOf(w, Value(&inst)));
+			const auto state = StateOf(w, Value(&inst));
+			if (state < 0 && std::ranges::any_of(
+			                     inst.Uses(),
+			                     [&](const Use& use) {
+				                     const auto op = use.user->GetOpcode();
+				                     const bool carried =
+				                         op == ValueOpcode::Phi ||
+				                         (op == ValueOpcode::SelectU32 && use.operand == 2u);
+				                     return !Inside(w, use.user->Parent()) && !carried;
+			                     })) {
+				return fail("a value of its nodes is used after it");
+			}
+			w.outs.emplace_back(&inst, state);
 		}
 	}
 

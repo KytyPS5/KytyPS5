@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/ir/IREmitter.h"
 
 #include <array>
+#include <optional>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -36,6 +37,15 @@ public:
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
 	      float_mode(float_mode) {}
 
+	// A program of a call group keeps each lane's state in `reg` (LaneState). `drops`: in this
+	// block EXEC may take lanes the program dropped, and leaves them out.
+	enum class LaneState : uint32_t { Undecided, Own, Dropped };
+	void KeepLaneState(IR::VectorReg reg, bool drops) {
+		lane_state  = reg;
+		drops_lanes = drops;
+	}
+	void SetLanes(Decoder::Program::Lanes lanes);
+
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	// Saves the scalar registers of call `call`, or starts a function it runs from them.
 	void CallState(uint32_t call, bool restore);
@@ -52,6 +62,8 @@ private:
 	std::array<IR::U32, 2> BallotMask(IR::U1 value);
 	std::array<IR::U32, 2> ExecMask();
 	std::array<IR::U32, 2> PresentMask();
+	IR::U1                 LiveLanes();
+	void                   SetExec(IR::U1 value);
 	std::array<IR::U32, 2> VectorMask(IR::U1 value);
 	IR::U32                ReadRawU32(const Decoder::Operand& operand);
 	IR::U32                ReadScalarCode(uint32_t code);
@@ -286,6 +298,8 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
+	std::optional<IR::VectorReg> lane_state;
+	bool                         drops_lanes = false;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

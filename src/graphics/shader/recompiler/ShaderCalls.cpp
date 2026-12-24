@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <span>
 #include <string>
 #include <utility>
@@ -27,10 +28,32 @@ namespace Libs::Graphics::ShaderRecompiler {
 
 namespace {
 
+constexpr size_t CallGroupSize     = 6;   // Functions per program of a call group.
 constexpr size_t MaxTableFunctions = 256; // Linked per table call site.
 // Larger tables are read in part; longer functions are not leaves this linker takes.
 constexpr uint64_t MaxTableBytes    = 1ull << 20u;
 constexpr uint32_t MaxFunctionWords = 1u << 16u;
+
+// Whether programs that hold some of a shader's functions each can stand for it: one call through a
+// table, and nothing before it that another program must not repeat or whose result differs then.
+// Memory writes before it are the first program's (WritesMemory).
+bool CanSplitCalls(const ShaderSource& source) {
+	if (source.calls.size() != 1 || !source.calls[0].table || source.calls[0].table->in_walk)
+		return false;
+	const auto call        = source.decoded.instructions[source.calls[0].instruction].pc;
+	using Op               = Decoder::Opcode;
+	const auto call_atomic = [](Op op) {
+		return (op >= Op::BUFFER_ATOMIC_SWAP && op <= Op::BUFFER_ATOMIC_FMAX) ||
+		       (op >= Op::IMAGE_ATOMIC_SWAP && op <= Op::IMAGE_ATOMIC_FMAX);
+	};
+	return std::ranges::none_of(source.decoded.instructions, [&](const auto& inst) {
+		// A lane's own LDS words (spilled registers) are written and read again in each program.
+		const bool own =
+		    inst.opcode == Op::DS_WRITE_ADDTID_B32 || inst.opcode == Op::DS_READ_ADDTID_B32;
+		return (inst.family == Decoder::Family::DS && !own) ||
+		       (inst.pc < call && call_atomic(inst.opcode));
+	});
+}
 
 // Whether to link the functions a BVH walk calls on each triangle it tests (alpha tests, most
 // say): when ray queries run the walk. A walk the shader runs itself takes drivers minutes to
@@ -119,8 +142,14 @@ TableOffset SplitTableOffset(IR::Program& query, IR::IREmitter& ir, IR::Value va
 		return TableOffset {U32(Value(0u)),
 		                    {U32(Value(1u << std::min(KnownZeroLowBits(value), 31u)))}};
 	};
-	if (inst == nullptr || depth > 16 || inst->NumArgs() != 2) return whole();
-	const auto       op = inst->GetOpcode();
+	if (inst == nullptr || depth > 16) return whole();
+	const auto op = inst->GetOpcode();
+	// One lane's value (a loop that takes the lanes with one record at a time) splits as every
+	// lane's.
+	if (op == ValueOpcode::ReadFirstLane) {
+		return SplitTableOffset(query, ir, inst->Arg(0), depth + 1);
+	}
+	if (inst->NumArgs() != 2) return whole();
 	const std::array args {inst->Arg(0), inst->Arg(1)};
 	if (op == ValueOpcode::IAdd32) {
 		auto       sum   = SplitTableOffset(query, ir, args[0], depth + 1);
@@ -245,6 +274,78 @@ std::optional<uint32_t> SpilledLaneWrite(const Decoder::Program& program, uint32
 	return write;
 }
 
+// The one instruction that gives a VGPR what the lanes that run `before` read from it, if every
+// path from it only takes lanes out of EXEC or restores an EXEC saved since: the lanes that run
+// then ran it too. Calls are taken to keep the register, as the caller reads it after them; they
+// are added to `crossed_calls`.
+std::optional<uint32_t> FindVectorDefinition(const Decoder::Program& program,
+                                             const CFG::Graph& graph, uint32_t before, uint32_t reg,
+                                             uint32_t               wave_size,
+                                             std::vector<uint32_t>& crossed_calls) {
+	const auto within = std::ranges::find_if(graph.blocks, [before](const auto& block) {
+		return block.inst_begin <= before && before < block.inst_end;
+	});
+	if (within == graph.blocks.end()) return std::nullopt;
+	std::vector<std::pair<uint32_t, uint32_t>> pending {{within->id, before}};
+	std::set<std::pair<uint32_t, uint32_t>>    visited;
+	std::set<uint32_t>      passed; // Instructions on the paths from the definition.
+	std::optional<uint32_t> definition;
+	while (!pending.empty()) {
+		const auto [id, end] = pending.back();
+		pending.pop_back();
+		if (!visited.emplace(id, end).second) continue;
+		const auto* block = graph.FindBlock(id);
+		bool        found = false;
+		for (uint32_t i = end; !found && i > block->inst_begin;) {
+			found = WritesVectorRegister(program.instructions[--i], reg);
+			if (!found) {
+				passed.insert(i);
+			} else if (definition && *definition != i) {
+				return std::nullopt;
+			} else {
+				definition = i;
+			}
+		}
+		if (found) continue;
+		if (id == graph.entry_block || block->predecessors.empty()) return std::nullopt;
+		for (const auto predecessor: block->predecessors) {
+			pending.emplace_back(predecessor, graph.blocks[predecessor].inst_end);
+		}
+	}
+	if (!definition) return std::nullopt;
+	constexpr uint32_t ExecLo = 126u, ExecHi = 127u;
+	for (const auto i: passed) {
+		const auto& inst = program.instructions[i];
+		if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64) {
+			crossed_calls.push_back(i);
+			continue;
+		}
+		// A comparison leaves out the lanes that do not run it.
+		if (inst.family == Decoder::Family::VOPC || inst.family == Decoder::Family::VOP3 ||
+		    inst.opcode == Decoder::Opcode::S_AND_SAVEEXEC_B32 ||
+		    inst.opcode == Decoder::Opcode::S_AND_SAVEEXEC_B64 ||
+		    (!CFG::MayWriteScalarRegister(inst, ExecLo, wave_size) &&
+		     !CFG::MayWriteScalarRegister(inst, ExecHi, wave_size))) {
+			continue;
+		}
+		const auto moves = [](const Decoder::Instruction& move) {
+			return move.opcode == Decoder::Opcode::S_MOV_B32 ||
+			       move.opcode == Decoder::Opcode::S_MOV_B64;
+		};
+		if (!moves(inst) || inst.src0.kind != Decoder::OperandKind::Sgpr) {
+			return std::nullopt;
+		}
+		const auto save =
+		    CFG::FindScalarDefinition(program, graph, i, inst.src0.reg, wave_size, crossed_calls);
+		if (!save || *save == UINT32_MAX || !passed.contains(*save) ||
+		    program.instructions[*save].opcode != inst.opcode ||
+		    program.instructions[*save].src0.kind != Decoder::OperandKind::ExecLo) {
+			return std::nullopt;
+		}
+	}
+	return definition;
+}
+
 } // namespace
 
 void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
@@ -265,7 +366,7 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 	query.blocks.push_back(&block);
 	struct Producer { bool ready = false; std::map<uint32_t, Value> values; };
 	std::map<uint32_t, Producer> producers;
-	std::function<Value(uint32_t, uint32_t)> Register;
+	std::function<Value(uint32_t, uint32_t)> Register, VectorRegister;
 	std::function<Value(uint32_t, Value)> Resolve = [&](uint32_t before, Value value) -> Value {
 		value = value.Resolve();
 		auto* inst = value.TryInstruction();
@@ -275,6 +376,12 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 			case ValueOpcode::GetScalarRegister: code = static_cast<uint32_t>(inst->Arg(0).ScalarRegister()); break;
 			case ValueOpcode::GetVccLo: code = 106u; break;
 			case ValueOpcode::GetVccHi: code = 107u; break;
+			case ValueOpcode::GetVectorRegister: {
+				const auto result =
+				    VectorRegister(before, static_cast<uint32_t>(inst->Arg(0).VectorRegister()));
+				inst->ReplaceUsesWith(result);
+				return result;
+			}
 			default: break;
 		}
 		if (code != UINT32_MAX) {
@@ -333,6 +440,70 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		EXIT_IF(!producer.values.contains(code));
 		return producer.values.at(code).Resolve();
 	};
+	// What the lanes that run an instruction read from a VGPR, through one ALU instruction at a
+	// time.
+	std::map<uint32_t, Value> vectors;
+	VectorRegister = [&](uint32_t before, uint32_t reg) -> Value {
+		const auto undefined = [&] { return Value(&block.AppendNewInst(ValueOpcode::UndefU32)); };
+		std::vector<uint32_t> crossed_calls;
+		const auto            definition = FindVectorDefinition(source.decoded, graph, before, reg,
+		                                                        source.wave_size, crossed_calls);
+		if (!definition) return undefined();
+		const auto& inst = source.decoded.instructions[*definition];
+		if ((inst.family != Decoder::Family::VOP1 && inst.family != Decoder::Family::VOP2 &&
+		     inst.family != Decoder::Family::VOP3) ||
+		    inst.dst.reg != reg || inst.data_dwords > 1u) {
+			return undefined();
+		}
+		// The scalar registers it reads must have a definition too: not every one a lane has does.
+		for (const auto* operand: {&inst.src0, &inst.src1, &inst.src2}) {
+			uint32_t code = 0;
+			if (operand->kind == Decoder::OperandKind::Sgpr)
+				code = operand->reg;
+			else if (operand->kind == Decoder::OperandKind::VccLo)
+				code = 106u;
+			else if (operand->kind == Decoder::OperandKind::VccHi)
+				code = 107u;
+			else
+				continue;
+			std::vector<uint32_t> calls;
+			const auto scalar = CFG::FindScalarDefinition(source.decoded, graph, *definition, code,
+			                                              source.wave_size, calls);
+			if (scalar == UINT32_MAX && (code < query.user_data_base ||
+			                             code - query.user_data_base >= query.user_data_count)) {
+				return undefined();
+			}
+		}
+		for (const auto crossed: crossed_calls) {
+			std::ranges::find(source.calls, crossed, &ShaderSource::Call::instruction)
+			    ->preserved_vectors.set(reg);
+		}
+		auto [entry, inserted] = vectors.try_emplace(*definition);
+		if (!inserted) return entry->second.IsEmpty() ? undefined() : entry->second.Resolve();
+		Block                translated;
+		Frontend::Translator translator(query, &translated, 1u, Frontend::NoLaneSpills,
+		                                options.input_info.compute->float_mode);
+		translator.TranslateInstruction(inst);
+		Value value;
+		for (const auto& written: translated) {
+			if (written.GetOpcode() == ValueOpcode::SetVectorRegister &&
+			    static_cast<uint32_t>(written.Arg(0).VectorRegister()) == reg)
+				value = written.Arg(1);
+		}
+		// The lanes that read it all ran it.
+		const auto* select = value.IsEmpty() ? nullptr : value.Resolve().TryInstruction();
+		if (select != nullptr && select->GetOpcode() == ValueOpcode::SelectU32 &&
+		    select->Arg(0).Resolve().TryInstruction() != nullptr &&
+		    select->Arg(0).Resolve().Instruction()->GetOpcode() == ValueOpcode::GetExec) {
+			value = select->Arg(1);
+		}
+		if (!value.IsEmpty()) value = Resolve(*definition, value);
+		for (auto& moved: translated)
+			moved.SetParent(&block);
+		block.Instructions().splice(block.end(), translated.Instructions());
+		vectors[*definition] = value;
+		return value.IsEmpty() ? undefined() : value.Resolve();
+	};
 	for (auto& site: source.calls) {
 		const auto& call = source.decoded.instructions[site.instruction];
 		EXIT_NOT_IMPLEMENTED(call.src0.kind != Decoder::OperandKind::Sgpr ||
@@ -347,9 +518,9 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		if (!scalar) {
 			// The GPU selects the target: supported when it comes from a table of records.
 			if (auto table = FindCallTable(query, words)) {
-				site.table = std::move(table);
-				site.table->hit_test =
-				    !HitTests(options) && InBvhLoop(source.decoded, site.instruction);
+				site.table           = std::move(table);
+				site.table->in_walk  = InBvhLoop(source.decoded, site.instruction);
+				site.table->hit_test = site.table->in_walk && !HitTests(options);
 				continue;
 			}
 			for (const auto& value: words) {
@@ -400,6 +571,8 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		}
 	}
 	CompileSrtWalker(source.call_targets, targets);
+	source.group = options.input_info.compute->call_group;
+	if (CanSplitCalls(source)) source.groups = std::make_shared<CallGroups>();
 }
 
 namespace {
@@ -461,6 +634,11 @@ const char* LeafProblem(const std::vector<Decoder::Instruction>& function,
 	}
 	const uint32_t size = function.back().pc + function.back().word_count * sizeof(uint32_t);
 	for (const auto& inst: function) {
+		for (uint32_t reg = 0; site.preserved_vectors.any() && reg < site.preserved_vectors.size();
+		     ++reg) {
+			if (site.preserved_vectors[reg] && WritesVectorRegister(inst, reg))
+				return "it overwrites a VGPR the target depends on";
+		}
 		const bool vector_alu =
 		    inst.family == Decoder::Family::VOP1 || inst.family == Decoder::Family::VOP2 ||
 		    inst.family == Decoder::Family::VOP3 || inst.family == Decoder::Family::VOP3P;
@@ -530,6 +708,19 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				return std::ranges::binary_search(table.functions, value) ||
 				       std::ranges::find(table.rejected, value) != table.rejected.end();
 			};
+			if (source.groups) {
+				// The table's functions this program holds.
+				auto& all           = source.groups->functions;
+				source.named_groups = 1;
+				std::erase_if(named[i], [&](uint64_t value) {
+					auto place = static_cast<size_t>(std::ranges::find(all, value) - all.begin());
+					if (place == all.size()) all.push_back(value);
+					place /= CallGroupSize;
+					if (place >= CallGroups::Max) return true;
+					source.named_groups |= uint64_t {1} << place;
+					return place != source.group;
+				});
+			}
 			const bool full = table.functions.size() >= MaxTableFunctions;
 			grown = grown || (!full && !std::ranges::all_of(named[i], linked_or_rejected));
 			continue;
@@ -583,7 +774,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	EXIT_NOT_IMPLEMENTED(last.opcode != Decoder::Opcode::S_ENDPGM);
 	// Keep the caller's data/footer at native offsets. Expand leaf CFGs per call site
 	// before SSA, so return edges neither require a dispatcher nor merge resource roots.
-	uint32_t function_pc = last.pc + last.word_count * sizeof(uint32_t);
+	uint32_t   function_pc = last.pc + last.word_count * sizeof(uint32_t);
+	const auto call_end    = function_pc;
 	// The leaf at an address, read once; null when a table names something else (`soft`).
 	std::map<uint64_t, std::optional<std::vector<Decoder::Instruction>>> functions;
 	std::map<uint64_t, const char*>                                      problems;
@@ -712,12 +904,19 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			emit({BranchIfSccZero}, next);
 			emit({CompareEqualLiteral(reg), static_cast<uint32_t>(value)});
 			emit({BranchIfSccZero}, next);
-			linked.decoded.call_states.push_back({function_pc, static_cast<uint32_t>(i), true});
+			linked.decoded.call_states.push_back(
+			    {function_pc, static_cast<uint32_t>(i), true,
+			     source.groups ? Decoder::Program::Lanes::Take : Decoder::Program::Lanes::Keep});
 			link(*function, address, return_pc, true);
 		}
 		std::erase_if(table.functions, [&](uint64_t value) {
 			return std::ranges::find(table.rejected, value) != table.rejected.end();
 		});
+		if (source.groups) {
+			linked.decoded.call_states.push_back(
+			    {function_pc, static_cast<uint32_t>(i), false, Decoder::Program::Lanes::Drop});
+			linked.decoded.lane_group = {true, source.group == 0, call_end};
+		}
 		emit({Branch}, return_pc);
 		// The call keeps its return edge (block order follows execution), but writes no return
 		// address: the selector reads the target from its registers.

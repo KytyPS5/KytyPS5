@@ -901,15 +901,25 @@ struct Instruction {
 struct Program {
 	// A call through a table (ShaderCalls.cpp) saves its scalar registers at the call, and each
 	// function it may run starts from them, so that no function sees what another one wrote.
+	// In a program of a call group (CallGroups) the lanes that enter a function are its
+	// own, and those whose target it does not link are left to the program that does.
+	enum class Lanes : uint8_t { Keep, Take, Drop };
 	struct CallState {
 		uint32_t pc;
 		uint32_t call;
 		bool     restore;
+		Lanes    lanes = Lanes::Keep;
+	};
+	struct LaneGroup {
+		bool     enabled    = false;
+		bool     first      = true; // Runs what the lanes that make no call write.
+		uint32_t caller_end = 0;    // Where the caller's code ends and the functions start.
 	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
 	bool                     has_swap_pc = false;
 	std::vector<CallState>    call_states; // By pc.
+	LaneGroup                 lane_group;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

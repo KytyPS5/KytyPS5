@@ -145,6 +145,12 @@ public:
 	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
+	// Dispatch one program of the bound shader; each returns the bits of those to dispatch.
+	uint64_t DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_group_x,
+	                               uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
+	                               bool async_compute, uint32_t group);
+	uint64_t DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr, bool async_compute,
+	                                 uint32_t group);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);

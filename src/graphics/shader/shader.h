@@ -183,6 +183,11 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	int                workgroup_register         = 0;
 	bool               tg_size_en                 = false;
 	ShaderStageRuntime stage;
+	// Programs that call through a table with more functions than one should hold are split in
+	// groups of functions, dispatched one after the other: the one to get, and a bit for each to
+	// dispatch.
+	uint32_t call_group  = 0;
+	uint64_t call_groups = 1;
 };
 
 enum class ShaderAlphaBlendSource : uint8_t { None, SourceAlpha, SourceAlphaOne, SourceAlphaZero };

@@ -331,10 +331,25 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
+	// The first program tells which others the shader's calls need (CallGroups).
+	uint64_t groups = 1;
+	for (uint32_t group = 0; group < 64u && (groups >> group) != 0; ++group) {
+		if ((groups >> group & 1u) == 0) continue;
+		const auto named = DispatchDirectProgram(buffer, thread_group_x, thread_group_y,
+		                                         thread_group_z, mode, async_compute, group);
+		if (group == 0) groups = named;
+	}
+}
+
+uint64_t RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_group_x,
+                                               uint32_t thread_group_y, uint32_t thread_group_z,
+                                               uint32_t mode, bool async_compute, uint32_t group) {
+	auto&       sh_ctx  = buffer.GetShaders();
 	const auto& cs_regs = sh_ctx.GetCs();
 
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
+	input_info.call_group    = group;
 	const bool use_thread_dimensions =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	input_info.dispatch_thread_dimensions = use_thread_dimensions;
@@ -351,7 +366,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info))
+		return input_info.call_groups;
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -365,7 +381,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
 		ResetBindings();
-		return;
+		return input_info.call_groups;
 	}
 
 	if (use_thread_dimensions) {
@@ -493,6 +509,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
+	return input_info.call_groups;
 }
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
@@ -511,11 +528,24 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
 	}
+	uint64_t groups = 1;
+	for (uint32_t group = 0; group < 64u && (groups >> group) != 0; ++group) {
+		if ((groups >> group & 1u) == 0) continue;
+		const auto named = DispatchIndirectProgram(buffer, args_addr, async_compute, group);
+		if (group == 0) groups = named;
+	}
+}
+
+uint64_t RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr,
+                                                 bool async_compute, uint32_t group) {
+	const auto&            cs_regs = buffer.GetShaders().GetCs();
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
+	input_info.call_group            = group;
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info))
+		return input_info.call_groups;
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -549,6 +579,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
+	return input_info.call_groups;
 }
 
 } // namespace Libs::Graphics

@@ -255,7 +255,7 @@ void Translator::ScalarSelect64(const Decoder::Instruction& inst,
 	             {ir.Select(condition, lhs[0], rhs[0]), ir.Select(condition, lhs[1], rhs[1])});
 	// Scalar selects preserve the raw pair even when EXEC/VCC holds an address.
 	if (inst.dst.kind == Decoder::OperandKind::ExecLo) {
-		ir.SetExec(selected_mask);
+		SetExec(selected_mask);
 	} else if (inst.dst.kind == Decoder::OperandKind::VccLo) {
 		ir.SetVcc(selected_mask);
 	} else if (inst.dst.kind == Decoder::OperandKind::Sgpr) {
@@ -290,7 +290,7 @@ void Translator::S_MOV_B64(const Decoder::Instruction& inst) {
 	WriteU32Pair(inst.dst, ReadU32Pair(inst.src0));
 	if (mask_source) {
 		switch (inst.dst.kind) {
-			case Decoder::OperandKind::ExecLo: ir.SetExec(source_mask); break;
+			case Decoder::OperandKind::ExecLo: SetExec(source_mask); break;
 			case Decoder::OperandKind::VccLo: ir.SetVcc(source_mask); break;
 			case Decoder::OperandKind::Sgpr:
 				ir.SetThreadBitScalarReg(static_cast<IR::ScalarReg>(inst.dst.reg), source_mask);
@@ -369,7 +369,7 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 			}
 			live = IR::U1(ir.Emit(IR::ValueOpcode::SelectU1, {affected_lanes, live, old_live}));
 			if (destination_is_exec) {
-				ir.SetExec(live);
+				SetExec(live);
 			} else {
 				ir.SetVcc(live);
 			}
@@ -384,7 +384,7 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 	const auto live = ir.LogicalOr(retained_live, ThreadBit(ExtractU64(result)));
 	WriteOperand(DestinationOperand(inst), result);
 	if (inst.dst.kind == Decoder::OperandKind::ExecLo) {
-		ir.SetExec(live);
+		SetExec(live);
 	} else if (inst.dst.kind == Decoder::OperandKind::VccLo) {
 		ir.SetVcc(live);
 	} else if (inst.dst.kind == Decoder::OperandKind::Sgpr) {

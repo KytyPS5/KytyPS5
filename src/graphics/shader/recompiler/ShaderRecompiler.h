@@ -4,12 +4,13 @@
 #include "common/common.h"
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
-#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 
 #include <array>
 #include <bitset>
+#include <memory>
 #include <optional>
 #include <span>
 #include <vector>
@@ -43,6 +44,15 @@ struct CompileResult {
 };
 
 // Decoded source and typed scalar call queries are retained once per cache source.
+// A shader whose only call goes through a table is split in programs that hold the functions of one
+// group each. A lane belongs to the program that links its function, and the others leave it out,
+// so that dispatching every program does what the shader does; the first one also has the lanes
+// that make no call. Functions keep the place they were first seen at.
+struct CallGroups {
+	static constexpr uint32_t Max = 64; // Bits of ShaderSource::named_groups.
+	std::vector<uint64_t>     functions;
+};
+
 struct ShaderSource {
 	// A call whose target the GPU loads from a table of records in a buffer (a call per material,
 	// say). Every function the table names is linked, and the call site compares the target with
@@ -60,16 +70,18 @@ struct ShaderSource {
 		// Record values linked so far, sorted. They only grow, so a program settles on what the
 		// table held over time instead of following each rewrite of it.
 		std::vector<uint64_t> functions;
-		std::vector<uint64_t> rejected; // Not leaf functions this linker can inline.
-		bool     hit_test = false;      // Runs on each triangle a BVH walk tests; see HitTests.
-		uint32_t records  = 0;          // Of the last read.
-		uint64_t base     = 0;          // Where the last read found the table, and its size.
-		uint64_t bytes    = 0;
+		std::vector<uint64_t> rejected;         // Not leaf functions this linker can inline.
+		bool                  in_walk  = false; // Called on each triangle a BVH walk tests,
+		bool                  hit_test = false; // and left out; see HitTests.
+		uint32_t              records  = 0;     // Of the last read.
+		uint64_t              base     = 0; // Where the last read found the table, and its size.
+		uint64_t              bytes    = 0;
 	};
 	struct Call {
 		uint32_t instruction;
 		std::array<IR::Value, 2> target;
 		std::bitset<128> preserved_registers;
+		std::bitset<256> preserved_vectors; // VGPRs the target depends on that the call must keep.
 		uint64_t address = 0;
 		std::optional<CallTable> table;
 	};
@@ -87,6 +99,9 @@ struct ShaderSource {
 		std::vector<uint32_t> observed_function;
 		std::vector<uint32_t> call_functions; // Per scalar call, its entry in functions.
 	};
+	std::shared_ptr<CallGroups> groups; // Shared by the shader's programs; null for one program.
+	uint32_t                    group        = 0;
+	uint64_t                    named_groups = 1; // The groups the table names functions of now.
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
 	IR::ResourcePlan call_targets;
@@ -95,7 +110,7 @@ struct ShaderSource {
 	uint32_t wave_size = 64;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
-	uint64_t                                   hash     = 0; // Of the caller, for diagnostics.
+	uint64_t                    hash     = 0; // Of the caller, for diagnostics.
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };
 

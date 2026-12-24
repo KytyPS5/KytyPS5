@@ -38,6 +38,7 @@ class CommandBuffer;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
+struct CallGroups;
 struct ShaderSource;
 struct TranslateResult;
 } // namespace ShaderRecompiler
@@ -235,6 +236,7 @@ public:
 private:
 	friend struct PipelineCacheTestAccess;
 
+	struct PendingShader;
 	struct Program {
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
@@ -242,6 +244,16 @@ private:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
+		// For a program with calls: the link of its source the resource plan and modules are of,
+		// and its functions' code.
+		uint64_t              planned = 0;
+		std::vector<uint32_t> planned_code;
+		// Programs that call through tables are built on the workers (KYTY_ASYNC_PIPELINES): the
+		// job under way, and a later link that has its plan but no module yet. The planned one runs
+		// on.
+		std::shared_ptr<PendingShader>     call_job;
+		std::shared_ptr<PendingShader>     call_next;
+		ShaderRecompiler::IR::ResourcePlan next_plan;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -313,8 +325,16 @@ private:
 	// KYTY_ASYNC_SHADERS=1: a graphics program missing from the cache is translated and compiled
 	// on the workers; its draws are skipped until it is ready (the program, then its module),
 	// instead of stalling the GPU thread.
-	struct PendingShader;
 	std::unordered_map<uint64_t, std::shared_ptr<PendingShader>> m_pending_shaders;
+	// Takes a program with calls through the workers: a module it has, or null before the first.
+	const ShaderModule* AsyncCallProgram(Program& program, const ShaderParams& params,
+	                                     ShaderComputeInputInfo&                 input_info,
+	                                     const ShaderRecompiler::CompileOptions& options,
+	                                     const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                                     ShaderRecompiler::IR::PushData::Window  push_data);
+	void                DropCallJob(const PendingShader& job);
+	// The functions of the shader last looked up for its first program, for its other ones.
+	std::shared_ptr<ShaderRecompiler::CallGroups> m_call_groups;
 	// The program job whose translation the next module job reuses.
 	std::shared_ptr<PendingShader> m_reuse_translation;
 	template <typename InputInfo>
@@ -333,6 +353,8 @@ private:
 	                                  const DrawTargets& targets, bool async);
 	// Null unless an asynchronous mode is on; reset first when the cache is destroyed.
 	std::unique_ptr<PipelineWorkers> m_workers;
+	// Programs with calls are large: few at once, apart from the others.
+	std::unique_ptr<PipelineWorkers> m_call_workers;
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();

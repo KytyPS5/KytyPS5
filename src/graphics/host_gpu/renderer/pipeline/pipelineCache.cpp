@@ -228,7 +228,7 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 			continue;
 		}
 		if constexpr (HasCalls) {
-			if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+			if (!std::ranges::equal(candidate.function_code, planned_code)) continue;
 		}
 		return &candidate;
 	}
@@ -383,9 +383,13 @@ struct PipelineCache::PendingShader {
 	// A module job right after its program job: that job's translation, not a second one.
 	bool                           pretranslated = false;
 	std::shared_ptr<PendingShader> source;
+	// For a program with calls: its linked code and which link of its source that is.
+	ShaderRecompiler::Decoder::Program decoded;
+	uint64_t                           revision = 0;
 	// Outputs.
 	ShaderRecompiler::TranslateResult translated;
 	ModuleBuild                       build;
+	Pipeline                          pipeline;
 };
 
 // True when the asynchronous path took the request: *module is the module, or null while it is
@@ -522,6 +526,22 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
 	};
+	// Which programs of a shader split by its calls to dispatch; whether this one is.
+	[[maybe_unused]] const auto grouped = [&](const ShaderRecompiler::ShaderSource& calls) {
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (input_info.call_group != 0)
+				return (calls.named_groups >> input_info.call_group & 1u) != 0;
+			input_info.call_groups = calls.named_groups;
+			m_call_groups          = calls.groups;
+		}
+		return true;
+	};
+	// A dispatch waits for its program elsewhere: it may run once only.
+	[[maybe_unused]] const auto on_workers = [&](const ShaderRecompiler::ShaderSource& calls) {
+		return m_call_workers != nullptr && std::ranges::any_of(calls.calls, [](const auto& call) {
+			       return call.table.has_value();
+		       });
+	};
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
@@ -529,6 +549,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
+			if (!grouped(*cached.call_source)) return nullptr;
+			// Not translated since it was linked, or on the workers (AsyncCallProgram below).
+			if (cached.call_job || cached.planned != cached.call_source->revision)
+				source_changed = true;
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
@@ -568,7 +592,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
-		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+		const auto profile = SpirvProfile(m_graphics);
+		options.profile    = &profile;
+		source             = ShaderRecompiler::PrepareShaderSource(params.code, options);
+		options.profile    = nullptr;
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
@@ -587,11 +614,36 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 		}
 	}
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		if (entry == m_program_cache.end() && !source.calls.empty()) {
+			if (input_info.call_group != 0) source.groups = m_call_groups;
+			ShaderRecompiler::RefreshShaderSource(source, runtime);
+			const bool dispatched = grouped(source);
+			if (on_workers(source) || !dispatched) {
+				entry = m_program_cache
+				            .emplace(
+				                m_lookup_key,
+				                Program {
+				                    .call_source = std::make_unique<ShaderRecompiler::ShaderSource>(
+				                        std::move(source)),
+				                })
+				            .first;
+				// Not planned yet: a revision no source has.
+				entry->second.planned = UINT64_MAX;
+			}
+			if (!dispatched) return nullptr;
+		}
+		if (entry != m_program_cache.end() && entry->second.call_source != nullptr &&
+		    on_workers(*entry->second.call_source)) {
+			const auto* module =
+			    AsyncCallProgram(entry->second, params, input_info, options, runtime, push_data);
+			return module != nullptr ? bind(*module) : nullptr;
+		}
+	}
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
 	if (current != nullptr) {
 		if (!current->calls.empty()) {
-			if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
 			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 			translated.program.source_reads = current->reads;
 		} else {
@@ -609,16 +661,128 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
+		if (program.call_source != nullptr) {
+			program.planned      = program.call_source->revision;
+			const auto functions = program.FunctionCode();
+			program.planned_code.assign(functions.begin(), functions.end());
+		}
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
 	} else if (source_changed) {
 		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->second.planned       = entry->second.call_source->revision;
+		const auto functions        = entry->second.FunctionCode();
+		entry->second.planned_code.assign(functions.begin(), functions.end());
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data)) {
 			return bind(*module);
 		}
 	}
 	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
 	                          push_data));
+}
+
+// Frees what a finished job built that no program takes.
+void PipelineCache::DropCallJob(const PendingShader& job) {
+	if (!job.done.load(std::memory_order_acquire)) return;
+	if (job.pipeline.pipeline) m_graphics.device.destroyPipeline(job.pipeline.pipeline, nullptr);
+	if (job.pipeline.pipeline_layout) {
+		m_graphics.device.destroyPipelineLayout(job.pipeline.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(job.pipeline.descriptor_set_layout, nullptr);
+	}
+	if (job.build.module) m_graphics.device.destroyShaderModule(job.build.module, nullptr);
+}
+
+const ShaderModule*
+PipelineCache::AsyncCallProgram(Program& program, const ShaderParams& params,
+                                ShaderComputeInputInfo&                 input_info,
+                                const ShaderRecompiler::CompileOptions& options,
+                                const ShaderRecompiler::IR::SrtRuntime& runtime,
+                                ShaderRecompiler::IR::PushData::Window  push_data) {
+	auto& source = *program.call_source;
+	// The translation a module job takes over.
+	std::shared_ptr<PendingShader> translation;
+	if (program.call_job && program.call_job->done.load(std::memory_order_acquire)) {
+		const auto job = std::exchange(program.call_job, nullptr);
+		if (job->new_program) {
+			program.next_plan = ShaderRecompiler::IR::ExtractResourcePlan(job->translated.program);
+			program.call_next = job;
+			translation       = job;
+		} else {
+			if (program.planned != job->revision) {
+				program.resource_plan = std::exchange(program.next_plan, {});
+				program.planned       = job->revision;
+				program.planned_code  = job->function_code;
+				program.call_next     = nullptr;
+			}
+			const auto& module =
+			    InstallModule(program, job->key, job->options, std::move(job->build));
+			m_compute_pipelines.try_emplace(module.id, job->pipeline);
+			CheckpointDriverCache();
+		}
+	}
+	const ShaderModule* module = nullptr;
+	if (program.planned != UINT64_MAX) {
+		program.resource_plan.source_reads = source.reads;
+		module                             = program.FindModule<true>(runtime, push_data);
+	}
+	if (program.call_job != nullptr || (module != nullptr && program.planned == source.revision))
+		return module;
+
+	// Next: the link translated last if it has no module yet, then the newest link, and for the
+	// planned one a module for the resources it has now.
+	auto        job          = std::make_shared<PendingShader>();
+	const auto* linked       = program.call_next.get();
+	const bool  current_link = linked == nullptr && program.planned == source.revision;
+	job->new_program         = linked == nullptr && !current_link;
+	job->key                 = m_lookup_key;
+	if (linked != nullptr) {
+		job->revision      = linked->revision;
+		job->code          = linked->code;
+		job->decoded       = linked->decoded;
+		job->function_code = linked->function_code;
+		ShaderRecompiler::IR::ResourceSnapshot resources;
+		program.next_plan.source_reads = source.reads;
+		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(program.next_plan, runtime, resources,
+		                                                    job->specialization));
+	} else {
+		job->revision            = source.revision;
+		job->code                = source.linked->code;
+		job->decoded             = source.linked->decoded;
+		const auto function_code = program.FunctionCode();
+		job->function_code.assign(function_code.begin(), function_code.end());
+		if (current_link) job->specialization = program.specialization;
+	}
+	job->decoded.code = job->code;
+	job->user_data.assign(options.user_data.begin(), options.user_data.end());
+	auto info                       = std::make_shared<ShaderComputeInputInfo>(input_info);
+	job->options                    = options;
+	job->options.input_info.compute = info.get();
+	job->options.user_data          = job->user_data;
+	job->options.back_code          = {};
+	job->input_info                 = info;
+	job->push_data                  = push_data;
+	if (translation != nullptr) {
+		job->source        = translation; // Its options hold what the translation refers to.
+		job->translated    = std::move(translation->translated);
+		job->pretranslated = true;
+	}
+	program.call_job = job;
+	m_call_workers->Submit([job, reads = source.reads, &graphics = m_graphics,
+	                        cache = m_driver_cache] {
+		if (!job->pretranslated) {
+			job->translated = ShaderRecompiler::TranslateProgram(job->decoded, job->options);
+			job->translated.program.source_reads = reads;
+		}
+		if (!job->new_program) {
+			job->build = BuildModule(graphics, job->key, job->options, std::move(job->translated),
+			                         job->specialization, job->function_code, job->push_data);
+			const ShaderModule built {
+			    .id = job->build.id, .module = job->build.module, .info = job->build.info};
+			CreatePipelineInternal(graphics, job->pipeline, built, cache);
+		}
+		job->done.store(true, std::memory_order_release);
+	});
+	return module;
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
@@ -636,12 +800,19 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		    fmt::format("Pipeline workers: {} threads{}{}\n", threads,
 		                AsyncShadersEnabled() ? ", asynchronous graphics shaders" : "",
 		                AsyncPipelinesEnabled() ? ", asynchronous graphics pipelines" : ""));
+		if (AsyncPipelinesEnabled()) {
+			m_call_workers = std::make_unique<PipelineWorkers>(3u);
+		}
 	}
 }
 
 PipelineCache::~PipelineCache() {
 	// Joined workers have finished their jobs; those not started never run.
 	m_workers.reset();
+	m_call_workers.reset();
+	for (auto& program: m_program_cache | std::views::values) {
+		if (program.call_job) DropCallJob(*program.call_job);
+	}
 	for (const auto& job: m_pending_shaders | std::views::values) {
 		if (job->done.load(std::memory_order_acquire) && job->build.module) {
 			m_graphics.device.destroyShaderModule(job->build.module, nullptr);

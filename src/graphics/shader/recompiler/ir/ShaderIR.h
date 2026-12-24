@@ -545,8 +545,8 @@ struct Bindings {
 
 struct ShaderInfo {
 	static constexpr uint32_t MaxBufferRoots  = 64;
-	static constexpr uint32_t MaxImages       = 64;
-	static constexpr uint32_t MaxSamplers     = 32;
+	static constexpr uint32_t MaxImages       = 256;
+	static constexpr uint32_t MaxSamplers     = 128;
 
 	std::vector<BufferResource>      buffers;
 	std::vector<ImageResource>       images;
@@ -641,6 +641,10 @@ struct DescriptorSource {
 			// Byte offsets of the pointers read from the row's pointer, each from the one before,
 			// before the descriptor: a record whose data points to more data.
 			std::vector<uint32_t> hops;
+			// Words of the row, by byte offset, that every path to the descriptor finds equal to a
+			// constant, as when the row names the function that reads it. Other rows are never
+			// selected and hold data of another layout, so theirs stay null.
+			std::vector<std::pair<uint32_t, uint32_t>> required;
 
 			bool operator==(const PointerTable& other) const = default;
 		};
@@ -719,6 +723,16 @@ struct ResourcePlan {
 		bool                  resolved = false;
 	};
 
+	struct NamedRows {
+		uint32_t                                   table_source = 0;
+		uint32_t                                   count        = 0;
+		uint64_t                                   first        = 0;
+		uint64_t                                   step         = 0;
+		std::vector<std::pair<uint32_t, uint32_t>> required;
+		uint32_t                                   mapping_offset = 0;
+		std::vector<uint64_t>                      pointers; // The pointer each of the rows holds.
+	};
+
 	ResourcePlan();
 	~ResourcePlan();
 
@@ -752,6 +766,7 @@ struct ResourcePlan {
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
 	mutable std::vector<SelectorKeys>       selector_keys;
+	mutable std::vector<NamedRows>          named_rows; // Of the last materialization.
 };
 
 struct Program: ResourcePlan {
@@ -781,6 +796,7 @@ struct Program: ResourcePlan {
 	// Decoder-only details (such as NSA register numbers) have already become IR operands.
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
+	bool                          table_calls          = false; // Holds functions of a call table.
 	bool                          shader_info_complete = false;
 	Bindings                      bindings;
 
@@ -791,6 +807,11 @@ uint32_t StorageBufferElementBits(const Program& program, const MemoryInfo& memo
 std::string ProgramToString(const Program& program);
 
 void  ValidateProgram(const Program& program);
+// Whether the halves of a wave64 can run apart, one guest lane per invocation, on a host with
+// subgroups of 32. Each then is the guest wave with only its half active, which nothing but reads
+// of other lanes and shared memory without a barrier can tell. The code is half as long as two
+// lanes per invocation, which counts for the functions of a call table.
+bool  CanSplitWaves(const Program& program);
 bool  EquivalentValue(const ResourcePlan& program, Value left, Value right);
 bool  EquivalentSelectorDomain(const ResourcePlan& program,
                                const DescriptorSource::IndirectDescriptor& left,

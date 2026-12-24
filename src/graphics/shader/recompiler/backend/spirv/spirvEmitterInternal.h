@@ -21,6 +21,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -113,12 +114,15 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	// A wave64 runs as two host subgroups of 32, each the guest wave with one half active.
+	bool                                               wave_split = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
 	uint32_t                                         bda_pagetable_variable  = 0;
 	uint32_t                                         fault_buffer_variable   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
+	uint32_t                                           bda_range_function                = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	std::map<std::array<uint32_t, 5>, uint32_t>        indirect_buffer_load_functions;
@@ -276,6 +280,8 @@ struct ValueEmitContext {
 	const std::unordered_map<const IR::Inst*, uint32_t>*               dispatcher_spills = nullptr;
 	std::unordered_map<const IR::Inst*, std::pair<uint32_t, uint32_t>> dispatcher_block_loads;
 	uint32_t                                                           scratch_u32_variable = 0;
+	std::unordered_set<const IR::Inst*>
+	    range_loads; // Defined with an earlier load (LoadScalarRange).
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
 };
@@ -378,6 +384,7 @@ uint32_t MeshPrimitivePointer(EmitterState& state, uint32_t component);
 
 DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 
+uint32_t EmitSplitHalfBit(EmitterState& state);
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind);
 
 const InputBinding* InputBindingForParameter(const EmitterState& state, uint32_t location);
@@ -525,6 +532,7 @@ uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
 void EmitProgram(EmitterState& state);
 
 void DefineGetBdaPointer(EmitterState& state);
+void     DefineGetBdaRange(EmitterState& state);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);

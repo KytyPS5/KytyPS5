@@ -109,7 +109,19 @@ uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
 	const auto value = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value,
 	                          state.subgroup_local_invocation_id_variable);
+	if (state.wave_split) {
+		return EmitBinaryU32(state, spv::OpBitwiseOr, value, EmitSplitHalfBit(state));
+	}
 	return state.lane_half == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
+}
+
+// 32 when the host subgroup of a split wave holds its upper half.
+uint32_t EmitSplitHalfBit(EmitterState& state) {
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(
+	    spv::OpLoad, TypeU32(state), value,
+	    InputVariableForKind(state, IR::StageInputKind::LocalInvocationIndex));
+	return EmitBinaryU32(state, spv::OpBitwiseAnd, value, ConstantU32(state, 32u));
 }
 
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind) {

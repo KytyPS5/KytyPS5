@@ -475,6 +475,19 @@ uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, ballot_type, low, scope,
 	                          other_half == nullptr || half == 0 ? Def(predicate)
 	                                                             : other_half->Def(predicate));
+	if (state.wave_split) {
+		// The subgroup's lanes are those of its half; the other half reads as inactive.
+		const auto bits   = state.builder.AllocateId();
+		const auto placed = state.builder.AllocateId();
+		const auto zero   = ConstantU32(state, 0);
+		const auto upper =
+		    Binary(state, spv::OpINotEqual, TypeBool(state), EmitSplitHalfBit(state), zero);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, low, 0);
+		state.builder.AddFunction(spv::OpCompositeConstruct, ballot_type, placed,
+		                          Select(state, TypeU32(state), upper, zero, bits),
+		                          Select(state, TypeU32(state), upper, bits, zero), zero, zero);
+		return placed;
+	}
 	if (other_half == nullptr) {
 		return low;
 	}
@@ -517,6 +530,9 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
 	const auto low   = state.builder.AllocateId();
 	if (other_half == nullptr) {
+		if (state.wave_split) {
+			lane = EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
+		}
 		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope, Arg(inst, index),
 		                          lane);
 		return low;
@@ -751,6 +767,7 @@ void EmitProgram(EmitterState& state) {
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
 	state.current_block = nullptr;
+	DefineGetBdaRange(state);
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
 	}

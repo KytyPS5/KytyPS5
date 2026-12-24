@@ -1,11 +1,13 @@
-#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
-
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <map>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -180,15 +182,19 @@ void RecordBdaFault(EmitterState& state, uint32_t page) {
 	                          ConstantU32(state, spv::MemorySemanticsMaskNone), bit);
 }
 
+// A page that no buffer backs yet reads as zero, except in BVH traversal shaders: there it
+// reads as all ones, the absent-node link bvh_intersect returns, because guest list walks end
+// on negative links and would advance over zero entries forever.
+uint32_t MissingDword(EmitterState& state) {
+	return ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+}
+
 uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = false) {
 	auto&      state   = ctx.state;
 	const auto bda     = GetBdaPointer(state, address);
 	const auto present =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
-	// A page that no buffer backs yet reads as zero, except in BVH traversal shaders: there it
-	// reads as all ones, the absent-node link bvh_intersect returns, because guest list walks end
-	// on negative links and would advance over zero entries forever.
-	const auto missing = ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+	const auto missing = MissingDword(state);
 	return EmitValueOrDefaultIfCondition(state, present, TypeU32(state), missing, [&]() {
 		auto pointer = state.builder.AllocateId();
 		if (coherent) {
@@ -215,6 +221,106 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 		                          alignment);
 		return value;
 	});
+}
+
+bool MayWriteMemory(IR::ValueOpcode op) {
+	const auto buffer  = IR::BufferAccessOf(op);
+	const auto image   = IR::ImageOpcodeInfoOf(op).access;
+	const auto address = IR::AddressOpcodeInfoOf(op).access;
+	return buffer == IR::BufferAccess::Write || buffer == IR::BufferAccess::Atomic ||
+	       image == IR::ImageAccess::Write || image == IR::ImageAccess::Atomic ||
+	       address == IR::AddressAccess::Write || op == IR::ValueOpcode::Barrier ||
+	       op == IR::ValueOpcode::StoreCompletion || op == IR::ValueOpcode::DataCacheInvalidate;
+}
+
+// SMEM loads reach the emitter as one load per dword, and a shader reads the fields of a structure
+// with several of them. Each alone looks its page up, records a fault and guards its load, blocks
+// drivers take minutes for once a shader has a thousand. The loads a block makes from one base
+// before it may write memory span two pages at most: they share the lookups and the guard. False
+// when `first` is alone.
+bool LoadScalarRange(ValueEmitContext& ctx, const IR::Inst& first) {
+	constexpr uint32_t max_span = 4096;
+	auto&              state    = ctx.state;
+	const auto&        memory   = ctx.Memory(first);
+	const auto         offset = [&](const IR::Inst& inst) { return ctx.Memory(inst).offset & ~3u; };
+	if (state.current_block == nullptr || memory.address_is_full || offset(first) > INT32_MAX)
+		return false;
+	std::vector<const IR::Inst*> loads;
+	auto                         low = offset(first), high = low;
+	for (const auto& inst: *state.current_block) {
+		if (loads.empty() && &inst != &first) continue;
+		if (MayWriteMemory(inst.GetOpcode())) break;
+		if (inst.GetOpcode() != first.GetOpcode() || ctx.range_loads.contains(&inst)) continue;
+		const auto& other = ctx.Memory(inst);
+		if (other.kind != memory.kind || other.planning_only || other.address_is_full ||
+		    offset(inst) > INT32_MAX || !(inst.Arg(0).Resolve() == first.Arg(0).Resolve()) ||
+		    !(inst.Arg(1).Resolve() == first.Arg(1).Resolve()))
+			continue;
+		const auto begin = std::min(low, offset(inst)), end = std::max(high, offset(inst));
+		if (end - begin > max_span) continue;
+		loads.push_back(&inst);
+		low  = begin;
+		high = end;
+	}
+	if (loads.size() < 2u) return false;
+
+	auto base          = memory;
+	base.offset        = low;
+	const auto span    = high - low;
+	const auto u64     = TypeU64(state);
+	const auto address = GuestAddress(ctx, first, base);
+	const auto hosts   = state.builder.AllocateId();
+	if (state.bda_range_function == 0) state.bda_range_function = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFunctionCall, state.builder.Type(spv::OpTypeVector, u64, 2u),
+	                          hosts, state.bda_range_function, address, ConstantU32(state, span));
+	// The host addresses of the lowest dword, by its page and by the highest dword's.
+	std::array<uint32_t, 2> host {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		host[i] = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, u64, host[i], hosts, i);
+	}
+	const auto present =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), host[0], ConstantU64(state, 0));
+	const auto in_page = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+	                            Unary(state, spv::OpUConvert, TypeU32(state), address),
+	                            ConstantU32(state, BufferCache::CACHING_PAGESIZE - 1u));
+	const auto from    = state.current_label;
+	const auto load    = state.builder.AllocateId();
+	const auto merge   = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, present, load, merge);
+	EmitLabel(state, load);
+	std::map<uint32_t, uint32_t> values; // By offset: two loads can read one dword.
+	for (const auto* inst: loads) {
+		const auto delta = offset(*inst) - low;
+		if (values.contains(delta)) continue;
+		auto page = delta == 0u ? host[0] : host[1];
+		if (delta != 0u && delta != span) {
+			const auto crossed = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), in_page,
+			                            ConstantU32(state, BufferCache::CACHING_PAGESIZE - delta));
+			page               = Select(state, u64, crossed, host[1], host[0]);
+		}
+		if (delta != 0u) page = Binary(state, spv::OpIAdd, u64, page, ConstantU64(state, delta));
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    spv::OpLoad, TypeU32(state), value,
+		    Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), page),
+		    spv::MemoryAccessAlignedMask, 4u);
+		values.emplace(delta, value);
+	}
+	state.builder.AddFunction(spv::OpBranch, merge);
+	EmitLabel(state, merge);
+	const auto missing = MissingDword(state);
+	for (auto& [delta, value]: values) {
+		const auto merged = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpPhi, TypeU32(state), merged, value, load, missing, from);
+		value = merged;
+	}
+	for (const auto* inst: loads) {
+		ctx.Define(*inst, values.at(offset(*inst) - low));
+		ctx.range_loads.insert(inst);
+	}
+	return true;
 }
 
 uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits,
@@ -1402,21 +1508,9 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	}
 }
 
-void DefineGetBdaPointer(EmitterState& state) {
-	if (!state.program.info.uses_dma) {
-		return;
-	}
-	const auto type            = TypeU64(state);
-	const auto function_type   = state.builder.Type(spv::OpTypeFunction, type, type);
-	state.bda_pointer_function = state.builder.AllocateId();
-	const auto address         = state.builder.AllocateId();
-	const auto entry_label     = state.builder.AllocateId();
-	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
-	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
-	                          spv::FunctionControlMaskNone, function_type);
-	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
-	EmitLabel(state, entry_label);
-
+// The caching page of a guest address and its page table entry.
+std::pair<uint32_t, uint32_t> LoadPageEntry(EmitterState& state, uint32_t address) {
+	const auto type     = TypeU64(state);
 	const auto extended = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address,
 	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
 	const auto packed   = Select(
@@ -1433,6 +1527,72 @@ void DefineGetBdaPointer(EmitterState& state) {
 	                          page);
 	const auto entry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, type, entry, entry_pointer);
+	return {page, entry};
+}
+
+// Given a guest address and a span of less than a page, the host address of `address` by the page
+// it is on, and by the page of address + span: that page's own host address of it, less the span.
+// Both are zero, and the faults recorded, when a page has no buffer. Emitted once a load called it.
+void DefineGetBdaRange(EmitterState& state) {
+	if (state.bda_range_function == 0) return;
+	const auto u64     = TypeU64(state);
+	const auto pair    = state.builder.Type(spv::OpTypeVector, u64, 2u);
+	const auto type    = state.builder.Type(spv::OpTypeFunction, pair, u64, TypeU32(state));
+	const auto address = state.builder.AllocateId();
+	const auto span    = state.builder.AllocateId();
+	state.builder.AddName(state.bda_range_function, "get_bda_range");
+	state.builder.AddFunction(spv::OpFunction, pair, state.bda_range_function,
+	                          spv::FunctionControlMaskNone, type);
+	state.builder.AddFunction(spv::OpFunctionParameter, u64, address);
+	state.builder.AddFunction(spv::OpFunctionParameter, TypeU32(state), span);
+	EmitLabel(state, state.builder.AllocateId());
+	const auto              span64 = Unary(state, spv::OpUConvert, u64, span);
+	const std::array        ends {address, Binary(state, spv::OpIAdd, u64, address, span64)};
+	std::array<uint32_t, 2> pages {}, unbacked {}, hosts {};
+	for (uint32_t i = 0; i < 2u; ++i) {
+		const auto [page, entry] = LoadPageEntry(state, ends[i]);
+		pages[i]                 = page;
+		unbacked[i] = Binary(state, spv::OpIEqual, TypeBool(state), entry, ConstantU64(state, 0));
+		hosts[i]    = Binary(state, spv::OpIAdd, u64, entry,
+		                     Binary(state, spv::OpBitwiseAnd, u64, ends[i],
+		                            ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1)));
+	}
+	hosts[1]           = Binary(state, spv::OpISub, u64, hosts[1], span64);
+	const auto missing = Binary(state, spv::OpLogicalOr, TypeBool(state), unbacked[0], unbacked[1]);
+	const auto fault_label = state.builder.AllocateId();
+	const auto merge_label = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, missing, fault_label, merge_label);
+	EmitLabel(state, fault_label);
+	for (uint32_t i = 0; i < 2u; ++i)
+		RecordBdaFault(state, Select(state, TypeU32(state), unbacked[i], pages[i], pages[1u - i]));
+	const auto none = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, pair, none, ConstantU64(state, 0),
+	                          ConstantU64(state, 0));
+	state.builder.AddFunction(spv::OpReturnValue, none);
+	EmitLabel(state, merge_label);
+	const auto found = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, pair, found, hosts[0], hosts[1]);
+	state.builder.AddFunction(spv::OpReturnValue, found);
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
+void DefineGetBdaPointer(EmitterState& state) {
+	if (!state.program.info.uses_dma) {
+		return;
+	}
+	const auto type            = TypeU64(state);
+	const auto function_type   = state.builder.Type(spv::OpTypeFunction, type, type);
+	state.bda_pointer_function = state.builder.AllocateId();
+	const auto address         = state.builder.AllocateId();
+	const auto entry_label     = state.builder.AllocateId();
+	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
+	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
+	                          spv::FunctionControlMaskNone, function_type);
+	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
+	EmitLabel(state, entry_label);
+
+	const auto [page, entry] = LoadPageEntry(state, address);
 	const auto unbacked =
 	    Binary(state, spv::OpIEqual, TypeBool(state), entry, ConstantU64(state, 0));
 	const auto fault_label = state.builder.AllocateId();
@@ -1694,6 +1854,9 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op  = inst.GetOpcode();
 	const auto& mem = ctx.Memory(inst);
 	if (op == IR::ValueOpcode::LoadAddressU32 && mem.planning_only) return;
+	if (op == IR::ValueOpcode::LoadAddressU32 && mem.kind == IR::ResourceKind::ScalarAddress &&
+	    (ctx.range_loads.contains(&inst) || LoadScalarRange(ctx, inst)))
+		return;
 	const auto buffer_components = IR::BufferComponentCount(op);
 	const auto shared_components = IR::SharedComponentCount(op);
 	const auto address_info      = IR::AddressOpcodeInfoOf(op);

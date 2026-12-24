@@ -1,15 +1,16 @@
 #include "common/assert.h"
-#include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
 
-#include <fmt/format.h>
-#include <xbyak/xbyak.h>
+#include <algorithm>
 #include <cstdlib>
+#include <fmt/format.h>
 #include <map>
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <xbyak/xbyak.h>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -157,6 +158,61 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
 		}
 	}
 	return result;
+}
+
+// Whether an access to shared memory takes the word a lane alone uses, as DS_WRITE_ADDTID_B32 does
+// to spill registers: rows of 64 words, one per lane.
+static bool TakesOwnSharedWord(const Program& program, const Inst& inst) {
+	if (inst.GetOpcode() != ValueOpcode::LoadSharedU32 &&
+	    inst.GetOpcode() != ValueOpcode::WriteSharedU32) {
+		return false;
+	}
+	const auto producer = [](Value value, ValueOpcode op) -> const Inst* {
+		const auto* found = value.Resolve().TryInstruction();
+		return found != nullptr && found->GetOpcode() == op ? found : nullptr;
+	};
+	auto     address = inst.Arg(0).Resolve();
+	uint32_t base    = program.memory_info.at(inst.Flags<MemoryFlags>().index).offset;
+	if (const auto* sum = producer(address, ValueOpcode::IAdd32); sum != nullptr) {
+		const auto left = sum->Arg(0).Resolve(), right = sum->Arg(1).Resolve();
+		if (left.IsImmediate() == right.IsImmediate()) return false;
+		base += (left.IsImmediate() ? left : right).U32();
+		address = left.IsImmediate() ? right : left;
+	}
+	const auto* word = producer(address, ValueOpcode::ShiftLeftLogical32);
+	return word != nullptr && word->Arg(1).Resolve().IsImmediate() &&
+	       word->Arg(1).Resolve().U32() == 2u &&
+	       producer(word->Arg(0), ValueOpcode::LaneId) != nullptr && base % 256u == 0u;
+}
+
+bool CanSplitWaves(const Program& program) {
+	if (program.stage != ShaderType::Compute || !program.table_calls ||
+	    program.dispatcher_fallback) {
+		return false;
+	}
+	return std::ranges::none_of(program.blocks, [&](const Block* block) {
+		return std::ranges::any_of(*block, [&](const Inst& inst) {
+			switch (inst.GetOpcode()) {
+				// DPP reads lanes of the same 16.
+				case ValueOpcode::ReadLane:
+				case ValueOpcode::WriteLane:
+				case ValueOpcode::Permlane16U32:
+				case ValueOpcode::PermuteU32:
+				case ValueOpcode::BpermuteU32:
+				case ValueOpcode::SwizzleU32:
+				case ValueOpcode::SubgroupReduceU32:
+				case ValueOpcode::ImageQueryLod: // Quads of the group's rows.
+				case ValueOpcode::DataAppend:
+				case ValueOpcode::DataConsume: return true;
+				default: break;
+			}
+			if (SharedAccessOf(inst.GetOpcode()) != SharedAccess::None)
+				return !TakesOwnSharedWord(program, inst);
+			return AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None &&
+			       program.memory_info.at(inst.Flags<MemoryFlags>().index).kind ==
+			           ResourceKind::FlatLocal;
+		});
+	});
 }
 
 bool EquivalentValue(const ResourcePlan& program, Value left, Value right) {

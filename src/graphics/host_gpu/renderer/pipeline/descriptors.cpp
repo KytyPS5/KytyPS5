@@ -602,9 +602,11 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	} else {
 		desc.info.UpdateSize();
 	}
-	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
-	// their layout.
-	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
+	// Image heaps and tables keep the descriptors of unmapped textures, which PS5 never samples,
+	// whatever their layout.
+	const bool table =
+	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	if ((resource.heap || table) && !m_context.IsMapped(address, desc.info.data.size)) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	const auto alignment = desc.info.DataAlignment();

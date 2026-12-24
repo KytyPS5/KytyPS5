@@ -48667,8 +48667,8 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
       {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)});
   auto &sampler = block->AppendNewInst(ValueOpcode::GetSamplerResource,
                                        {Value(&ordinal), Value(0u), Value(0u), Value(0u)});
-  // LOD 16 clamps to each sampler's maxLod, so sampler N reads mip N. The first coordinate is in the
-  // left half of every mip as a texel, and in the right half once clamped to 1.
+  // LOD 16 clamps to each sampler's maxLod, so sampler N reads mip N. The first coordinate is the
+  // second texel of every mip, or its last one once clamped to 1.
   auto &address = block->AppendNewInst(
       ValueOpcode::MakeImageAddress,
       {Value(std::bit_cast<u32>(1.5f)), Value(0u), Value(std::bit_cast<u32>(16.0f)), Value(0u), Value(0u), Value(0u),
@@ -48715,7 +48715,7 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
     const auto size = 32u >> mip;
     auto &texels = mips.emplace_back(size * size);
     for (u32 texel = 0; texel < texels.size(); ++texel)
-      texels[texel] = std::bit_cast<u32>(float((texel % size < size / 2u ? 10u : 20u) + mip));
+      texels[texel] = std::bit_cast<u32>(float((texel % size == 1u ? 10u : 20u) + mip));
     native_samplers.push_back(vulkan.CreateSampler(name, mip + 1u));
   }
   std::array textures{vulkan.CreateImageMips(
@@ -48740,6 +48740,9 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
     const auto texels = texel_samplers[case_index / (2u * tables.size())];
     for (u32 index = 0; index < sampler_count; ++index)
       program.info.samplers[index].unnormalized = (texels >> index & 1u) != 0u;
+    // MAX_LOD of the native samplers.
+    for (u32 index = 0; index < sampler_count; ++index)
+      program.info.samplers[index].texel_lods = index * 256u << 12u;
     sampler.SetArg(0, mapped ? Value(&sampler_key) : Value(&ordinal));
     auto &root = program.info.samplers[0];
     root.indirect_root = mapped ? 0u : SamplerResource::NoIndirectSampler;

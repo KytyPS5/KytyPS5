@@ -4585,6 +4585,8 @@ private:
 			m_info.samplers[sampler].gather_lod |=
 			    op == ValueOpcode::ImageGatherRaw &&
 			    (memory.image_sample_flags & Decoder::ImageSampleFlagLod) != 0u;
+			m_info.samplers[sampler].texel_coords |=
+			    (memory.image_sample_flags & Decoder::ImageSampleFlagUnnormalized) != 0u;
 			AddHandlePatch(sampler_handle, sampler, flags.pc);
 			AddSampledPair(resource, sampler, flags.pc);
 		}

@@ -1839,8 +1839,14 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 				if (!evaluate(source, snapshot.samplers[i])) return false;
 			}
 		}
-		specialization.samplers[i].unnormalized =
-		    (snapshot.samplers[i].dwords[0] & (1u << 15u)) != 0u;
+		auto&       specialized  = specialization.samplers[i];
+		const auto& words        = snapshot.samplers[i].dwords;
+		specialized.unnormalized = (words[0] & (1u << 15u)) != 0u;
+		if (specialized.unnormalized || program.info.samplers[base_index].texel_coords) {
+			const bool mips            = ((words[2] >> 26u) & 3u) != 0u;
+			specialized.texel_lods     = mips ? words[1] & 0xffffffu : 0u;
+			specialized.texel_lod_bias = words[2] & 0x3fffu;
+		}
 		if (program.info.samplers[base_index].gather_lod) {
 			const auto control = snapshot.samplers[i].dwords[2];
 			const auto filter = (control >> 26u) & 3u;
@@ -1974,6 +1980,8 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		samplers[index].indirect_mapping_offset = source.indirect_mapping_offset;
 		samplers[index].indirect_search_iterations = source.indirect_search_iterations;
 		samplers[index].unnormalized               = source.unnormalized;
+		samplers[index].texel_lods                 = source.texel_lods;
+		samplers[index].texel_lod_bias             = source.texel_lod_bias;
 	}
 	for (uint32_t index = 0; index < samplers.size(); ++index) {
 		const auto root = samplers[index].indirect_root;

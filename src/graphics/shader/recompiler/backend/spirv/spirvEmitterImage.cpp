@@ -171,20 +171,40 @@ uint32_t CoordF32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::In
 	return result;
 }
 
-// `coord` in texels of level `lod` (a float; zero for the first) of the view, in 0 to 1. It is in 0
-// to 1 already where `texels`, a bool, is false; zero for texels everywhere.
+struct ImageSampler {
+	uint32_t id      = 0;
+	bool     dynamic = false;
+	// Whether coordinates are texels, by the instruction or the sampler, and the bool that says so
+	// where a table's samplers differ.
+	bool     texel_coords     = false;
+	uint32_t texel_coords_for = 0;
+	// What the sampler does to a level, as floats, for texel coordinates.
+	uint32_t lod_bias = 0;
+	uint32_t min_lod  = 0;
+	uint32_t max_lod  = 0;
+};
+
+// `coord` in texels of the level of the view that the sampler takes for `lod` (a float; zero for
+// the first level, whatever the sampler), in 0 to 1. Coordinates that are not in texels stay.
 uint32_t NormalizeCoord(EmitterState& state, uint32_t coord, uint32_t image,
-                        ImageDimension dimension, uint32_t lod, uint32_t texels) {
+                        ImageDimension dimension, uint32_t lod, const ImageSampler& sampler) {
 	state.builder.RequireCapability(spv::CapabilityImageQuery);
 	const auto& info  = ImageDimensionInfoFor(dimension);
 	const auto  i32   = TypeI32(state);
 	auto        level = ConstantI32(state, 0);
-	if (lod != 0u) {
+	const auto  zero  = ZeroF32(state);
+	if (lod != 0u && (lod != zero || sampler.lod_bias != zero || sampler.min_lod != zero)) {
+		const auto taken = EmitGlsl<GLSLstd450FClamp, IR::Type::F32>(
+		    state,
+		    sampler.lod_bias == zero
+		        ? lod
+		        : Binary(state, spv::OpFAdd, TypeF32(state), lod, sampler.lod_bias),
+		    sampler.min_lod, sampler.max_lod);
 		const auto levels = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpImageQueryLevels, i32, levels, image);
 		const auto nearest =
 		    Unary(state, spv::OpConvertFToS, i32,
-		          Binary(state, spv::OpFAdd, TypeF32(state), lod, ConstantF32Value(state, 0.5f)));
+		          Binary(state, spv::OpFAdd, TypeF32(state), taken, ConstantF32Value(state, 0.5f)));
 		const auto last = Binary(state, spv::OpISub, i32, levels, ConstantI32(state, 1));
 		level           = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, i32, level, GlslStd450(state), GLSLstd450SClamp,
@@ -204,8 +224,9 @@ uint32_t NormalizeCoord(EmitterState& state, uint32_t coord, uint32_t image,
 		const auto extent = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), extent, size, index);
 		auto divisor = Unary(state, spv::OpConvertUToF, TypeF32(state), extent);
-		if (texels != 0u) {
-			divisor = Select(state, TypeF32(state), texels, divisor, ConstantF32Value(state, 1.0f));
+		if (sampler.texel_coords_for != 0u) {
+			divisor = Select(state, TypeF32(state), sampler.texel_coords_for, divisor,
+			                 ConstantF32Value(state, 1.0f));
 		}
 		values[index] = Binary(state, spv::OpFDiv, TypeF32(state), values[index], divisor);
 	}
@@ -854,31 +875,24 @@ uint32_t SamplerArrayIndex(EmitterState& state, uint32_t ordinal,
 	return Select(state, TypeU32(state), in_table, index, ConstantU32(state, candidates[0]));
 }
 
-// Whether the sampler that a table's ordinal selects takes coordinates in texels, a bool.
-uint32_t SelectsTexelCoords(EmitterState& state, uint32_t ordinal,
-                            const std::vector<uint32_t>& candidates) {
+// The constant that `of` gives the sampler a table's ordinal selects.
+template <typename Of>
+uint32_t SelectForSampler(EmitterState& state, uint32_t ordinal,
+                          const std::vector<uint32_t>& candidates, uint32_t type, const Of& of) {
 	const auto count = static_cast<uint32_t>(candidates.size());
-	const auto takes = [&](uint32_t item) {
-		// Ordinals outside the table select candidates[0].
-		return state.program.info.samplers[candidates[item % count]].unnormalized;
-	};
-	auto result = ConstantBool(state, takes(0u));
+	auto       held = of(state.program.info.samplers[candidates[0]]), result = held;
 	for (uint32_t item = 1; item <= count; ++item) {
-		if (takes(item) == takes(item - 1u)) continue;
-		const auto at_or_after = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), ordinal,
-		                                ConstantU32(state, item));
-		result =
-		    Select(state, TypeBool(state), at_or_after, ConstantBool(state, takes(item)), result);
+		// Ordinals outside the table select candidates[0].
+		const auto next = of(state.program.info.samplers[candidates[item % count]]);
+		if (next == held) continue;
+		held   = next;
+		result = Select(state, type,
+		                Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), ordinal,
+		                       ConstantU32(state, item)),
+		                held, result);
 	}
 	return result;
 }
-
-struct ImageSampler {
-	uint32_t id = 0;
-	bool dynamic = false;
-	bool     texel_coords     = false; // Coordinates are texels, by the instruction or the sampler.
-	uint32_t texel_coords_for = 0;     // The bool that says so where a table's samplers differ.
-};
 
 std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
@@ -900,8 +914,7 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			index = static_cast<uint32_t>(found - samplers.begin());
 		}
 		uint32_t array_index = 0;
-		sampler.texel_coords =
-		    HasFlag(mem, Decoder::ImageSampleFlagUnnormalized) || samplers[index].unnormalized;
+		uint32_t    ordinal     = 0;
 		const auto& candidates = samplers[index].indirect_resources;
 		if (!candidates.empty()) {
 			const auto* handle = inst.Arg(1).ResolveInstruction();
@@ -913,14 +926,36 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 				    samplers[index].indirect_mapping_offset,
 				    samplers[index].indirect_search_iterations, 0u);
 			array_index = SamplerArrayIndex(state, selected, candidates);
-			if (!HasFlag(mem, Decoder::ImageSampleFlagUnnormalized)) {
-				const auto texels = std::ranges::count_if(
-				    candidates, [&](uint32_t item) { return samplers[item].unnormalized; });
-				sampler.texel_coords = texels != 0;
-				if (texels != 0 && texels != std::ssize(candidates)) {
-					sampler.texel_coords_for = SelectsTexelCoords(state, selected, candidates);
-				}
-			}
+			ordinal     = selected;
+		}
+		const std::vector<uint32_t> own {index};
+		const auto&                 taken    = candidates.empty() ? own : candidates;
+		const auto                  selected = [&](uint32_t type, auto&& of) {
+			return SelectForSampler(state, ordinal, taken, type, of);
+		};
+		if (HasFlag(mem, Decoder::ImageSampleFlagUnnormalized)) {
+			sampler.texel_coords = true;
+		} else if (std::ranges::any_of(
+		               taken, [&](uint32_t item) { return samplers[item].unnormalized; })) {
+			sampler.texel_coords = true;
+			const auto texels    = selected(TypeBool(state), [&](const auto& candidate) {
+				return ConstantBool(state, candidate.unnormalized);
+			});
+			if (texels != ConstantBool(state, true)) sampler.texel_coords_for = texels;
+		}
+		if (sampler.texel_coords) {
+			const auto fixed = [&](int32_t bits) {
+				return ConstantF32Value(state, static_cast<float>(bits) / 256.0f);
+			};
+			sampler.lod_bias = selected(TypeF32(state), [&](const auto& candidate) {
+				return fixed((static_cast<int32_t>(candidate.texel_lod_bias) ^ 0x2000) - 0x2000);
+			});
+			sampler.min_lod  = selected(TypeF32(state), [&](const auto& candidate) {
+				return fixed(static_cast<int32_t>(candidate.texel_lods & 0xfffu));
+			});
+			sampler.max_lod  = selected(TypeF32(state), [&](const auto& candidate) {
+				return fixed(static_cast<int32_t>(candidate.texel_lods >> 12u));
+			});
 		}
 		sampler.id      = LoadSamplerDescriptor(state, index, array_index);
 		sampler.dynamic = array_index != 0u;
@@ -1088,10 +1123,10 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				}
 				const auto EmitMip = [&](uint32_t mip) {
 					const auto coord =
-					    sampler.texel_coords && !image.cube
+					    sampler.texel_coords && !candidate.cube
 					        ? NormalizeCoord(state, texels,
 					                         LoadImageDescriptor(state, resource, mip, array_index),
-					                         dimension, 0u, sampler.texel_coords_for)
+					                         dimension, 0u, sampler)
 					        : texels;
 					const auto sampled = MakeSampledImage(state, resource, sampler.id, mip, array_index,
 					                                      sampler.dynamic);
@@ -1161,14 +1196,14 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		} else if (explicit_lod) {
 			auto lod = ZeroF32(state);
 			if (HasFlag(mem, Decoder::ImageSampleFlagLod) && layout.lod != NoImageComponent) {
-				lod       = AddressF32(ctx, mem, *address, layout.lod);
-				texel_lod = lod;
+				lod = AddressF32(ctx, mem, *address, layout.lod);
 			}
 			// SPIR-V takes MinLod only with implicit LOD or Grad.
 			if (min_lod != 0) {
 				lod     = EmitGlsl<GLSLstd450FMax, IR::Type::F32>(state, lod, min_lod);
 				min_lod = 0;
 			}
+			texel_lod     = lod;
 			operands[0] = spv::ImageOperandsLodMask;
 			operands[1] = lod;
 			operand_count = 2;
@@ -1202,10 +1237,10 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			auto coord = CoordF32(ctx, mem, *address, layout.coord,
 			                      ImageDimensionInfoFor(candidate.dimension).coordinate_components,
 			                      candidate.cube, RowCenter(state, candidate.dimension));
-			if (sampler.texel_coords && !image.cube) {
+			if (sampler.texel_coords && !candidate.cube) {
 				coord = NormalizeCoord(state, coord,
 				                       LoadImageDescriptor(state, resource, 0u, array_index),
-				                       candidate.dimension, texel_lod, sampler.texel_coords_for);
+				                       candidate.dimension, texel_lod, sampler);
 			}
 			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
 			                                      sampler.dynamic);

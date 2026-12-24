@@ -171,21 +171,10 @@ uint32_t CoordF32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::In
 	return result;
 }
 
-// Whether a sampling instruction takes coordinates in texels, by itself or by its sampler. A
-// table's samplers are taken to agree.
-bool TakesTexelCoords(const EmitterState& state, const IR::MemoryInfo& mem) {
-	if (HasFlag(mem, Decoder::ImageSampleFlagUnnormalized)) return true;
-	const auto& samplers   = state.program.info.samplers;
-	const auto& sampler    = samplers.at(mem.sampler);
-	const auto& candidates = sampler.indirect_resources;
-	if (candidates.empty()) return sampler.unnormalized;
-	return std::ranges::all_of(candidates,
-	                           [&](uint32_t index) { return samplers.at(index).unnormalized; });
-}
-
-// `coord` in texels of level `lod` (a float; zero for the first) of the view, in 0 to 1.
+// `coord` in texels of level `lod` (a float; zero for the first) of the view, in 0 to 1. It is in 0
+// to 1 already where `texels`, a bool, is false; zero for texels everywhere.
 uint32_t NormalizeCoord(EmitterState& state, uint32_t coord, uint32_t image,
-                        ImageDimension dimension, uint32_t lod) {
+                        ImageDimension dimension, uint32_t lod, uint32_t texels) {
 	state.builder.RequireCapability(spv::CapabilityImageQuery);
 	const auto& info  = ImageDimensionInfoFor(dimension);
 	const auto  i32   = TypeI32(state);
@@ -214,8 +203,11 @@ uint32_t NormalizeCoord(EmitterState& state, uint32_t coord, uint32_t image,
 		if (index >= info.spatial_components) continue;
 		const auto extent = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), extent, size, index);
-		values[index] = Binary(state, spv::OpFDiv, TypeF32(state), values[index],
-		                       Unary(state, spv::OpConvertUToF, TypeF32(state), extent));
+		auto divisor = Unary(state, spv::OpConvertUToF, TypeF32(state), extent);
+		if (texels != 0u) {
+			divisor = Select(state, TypeF32(state), texels, divisor, ConstantF32Value(state, 1.0f));
+		}
+		values[index] = Binary(state, spv::OpFDiv, TypeF32(state), values[index], divisor);
 	}
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, count), result,
@@ -862,9 +854,30 @@ uint32_t SamplerArrayIndex(EmitterState& state, uint32_t ordinal,
 	return Select(state, TypeU32(state), in_table, index, ConstantU32(state, candidates[0]));
 }
 
+// Whether the sampler that a table's ordinal selects takes coordinates in texels, a bool.
+uint32_t SelectsTexelCoords(EmitterState& state, uint32_t ordinal,
+                            const std::vector<uint32_t>& candidates) {
+	const auto count = static_cast<uint32_t>(candidates.size());
+	const auto takes = [&](uint32_t item) {
+		// Ordinals outside the table select candidates[0].
+		return state.program.info.samplers[candidates[item % count]].unnormalized;
+	};
+	auto result = ConstantBool(state, takes(0u));
+	for (uint32_t item = 1; item <= count; ++item) {
+		if (takes(item) == takes(item - 1u)) continue;
+		const auto at_or_after = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), ordinal,
+		                                ConstantU32(state, item));
+		result =
+		    Select(state, TypeBool(state), at_or_after, ConstantBool(state, takes(item)), result);
+	}
+	return result;
+}
+
 struct ImageSampler {
 	uint32_t id = 0;
 	bool dynamic = false;
+	bool     texel_coords     = false; // Coordinates are texels, by the instruction or the sampler.
+	uint32_t texel_coords_for = 0;     // The bool that says so where a table's samplers differ.
 };
 
 std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -887,6 +900,8 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			index = static_cast<uint32_t>(found - samplers.begin());
 		}
 		uint32_t array_index = 0;
+		sampler.texel_coords =
+		    HasFlag(mem, Decoder::ImageSampleFlagUnnormalized) || samplers[index].unnormalized;
 		const auto& candidates = samplers[index].indirect_resources;
 		if (!candidates.empty()) {
 			const auto* handle = inst.Arg(1).ResolveInstruction();
@@ -898,8 +913,17 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 				    samplers[index].indirect_mapping_offset,
 				    samplers[index].indirect_search_iterations, 0u);
 			array_index = SamplerArrayIndex(state, selected, candidates);
+			if (!HasFlag(mem, Decoder::ImageSampleFlagUnnormalized)) {
+				const auto texels = std::ranges::count_if(
+				    candidates, [&](uint32_t item) { return samplers[item].unnormalized; });
+				sampler.texel_coords = texels != 0;
+				if (texels != 0 && texels != std::ssize(candidates)) {
+					sampler.texel_coords_for = SelectsTexelCoords(state, selected, candidates);
+				}
+			}
 		}
-		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u};
+		sampler.id      = LoadSamplerDescriptor(state, index, array_index);
+		sampler.dynamic = array_index != 0u;
 	};
 	const auto& image = state.program.info.images[mem.resource];
 	load(image);
@@ -1026,7 +1050,6 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto& dimension_info = ImageDimensionInfoFor(dimension);
 		const auto  layout         = Layout(mem);
 		const bool  dref           = HasFlag(mem, Decoder::ImageSampleFlagCompare);
-		const bool  texel_coords   = !image.cube && TakesTexelCoords(state, mem);
 		IR::Value offset_value;
 		if (layout.offset != NoImageComponent) {
 			const auto value = address->Arg(layout.offset).Resolve();
@@ -1065,10 +1088,10 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				}
 				const auto EmitMip = [&](uint32_t mip) {
 					const auto coord =
-					    texel_coords
+					    sampler.texel_coords && !image.cube
 					        ? NormalizeCoord(state, texels,
 					                         LoadImageDescriptor(state, resource, mip, array_index),
-					                         dimension, 0u)
+					                         dimension, 0u, sampler.texel_coords_for)
 					        : texels;
 					const auto sampled = MakeSampledImage(state, resource, sampler.id, mip, array_index,
 					                                      sampler.dynamic);
@@ -1179,10 +1202,10 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			auto coord = CoordF32(ctx, mem, *address, layout.coord,
 			                      ImageDimensionInfoFor(candidate.dimension).coordinate_components,
 			                      candidate.cube, RowCenter(state, candidate.dimension));
-			if (texel_coords) {
+			if (sampler.texel_coords && !image.cube) {
 				coord = NormalizeCoord(state, coord,
 				                       LoadImageDescriptor(state, resource, 0u, array_index),
-				                       candidate.dimension, texel_lod);
+				                       candidate.dimension, texel_lod, sampler.texel_coords_for);
 			}
 			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
 			                                      sampler.dynamic);

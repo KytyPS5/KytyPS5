@@ -48667,10 +48667,11 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
       {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)});
   auto &sampler = block->AppendNewInst(ValueOpcode::GetSamplerResource,
                                        {Value(&ordinal), Value(0u), Value(0u), Value(0u)});
-  // LOD 16 clamps to each sampler's maxLod, so sampler N reads mip N.
+  // LOD 16 clamps to each sampler's maxLod, so sampler N reads mip N. The first coordinate is in the
+  // left half of every mip as a texel, and in the right half once clamped to 1.
   auto &address = block->AppendNewInst(
       ValueOpcode::MakeImageAddress,
-      {Value(0u), Value(0u), Value(std::bit_cast<u32>(16.0f)), Value(0u), Value(0u), Value(0u),
+      {Value(std::bit_cast<u32>(1.5f)), Value(0u), Value(std::bit_cast<u32>(16.0f)), Value(0u), Value(0u), Value(0u),
        Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u)});
   MemoryInfo memory{};
   memory.kind = ResourceKind::Image;
@@ -48712,7 +48713,9 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
   std::vector<vk::Sampler> native_samplers;
   for (u32 mip = 0; mip < sampler_count; ++mip) {
     const auto size = 32u >> mip;
-    mips.emplace_back(size * size, std::bit_cast<u32>(float(10u + mip)));
+    auto &texels = mips.emplace_back(size * size);
+    for (u32 texel = 0; texel < texels.size(); ++texel)
+      texels[texel] = std::bit_cast<u32>(float((texel % size < size / 2u ? 10u : 20u) + mip));
     native_samplers.push_back(vulkan.CreateSampler(name, mip + 1u));
   }
   std::array textures{vulkan.CreateImageMips(
@@ -48729,9 +48732,14 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
   // A table consecutive from ordinal 1 selects without a switch; a single candidate and a table
   // with a gap keep it.
   const std::array<std::vector<u32>, 3> tables{{{3u, 0u, 1u}, {2u}, {0u, 2u, 1u}}};
-  for (size_t case_index = 0; case_index < 2u * tables.size(); ++case_index) {
+  // A bit for each sampler that takes coordinates in texels: none, all, or some of a table.
+  constexpr std::array<u32, 3> texel_samplers{0u, 0xfu, 0x9u};
+  for (size_t case_index = 0; case_index < 2u * tables.size() * texel_samplers.size(); ++case_index) {
     const auto &table = tables[case_index % tables.size()];
-    const bool mapped = case_index >= tables.size();
+    const bool mapped = case_index / tables.size() % 2u != 0u;
+    const auto texels = texel_samplers[case_index / (2u * tables.size())];
+    for (u32 index = 0; index < sampler_count; ++index)
+      program.info.samplers[index].unnormalized = (texels >> index & 1u) != 0u;
     sampler.SetArg(0, mapped ? Value(&sampler_key) : Value(&ordinal));
     auto &root = program.info.samplers[0];
     root.indirect_root = mapped ? 0u : SamplerResource::NoIndirectSampler;
@@ -48763,8 +48771,8 @@ void CheckSamplerCandidateTables(VulkanHarness &vulkan) {
       const auto index = selected < table.size()
                              ? (mapped ? table.size() - 1u - selected : selected)
                              : 0u;
-      test.expected[lane_index] =
-          std::bit_cast<u32>(float(10u + table[index]));
+      const bool texel = (texels >> table[index] & 1u) != 0u;
+      test.expected[lane_index] = std::bit_cast<u32>(float((texel ? 10u : 20u) + table[index]));
     }
     auto buffer = vulkan.CreateStorageBuffer(name, test.initial, test.initial.size());
     vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, nullptr, nullptr, textures,

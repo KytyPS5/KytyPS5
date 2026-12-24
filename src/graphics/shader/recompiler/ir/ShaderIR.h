@@ -32,6 +32,13 @@ constexpr uint32_t MaxIndirectDescriptorProbes = 65536u;
 // CallGroups::report.
 constexpr uint32_t CallReportShift = 8u;
 constexpr uint32_t CallReportWords = 4096u;
+// The first program also marks, for each of the first workgroups, bits of the functions its lanes
+// call; a later program leaves the workgroups at once that call none of its functions.
+constexpr uint32_t CallMaskGroups = 1u << 16u;
+constexpr uint32_t CallMaskWords  = 2u; // For a workgroup.
+constexpr uint32_t CallMaskHash =
+    0x9e3779b1u; // The top 6 bits of its product with an address's low word.
+constexpr uint32_t CallMaskShift = 26u;
 
 enum class ResourceKind {
 	None,
@@ -521,7 +528,8 @@ struct Bindings {
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
 	uint32_t call_report_dword     = PushData::NoStart; // Device address of CallGroups::report.
-	// Program::call_functions.
+	uint32_t call_mask_dword = PushData::NoStart; // Device address of the marks of workgroups.
+	// Program::call_functions, then Program::call_mask if the program has one.
 	uint32_t              call_words_dword = PushData::NoStart;
 	std::vector<uint32_t> call_words;
 	uint32_t memory_offset_dword = 0;
@@ -807,6 +815,7 @@ struct Program: ResourcePlan {
 	bool                          has_address_writes = false;
 	bool                          table_calls        = false; // Holds functions of a call table.
 	bool                          reports_calls      = false; // Has a ReportCall.
+	uint64_t                      call_mask = 0; // Marks of the functions it is for, if reported.
 	// The low words of the addresses it compares a call's target with. A game loads its code
 	// elsewhere each run: the program takes them as data, so that the driver's cache knows it
 	// again.

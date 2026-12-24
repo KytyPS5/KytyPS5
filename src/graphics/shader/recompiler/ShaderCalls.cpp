@@ -980,6 +980,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			link(*function, address, return_pc, true);
 			if (source.groups)
 				linked.decoded.lane_group.functions.push_back(static_cast<uint32_t>(value));
+			if (source.groups && source.groups->report != nullptr && source.group != 0) {
+				linked.decoded.lane_group.mask |=
+				    uint64_t {1} << (static_cast<uint32_t>(value) * IR::CallMaskHash >>
+				                     IR::CallMaskShift);
+			}
 		}
 		std::erase_if(table.functions, [&](uint64_t value) {
 			return std::ranges::find(table.rejected, value) != table.rejected.end();

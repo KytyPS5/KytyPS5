@@ -35,7 +35,33 @@ uint32_t LoadContext(EmitterState& s, uint32_t address, uint32_t offset, uint32_
 
 } // namespace
 
+uint32_t EmitWorkgroupIndex(EmitterState& s) {
+	const auto group_x = EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 0);
+	const auto group_y = EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 1);
+	const auto group_z = EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 2);
+	const auto count_x = EmitInputComponentU32(s, IR::StageInputKind::NumWorkgroups, 0);
+	const auto count_y = EmitInputComponentU32(s, IR::StageInputKind::NumWorkgroups, 1);
+	const auto row     = EmitAddU32(s, group_y, EmitBinaryU32(s, spv::OpIMul, group_z, count_y));
+	return EmitAddU32(s, group_x, EmitBinaryU32(s, spv::OpIMul, row, count_x));
+}
+
 namespace {
+
+// The address of a workgroup's marks, at a word of them.
+uint32_t CallMaskPointer(EmitterState& s, uint32_t workgroup, uint32_t word) {
+	const auto dword = s.program.bindings.call_mask_dword;
+	const auto base =
+	    PackU64(s, EmitShaderDataDwordLoad(s, dword), EmitShaderDataDwordLoad(s, dword + 1));
+	const auto offset = Binary(
+	    s, spv::OpShiftLeftLogical, TypeU32(s),
+	    Binary(s, spv::OpIAdd, TypeU32(s),
+	           Binary(s, spv::OpIMul, TypeU32(s), workgroup, ConstantU32(s, IR::CallMaskWords)),
+	           word),
+	    ConstantU32(s, 2u));
+	return Unary(
+	    s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s),
+	    Binary(s, spv::OpIAdd, TypeU64(s), base, Unary(s, spv::OpUConvert, TypeU64(s), offset)));
+}
 
 void ReturnUnless(EmitterState& s, uint32_t condition) {
 	const auto run   = s.builder.AllocateId();
@@ -47,7 +73,35 @@ void ReturnUnless(EmitterState& s, uint32_t condition) {
 	EmitLabel(s, run);
 }
 
+uint32_t LoadU32(EmitterState& s, uint32_t pointer) {
+	const auto value = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpLoad, TypeU32(s), value, pointer, spv::MemoryAccessAlignedMask,
+	                      4u);
+	return value;
+}
+
 } // namespace
+
+void EmitLeaveWithoutCalls(EmitterState& s) {
+	if (s.program.call_mask == 0u) return;
+	const auto mask_dword = s.program.bindings.call_words_dword +
+	                        static_cast<uint32_t>(s.program.call_functions.size());
+	const auto workgroup  = EmitWorkgroupIndex(s);
+	const auto marked =
+	    Binary(s, spv::OpULessThan, TypeBool(s), workgroup, ConstantU32(s, IR::CallMaskGroups));
+	const auto called =
+	    EmitValueOrDefaultIfCondition(s, marked, TypeBool(s), ConstantBool(s, true), [&] {
+		    auto found = ConstantU32(s, 0u);
+		    for (uint32_t word = 0; word < IR::CallMaskWords; ++word) {
+			    const auto bits  = EmitShaderDataDwordLoad(s, mask_dword + word);
+			    const auto value = LoadU32(s, CallMaskPointer(s, workgroup, ConstantU32(s, word)));
+			    found            = Binary(s, spv::OpBitwiseOr, TypeU32(s), found,
+			                              Binary(s, spv::OpBitwiseAnd, TypeU32(s), value, bits));
+		    }
+		    return Binary(s, spv::OpINotEqual, TypeBool(s), found, ConstantU32(s, 0u));
+	    });
+	ReturnUnless(s, called);
+}
 
 uint32_t EmitGetCallFunction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitShaderDataDwordLoad(ctx.state,
@@ -72,15 +126,49 @@ void EmitReportCall(ValueEmitContext& ctx, const IR::Inst& inst) {
 			const auto base   = PackU64(s, EmitShaderDataDwordLoad(s, dword),
 			                            EmitShaderDataDwordLoad(s, dword + 1));
 			const auto target = ctx.Arg(inst, 0);
-			const auto offset = Binary(s, spv::OpBitwiseAnd, TypeU32(s),
+			const auto slot   = Binary(s, spv::OpBitwiseAnd, TypeU32(s),
 			                           Binary(s, spv::OpShiftRightLogical, TypeU32(s), target,
-			                                  ConstantU32(s, IR::CallReportShift - 2u)),
-			                           ConstantU32(s, (IR::CallReportWords - 1u) * 4u));
-			const auto at     = Binary(s, spv::OpIAdd, TypeU64(s), base,
-			                           Unary(s, spv::OpUConvert, TypeU64(s), offset));
-			s.builder.AddFunction(spv::OpStore,
-			                      Unary(s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s), at),
-			                      target, spv::MemoryAccessAlignedMask, 4u);
+			                                  ConstantU32(s, IR::CallReportShift)),
+			                           ConstantU32(s, IR::CallReportWords - 1u));
+			// The report is the CPU's memory: a copy the GPU holds after the marks tells what is
+			// there.
+			const auto held = CallMaskPointer(s, ConstantU32(s, IR::CallMaskGroups), slot);
+			EmitIfCondition(
+			    s, Binary(s, spv::OpINotEqual, TypeBool(s), LoadU32(s, held), target), [&] {
+				    s.builder.AddFunction(spv::OpStore, held, target, spv::MemoryAccessAlignedMask,
+				                          4u);
+				    const auto offset =
+				        Binary(s, spv::OpShiftLeftLogical, TypeU32(s), slot, ConstantU32(s, 2u));
+				    const auto at = Binary(s, spv::OpIAdd, TypeU64(s), base,
+				                           Unary(s, spv::OpUConvert, TypeU64(s), offset));
+				    s.builder.AddFunction(
+				        spv::OpStore, Unary(s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s), at),
+				        target, spv::MemoryAccessAlignedMask, 4u);
+			    });
+			const auto workgroup = EmitWorkgroupIndex(s);
+			const auto marked    = Binary(s, spv::OpULessThan, TypeBool(s), workgroup,
+			                              ConstantU32(s, IR::CallMaskGroups));
+			EmitIfCondition(s, marked, [&] {
+				const auto place = Binary(
+				    s, spv::OpShiftRightLogical, TypeU32(s),
+				    Binary(s, spv::OpIMul, TypeU32(s), target, ConstantU32(s, IR::CallMaskHash)),
+				    ConstantU32(s, IR::CallMaskShift));
+				const auto word =
+				    Binary(s, spv::OpShiftRightLogical, TypeU32(s), place, ConstantU32(s, 5u));
+				const auto bit =
+				    Binary(s, spv::OpShiftLeftLogical, TypeU32(s), ConstantU32(s, 1u),
+				           Binary(s, spv::OpBitwiseAnd, TypeU32(s), place, ConstantU32(s, 31u)));
+				const auto marks = CallMaskPointer(s, workgroup, word);
+				const auto unset =
+				    Binary(s, spv::OpIEqual, TypeBool(s),
+				           Binary(s, spv::OpBitwiseAnd, TypeU32(s), LoadU32(s, marks), bit),
+				           ConstantU32(s, 0u));
+				EmitIfCondition(s, unset, [&] {
+					s.builder.AddFunction(spv::OpAtomicOr, TypeU32(s), s.builder.AllocateId(),
+					                      marks, ConstantU32(s, spv::ScopeDevice),
+					                      ConstantU32(s, spv::MemorySemanticsMaskNone), bit);
+				});
+			});
 		});
 	});
 }

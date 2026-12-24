@@ -243,6 +243,8 @@ private:
 	void OpenSplitDispatch(vk::CommandBuffer command, const ShaderComputeInputInfo& input_info,
 	                       const PreparedBindings& bindings);
 	void CloseSplitDispatch(CommandBuffer& buffer);
+	void BindCallMask(const ShaderComputeInputInfo& input, PreparedBindings& bindings);
+	std::unique_ptr<Buffer>               m_call_mask;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

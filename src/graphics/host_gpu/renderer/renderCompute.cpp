@@ -262,6 +262,25 @@ static void BindCallReport(const ShaderComputeInputInfo& input, PreparedBindings
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(input.call_report >> 32u);
 }
 
+void RenderExecutor::BindCallMask(const ShaderComputeInputInfo& input, PreparedBindings& bindings) {
+	const auto dword = input.stage.module->info.bindings.call_mask_dword;
+	if (dword == ShaderRecompiler::IR::PushData::NoStart) return;
+	auto& scheduler = m_context.GetCommandScheduler();
+	if (m_call_mask == nullptr) {
+		m_call_mask = std::make_unique<Buffer>(
+		    m_context.GetGraphics(), scheduler, MemoryUsage::DeviceLocal, 0,
+		    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		    (uint64_t {ShaderRecompiler::IR::CallMaskGroups} * ShaderRecompiler::IR::CallMaskWords +
+		     ShaderRecompiler::IR::CallReportWords) *
+		        sizeof(uint32_t));
+		SetVulkanObjectNameF(m_context.GetGraphics().device, m_call_mask->Handle(), "Call marks");
+	}
+	const auto address = m_call_mask->BufferDeviceAddress();
+	std::memcpy(&bindings.shader_data[dword], &address, sizeof(address));
+	// The first program of each split dispatch marks anew.
+	if (input.call_group == 0) m_call_mask->Fill(0, m_call_mask->Size(), 0);
+}
+
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings, uint64_t indirect_args = 0) {
 	if (input.stage.module->info.bindings.descriptor_counts[
@@ -307,8 +326,8 @@ void RenderExecutor::OpenSplitDispatch(vk::CommandBuffer             command,
                                        const ShaderComputeInputInfo& input_info,
                                        const PreparedBindings&       bindings) {
 	// The storage behind shared memory serves every program.
-	m_split_dispatch_open = (input_info.call_group != 0 || input_info.call_groups.count() > 1u) &&
-	                        bindings.shared_memory.buffer == nullptr;
+	// The first program tells the others what to do.
+	m_split_dispatch_open = input_info.call_group != 0 && bindings.shared_memory.buffer == nullptr;
 	if (!m_split_dispatch_open)
 		ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
 }
@@ -460,6 +479,7 @@ RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_gro
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	BindCallReport(input_info, bindings);
+	BindCallMask(input_info, bindings);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
@@ -634,6 +654,7 @@ RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_add
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	BindCallReport(input_info, bindings);
+	BindCallMask(input_info, bindings);
 	BindSharedMemory(m_context, input_info, bindings, args_addr);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);

@@ -1,9 +1,9 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
-#include "graphics/shader/recompiler/ShaderCalls.h"
-#include "graphics/shader/recompiler/Tessellation.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "graphics/shader/recompiler/ShaderCalls.h"
+#include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/InactiveLanes.h"
 #include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
@@ -634,6 +635,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	ir.table_calls        = !decoded.call_states.empty();
 	ir.reports_calls      = decoded.lane_group.report.has_value();
+	ir.call_mask          = decoded.lane_group.mask;
 	ir.call_functions     = decoded.lane_group.functions;
 	const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
 	const bool  pairs =
@@ -710,6 +712,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 
+	if (const auto dropped = IR::DropInactiveLaneValues(ir); dropped != 0u) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+		LOGF("ShaderRecompiler %s values of inactive lanes dropped: hash=0x%016" PRIx64
+		     " writes=%u\n",
+		     stage, ir.shader_hash, dropped);
+	}
 	IR::TakeCallFunctionsAsData(ir);
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;

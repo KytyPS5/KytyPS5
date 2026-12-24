@@ -271,7 +271,15 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.call_report_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	if (state.program.reports_calls || state.program.call_mask != 0u) {
+		bindings.call_mask_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
 	bindings.call_words = state.program.call_functions;
+	if (const auto mask = state.program.call_mask; mask != 0u) {
+		bindings.call_words.push_back(static_cast<uint32_t>(mask));
+		bindings.call_words.push_back(static_cast<uint32_t>(mask >> 32u));
+	}
 	if (!bindings.call_words.empty()) {
 		bindings.call_words_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += static_cast<uint32_t>(bindings.call_words.size());
@@ -490,6 +498,10 @@ void DefineInputs(EmitterState& state) {
 		}
 	};
 	if (state.program.info.uses_lds && state.lds_storage_class == spv::StorageClassStorageBuffer) {
+		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
+		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
+	}
+	if (state.program.reports_calls || state.program.call_mask != 0u) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
@@ -779,10 +791,10 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.buffer_u16) {
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
 	}
-	const bool physical_addresses = state.program.info.uses_dma ||
-	                                state.program.info.uses_image_heap ||
-	                                state.program.info.uses_device_address ||
-	                                state.program.info.ray_query || state.program.reports_calls;
+	const bool physical_addresses =
+	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
+	    state.program.info.uses_device_address || state.program.info.ray_query ||
+	    state.program.reports_calls || state.program.call_mask != 0u;
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);

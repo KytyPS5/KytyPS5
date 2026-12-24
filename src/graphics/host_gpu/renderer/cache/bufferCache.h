@@ -14,6 +14,7 @@
 
 #include <array>
 #include <chrono>
+#include <list>
 #include <map>
 #include <mutex>
 #include <set>
@@ -188,6 +189,8 @@ private:
 		uint32_t                              count = 0;
 	};
 	std::unordered_map<uint64_t, ReadsBeside> m_reads_beside; // By page, under the mutex.
+	// Of DownloadBufferMemory, until their bytes are in guest memory. Under the mutex.
+	std::list<GuestRange> m_downloads;
 	// A copy of the GPU-written bytes of a page on its way to guest memory. The page stays the
 	// GPU's until it is there; `stale` when the GPU wrote it again.
 	struct WriteBack {

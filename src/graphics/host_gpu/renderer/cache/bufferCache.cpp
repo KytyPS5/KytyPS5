@@ -157,6 +157,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
 	const auto                  buffer_address = buffer.CpuAddress();
+	auto                        downloading    = m_downloads.end();
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    vaddr, size, [&](uint64_t address, uint64_t bytes) noexcept {
 		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
@@ -168,6 +169,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		    });
 		    {
 			    std::scoped_lock lock {m_gpu_modified_mutex};
+			    if (total_size != 0 && downloading == m_downloads.end())
+				    downloading = m_downloads.insert(m_downloads.end(), {vaddr, size});
 			    m_gpu_modified_ranges.Subtract(address, bytes);
 		    }
 		    ForgetColorMetadataChecks(address, bytes);
@@ -209,7 +212,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
-	auto publish = [total_size, buffer_address, copies = std::move(copies),
+	auto publish = [this, downloading, total_size, buffer_address, copies = std::move(copies),
 	                download = std::move(download)] {
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
@@ -217,6 +220,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    buffer_address + copy.srcOffset,
 			    download.mapped + (copy.dstOffset - download.offset), copy.size);
 		}
+		std::scoped_lock lock {m_gpu_modified_mutex};
+		m_downloads.erase(downloading);
 	};
 	if constexpr (async) {
 		m_scheduler.DeferPriorityOperation(std::move(publish));
@@ -332,12 +337,20 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 bool BufferCache::AllowReadBesideGpuWrites(uint64_t vaddr, uint64_t size) {
 	constexpr auto     Period   = std::chrono::milliseconds(10);
 	constexpr uint32_t MaxReads = 64; // Each costs an exception.
-	const auto         now      = std::chrono::steady_clock::now();
+	const auto         page     = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	// Another page is the guest's to protect: its fault is not one of the GPU's writes.
+	if (!m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE)) return false;
+	const auto now = std::chrono::steady_clock::now();
 	{
 		std::scoped_lock lock {m_gpu_modified_mutex};
-		auto&            reads = m_reads_beside[Common::AlignDown(vaddr, TRACKER_PAGE_SIZE)];
+		auto&            reads = m_reads_beside[page];
 		if (now - reads.since > Period) reads = {now};
 		if (++reads.count > MaxReads) return false;
+		// The ranges of a download are no longer the GPU's before their bytes are in guest memory.
+		if (std::ranges::any_of(m_downloads, [&](const GuestRange& range) {
+			    return vaddr < range.End() && range.address < vaddr + size;
+		    }))
+			return false;
 		if (!m_gpu_modified_ranges.Intersects(vaddr, size)) return true;
 	}
 	return WaitReadCopy(vaddr, size);

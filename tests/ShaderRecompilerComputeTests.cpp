@@ -88,6 +88,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <bit>
 #include <chrono>
 #include <cinttypes>
@@ -14249,6 +14250,30 @@ public:
         Require(name, "ownership", !cache.WriteBackReadPages() && !cache.IsRegionGpuModified(words, 16),
                 "the page stayed the GPU's");
       });
+    }
+    // Threads that read a page the GPU wrote at once: none takes what was there before while the page
+    // is on its way for another one.
+    constexpr auto shared = base + 0x5010u; // Not copied at a signal.
+    for (u32 value = 1000; value < 1200; ++value) {
+      gpu.SendCommandSync([&] {
+        auto [buffer, offset] = cache.ObtainBuffer(shared, 16, true);
+        buffer->Fill(offset, 16, value);
+        scheduler.Flush();
+      });
+      std::array<u32, 4> read{};
+      std::barrier start(static_cast<std::ptrdiff_t>(read.size()));
+      {
+        std::vector<std::jthread> threads;
+        for (u32 i = 0; i < read.size(); ++i) {
+          threads.emplace_back([&, i] {
+            start.arrive_and_wait();
+            read[i] = reinterpret_cast<const volatile u32 *>(shared)[i];
+          });
+        }
+      }
+      for (const auto word : read)
+        Require(name, "reads at once", word == value,
+                "value " + std::to_string(value) + " read as " + std::to_string(word));
     }
     gpu.SendCommandSync([&] {
       context.UnmapMemory(base, size);

@@ -525,10 +525,11 @@ bool PipelineCache::AsyncShader(const ShaderParams& params, InputInfo& input_inf
 }
 
 // Whether a shader writes memory: later work (indirect arguments, counters, lists) can read it, so
-// its draws are not left out while it is built.
+// its draws are not left out while it is built. Counts any access to GDS.
 static bool WritesMemory(std::span<const ShaderRecompiler::Decoder::Instruction> instructions) {
 	using Op = ShaderRecompiler::Decoder::Opcode;
 	return std::ranges::any_of(instructions, [](const auto& inst) {
+		if (inst.gds) return true;
 		const auto op     = inst.opcode;
 		const auto within = [&](Op first, Op last) { return op >= first && op <= last; };
 		return within(Op::BUFFER_STORE_FORMAT_X, Op::BUFFER_STORE_FORMAT_D16_XYZW) ||
@@ -540,9 +541,33 @@ static bool WritesMemory(std::span<const ShaderRecompiler::Decoder::Instruction>
 	});
 }
 
-static bool WritesMemory(const ShaderRecompiler::IR::ShaderInfo& info) {
-	const auto written = [](const auto& resource) { return resource.written; };
-	return std::ranges::any_of(info.buffers, written) || std::ranges::any_of(info.images, written);
+bool PipelineCache::DrawWaits() {
+	if (!m_draw_waits) {
+		m_draw_waits = std::ranges::any_of(m_draw_stages, [&](const ShaderParams* stage) {
+			if (stage == nullptr) return false;
+			const auto [writes, added] = m_shaders_writing.try_emplace(stage->hash, false);
+			if (!added) return writes->second;
+			namespace Decoder = ShaderRecompiler::Decoder;
+			// What a function it calls writes is not known here.
+			const auto decoded_writes = [](const Decoder::Program& program) {
+				return program.has_swap_pc || WritesMemory(program.instructions);
+			};
+			const auto writes_whole = [&](std::span<const uint32_t> code) {
+				Decoder::Program program;
+				Decoder::DecodeProgram(code, program);
+				return decoded_writes(program);
+			};
+			// The first of two merged stages jumps to the second one instead of ending: it comes
+			// with its code, or it is the vertex shader before tessellation.
+			const bool two   = !stage->back_code.empty();
+			const bool local = stage == m_draw_stages[1] && m_draw_stages[2] != nullptr;
+			writes->second = two || local ? decoded_writes(Decoder::DecodeFrontProgram(stage->code))
+			                              : writes_whole(stage->code);
+			writes->second = writes->second || (two && writes_whole(stage->back_code));
+			return writes->second;
+		});
+	}
+	return *m_draw_waits;
 }
 
 template <typename InputInfo>
@@ -644,7 +669,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			ShaderRecompiler::IR::Writer id;
 			ShaderRecompiler::IR::IoAll(id, 1u, m_lookup_key.stage, m_lookup_key.hash,
 			                            m_lookup_key.user_data_count, m_lookup_key.static_state);
-			if (m_pending_shaders.contains(XXH3_64bits(id.bytes.data(), id.bytes.size()))) {
+			if (m_pending_shaders.contains(XXH3_64bits(id.bytes.data(), id.bytes.size())) &&
+			    !DrawWaits()) {
 				const ShaderModule* module = nullptr;
 				AsyncShader(params, input_info, options, runtime, push_data, &module);
 				return async_result(module);
@@ -669,13 +695,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		const bool no_calls = entry == m_program_cache.end() ? source.calls.empty()
 		                                                     : entry->second.call_source == nullptr;
-		const auto writes   = [&] {
-			if (entry == m_program_cache.end()) return WritesMemory(source.decoded.instructions);
-			const auto& modules = entry->second.modules;
-			return !modules.empty() && WritesMemory(modules.front().info.info);
-		};
 		if (m_workers != nullptr && AsyncShadersEnabled() && no_calls && !source_changed &&
-		    !writes()) {
+		    !DrawWaits()) {
 			const ShaderModule* module = nullptr;
 			if (AsyncShader(params, input_info, options, runtime, push_data, &module)) {
 				return async_result(module);
@@ -1132,7 +1153,8 @@ void PipelineCache::WriteDriverCache() const {
 	                 Common::PathToString(m_driver_cache_path));
 }
 
-void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state) {
+void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
+                                        bool counted) {
 	const auto& context           = command.GetRegisters();
 	const auto& user_config       = command.GetUserConfig();
 	const auto& sh                = context.GetShaderRegisters();
@@ -1350,6 +1372,10 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	m_draw_stages = {pixel_active ? &pixel_params : nullptr, &vertex_params[0],
+	                 tess_active ? &vertex_params[1] : nullptr,
+	                 tess_active ? &vertex_params[2] : nullptr};
+	m_draw_waits  = counted ? std::optional {true} : std::nullopt;
 	if (pixel_active) {
 		const auto* pixel_program = GetProgram(pixel_params, pixel_info, push_data);
 		if (pixel_program == nullptr) {

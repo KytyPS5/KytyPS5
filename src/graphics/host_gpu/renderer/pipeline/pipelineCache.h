@@ -244,7 +244,9 @@ public:
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
-	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// `counted`: a guest's occlusion query counts the draw, which then is not left out.
+	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
+	                         bool counted = false);
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
@@ -356,6 +358,11 @@ private:
 	// on the workers; its draws are skipped until it is ready (the program, then its module),
 	// instead of stalling the GPU thread.
 	std::unordered_map<uint64_t, std::shared_ptr<PendingShader>> m_pending_shaders;
+	// Whether the draw is not to be skipped: one of its shaders writes memory, or it is counted.
+	bool                               DrawWaits();
+	std::array<const ShaderParams*, 4> m_draw_stages {};
+	std::optional<bool>                m_draw_waits;      // Known once a stage is missing.
+	std::unordered_map<uint64_t, bool> m_shaders_writing; // By the shader's hash.
 	// Takes a program with calls through the workers: a module it has, or null before the first.
 	const ShaderModule* AsyncCallProgram(Program& program, const ShaderParams& params,
 	                                     ShaderComputeInputInfo&                 input_info,

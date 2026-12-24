@@ -831,7 +831,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state) {
 	m_context.GetImageHeap().BeginDraw();
-	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state,
+	                                                 m_context.GetOcclusionQueries().Counting());
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
@@ -1127,19 +1128,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
 	// KYTY_ASYNC_PIPELINES: a draw whose shaders write memory waits for its pipeline, since later
-	// work (indirect arguments, counters, flags) can read what it writes; others are skipped.
+	// work (indirect arguments, counters, flags) can read what it writes, as does one whose samples
+	// the guest counts; others are skipped.
 	const auto writes_memory = [](const ShaderStageRuntime& stage) {
-		return HasShaderBufferWrites(stage) ||
+		return HasShaderBufferWrites(stage) || stage.module->info.info.uses_gds ||
 		       std::ranges::any_of(stage.module->info.info.images,
 		                           [](const auto& image) { return image.written; });
 	};
-	const bool draw_writes_memory =
+	const bool waits =
+	    m_context.GetOcclusionQueries().Counting() ||
 	    std::ranges::any_of(vertex_stages, writes_memory, &ShaderVertexInputInfo::stage) ||
 	    (state.ps_active && writes_memory(state.ps_input_info.stage));
 	auto& pipeline_cache = m_context.GetPipelineCache();
-	auto* pipeline_ptr   = draw_writes_memory
-	                           ? &pipeline_cache.GetGraphicsPipeline(buffer, state, m_targets)
-	                           : pipeline_cache.TryGetGraphicsPipeline(buffer, state, m_targets);
+	auto* pipeline_ptr   = waits ? &pipeline_cache.GetGraphicsPipeline(buffer, state, m_targets)
+	                             : pipeline_cache.TryGetGraphicsPipeline(buffer, state, m_targets);
 	// Still being created: this draw is left out.
 	if (pipeline_ptr == nullptr) return;
 	auto&                pipeline = *pipeline_ptr;

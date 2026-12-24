@@ -11,9 +11,11 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -424,6 +426,35 @@ Inst* DescriptorAddress(const Inst& descriptor) {
 		return nullptr;
 	}
 	return Producer(shift->Arg(0), ValueOpcode::CompositeConstructU64);
+}
+
+// Whether a BVH T# is known to select barycentric triangle results.
+bool SelectsBarycentrics(Value descriptor) {
+	const auto* words = Producer(descriptor, ValueOpcode::CompositeConstructU32x4);
+	if (words == nullptr) return false;
+	std::vector<Value>              pending {words->Arg(3)};
+	std::unordered_set<const Inst*> seen;
+	while (!pending.empty()) {
+		const auto value = pending.back().Resolve();
+		pending.pop_back();
+		if (const auto bits = Immediate(value)) {
+			if ((*bits & Barycentrics) == 0u) return false;
+			continue;
+		}
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return false;
+		if (!seen.insert(inst).second) continue;
+		if (inst->GetOpcode() == ValueOpcode::Phi) {
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg)
+				pending.push_back(inst->Arg(arg));
+		} else if (inst->GetOpcode() == ValueOpcode::BitwiseOr32) {
+			const auto bits = Immediate(inst->Arg(1));
+			if (!bits || (*bits & Barycentrics) == 0u) return false;
+		} else {
+			return false;
+		}
+	}
+	return !seen.empty() || Immediate(words->Arg(3)).has_value();
 }
 
 // The address resource of `load` if it reads the guest dword at `offset` from it, or nullptr.
@@ -1170,6 +1201,7 @@ struct ClosestWalk: Loop {
 	std::array<Value, 7>     ray {};   // World origin xyz, direction xyz, t_max.
 	std::array<uint32_t, 2>  tlas {};
 	Value                    blas_low, blas_high; // Words 0 and 1 of the prim records' V#.
+	Value                    node;                // The triangle tested: word 0 of its prim record.
 	std::vector<Value>       conditions;          // What branches on the way to the commits test.
 	std::vector<State>       states;
 	std::unordered_map<const Inst*, int32_t> phi_states;
@@ -1322,6 +1354,55 @@ int32_t InstanceWord(const ClosestWalk& w, Value value) {
 	return -1;
 }
 
+// The value whose multiple of 8 below it `offset` is, to a dword: where a prim record begins.
+Value RecordStart(Value offset) {
+	offset           = offset.Resolve();
+	const auto* inst = offset.TryInstruction();
+	if (inst == nullptr) return (*Immediate(offset) & 4u) == 0u ? offset : Value {};
+	const auto immediate = inst->NumArgs() == 2u ? Immediate(inst->Arg(1)) : std::nullopt;
+	if (!immediate) return {};
+	// The loads ignore the low two bits.
+	if (inst->GetOpcode() == ValueOpcode::BitwiseAnd32)
+		return (*immediate | 3u) == ~4u ? inst->Arg(0).Resolve() : Value {};
+	return inst->GetOpcode() == ValueOpcode::ShiftLeftLogical32 && *immediate >= 3u ? offset
+	                                                                                : Value {};
+}
+
+// Whether two words of prim records are always of the same one: loads from one place, or phis of
+// one block that merge such loads.
+bool SameRecord(Value first, Value second) {
+	std::vector<std::pair<Value, Value>>          pending {{first, second}};
+	std::set<std::pair<const Inst*, const Inst*>> seen;
+	while (!pending.empty()) {
+		const auto [left, right] = pending.back();
+		pending.pop_back();
+		const auto* a = left.Resolve().TryInstruction();
+		const auto* b = right.Resolve().TryInstruction();
+		if (a == nullptr || b == nullptr || a->GetOpcode() != b->GetOpcode()) return false;
+		if (a == b || !seen.emplace(a, b).second) continue;
+		if (a->GetOpcode() == ValueOpcode::Phi) {
+			if (a->Parent() != b->Parent() || a->NumArgs() != b->NumArgs()) return false;
+			for (size_t arg = 0; arg < a->NumArgs(); ++arg) {
+				size_t other = 0;
+				while (other < b->NumArgs() && b->PhiBlock(other) != a->PhiBlock(arg))
+					++other;
+				if (other == b->NumArgs()) return false;
+				pending.emplace_back(a->Arg(arg), b->Arg(other));
+			}
+			continue;
+		}
+		if (a->GetOpcode() != ValueOpcode::ReadConstBuffer) return false;
+		const auto start = RecordStart(a->Arg(1)), other = RecordStart(b->Arg(1));
+		if (start.IsEmpty() || other.IsEmpty()) return false;
+		const auto* shift = Producer(start, ValueOpcode::ShiftLeftLogical32);
+		const auto* same  = Producer(other, ValueOpcode::ShiftLeftLogical32);
+		if (start != other && (shift == nullptr || same == nullptr ||
+		                       shift->Arg(0) != same->Arg(0) || shift->Arg(1) != same->Arg(1)))
+			return false;
+	}
+	return true;
+}
+
 // Which word (0 or 1) of the prim record the triangle test runs on `value` is, or -1.
 int32_t RecordWord(const Program& program, const ClosestWalk& w, Value value) {
 	std::vector<Value>              pending {value};
@@ -1348,7 +1429,7 @@ int32_t RecordWord(const Program& program, const ClosestWalk& w, Value value) {
 		}
 		word = static_cast<int32_t>(offset / 4u);
 	}
-	return word;
+	return w.node.IsEmpty() || SameRecord(w.node, value) ? word : -1;
 }
 
 // The candidate's values, once the query runs.
@@ -1734,6 +1815,8 @@ bool MatchClosest(const Program& program, Inst& bvh, std::span<Inst* const> inte
 	}
 	if (w.header == nullptr) return false;
 	w.bvh = &bvh;
+	if (!SelectsBarycentrics(bvh.Arg(0)))
+		return fail("its triangle test may not return barycentrics");
 	if (!std::ranges::all_of(bvh.Uses(), [](const Use& use) {
 		    return use.user->GetOpcode() == ValueOpcode::CompositeExtractU32x4 &&
 		           Immediate(use.user->Arg(1)) < 4u;
@@ -1826,6 +1909,13 @@ bool MatchClosest(const Program& program, Inst& bvh, std::span<Inst* const> inte
 		}
 	}
 	if (w.blas_low.IsEmpty()) return fail("no prim records");
+	const auto* tested = Producer(bvh.Arg(1), ValueOpcode::MakeImageAddress);
+	if (tested == nullptr) return fail("no triangle");
+	auto        node  = tested->Arg(0).Resolve();
+	const auto* lanes = Producer(node, ValueOpcode::SelectU32);
+	if (lanes != nullptr && lanes->Arg(0) == bvh.Arg(2)) node = lanes->Arg(1).Resolve();
+	if (RecordWord(program, w, node) != 0) return fail("its triangles are not those of records");
+	w.node = node;
 
 	// Every lane set and the ray are from before the walk.
 	for (auto& inst: *w.header) {
@@ -2173,12 +2263,16 @@ uint32_t TraceTraversalsWithRayQueries(Program& program) {
 	uint32_t                        replaced_walks = 0;
 	for (auto* bvh: intersections) {
 		if (replaced.contains(bvh)) continue;
+		// Those of a walk replaced whole are gone with their blocks.
+		std::vector<Inst*> left;
+		std::ranges::copy_if(intersections, std::back_inserter(left),
+		                     [&](const Inst* other) { return !replaced.contains(other); });
 		Traversal   traversal;
 		Walk        walk;
 		const bool  nested  = bvh->Flags<uint32_t>() == 1u;
-		const bool  matched = nested ? MatchNested(program, *bvh, intersections, traversal)
-		                             : Match(program, *bvh, traversal);
-		const bool  walked  = !matched && nested && MatchWalk(program, *bvh, intersections, walk);
+		const bool  matched =
+		    nested ? MatchNested(program, *bvh, left, traversal) : Match(program, *bvh, traversal);
+		const bool  walked  = !matched && nested && MatchWalk(program, *bvh, left, walk);
 		const auto& tlas    = walked ? walk.tlas : traversal.tlas;
 		if ((matched || walked) && (traced == 0 || tlas == program.info.ray_query_tlas)) {
 			walked ? RewriteWalk(program, walk) : Rewrite(program, traversal);
@@ -2186,9 +2280,6 @@ uint32_t TraceTraversalsWithRayQueries(Program& program) {
 			++traced;
 			continue;
 		}
-		std::vector<Inst*> left;
-		std::ranges::copy_if(intersections, std::back_inserter(left),
-		                     [&](const Inst* other) { return !replaced.contains(other); });
 		ClosestWalk closest;
 		if (nested && traced == replaced_walks && MatchClosest(program, *bvh, left, closest) &&
 		    (traced == 0 || closest.tlas == program.info.ray_query_tlas)) {

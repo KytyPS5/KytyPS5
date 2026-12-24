@@ -319,7 +319,10 @@ void CheckPacketLimits() {
 	std::atomic_bool fourth = false;
 	thread = push_in_thread(AVPLAYER_DEMUX_STARVED_MAX, fourth);
 	Check(stays_blocked(fourth), "a starved stream does not lift the upper limit");
-	stop = true;
+	{
+		std::lock_guard lock(monitor.mutex);
+		stop = true;
+	}
 	video.Notify();
 	thread.join();
 	Check(!fourth, "stop ends the wait");

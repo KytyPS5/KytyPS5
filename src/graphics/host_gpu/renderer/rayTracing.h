@@ -30,14 +30,16 @@ public:
 	KYTY_CLASS_NO_COPY(RayTracing);
 
 	// Records the mirror of the guest TLAS header at `tlas`. Returns the device address of its
-	// context {u32 valid, u32 guest instance count, u32, u64 TLAS address at +16, u64 guest
-	// instance array at +24}, valid once every visible instance has a mirror of its pair as the
-	// guest holds it at the dispatch. New or changed BVHs get mirrors a few readbacks later; a
-	// call made while every readback area is in flight waits for one if none holds its TLAS, and
-	// otherwise reads nothing back. Instance i has custom index i and SBT offset equal to the first
-	// prim record of its range, so a hit's record is that plus the primitive. The context and the
-	// mirrors serve the commands recorded before the next call. The guest page table must be
-	// synchronized first (PrepareBda).
+	// context {u32 valid, u32 guest instance count, u32, u32 traceable, u64 TLAS address at +16,
+	// u64 guest instance array at +24}, valid once every visible instance has a mirror of its pair
+	// as the guest holds it at the dispatch, and traceable, without the others, once the guest
+	// header is readable. New or changed BVHs get mirrors a few readbacks later, or in the same
+	// call when they fit in a place, a pair kept for the BLASes a guest builds at a new address
+	// each frame; a call made while every readback area is in flight waits for one if none holds
+	// its TLAS, and otherwise reads nothing back. Instance i has custom index i and SBT offset
+	// equal to the first prim record of its range, so a hit's record is that plus the primitive.
+	// The context and the mirrors serve the commands recorded before the next call. The guest page
+	// table must be synchronized first (PrepareBda).
 	[[nodiscard]] vk::DeviceAddress Prepare(uint64_t tlas);
 
 	// Called at each suspend point. Every EvictFrames of them, the mirrors no call used since the
@@ -72,6 +74,7 @@ private:
 		bool                    known    = false;
 		bool                    dynamic  = false; // Its geometry changed: updated every call.
 		bool                    reshaped = false; // Its records changed: rebuilt every call.
+		bool                    place    = false; // Each call gives it a BLAS without a mirror.
 	};
 
 	struct Pair {
@@ -119,6 +122,7 @@ private:
 	void Collect();
 	void Apply(Area& area);
 	void AddPair(uint64_t blas, uint32_t root);
+	void AddPlace(uint32_t records);
 	void Retire(std::unique_ptr<Buffer>& buffer);
 	void Retire(Structure& structure);
 	void Create(Structure& structure, const vk::AccelerationStructureGeometryKHR& geometry,
@@ -142,6 +146,14 @@ private:
 	std::vector<Pair>                                 m_pairs;
 	std::map<std::pair<uint64_t, uint32_t>, uint32_t> m_pair_index;
 	std::vector<std::array<uint32_t, 4>>              m_keys; // {BLAS low, high, root, pair}.
+	// The last BLAS without a mirror by size class, and the readbacks each placed BLAS was in.
+	struct Newcomer {
+		uint64_t blas   = 0;
+		uint64_t serial = 0;
+	};
+	std::map<uint32_t, Newcomer> m_newcomers;
+	std::map<uint64_t, uint32_t> m_placed;
+	uint64_t                     m_place_serial = 0; // Last call before a place was added.
 	std::map<uint64_t, Tlas>                          m_tlases;
 	std::unique_ptr<Buffer>                           m_state;
 	std::unique_ptr<Buffer>                           m_scratch;

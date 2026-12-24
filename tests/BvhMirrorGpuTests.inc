@@ -93,7 +93,144 @@
   void CheckBvhMirror() {
     for (const u32 format : {1u, 3u, 10u}) {
       CheckBvhMirror(format);
+      CheckBvhMirrorMovingBlas(format);
+      CheckBvhMirrorMovingBlas(format, true);
     }
+  }
+
+  // A TLAS names a BLAS that stays and one the guest builds at a new address, with other vertices,
+  // before each call. Once a call saw it move, the next ones mirror it as they find it. A guest
+  // with a pool comes back to its addresses, each time with another number of records.
+  void CheckBvhMirrorMovingBlas(u32 format, bool pool = false) {
+    using G = GuestBvh;
+    const auto label = (pool ? "BvhMirror pooled BLAS format " : "BvhMirror moving BLAS format ") +
+                       std::to_string(format);
+    const char *name = label.c_str();
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr u32 Learned = 4, BlasSize = 1024, Pool = 3;
+    const u32 Calls = pool ? 72 : 12;
+    static_assert((12 + 1) * BlasSize <= page);
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    bool allocated =
+        LibKernel::Memory::KernelAllocateDirectMemory(
+            0, LibKernel::Memory::KernelGetDirectMemorySize(), 2 * page, page, 0, &direct) == 0;
+    if (allocated) {
+      allocated =
+          LibKernel::Memory::KernelMapDirectMemory(&mapped, 2 * page, 0x3, 0, direct, page) == 0;
+    }
+    Require(name, "allocation", allocated, "guest allocation failed");
+    const auto tlas = reinterpret_cast<uint64_t>(mapped);
+    const auto blas = tlas + page;
+    auto *words = static_cast<u32 *>(mapped);
+    std::fill_n(words, 2 * page / sizeof(u32), 0u);
+    const auto write_blas = [&](u32 index, float depth, bool spare = false) {
+      const G bvh{words + (page + index * BlasSize) / sizeof(u32), format};
+      WriteFanBlas(bvh);
+      if (spare) { // One more record, without a triangle.
+        bvh.Header(0x40, 101 * 8);
+        bvh.Records(12, 96, 101);
+        bvh.words[100 * 2] = G::Empty;
+      }
+      for (const u32 unit : {10u, 11u}) {
+        for (u32 vertex = 0; vertex < 5; ++vertex) {
+          bvh.Node(unit)[vertex * 3 + 2] = std::bit_cast<u32>(depth);
+        }
+      }
+      return blas + index * BlasSize;
+    };
+    const G top{words, format};
+    top.Header(0x2c, 0x100 + 2 * 128);
+    top.Instances(0x100, 2);
+    const auto still = write_blas(0, 5.0f);
+    top.Instance(0x100, still, G::Link(4, 5), 0xff01, {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0});
+
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.MapMemory(tlas, 2 * page);
+    {
+      RayTracing mirror(context);
+      constexpr auto usage = vk::BufferUsageFlagBits::eShaderDeviceAddress;
+      Libs::Graphics::Buffer origins(m_runtime_context, scheduler, MemoryUsage::Upload, 0, usage,
+                                     16 * 8);
+      Libs::Graphics::Buffer output(m_runtime_context, scheduler, MemoryUsage::Download, 0, usage,
+                                    4 * (2 + 6 * 8));
+      const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, 32};
+      vk::PipelineLayoutCreateInfo layout_info{};
+      layout_info.pushConstantRangeCount = 1;
+      layout_info.pPushConstantRanges = &range;
+      vk::PipelineLayout layout = nullptr;
+      RequireVk(name, "pipeline", m_device.createPipelineLayout(&layout_info, nullptr, &layout),
+                "vkCreatePipelineLayout");
+      const auto pipeline = CreateComputePipeline(m_device, GPU_TEST_RAY_QUERY_SPV, layout,
+                                                  "create ray-query test pipeline");
+      // Into the still BLAS and, 10 to its right, the moving one.
+      constexpr std::array<std::array<float, 4>, 4> rays{
+          {{0.2f, 0.3f, 0, 0}, {10.2f, 0.3f, 0, 0}, {14.0f, 2.5f, 0, 0}, {7.0f, 3.5f, 0, 0}}};
+      std::memcpy(origins.Mapped().data(), rays.data(), sizeof(rays));
+      origins.Flush(0, origins.Size());
+      for (u32 call = 0; call < Calls; ++call) {
+        const float depth = 6.0f + float(call);
+        cache.InvalidateMemory(tlas, 2 * page);
+        const auto moved = write_blas(1 + (pool ? call % Pool : call), depth, pool && call % 2 != 0);
+        top.Instance(0x180, moved, G::Link(4, 5), 0xff01, {1, 0, 0, 0, 1, 0, 0, 0, 1, 10, 0, 0});
+        context.PrepareBda();
+        const struct {
+          vk::DeviceAddress context, origins, output;
+          u32 count, unused;
+        } push{mirror.Prepare(tlas), origins.BufferDeviceAddress(), output.BufferDeviceAddress(),
+               static_cast<u32>(rays.size()), 0};
+        const auto command = scheduler.Current().Handle();
+        command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+        command.pushConstants(layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
+        command.dispatch(1, 1, 1);
+        const vk::MemoryBarrier barrier{.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                                vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0, nullptr, 0,
+                                nullptr);
+        scheduler.Finish();
+        cache.ProcessFaultBuffer();
+        scheduler.Finish();
+        output.Invalidate(0, output.Size());
+        std::array<u32, 2 + 6 * rays.size()> result{};
+        std::memcpy(result.data(), output.Mapped().data(), sizeof(result));
+        if (call < Learned) continue;
+        const auto step = "call " + std::to_string(call);
+        Require(name, step.c_str(), result[0] == 1 && result[1] == 2, "the mirror is not valid");
+        const auto hits = [&](u32 ray, u32 index, u32 record, float t) {
+          const u32 *hit = result.data() + 2 + 6 * ray;
+          const bool ok = hit[0] == 1 && hit[4] == index && hit[5] == record &&
+                          std::abs(std::bit_cast<float>(hit[1]) - t) < 1e-4f;
+          if (!ok) {
+            std::printf("[gpu]     %s ray %u: hit %u t %f index %u record %u\n", step.c_str(), ray,
+                        hit[0], std::bit_cast<float>(hit[1]), hit[4], hit[5]);
+          }
+          Require(name, step.c_str(), ok, "a ray missed the BLAS where it is now");
+        };
+        hits(0, 0, 96, 5.0f);
+        hits(1, 1, 96, depth);
+        hits(2, 1, 98, depth);
+        Require(name, step.c_str(), result[2 + 6 * 3] == 0, "a ray hit a spare record");
+      }
+      scheduler.Finish();
+      m_device.destroyPipeline(pipeline, nullptr);
+      m_device.destroyPipelineLayout(layout, nullptr);
+    }
+    context.UnmapMemory(tlas, 2 * page);
+    scheduler.Finish();
+    bool released = LibKernel::Memory::KernelMunmap(tlas, 2 * page) == 0;
+    if (released) {
+      released = LibKernel::Memory::KernelReleaseDirectMemory(direct, 2 * page) == 0;
+    }
+    Require(name, "release", released, "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The fan BLAS and a TLAS naming A, B scaled and moved, the whole BLAS with an empty mask, and

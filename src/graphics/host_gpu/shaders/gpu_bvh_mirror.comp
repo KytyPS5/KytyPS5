@@ -15,7 +15,11 @@
 // Mode 2, a thread per box node a pair's walk visited: sums the hash of its links again.
 // Mode 3, a thread per TLAS instance slot: writes the host instance, marks its pair used, and
 // clears the context's valid word unless every visible instance has a mirror of its pair as the
-// guest holds it now.
+// guest holds it now. The others are left out of the host TLAS, which stays traceable.
+// Modes 4 and 5, before the others: a guest that builds a BLAS again at a new address each frame
+// never has a mirror of it in time, so a thread per TLAS instance slot lists the BLASes without a
+// mirror, and one thread gives each a place that holds its records. A place is a pair whose BLAS
+// this call chooses and whose mirror every call builds.
 
 layout(local_size_x = 64) in;
 
@@ -29,6 +33,7 @@ struct Blas {
 	uint64_t address;
 	uint64_t triangles; // Of records [begin, begin + capacity), or 0.
 	uint     capacity;
+	uint     place; // 1 + the place whose BLAS this is, or 0.
 };
 struct Pair {
 	uint64_t structure; // 0 unless it holds, or this call builds, the walked range.
@@ -76,15 +81,28 @@ layout(buffer_reference, std430) buffer Context {
 	uint     valid;
 	uint     instances; // Guest instance count, ~0 when the header is unreadable.
 	uint     missing_count;
+	uint     traceable; // The TLAS header is readable; instances may be left out.
 	uint64_t structure;
 	uint64_t records; // Guest instance array.
+	uint     left_out[4]; // Visible instances the host TLAS lacks, by LEFT_*.
 };
+const uint LEFT_NO_MIRROR = 0u;
+const uint LEFT_UNREADABLE = 1u;
+const uint LEFT_OTHER_RECORDS = 2u; // The guest's BLAS has others than the mirror is built over.
+const uint LEFT_CHANGED = 3u;
 layout(buffer_reference, std430) buffer BlasStates { BlasState states[]; };
 layout(buffer_reference, std430) buffer PairStates { PairState states[]; };
 // {count, first, boxes, links}, or {0, STATE_*, 0, 0}.
 layout(buffer_reference, std430) writeonly buffer WalkResults { uvec4 results[]; };
-// {BLAS low, BLAS high, root, 0} of visible instances without a pair.
+// {BLAS low, BLAS high, root, records << 1 | in a place} of visible instances without a pair.
 layout(buffer_reference, std430) writeonly buffer Missing { uvec4 keys[]; };
+// {BLAS, pair, records it can hold, 0}, and the {BLAS low, BLAS high, 0, 0} it holds now.
+layout(buffer_reference, std430) readonly buffer Places { uvec4 places[]; };
+layout(buffer_reference, std430) buffer Taken { uvec4 blases[]; };
+layout(buffer_reference, std430) buffer New {
+	uint  count;
+	uvec4 blases[]; // {BLAS low, BLAS high, records, 0}.
+};
 
 layout(buffer_reference, std430) readonly buffer Parameters {
 	uint64_t    tlas;
@@ -102,9 +120,13 @@ layout(buffer_reference, std430) readonly buffer Parameters {
 	PairStates  pair_states;
 	WalkResults walk_results;
 	Missing     missing;
+	Places      places;
+	Taken       taken;
+	New         added;
 	uint        instance_slots;
 	uint        key_count;
 	uint        page_bits;
+	uint        place_count;
 };
 layout(push_constant) uniform Push {
 	Parameters params;
@@ -160,6 +182,9 @@ uint Format(uint64_t header, bool blas) {
 	const bool magic      = Load(header) == 0x5f525350u && Load(header + 4ul) == 0x4c485642u;
 	return magic && known && ((properties & 0x40u) != 0u) == blas ? version : 0u;
 }
+
+// The BLAS root link: node 4, the first after the header, as an FP16 or FP32 box (kind 4 or 5).
+const uint ROOT_LINK = 4u << 3 | 4u;
 
 uint Mix(uint hash, uint word) {
 	hash = (hash ^ word) * 0xcc9e2d51u;
@@ -295,12 +320,17 @@ void main() {
 void WriteTriangles() {
 	const uvec2  chunk    = params.triangle_chunks.chunks[gl_WorkGroupID.x];
 	const Blas   info     = params.blases.blases[chunk.x];
-	const BlasHeader header = ReadBlas(info.address);
+	const bool   placed   = info.place != 0u;
+	const uint64_t blas   = placed ? packUint2x32(params.taken.blases[info.place - 1u].xy) : info.address;
+	if (blas == 0ul) {
+		return; // A place no BLAS took.
+	}
+	const BlasHeader header = ReadBlas(blas);
 	const uint   offset   = chunk.y + gl_LocalInvocationID.x;
 	const uint   record   = header.begin + offset;
 	uint         topology = 0u, geometry = 0u, fail = header.valid ? 0u : STATE_MALFORMED;
 	if (header.valid && record < header.end) {
-		const uint64_t entry    = Host(info.address + uint64_t(record) * 8ul);
+		const uint64_t entry    = Host(blas + uint64_t(record) * 8ul);
 		const uint     triangle = Read(entry, 0u);
 		const uint     node = triangle >> 3, kind = triangle & 7u;
 		topology = Mix(Mix(Mix(0u, record), triangle), Read(entry, 4u));
@@ -309,7 +339,7 @@ void WriteTriangles() {
 		if (kind <= 3u && (node < 4u || node >= header.nodes)) {
 			fail = STATE_MALFORMED;
 		} else if (kind <= 3u) {
-			const uint64_t vertices = Host(info.address + uint64_t(node) * 64ul);
+			const uint64_t vertices = Host(blas + uint64_t(node) * 64ul);
 			// Word 15 selects the triangle vertices whose weights are the guest's u and v; 3
 			// selects vertex 0, as 0 does.
 			const uint remap = Read(vertices, 60u) >> (kind * 8u);
@@ -333,6 +363,11 @@ void WriteTriangles() {
 			for (uint i = 0u; i < 9u; ++i) {
 				Words(info.triangles).words[offset * 9u + i] = words[i];
 			}
+		}
+	} else if (placed && info.triangles != 0ul && offset < info.capacity) {
+		// The mirror of a place spans every record it can hold.
+		for (uint i = 0u; i < 9u; ++i) {
+			Words(info.triangles).words[offset * 9u + i] = 0u;
 		}
 	}
 	if (gl_LocalInvocationID.x == 0u && chunk.y == 0u) {
@@ -388,28 +423,136 @@ uint FindPair(uvec3 key) {
 	return ~0u;
 }
 
-void WriteInstance(uint slot) {
-	Context        context = params.context;
-	const uint64_t tlas    = params.tlas;
+// The place that holds a BLAS, or ~0.
+uint FindPlace(uvec2 blas) {
+	for (uint place = 0u; place < params.place_count; ++place) {
+		if (params.taken.blases[place].xy == blas) {
+			return place;
+		}
+	}
+	return ~0u;
+}
+
+struct Tlas {
+	bool     readable;
+	uint     format;
+	uint     instances;
+	uint64_t records;
+};
+
+Tlas ReadTlas() {
+	const uint64_t address = params.tlas;
+	Tlas           tlas    = Tlas(false, 0u, 0u, 0ul);
 	// Words are read 4-byte aligned only.
-	bool     header  = (tlas & 3ul) == 0ul;
-	uint     format  = 0u;
-	uint64_t records = 0ul;
-	uint     guest   = 0u;
-	if (header) {
-		format = Format(tlas, false);
-		header = format != 0u;
+	if ((address & 3ul) == 0ul) {
+		tlas.format = Format(address, false);
 	}
-	if (header) {
-		records = tlas + Load64(tlas + (format == 10u ? 0x30ul : 0x28ul));
-		guest   = Load(tlas + (format == 3u || format == 6u ? 0x74ul : 0x70ul));
-		header  = (records & 3ul) == 0ul;
+	if (tlas.format != 0u) {
+		const uint format = tlas.format;
+		tlas.records      = address + Load64(address + (format == 10u ? 0x30ul : 0x28ul));
+		tlas.instances    = Load(address + (format == 3u || format == 6u ? 0x74ul : 0x70ul));
+		tlas.readable     = (tlas.records & 3ul) == 0ul;
 	}
+	return tlas;
+}
+
+struct Instance {
+	uvec3 key;     // {BLAS low, BLAS high, root}.
+	uint  mask;
+	bool  visible;
+	bool  mirrored; // AABB instances (+112 bit 31) have no mirror.
+};
+
+Instance ReadInstance(uint format, uint64_t record) {
+	// Format 10 holds BLAS >> 3 at +48 under flags at bit 54, the mask in bits 24..31 and
+	// object-to-world rows; the others the BLAS at +0, the mask in bits 8..15 and columns.
+	const bool     v10  = format == 10u;
+	const uint64_t blas = v10 ? (Load64(record + 48ul) & ((1ul << 54) - 1ul)) << 3 : Load64(record);
+	const uint     root = Load(record + 56ul), flags = Load(record + 60ul);
+	Instance       instance;
+	instance.key  = uvec3(unpackUint2x32(blas), root);
+	instance.mask = v10 ? flags >> 24 : (flags >> 8) & 0xffu;
+	// Instances without a BLAS, with an empty root (kinds 6, 7) or mask are never hit.
+	instance.visible  = blas != 0ul && (root & 6u) != 6u && instance.mask != 0u;
+	instance.mirrored = (blas & 63ul) == 0ul && (Load(record + 112ul) >> 31) == 0u;
+	return instance;
+}
+
+// The records of a BLAS that a place can mirror under a root, or 0.
+uint PlaceRecords(uvec3 key) {
+	if ((key.z & ~1u) != ROOT_LINK) {
+		return 0u;
+	}
+	const BlasHeader header = ReadBlas(packUint2x32(key.xy));
+	return header.valid && header.begin < (1u << 24) ? header.end - header.begin : 0u;
+}
+
+bool HasMirror(uint pair) {
+	return pair != ~0u && params.pairs.pairs[pair].structure != 0ul;
+}
+
+// Whether a pair's mirror can be the one of the BLAS the guest has there now. A guest that takes its
+// BLASes from a pool builds another at an address of an earlier one: one with other records needs a place.
+bool MayHold(uint pair, uvec3 key) {
+	if (!HasMirror(pair)) {
+		return false;
+	}
+	const uint records = PlaceRecords(key);
+	const Pair mirror  = params.pairs.pairs[pair];
+	return records == 0u ||
+	       (records == mirror.count && ReadBlas(packUint2x32(key.xy)).begin == mirror.first);
+}
+
+void ListNew(uint slot) {
+	const Tlas tlas = ReadTlas();
+	if (!tlas.readable || slot >= min(params.instance_slots, tlas.instances)) {
+		return;
+	}
+	const Instance instance = ReadInstance(tlas.format, tlas.records + uint64_t(slot) * 128ul);
+	if (!instance.visible || !instance.mirrored || MayHold(FindPair(instance.key), instance.key)) {
+		return;
+	}
+	const uint records = PlaceRecords(instance.key);
+	if (records != 0u) {
+		params.added.blases[atomicAdd(params.added.count, 1u)] = uvec4(instance.key.xy, records, 0u);
+	}
+}
+
+// Each BLAS takes the smallest place it fits in.
+void TakePlaces() {
+	for (uint i = 0u; i < params.added.count; ++i) {
+		const uvec4 blas = params.added.blases[i];
+		uint        best = ~0u;
+		for (uint place = 0u; place < params.place_count; ++place) {
+			const uvec2 taken = params.taken.blases[place].xy;
+			if (taken == blas.xy) {
+				best = ~0u;
+				break;
+			}
+			const uint size = params.places.places[place].z;
+			if (taken == uvec2(0u) && size >= blas.z &&
+			    (best == ~0u || size < params.places.places[best].z)) {
+				best = place;
+			}
+		}
+		if (best != ~0u) {
+			params.taken.blases[best] = uvec4(blas.xy, 0u, 0u);
+		}
+	}
+}
+
+void WriteInstance(uint slot) {
+	Context    context = params.context;
+	const Tlas tlas    = ReadTlas();
 	if (slot == 0u) {
-		context.instances = header && g_present ? guest : ~0u;
-		context.records   = records;
-		if (!header || !g_present || guest > params.instance_slots) {
+		const bool readable = tlas.readable && g_present;
+		context.instances   = readable ? tlas.instances : ~0u;
+		context.records     = tlas.records;
+		if (!readable || tlas.instances > params.instance_slots) {
 			context.valid = 0u;
+		}
+		if (!readable) {
+			context.traceable = 0u;
 		}
 	}
 	if (slot >= params.instance_slots) {
@@ -419,40 +562,48 @@ void WriteInstance(uint slot) {
 	for (uint i = 0u; i < 16u; ++i) {
 		words[i] = 0u; // Inactive.
 	}
-	if (header && slot < guest) {
-		const uint64_t record = records + uint64_t(slot) * 128ul;
-		// Format 10 holds BLAS >> 3 at +48 under flags at bit 54, the mask in bits 24..31 and
-		// object-to-world rows; the others the BLAS at +0, the mask in bits 8..15 and columns.
-		const bool     v10  = format == 10u;
-		const uint64_t blas = v10 ? (Load64(record + 48ul) & ((1ul << 54) - 1ul)) << 3
-		                          : Load64(record);
-		const uint     root = Load(record + 56ul), flags = Load(record + 60ul);
-		const uint     mask = v10 ? flags >> 24 : (flags >> 8) & 0xffu;
-		// Instances without a BLAS, with an empty root (kinds 6, 7) or mask are never hit.
-		if (blas != 0ul && (root & 6u) != 6u && mask != 0u) {
-			const uvec3 key  = uvec3(unpackUint2x32(blas), root);
-			const uint  pair = FindPair(key);
-			// AABB instances (+112 bit 31) have no mirror.
-			const uint id       = Load(record + 112ul);
-			const bool mirrored = (blas & 63ul) == 0ul && (id >> 31) == 0u;
-			bool       ok       = false;
-			if (mirrored && pair == ~0u) {
-				params.missing.keys[atomicAdd(context.missing_count, 1u)] = uvec4(key, 0u);
-			} else if (mirrored) {
+	if (tlas.readable && slot < tlas.instances) {
+		const uint64_t record   = tlas.records + uint64_t(slot) * 128ul;
+		const Instance instance = ReadInstance(tlas.format, record);
+		if (instance.visible) {
+			const uvec3 key   = instance.key;
+			const uint  known = FindPair(key);
+			uint        pair  = instance.mirrored ? known : ~0u;
+			uint        place = ~0u;
+			bool        ok    = false;
+			if (instance.mirrored) {
+				if (known != ~0u) {
+					params.pair_states.states[known].used = 1u;
+				}
+				const bool holds = MayHold(known, key);
+				if (!holds && (key.z & ~1u) == ROOT_LINK) {
+					place = FindPlace(key.xy);
+					pair  = place != ~0u ? params.places.places[place].y : known;
+				}
+				if (known == ~0u || (!holds && HasMirror(known))) {
+					params.missing.keys[atomicAdd(context.missing_count, 1u)] =
+					    uvec4(key, PlaceRecords(key) << 1 | uint(place != ~0u));
+				}
+			}
+			if (pair != ~0u) {
 				params.pair_states.states[pair].used = 1u;
-				const Pair      known    = params.pairs.pairs[pair];
-				const BlasState state    = params.blas_states.states[known.blas];
+				const Pair      mirror   = params.pairs.pairs[pair];
+				const BlasState state    = params.blas_states.states[mirror.blas];
 				const PairState rehashed = params.pair_states.states[pair];
 				// A rebuild over the header's records holds them if the header kept their range.
-				const bool rebuilt = (known.flags & PAIR_REBUILT) != 0u;
-				ok = known.structure != 0ul && state.fail == 0u && rehashed.fail == 0u &&
-				     (rebuilt ? state.begin == known.first && state.end - state.begin == known.count
-				              : state.topology == known.topology && rehashed.links == known.links &&
-				                    ((known.flags & PAIR_UPDATED) != 0u ||
-				                     ((known.flags & PAIR_GEOMETRY) != 0u &&
-				                      state.geometry == known.geometry)));
+				const bool rebuilt = (mirror.flags & PAIR_REBUILT) != 0u;
+				ok = mirror.structure != 0ul && state.fail == 0u && rehashed.fail == 0u &&
+				     (place != ~0u ? state.end - state.begin <= mirror.count
+				      : rebuilt    ? state.begin == mirror.first &&
+				                      state.end - state.begin == mirror.count
+				                   : state.topology == mirror.topology &&
+				                      rehashed.links == mirror.links &&
+				                      ((mirror.flags & PAIR_UPDATED) != 0u ||
+				                       ((mirror.flags & PAIR_GEOMETRY) != 0u &&
+				                        state.geometry == mirror.geometry)));
 				if (ok) {
 					// VkTransformMatrixKHR rows from the object-to-world matrix at +64.
+					const bool v10 = tlas.format == 10u;
 					for (uint row = 0u; row < 3u; ++row) {
 						for (uint column = 0u; column < 4u; ++column) {
 							const uint at = v10 ? row * 16u + column * 4u : column * 12u + row * 4u;
@@ -460,14 +611,23 @@ void WriteInstance(uint slot) {
 						}
 					}
 					// Every primitive is a non-opaque candidate: the traversal decides opacity.
-					words[12] = slot | mask << 24;
-					words[13] = known.first | 1u << 24;
-					words[14] = uint(known.structure);
-					words[15] = uint(known.structure >> 32);
+					words[12] = slot | instance.mask << 24;
+					words[13] = (place != ~0u ? state.begin : mirror.first) | 1u << 24;
+					words[14] = uint(mirror.structure);
+					words[15] = uint(mirror.structure >> 32);
 				}
 			}
 			if (!ok) {
 				context.valid = 0u;
+				uint why = LEFT_NO_MIRROR;
+				if (pair != ~0u && params.pairs.pairs[pair].structure != 0ul) {
+					const Pair      mirror = params.pairs.pairs[pair];
+					const BlasState state  = params.blas_states.states[mirror.blas];
+					why = state.fail != 0u || params.pair_states.states[pair].fail != 0u ? LEFT_UNREADABLE
+					      : state.end - state.begin != mirror.count                     ? LEFT_OTHER_RECORDS
+					                                                                    : LEFT_CHANGED;
+				}
+				atomicAdd(context.left_out[why], 1u);
 			}
 		}
 	}
@@ -483,6 +643,12 @@ void main() {
 	switch (mode) {
 		case 1u: WriteTriangles(); break;
 		case 2u: HashBoxes(); break;
+		case 4u: ListNew(gl_GlobalInvocationID.x); break;
+		case 5u:
+			if (gl_GlobalInvocationID.x == 0u) {
+				TakePlaces();
+			}
+			break;
 		default: WriteInstance(gl_GlobalInvocationID.x); break;
 	}
 }

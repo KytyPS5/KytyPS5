@@ -35,13 +35,15 @@ uint32_t LoadContext(EmitterState& s, uint32_t address, uint32_t offset, uint32_
 
 } // namespace
 
+// Flag 1 also takes a mirror that leaves out the instances the host has no mirror of yet.
 uint32_t EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      s       = ctx.state;
 	const auto address = ContextAddress(s);
 	const auto present = Binary(s, spv::OpINotEqual, TypeBool(s), address, ConstantU64(s, 0));
 	return EmitValueOrDefaultIfCondition(s, present, TypeBool(s), ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, TypeBool(s), LoadContext(s, address, 0, TypeU32(s), 4),
-		              ConstantU32(s, 0));
+		const uint32_t word = inst.Flags<uint32_t>() != 0 ? 12 : 0;
+		return Binary(s, spv::OpINotEqual, TypeBool(s),
+		              LoadContext(s, address, word, TypeU32(s), 4), ConstantU32(s, 0));
 	});
 }
 

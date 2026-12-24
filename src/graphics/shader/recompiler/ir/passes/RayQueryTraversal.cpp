@@ -1920,7 +1920,7 @@ bool MatchClosest(const Program& program, Inst& bvh, std::span<Inst* const> inte
 
 // Replaces the walk by a loop of its header, vote and latch: each iteration takes a lane's next
 // candidate, runs copies of the walk's tests on it and confirms and keeps the hits they commit.
-// Without a valid mirror the rays miss.
+// Rays miss the instances without a mirror.
 void RewriteClosest(Program& program, ClosestWalk& w) {
 	using Op = ValueOpcode;
 	LOGF("ShaderRecompiler closest-hit walk replaced: hash=0x%016" PRIx64
@@ -1930,7 +1930,7 @@ void RewriteClosest(Program& program, ClosestWalk& w) {
 	     std::ranges::count_if(w.outs, [](const auto& out) { return out.second < 0; }));
 	auto* const    body = w.header->terminator.true_block;
 	const Inserter entry {w.preheader, w.preheader->end()};
-	const auto     start = entry(Op::LogicalAnd, {entry(Op::RayQueryValid, {}), w.lanes});
+	const auto     start = entry(Op::LogicalAnd, {entry(Op::RayQueryValid, {}, 1u), w.lanes});
 	entry(Op::RayQueryInitialize, {w.ray[0], w.ray[1], w.ray[2], w.ray[3], w.ray[4], w.ray[5],
 	                               w.ray[6], Value(0xffu), start});
 	const auto carry = [&](Type type, Value from) {

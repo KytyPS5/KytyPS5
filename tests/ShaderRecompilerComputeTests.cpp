@@ -17644,9 +17644,10 @@ public:
         ShaderStageRuntime runtime{&module, &snapshot};
         PreparedBindings bindings;
         executor.PrepareBindings(runtime, bindings);
+        // Both stay over memory that only the guest wrote; over the GPU's depth the last one replaces.
         Require(name, "overlapping dimension discovery",
-                !texture_cache.GetImage(bindings.images[0].image_id).registered,
-                "the 2D descriptor did not replace its earlier 3D alias");
+                texture_cache.GetImage(bindings.images[0].image_id).registered == (expected == texel),
+                "the 2D descriptor replaced its 3D alias of guest memory, or kept that of the GPU's");
         executor.RebindImages(bindings);
         auto output = CreateHostBuffer(name, 8, vk::BufferUsageFlagBits::eTransferDst, {0, 0});
         constexpr std::array image_types{vk::ImageType::e3D, vk::ImageType::e2D};

@@ -814,6 +814,21 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	const bool safe_to_delete = m_gc_tick - cached.tick_accessed_last > NumFramesBeforeRemoval &&
 	                            cached.heap_refs.load(std::memory_order_relaxed) == 0u;
 
+	// Textures over memory only the guest wrote need no common image. One of another type, or of
+	// depth, that replaced this one would be uploaded again at each use: games sample one null
+	// texture as all of them, in one draw.
+	if (binding == BindingType::Texture && requested.data.address == cached.info.data.address &&
+	    (requested.type != cached.info.type || requested.IsDepth() != cached.info.IsDepth()) &&
+	    !cached.IsGpuModified() && !cached.IsBufferModified() && !cached.usage.render_target &&
+	    !cached.binding.is_target && !cached.depth_id &&
+	    cached.info.metadata.kind == ImageMetadataKind::None &&
+	    requested.metadata.kind == ImageMetadataKind::None) {
+		if (safe_to_delete) {
+			FreeImage(cached_id);
+		}
+		return {merged_id};
+	}
+
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
 	if (requested.data.address == cached.info.data.address &&

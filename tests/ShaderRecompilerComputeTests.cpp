@@ -21612,6 +21612,12 @@ public:
       cmd.fillBuffer(m_bda_pagetable_buffer.buffer, 0,
                      m_bda_pagetable_buffer.size, 0);
       cmd.fillBuffer(m_fault_buffer.buffer, 0, m_fault_buffer.size, 0);
+      std::array<ShaderRecompiler::Format::IndirectFormat,
+                 ShaderRecompiler::Format::IndirectFormat::Count>
+          formats;
+      for (u32 format = 0; format < formats.size(); format++) {
+        formats[format] = ShaderRecompiler::Format::GetIndirectFormat(format);
+      }
       std::array<vk::BufferMemoryBarrier, 2> barriers{};
       barriers[0].sType = vk::StructureType::eBufferMemoryBarrier;
       barriers[0].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -21629,6 +21635,9 @@ public:
       cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                           vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
                           1, barriers.data(), 0, nullptr);
+      cmd.updateBuffer(m_bda_pagetable_buffer.buffer,
+                       BufferCache::BDA_FORMATS_OFFSET, sizeof(formats),
+                       formats.data());
       for (const auto &[guest_base, backing] : test.bda_mappings) {
         const auto page_offset = guest_base &
                                  (BufferCache::CACHING_PAGESIZE - 1);
@@ -38531,9 +38540,7 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
   test.compute_info.wave_size = wave;
   test.has_compute_info = true;
   test.required_spirv = {"PhysicalStorageBuffer", "OpLoopMerge"};
-  if (!typed) test.required_spirv.push_back(formatted ? "OpSwitch" : "Volatile");
-  if (!formatted || typed) test.forbidden_spirv = {"convert_indirect_buffer_format",
-                                                  "indirect_buffer_format_geometry"};
+  if (!formatted) test.required_spirv.push_back("Volatile");
   test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_LSHLREV_B32,
                   O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32, O::S_LSHL_B32,
                   O::S_BUFFER_LOAD_DWORDX8, load,
@@ -38597,7 +38604,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
           ++profile.uses;
         }
       std::map<u32, std::string> functions;
-      u32 function = 0, bda = 0, inline_reads = 0;
+      u32 function = 0, bda = 0, range = 0, inline_reads = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
@@ -38605,6 +38612,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
           const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
           if (name.starts_with("load_indirect_buffer_")) functions.emplace(words[1], name);
           if (name == "get_bda_pointer") bda = words[1];
+          if (name == "get_bda_range") range = words[1];
         }
         if (opcode == spv::OpFunction) {
           function = words[2];
@@ -38612,7 +38620,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
         }
         if (opcode == spv::OpFunctionCall) {
           if (functions.contains(words[3])) ++profiles[functions.at(words[3])].calls;
-          if (words[3] == bda) {
+          if (words[3] == bda || words[3] == range) {
             if (functions.contains(function)) ++profiles[functions.at(function)].reads;
             else ++inline_reads;
           }
@@ -38624,8 +38632,8 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
       for (const auto &[name, profile] : profiles)
         Require(test.name, name.c_str(), profile.uses != 0u && profile.definitions == 1u &&
                     profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u) &&
-                    profile.reads == profile.components,
-                "indirect load helpers duplicated definitions, calls or component reads");
+                    profile.reads == 1u,
+                "indirect load helpers duplicated definitions, calls or page lookups");
       auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
       vulkan.Dispatch(test, compiled, buffer);
       CompareWords(test, "shared indirect loads, lane addressing, EXEC and bounds", test.expected,
@@ -45664,56 +45672,30 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
       if (count == 8u) {
         std::set<u32> nonuniform;
         std::vector<u32> stores;
-        u32 bda_function = 0, conversion_function = 0, geometry_function = 0, function = 0;
-        u32 bda_calls = 0, conversion_calls = 0, conversion_definitions = 0;
-        u32 geometry_calls = 0, geometry_definitions = 0, geometry_switches = 0;
-        bool geometry_pure = true, geometry_cases = true;
+        u32 bda_function = 0, bda_range = 0, load_function = 0;
+        u32 bda_calls = 0, load_calls = 0, load_definitions = 0;
         for (size_t offset = 5; offset < compiled.spirv.size();) {
           const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
           const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
           if (opcode == spv::OpName) {
             const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
             if (name == "get_bda_pointer") bda_function = words[1];
-            if (name == "convert_indirect_buffer_format") conversion_function = words[1];
-            if (name == "indirect_buffer_format_geometry") geometry_function = words[1];
+            if (name == "get_bda_range") bda_range = words[1];
+            if (name == "load_indirect_buffer_32x1_formatted") load_function = words[1];
           }
           if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
             nonuniform.insert(words[1]);
           if (opcode == spv::OpStore) stores.push_back(words[1]);
-          if (opcode == spv::OpFunction) {
-            function = words[2];
-            conversion_definitions += function == conversion_function;
-            geometry_definitions += function == geometry_function;
-          }
-          if (function == geometry_function && function != 0u) {
-            geometry_pure &= opcode != spv::OpLoad && opcode != spv::OpStore &&
-                             opcode != spv::OpFunctionCall;
-            if (opcode == spv::OpSwitch) {
-              ++geometry_switches;
-              constexpr u32 formats = u32(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
-              geometry_cases &= words.size() == 3u + 2u * formats;
-              if (words.size() == 3u + 2u * formats) {
-                geometry_cases &= words[2] == words[4]; // Invalid formats use format zero.
-                for (u32 format = 0; format < formats; ++format)
-                  geometry_cases &= words[3u + 2u * format] == format;
-              }
-            }
-          }
+          if (opcode == spv::OpFunction) load_definitions += words[2] == load_function;
           if (opcode == spv::OpFunctionCall) {
-            if (words[3] == bda_function) ++bda_calls;
-            if (words[3] == conversion_function) ++conversion_calls;
-            if (words[3] == geometry_function) ++geometry_calls;
+            if (words[3] == bda_function || words[3] == bda_range) ++bda_calls;
+            if (words[3] == load_function) ++load_calls;
           }
-          if (opcode == spv::OpFunctionEnd) function = 0;
           offset += words.size();
         }
-        Require(test.name, "one shared formatted conversion",
-                conversion_definitions == 1u && conversion_calls == 1u,
-                "formatted loads must call one conversion function across virtual halves");
-        Require(test.name, "one shared pure format geometry",
-                geometry_definitions == 1u && geometry_calls == conversion_calls &&
-                    geometry_switches == 1u && geometry_cases && geometry_pure,
-                "format geometry duplicated, lost a format/default or acquired memory accesses");
+        Require(test.name, "one shared formatted load",
+                load_definitions == 1u && load_calls == (wave > vulkan.SubgroupSize() ? 2u : 1u),
+                "formatted loads must call one function, once per virtual half");
         Require(test.name, "one shared indirect store per virtual half",
                 std::ranges::count_if(stores, [&](u32 pointer) { return nonuniform.contains(pointer); }) ==
                     (wave > vulkan.SubgroupSize() ? 2 : 1),
@@ -45829,8 +45811,7 @@ void CheckBoundedRecordBufferAccess(VulkanHarness &vulkan) {
       }
       if (count == 2u || count == 3u) {
         test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
-        test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "convert_indirect_buffer_format",
-                               "indirect_buffer_format_geometry"};
+        test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "load_indirect_buffer_"};
       } else if (count == 6u) test.required_spirv = {"OpSwitch"};
       auto compiled = CompileCase(test, vulkan.SubgroupSize());
       Require(test.name, "mixed native aliases", count != 6u ||
@@ -45959,10 +45940,9 @@ void CheckGpuSelectedRecordBufferAccess(VulkanHarness &vulkan) {
       // Compile against poison selectors. A separate GPU dispatch writes the actual keys.
       auto compiled = CompileCase(test, vulkan.SubgroupSize());
       if (table_bytes == 0u)
-        test.forbidden_spirv = {"convert_indirect_buffer_format", "load_indirect_buffer_",
-                               "indirect_buffer_format_geometry"};
+        test.forbidden_spirv = {"load_indirect_buffer_"};
       else
-        test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
+        test.required_spirv = {"get_bda_pointer", "load_indirect_buffer_"};
       CheckSpirvEmission(test, compiled.spirv);
       std::vector<u32> bda_functions;
       u32 bda_calls = 0;
@@ -46138,7 +46118,7 @@ void CheckGuardedWaterfallBufferRecords(VulkanHarness &vulkan) {
     if (outer_loop) test.decoded_counts.insert(test.decoded_counts.end(),
         {{"V_CMPX_EQ_U32", 2u}, {"S_CBRANCH_SCC1", 2u}});
     test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle", "Volatile"};
-    test.forbidden_spirv = {"load_indirect_buffer_", "indirect_buffer_format_geometry"};
+    test.forbidden_spirv = {"load_indirect_buffer_"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
     for (const auto &descriptor : compiled.resources.buffers) {
       ShaderBufferResource resource{};
@@ -46271,7 +46251,7 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
     AppendEnd(&code);
     test.decoded_counts = {{"V_LSHLREV_B32", wide ? 1u : 2u},
         {wide ? "BUFFER_STORE_FORMAT_XYZW" : "BUFFER_STORE_FORMAT_X", 1u}};
-    test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
+    test.required_spirv = {"get_bda_pointer"};
     if (!wide) test.required_spirv.push_back("StorageBufferArrayNonUniformIndexing");
     test.forbidden_spirv = {"OpAtomicCompareExchange"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());

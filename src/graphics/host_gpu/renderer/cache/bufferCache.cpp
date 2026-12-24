@@ -249,6 +249,13 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
 		buffer->Fill(0, buffer->Size(), 0);
 	}
+	std::array<ShaderRecompiler::Format::IndirectFormat,
+	           ShaderRecompiler::Format::IndirectFormat::Count>
+	    formats;
+	for (uint32_t format = 0; format < formats.size(); ++format) {
+		formats[format] = ShaderRecompiler::Format::GetIndirectFormat(format);
+	}
+	WriteDataBuffer(m_bda_pagetable_buffer, BDA_FORMATS_OFFSET, formats.data(), sizeof(formats));
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);

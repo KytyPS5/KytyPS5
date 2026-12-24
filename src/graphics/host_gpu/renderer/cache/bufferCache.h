@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 
 #include <array>
 #include <chrono>
@@ -35,8 +36,11 @@ public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
+	// The formats of buffer descriptors that shaders read from GPU memory are behind the pages.
+	static constexpr uint64_t BDA_FORMATS_OFFSET = CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
 	static constexpr uint64_t BDA_PAGETABLE_SIZE =
-	    CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
+	    BDA_FORMATS_OFFSET + ShaderRecompiler::Format::IndirectFormat::Count *
+	                             sizeof(ShaderRecompiler::Format::IndirectFormat);
 
 	static constexpr uint64_t PageIndex(uint64_t address) {
 		return (address < LOWER_ADDRESS_SIZE

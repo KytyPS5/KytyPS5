@@ -245,6 +245,43 @@ constexpr uint32_t GetFormatComponentByteOffset(const BufferFormatInfo& info, ui
 	return info.packed_bitfield ? 0u : info.component_bit_offset[component] / 8u;
 }
 
+// What a shader has to know of a format it reads from a descriptor in GPU memory. BufferCache keeps
+// one for each value of the descriptor's field behind the page table that these shaders read
+// anyway.
+struct IndirectFormat {
+	// A byte each: size, components, distance between them, then the address bits it ignores, and
+	// Plain when the bytes need no conversion.
+	uint32_t layout  = 0;
+	uint32_t type    = 0; // ComponentType
+	uint32_t bits    = 0; // A byte per component, less one.
+	uint32_t offsets = 0; // A byte per component: loads of other than packed formats start at it.
+
+	static constexpr uint32_t Plain = 1u << 31u;
+	static constexpr uint32_t Count = 128;
+};
+
+constexpr IndirectFormat GetIndirectFormat(uint32_t format) {
+	if (format > static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float)) return {};
+	const auto info = GetFormatInfo(static_cast<Prospero::BufferFormat>(format));
+	if (info.byte_size == 0u || info.component_count == 0u) return {};
+	IndirectFormat result {
+	    .layout = info.byte_size | info.component_count << 8u |
+	              (info.packed_bitfield ? 0u : info.component_bits[0] / 8u) << 16u |
+	              ((info.byte_size < 4u ? info.byte_size : 4u) - 1u) << 24u,
+	    .type   = static_cast<uint32_t>(info.type),
+	};
+	bool plain = info.type == ComponentType::Float || info.type == ComponentType::Uint ||
+	             info.type == ComponentType::Sint;
+	for (uint32_t component = 0; component < info.component_count; ++component) {
+		plain &= info.component_bits[component] == 32u;
+		result.bits |= (info.component_bits[component] - 1u) << (component * 8u);
+		if (info.packed_bitfield)
+			result.offsets |= info.component_bit_offset[component] << (component * 8u);
+	}
+	if (plain) result.layout |= IndirectFormat::Plain;
+	return result;
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::Format
 
 #endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_BUFFERFORMAT_H_ */

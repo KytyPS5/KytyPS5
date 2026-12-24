@@ -28,6 +28,36 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Finite descriptor domains also bound the arithmetic used to prove their indices.
 constexpr uint32_t MaxIndirectDescriptorProbes = 65536u;
+// Shader code starts at multiples of 256 bytes: the bits above them pick a function's word of
+// CallGroups::report.
+constexpr uint32_t CallReportShift = 8u;
+constexpr uint32_t CallReportWords = 4096u;
+// The first program also marks, for each of the first workgroups, bits of the functions its lanes
+// call; a later program leaves the workgroups at once that call none of its functions.
+constexpr uint32_t CallMaskGroups = 1u << 16u;
+constexpr uint32_t CallMaskWords  = 2u; // For a workgroup.
+constexpr uint32_t CallMaskHash =
+    0x9e3779b1u; // The top 6 bits of its product with an address's low word.
+constexpr uint32_t CallMaskShift = 26u;
+// Where the first program of a split dispatch leaves each lane that calls a function to the program
+// that holds it. A dispatch over all workgroups would run the caller's code again for each function
+// a workgroup calls, most lanes idle. Instead the first program writes the function of each lane,
+// by the slot CallMaskHash gives it, a sort (gpu_call_queues.comp) lists the lanes of each slot,
+// and each program runs over its list alone, lanes of any workgroups side by side.
+struct CallQueue {
+	uint32_t groups[3]; // An indirect dispatch.
+	uint32_t first;     // Of its lanes in the list.
+	uint32_t end;
+	uint32_t unused[3];
+
+	static constexpr uint32_t Slots = 64u;
+	static constexpr uint32_t HeaderSize =
+	    64u; // Bytes: the workgroups of the guest's dispatch first.
+	static constexpr uint32_t UnlistedOffset = 28u;    // Bytes: the workgroups past MaxLanes.
+	static constexpr uint32_t MaxWidth       = 65535u; // Of the dispatch: longer ones have rows.
+	static constexpr uint32_t ListOffset     = 4096u;  // Bytes, from the header.
+	static constexpr uint32_t MaxLanes       = CallMaskGroups * 64u;
+};
 
 enum class ResourceKind {
 	None,
@@ -516,6 +546,15 @@ struct Bindings {
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
+	uint32_t call_report_dword     = PushData::NoStart; // Device address of CallGroups::report.
+	uint32_t call_mask_dword = PushData::NoStart; // Device address of the marks of workgroups.
+	// Device address of the lanes' functions and the dispatch's number, where the program writes
+	// them, or of the header of the queues (CallQueue) and its slot, where it takes its lanes from
+	// one.
+	uint32_t call_queue_dword = PushData::NoStart;
+	// Program::call_functions, then Program::call_mask if the program has one.
+	uint32_t              call_words_dword = PushData::NoStart;
+	std::vector<uint32_t> call_words;
 	uint32_t memory_offset_dword = 0;
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
@@ -545,8 +584,8 @@ struct Bindings {
 
 struct ShaderInfo {
 	static constexpr uint32_t MaxBufferRoots  = 64;
-	static constexpr uint32_t MaxImages       = 64;
-	static constexpr uint32_t MaxSamplers     = 32;
+	static constexpr uint32_t MaxImages       = 256;
+	static constexpr uint32_t MaxSamplers     = 128;
 
 	std::vector<BufferResource>      buffers;
 	std::vector<ImageResource>       images;
@@ -570,6 +609,7 @@ struct ShaderInfo {
 	bool                            uses_image_heap               = false;
 	bool                            uses_device_address           = false;
 	bool                            uses_dispatch_threads         = false;
+	bool                                 indirect_threads = false; // They are in device memory.
 	bool                            bvh                           = false;
 	bool                            bvh8                          = false;
 	bool                            bvh_stack                     = false;
@@ -638,6 +678,13 @@ struct DescriptorSource {
 			uint32_t stride = 0;
 			uint32_t count = 1;
 			bool indexed = false; // Parent pointers use raw MUBUF record addressing.
+			// Byte offsets of the pointers read from the row's pointer, each from the one before,
+			// before the descriptor: a record whose data points to more data.
+			std::vector<uint32_t> hops;
+			// Words of the row, by byte offset, that every path to the descriptor finds equal to a
+			// constant, as when the row names the function that reads it. Other rows are never
+			// selected and hold data of another layout, so theirs stay null.
+			std::vector<std::pair<uint32_t, uint32_t>> required;
 
 			bool operator==(const PointerTable& other) const = default;
 		};
@@ -716,6 +763,16 @@ struct ResourcePlan {
 		bool                  resolved = false;
 	};
 
+	struct NamedRows {
+		uint32_t                                   table_source = 0;
+		uint32_t                                   count        = 0;
+		uint64_t                                   first        = 0;
+		uint64_t                                   step         = 0;
+		std::vector<std::pair<uint32_t, uint32_t>> required;
+		uint32_t                                   mapping_offset = 0;
+		std::vector<uint64_t>                      pointers; // The pointer each of the rows holds.
+	};
+
 	ResourcePlan();
 	~ResourcePlan();
 
@@ -749,6 +806,7 @@ struct ResourcePlan {
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;
 	mutable std::vector<SelectorKeys>       selector_keys;
+	mutable std::vector<NamedRows>          named_rows; // Of the last materialization.
 };
 
 struct Program: ResourcePlan {
@@ -778,6 +836,15 @@ struct Program: ResourcePlan {
 	// Decoder-only details (such as NSA register numbers) have already become IR operands.
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
+	bool                          table_calls        = false; // Holds functions of a call table.
+	bool                          reports_calls      = false; // Has a ReportCall.
+	uint64_t                      call_mask = 0; // Marks of the functions it is for, if reported.
+	bool queues_calls = false;                   // Writes the function each lane calls (CallQueue).
+	bool call_queue   = false;                   // Takes its lanes from a queue.
+	// The low words of the addresses it compares a call's target with. A game loads its code
+	// elsewhere each run: the program takes them as data, so that the driver's cache knows it
+	// again.
+	std::vector<uint32_t>         call_functions;
 	bool                          shader_info_complete = false;
 	Bindings                      bindings;
 
@@ -788,6 +855,16 @@ uint32_t StorageBufferElementBits(const Program& program, const MemoryInfo& memo
 std::string ProgramToString(const Program& program);
 
 void  ValidateProgram(const Program& program);
+// Whether the halves of a wave64 can run apart, one guest lane per invocation, on a host with
+// subgroups of 32. Each then is the guest wave with only its half active, which nothing but reads
+// of other lanes and shared memory without a barrier can tell. The code is half as long as two
+// lanes per invocation, which counts for the functions of a call table.
+bool CanSplitWaves(const Program& program);
+// Whether lanes of different workgroups can run side by side: nothing the shader takes from the
+// number of its workgroup, one value for all its lanes there, has to be one value here.
+bool CanMixWorkgroups(const Program& program);
+// Compares with Program::call_functions instead of the constants the resources were tracked with.
+void  TakeCallFunctionsAsData(Program& program);
 bool  EquivalentValue(const ResourcePlan& program, Value left, Value right);
 bool  EquivalentSelectorDomain(const ResourcePlan& program,
                                const DescriptorSource::IndirectDescriptor& left,

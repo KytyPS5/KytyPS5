@@ -568,4 +568,17 @@ HostStats HostStatsSampler::Sample() {
 	return stats;
 }
 
+HostMemory AvailableHostMemory() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORYSTATUSEX system {};
+	system.dwLength = sizeof(system);
+	PROCESS_MEMORY_COUNTERS process {};
+	if (GlobalMemoryStatusEx(&system) != 0 &&
+	    K32GetProcessMemoryInfo(GetCurrentProcess(), &process, sizeof(process)) != 0) {
+		return {system.ullAvailPageFile, system.ullAvailPhys, process.PagefileUsage};
+	}
+#endif
+	return {};
+}
+
 } // namespace Common

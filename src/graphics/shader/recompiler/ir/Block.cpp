@@ -37,6 +37,10 @@ void Block::AddBranch(Block* block) {
 	block->predecessors.push_back(this);
 }
 
+void Block::RemoveBranch(Block* block) {
+	EXIT_IF(std::erase(successors, block) != 1u || std::erase(block->predecessors, this) != 1u);
+}
+
 Block::InstructionList& Block::Instructions() {
 	return instructions;
 }

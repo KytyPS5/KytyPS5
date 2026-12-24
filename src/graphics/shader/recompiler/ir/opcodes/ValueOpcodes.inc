@@ -27,6 +27,8 @@ VALUE_OPCODE(GetVectorRegister, U32, VectorReg)
 VALUE_OPCODE(SetVectorRegister, Void, VectorReg, U32)
 VALUE_OPCODE(GetGotoVariable, U1, U32)
 VALUE_OPCODE(SetGotoVariable, Void, U32, U1)
+VALUE_OPCODE(GetCallScalar, U32, U32)
+VALUE_OPCODE(SetCallScalar, Void, U32, U32)
 VALUE_OPCODE(GetScc, U1)
 VALUE_OPCODE(SetScc, Void, U1)
 VALUE_OPCODE(GetExec, U1)
@@ -326,6 +328,9 @@ VALUE_OPCODE(BvhStack, U32x2, U32, U32, U32x4, U32x4, U1)
 // A ray query over the mirror of the dispatch's guest TLAS: whether its context is valid; origin
 // xyz, direction xyz, t_max and cull mask; then per candidate {t, u, v, guest prim record}, the
 // guest address of its instance and whether it faces the ray.
+VALUE_OPCODE(ReportCall, Void, U32, U1) // The table function a lane calls; see CallGroups::report.
+VALUE_OPCODE(GetCallFunction, U32, U32) // Program::call_functions at an index.
+VALUE_OPCODE(LeaveUnless, Void, U1) // Ends the program for a wave, with a value all its lanes have.
 VALUE_OPCODE(RayQueryValid, U1)
 VALUE_OPCODE(RayQueryInitialize, Void, U32, U32, U32, U32, U32, U32, U32, U32, U1)
 VALUE_OPCODE(RayQueryProceed, U1, U1)

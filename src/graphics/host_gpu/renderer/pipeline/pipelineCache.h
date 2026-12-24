@@ -14,13 +14,17 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+
 #include <queue>
+
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -29,12 +33,16 @@
 
 namespace Libs::Graphics {
 
+class Buffer;
+class CommandScheduler;
+
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
 
 namespace ShaderRecompiler {
 struct CompileOptions;
+struct CallGroups;
 struct ShaderSource;
 struct TranslateResult;
 } // namespace ShaderRecompiler
@@ -176,6 +184,41 @@ private:
 	std::jthread m_thread;
 };
 
+// Runs jobs on a fixed set of threads (KYTY_ASYNC_SHADERS, KYTY_ASYNC_PIPELINES).
+class PipelineWorkers {
+public:
+	explicit PipelineWorkers(uint32_t count, bool background = false);
+	// Drops the jobs not started yet and joins the threads.
+	~PipelineWorkers();
+	KYTY_CLASS_NO_COPY(PipelineWorkers);
+	// An urgent job goes before those not started yet.
+	void Submit(Common::UniqueFunction<void>&& job, bool urgent = false);
+
+private:
+	std::mutex                               m_mutex;
+	std::condition_variable_any              m_ready;
+	std::deque<Common::UniqueFunction<void>> m_jobs;
+	// Declared last, so the threads stop before the queue is destroyed.
+	std::vector<std::jthread> m_threads;
+};
+
+// Limits the driver compiles of long shaders to those the host has memory for: one takes gigabytes,
+// and several at once can leave none for the rest of the system.
+class CompileGate {
+public:
+	// Returns once a compile of so many SPIR-V words may start: no other runs or, unless `alone`,
+	// memory is left for it.
+	void Enter(size_t words, bool alone);
+	void Leave(size_t words, bool alone);
+
+private:
+	std::mutex              m_mutex;
+	std::condition_variable m_left;
+	uint32_t                m_running = 0;
+	uint64_t                m_words   = 0; // Of the compiles that run.
+	uint32_t                m_alone   = 0; // Compiles that run or wait to run alone.
+};
+
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 public:
@@ -184,6 +227,8 @@ public:
 	              const std::filesystem::path& shader_store = {});
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
+	// Builds only the functions of a call table that lanes call, once the GPU says which.
+	void ReportCalls(CommandScheduler& scheduler);
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.
 	void Save();
@@ -199,18 +244,25 @@ public:
 	};
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
-	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
+	// `counted`: a guest's occlusion query counts the draw, which then is not left out.
+	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
+	                         bool counted = false);
 	// Null skips the dispatch.
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info);
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
+	// KYTY_ASYNC_PIPELINES=1: null while the pipeline is created on a worker; the caller skips
+	// the draw. Otherwise as GetGraphicsPipeline.
+	Pipeline* TryGetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                                 const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
 private:
 	friend struct PipelineCacheTestAccess;
 
+	struct PendingShader;
 	struct Program {
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
@@ -218,12 +270,28 @@ private:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::vector<ShaderModule>                    modules;
 		bool                                         skip_dispatch = false;
+		// For a program with calls: the link of its source the resource plan and modules are of,
+		// and its functions' code.
+		uint64_t              planned = 0;
+		std::vector<uint32_t> planned_code;
+		// Programs that call through tables are built on the workers (KYTY_ASYNC_PIPELINES): the
+		// job under way, and a later link that has its plan but no module yet. The planned one runs
+		// on.
+		std::shared_ptr<PendingShader>     call_job;
+		std::shared_ptr<PendingShader>     call_next;
+		ShaderRecompiler::IR::ResourcePlan next_plan;
+		bool                               reported = false; // Its resources did not materialize.
+		// The link the driver could not compile, not tried again.
+		std::optional<uint64_t> failed;
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                         ShaderRecompiler::IR::PushData::Window  push_data);
+		// The module of the resources materialized last.
+		template <bool HasCalls>
+		ShaderModule* MatchModule(ShaderRecompiler::IR::PushData::Window push_data);
 	};
 
 	struct ProgramKey {
@@ -269,6 +337,68 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+	// A module's SPIR-V and host module, built without touching the cache (any thread).
+	struct ModuleBuild {
+		std::vector<uint32_t>                        spirv;
+		decltype(ShaderModule::info)                 info;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+		std::vector<uint32_t>                        function_code;
+		uint64_t                                     id     = 0;
+		vk::ShaderModule                             module = nullptr;
+	};
+	static ModuleBuild BuildModule(
+	    GraphicContext& graphics, const ProgramKey& key, ShaderRecompiler::CompileOptions options,
+	    ShaderRecompiler::TranslateResult                   translated,
+	    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	    std::span<const uint32_t> function_code, ShaderRecompiler::IR::PushData::Window push_data);
+	ShaderModule& InstallModule(Program& program, const ProgramKey& key,
+	                            const ShaderRecompiler::CompileOptions& options, ModuleBuild build);
+
+	// KYTY_ASYNC_SHADERS=1: a graphics program missing from the cache is translated and compiled
+	// on the workers; its draws are skipped until it is ready (the program, then its module),
+	// instead of stalling the GPU thread.
+	std::unordered_map<uint64_t, std::shared_ptr<PendingShader>> m_pending_shaders;
+	// Whether the draw is not to be skipped: one of its shaders writes memory, or it is counted.
+	bool                               DrawWaits();
+	std::array<const ShaderParams*, 4> m_draw_stages {};
+	std::optional<bool>                m_draw_waits;      // Known once a stage is missing.
+	std::unordered_map<uint64_t, bool> m_shaders_writing; // By the shader's hash.
+	// Takes a program with calls through the workers: a module it has, or null before the first.
+	const ShaderModule* AsyncCallProgram(Program& program, const ShaderParams& params,
+	                                     ShaderComputeInputInfo&                 input_info,
+	                                     const ShaderRecompiler::CompileOptions& options,
+	                                     const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                                     ShaderRecompiler::IR::PushData::Window  push_data);
+	void                DropCallJob(const PendingShader& job);
+	// The functions of the shader last looked up for its first program, for its other ones.
+	std::shared_ptr<ShaderRecompiler::CallGroups> m_call_groups;
+	// The functions of call tables that lanes call (CallGroups::report), a range per shader.
+	static constexpr uint32_t MaxCallReports = 128;
+	static constexpr uint64_t CallReportSize =
+	    uint64_t {ShaderRecompiler::IR::CallReportWords} * 4u;
+	std::unique_ptr<Buffer> m_call_reports;
+	uint32_t                m_call_report_count = 0;
+	// The program job whose translation the next module job reuses.
+	std::shared_ptr<PendingShader> m_reuse_translation;
+	template <typename InputInfo>
+	bool AsyncShader(const ShaderParams& params, InputInfo& input_info,
+	                 const ShaderRecompiler::CompileOptions& options,
+	                 const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                 ShaderRecompiler::IR::PushData::Window push_data, const ShaderModule** module);
+	struct PendingPipeline {
+		Pipeline         pipeline;
+		std::atomic_bool done {false};
+	};
+	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>,
+	                   GraphicsPipelineKeyHash>
+	          m_pending_pipelines;
+	Pipeline* GetGraphicsPipelineImpl(const CommandBuffer& command, const DrawRenderState& state,
+	                                  const DrawTargets& targets, bool async);
+	// Null unless an asynchronous mode is on; reset first when the cache is destroyed.
+	std::unique_ptr<PipelineWorkers> m_workers;
+	// Programs with calls are large: few at once, apart from the others.
+	CompileGate                      m_call_gate;
+	std::unique_ptr<PipelineWorkers> m_call_workers;
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
@@ -299,8 +429,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache);
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache);
+// Leaves a null pipeline when the driver could not compile the module.
+[[nodiscard]] vk::Result CreatePipelineInternal(GraphicContext&          graphics,
+                                                PipelineCache::Pipeline& pipeline,
+                                                const ShaderModule&      module,
+                                                vk::PipelineCache        driver_cache);
 
 } // namespace Libs::Graphics
 

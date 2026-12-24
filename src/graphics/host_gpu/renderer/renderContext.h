@@ -58,6 +58,9 @@ public:
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+	// Whether guest memory holds these bytes though their page is not accessible: the GPU wrote
+	// others of it. False past a number of such reads, where a readback costs less. On any thread.
+	[[nodiscard]] bool OwnsNoneOf(uint64_t vaddr, uint64_t size) noexcept;
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);

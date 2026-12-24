@@ -186,7 +186,7 @@ void Translator::EmitScalar(const Decoder::Instruction& inst) {
 			                                       : IR::ValueOpcode::FindILsb32, {value}));
 			WriteOperand(inst.dst, result);
 			if (count) {
-				ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+				ir.SetScc(WrittenScc(inst.dst, ir.INotEqual(result, IR::U32(IR::Value(0u)))));
 			}
 			return;
 		}
@@ -205,7 +205,7 @@ void Translator::EmitScalar(const Decoder::Instruction& inst) {
 			const auto high   = IR::U32(ir.Emit(IR::ValueOpcode::BitCount32, {value[1]}));
 			const auto result = ir.IAdd(low, high);
 			WriteOperand(inst.dst, result);
-			ir.SetScc(ir.INotEqual(result, IR::U32(IR::Value(0u))));
+			ir.SetScc(WrittenScc(inst.dst, ir.INotEqual(result, IR::U32(IR::Value(0u)))));
 			return;
 		}
 		case O::S_FF1_I32_B32:

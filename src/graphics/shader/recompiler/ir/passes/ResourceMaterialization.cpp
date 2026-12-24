@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
+#include <string>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -31,6 +32,10 @@ namespace {
 constexpr uint64_t AddressMask            = 0x0000ffffffffffffull;
 
 bool SpecializationFail(std::string_view message) {
+	// A program the caller skips fails the same way on every dispatch.
+	static thread_local std::string last;
+	if (message == last) return false;
+	last = message;
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;
@@ -135,6 +140,22 @@ Prospero::BufferFormat ImageConversionFormat(Prospero::BufferFormat format) {
 	                                                      : Prospero::BufferFormat::kInvalid;
 }
 
+// Whether the table's rows name their reader; see PointerTable::required.
+bool NamesReader(const DescriptorSource::IndirectDescriptor& indirect) {
+	return indirect.pointer_table && !indirect.pointer_table->required.empty();
+}
+
+// Whether a sampled access of root can read format from a table that also holds images for other
+// accesses, or one the guest has yet to fill: the image must not fail the draw.
+bool SamplesTableFormat(const ImageResource& root, Prospero::BufferFormat format) {
+	const auto numeric_class =
+	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
+	return !Prospero::IsFmaskTextureFormat(format) &&
+	       format != Prospero::BufferFormat::k11_11_10UNorm &&
+	       numeric_class != Prospero::TextureNumericClass::Unsupported &&
+	       (!root.depth_compare || numeric_class == Prospero::TextureNumericClass::Float);
+}
+
 bool ValidatePackedUnormSampling(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                                  uint32_t image_index) {
 	ShaderTextureResource texture;
@@ -222,6 +243,9 @@ bool ReadTable(uint64_t base, uint64_t size, uint64_t offset,
 	       runtime.read_specialization_memory != nullptr &&
 	       runtime.read_specialization_memory(runtime.userdata, address, prefix);
 }
+
+constexpr uint64_t MaxNamedRowBytes  = 1u << 20u; // Read at once, not row by row.
+constexpr size_t   MinNamedRowPlaces = 4u;
 
 bool ReadScalarTable(uint64_t base, uint64_t size, uint64_t offset,
                      const SrtRuntime& runtime, std::span<uint32_t> words) {
@@ -578,6 +602,55 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 	return true;
 }
 
+// The rows of a table that hold the words indirect requires, and a mapping of each row to its place
+// among them, 0 for the others. The descriptors one reader takes from its rows share them.
+const ResourcePlan::NamedRows&
+FindNamedRows(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
+              uint64_t table_base, uint64_t table_size, uint64_t first, uint64_t step,
+              uint32_t count, const SrtRuntime& runtime, std::vector<uint32_t>& mapping) {
+	const auto& pointer = *indirect.pointer_table;
+	const auto  found   = std::ranges::find_if(program.named_rows, [&](const auto& rows) {
+		return rows.table_source == indirect.table_source && rows.first == first &&
+		       rows.step == step && rows.count == count && rows.required == pointer.required;
+	});
+	if (found != program.named_rows.end()) return *found;
+	auto& rows = program.named_rows.emplace_back(
+	    ResourcePlan::NamedRows {.table_source   = indirect.table_source,
+	                             .count          = count,
+	                             .first          = first,
+	                             .step           = step,
+	                             .required       = pointer.required,
+	                             .mapping_offset = static_cast<uint32_t>(mapping.size())});
+	// Room for as many rows again: a program outlives the size its table had.
+	const auto capacity = std::bit_ceil(std::max(count, 1u));
+	mapping.resize(mapping.size() + 1u + capacity, 0u);
+	mapping[rows.mapping_offset] = capacity;
+	// Most rows name another reader, so one read takes them all.
+	std::vector<uint32_t> words(table_size <= MaxNamedRowBytes ? table_size / 4u : 0u);
+	if (!words.empty() && !ReadScalarTable(table_base, table_size, 0u, runtime, words))
+		words.clear();
+	const auto read = [&](uint64_t offset, uint32_t& value) {
+		if (offset / 4u < words.size()) {
+			value = words[offset / 4u];
+			return true;
+		}
+		return ReadScalarTable(table_base, table_size, offset, runtime, std::span(&value, 1u));
+	};
+	const auto immediate = indirect.table_immediate & ~3u;
+	for (uint32_t row = 0; row < count; ++row) {
+		const auto offset = first + row * step;
+		const bool named  = std::ranges::all_of(pointer.required, [&](const auto& required) {
+			uint32_t value = 0;
+			return read(offset - immediate + required.first, value) && value == required.second;
+		});
+		uint32_t   low = 0, high = 0;
+		if (!named || !read(offset, low) || !read(offset + 4u, high)) continue;
+		rows.pointers.push_back((uint64_t {high} << 32u) | low);
+		mapping[rows.mapping_offset + 1u + row] = static_cast<uint32_t>(rows.pointers.size());
+	}
+	return rows;
+}
+
 template <typename Specialization, typename Normalize>
 bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
                                    uint32_t source_index,
@@ -759,6 +832,42 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return true;
 				}
 			}
+			if (NamesReader(indirect)) {
+				const auto& rows =
+				    FindNamedRows(program, indirect, table_base, table_size, first, step,
+				                  static_cast<uint32_t>(count), runtime, snapshot.flattened_srt);
+				// One candidate per row, and spare null ones up to a power of two: what the rows
+				// point to comes and goes while the program stays the same.
+				const auto places =
+				    std::bit_ceil(std::max<size_t>(rows.pointers.size() + 1u, MinNamedRowPlaces));
+				for (size_t place = 1; place < places; ++place) {
+					DescriptorValue candidate {.dword_count = dword_count};
+					uint64_t        base = place <= rows.pointers.size()
+					                           ? rows.pointers[place - 1u] & AddressMask
+					                           : 0u;
+					for (const auto hop: pointer->hops) {
+						std::array<uint32_t, 2> address {};
+						base =
+						    base != 0u && ReadScalarTable(base, UINT64_MAX, hop, runtime, address)
+						        ? ((uint64_t {address[1]} << 32u) | address[0]) & AddressMask
+						        : 0u;
+					}
+					// The guest may name a row before the data behind it is there.
+					if (base == 0u ||
+					    !ReadScalarTable(base, UINT64_MAX, pointer->offset, runtime,
+					                     std::span(candidate.dwords).first(read_dwords)) ||
+					    !normalize(candidate))
+						candidate.dwords.fill(0u);
+					descriptors.push_back(candidate);
+					specializations.push_back(root_resource);
+					specializations.back().indirect_root = resource_index;
+				}
+				auto& root                      = specializations[resource_index];
+				root.indirect_root              = resource_index;
+				root.indirect_mapping_offset    = rows.mapping_offset;
+				root.indirect_search_iterations = 0u;
+				return true;
+			}
 			// Affine SMEM offsets wrap in U32 before adding the aligned immediate.
 			// Image heaps retain one bulk snapshot and their absolute byte-offset mapping.
 			auto& heap_words = program.material_keys;
@@ -777,6 +886,16 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					if (!ReadScalarTable(table_base, table_size, table_offset, runtime, address))
 						return read_failed("parent pointer read", word, 0u, table_base, table_offset, sizeof(address));
 					pointer_base = (uint64_t {address[1]} << 32u) | address[0];
+					// A null or unreadable pointer on the way leaves the row's descriptors null: a
+					// record the shader never selects may hold anything.
+					for (const auto hop: pointer->hops) {
+						if ((pointer_base & AddressMask) == 0u) break;
+						pointer_base =
+						    ReadScalarTable(pointer_base, UINT64_MAX, hop, runtime, address)
+						        ? ((uint64_t {address[1]} << 32u) | address[0]) & AddressMask
+						        : 0u;
+					}
+					if (!pointer->hops.empty() && (pointer_base & AddressMask) == 0u) continue;
 				}
 				for (uint32_t child = 0; child < child_count; ++child) {
 					DescriptorValue candidate {.dword_count = dword_count};
@@ -1124,6 +1243,13 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    !NullImageDescriptor(snapshot.images[resource])) {
 				exemplar = resource;
 			}
+		}
+		if (exemplar == ImageResource::NoIndirectImage) {
+			const auto* source = Source(program, program.info.images[root_index].source);
+			// Rows that name their reader may all be null for now.
+			if (source != nullptr && source->indirect_descriptor &&
+			    NamesReader(*source->indirect_descriptor))
+				exemplar = root_index;
 		}
 		if (resource_count < 2u || exemplar == ImageResource::NoIndirectImage) {
 			return SpecializationFail("indirect image specialization has no typed candidate");
@@ -1642,6 +1768,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
+	program.named_rows.clear();
 	if (!program.resource_tracking_complete) return false;
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
@@ -1665,6 +1792,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			if ((runtime.indirect_args_address & 3u) != 0u ||
 			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
 			               observed, workgroup_counts)) return false;
+			for (uint32_t axis = 0; axis < 3u && runtime.indirect_group_size != nullptr; ++axis) {
+				const auto size = std::max(runtime.indirect_group_size[axis], 1u);
+				workgroup_counts[axis] =
+				    workgroup_counts[axis] / size + (workgroup_counts[axis] % size != 0u);
+			}
 			observed.workgroup_counts = workgroup_counts;
 			break;
 		}
@@ -1796,10 +1928,16 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 			        specialization.images, [&](DescriptorValue& value) {
 				        // A broad heap also contains resources for other typed image operations.
 				        // A sample of a T# whose channels all select 0 reads 0 at any address.
-				        if (NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128) ||
+				        if (NullImageDescriptor(value) ||
+				            !ValidImageDescriptor(value, image.r128) ||
 				            (image.sample_access_only && !image.depth_compare &&
 				             DescriptorImageSwizzle(value) == 0u) ||
-				            (bounded_table && DescriptorDimension(value, image.dimension) != image.dimension))
+				            (bounded_table &&
+				             DescriptorDimension(value, image.dimension) != image.dimension) ||
+				            (NamesReader(indirect) &&
+				             image.resource_class == ImageResourceClass::Sampled &&
+				             !SamplesTableFormat(image, static_cast<Prospero::BufferFormat>(
+				                                            (value.dwords[1] >> 20u) & 0x1ffu))))
 					        value.dwords.fill(0u);
 				        return true;
 			        })) {
@@ -1866,12 +2004,10 @@ uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	if (NullImageDescriptor(value) || !ValidImageDescriptor(value, root.r128) ||
 	    DescriptorDimension(value, root.dimension) != root.dimension ||
-	    Prospero::IsFmaskTextureFormat(format) || format == Prospero::BufferFormat::k11_11_10UNorm ||
+	    !SamplesTableFormat(root, format) ||
 	    ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid ||
 	    (root.unfiltered_access_only && format == Prospero::BufferFormat::k16UInt &&
-	     tile == Prospero::TileMode::kDepth) ||
-	    numeric_class == Prospero::TextureNumericClass::Unsupported ||
-	    (root.depth_compare && numeric_class != Prospero::TextureNumericClass::Float)) {
+	     tile == Prospero::TileMode::kDepth)) {
 		value.dwords.fill(0u);
 		return 0u;
 	}
@@ -2196,11 +2332,13 @@ void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 
 // Binds every plan field: one added later fails to compile here until it is stored or derived.
 template <class S, class P> void IoPlan(S& io, P& plan) {
-	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
-	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
-	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
+	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info,
+	       descriptor_sources, selector_groups, control_flow, control_phis, srt_reads, source_reads,
+	       capture_specialization_reads, srt_plan_complete, resource_tracking_complete, info,
+	       uniform_fill,
 	       // Derived on load.
-	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys] = plan;
+	       srt_code, srt_user_data, srt_captures, srt_scratch, material_keys, selector_keys,
+	       named_rows] = plan;
 	IoValues(io, values, control_phis);
 	IoAll(io, stage, shader_hash, user_data_base, user_data_count, memory_info, descriptor_sources,
 	      selector_groups, control_flow, srt_reads, source_reads, capture_specialization_reads,

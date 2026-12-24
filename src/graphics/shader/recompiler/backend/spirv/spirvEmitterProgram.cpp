@@ -475,6 +475,19 @@ uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, ballot_type, low, scope,
 	                          other_half == nullptr || half == 0 ? Def(predicate)
 	                                                             : other_half->Def(predicate));
+	if (state.wave_split) {
+		// The subgroup's lanes are those of its half; the other half reads as inactive.
+		const auto bits   = state.builder.AllocateId();
+		const auto placed = state.builder.AllocateId();
+		const auto zero   = ConstantU32(state, 0);
+		const auto upper =
+		    Binary(state, spv::OpINotEqual, TypeBool(state), EmitSplitHalfBit(state), zero);
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), bits, low, 0);
+		state.builder.AddFunction(spv::OpCompositeConstruct, ballot_type, placed,
+		                          Select(state, TypeU32(state), upper, zero, bits),
+		                          Select(state, TypeU32(state), upper, bits, zero), zero, zero);
+		return placed;
+	}
 	if (other_half == nullptr) {
 		return low;
 	}
@@ -517,6 +530,9 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
 	const auto low   = state.builder.AllocateId();
 	if (other_half == nullptr) {
+		if (state.wave_split) {
+			lane = EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
+		}
 		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, low, scope, Arg(inst, index),
 		                          lane);
 		return low;
@@ -731,17 +747,11 @@ void EmitProgram(EmitterState& state) {
 		                          ConstantU32(state, 1));
 	}
 	if (state.lds_storage_class == spv::StorageClassStorageBuffer && state.lds_variable != 0) {
-		const auto group_x = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
-		const auto group_y = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
-		const auto group_z = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 2);
-		const auto count_x = EmitInputComponentU32(state, IR::StageInputKind::NumWorkgroups, 0);
-		const auto count_y = EmitInputComponentU32(state, IR::StageInputKind::NumWorkgroups, 1);
-		const auto row = EmitAddU32(state, group_y, EmitBinaryU32(state, spv::OpIMul, group_z, count_y));
-		const auto index = EmitAddU32(state, group_x, EmitBinaryU32(state, spv::OpIMul, row, count_x));
-		state.lds_base_dwords = EmitBinaryU32(state, spv::OpIMul, index,
-		                                     ConstantU32(state, LdsDwordCount(state)));
+		state.lds_base_dwords = EmitBinaryU32(state, spv::OpIMul, EmitWorkgroupIndex(state),
+		                                      ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	EmitLeaveWithoutCalls(state);
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
@@ -751,6 +761,7 @@ void EmitProgram(EmitterState& state) {
 	}
 	state.builder.AddFunction(spv::OpFunctionEnd);
 	state.current_block = nullptr;
+	DefineGetBdaRange(state);
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
 	}

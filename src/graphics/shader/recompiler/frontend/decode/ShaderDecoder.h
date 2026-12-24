@@ -3,7 +3,9 @@
 
 #include "common/common.h"
 
+#include <bitset>
 #include <magic_enum.hpp>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -899,9 +901,37 @@ struct Instruction {
 };
 
 struct Program {
+	// A call through a table (ShaderCalls.cpp) saves its scalar registers at the call, and each
+	// function it may run starts from them, so that no function sees what another one wrote.
+	// In a program of a call group (CallGroups) the lanes that enter a function are its
+	// own, and those whose target it does not link are left to the program that does.
+	// A group that runs apart enters a function through a branch each lane takes by its own EXEC
+	// bit (Enter), so that its code runs with EXEC full, and what it wrote to scalar registers is
+	// every lane's again where it returns (Leave).
+	enum class Lanes : uint8_t { Keep, Take, Drop, Enter, Leave };
+	struct CallState {
+		uint32_t pc;
+		uint32_t call;
+		bool     restore;
+		Lanes    lanes = Lanes::Keep;
+	};
+	struct LaneGroup {
+		bool             enabled    = false;
+		bool             first      = true; // Runs what the lanes that make no call write.
+		uint32_t         caller_end = 0;    // Where the caller's code ends and the functions start.
+		bool             apart      = false;
+		std::bitset<128> written;       // Scalar registers the functions may write.
+		std::optional<uint32_t> report; // The SGPR that holds a target the program marks as called.
+		uint64_t                mask =
+		    0; // IR::CallMask bits of its functions, when the first program reports calls.
+		std::vector<uint32_t> functions; // The low words of its functions' addresses.
+		bool queued = false; // Runs the lanes the first program queued for it (IR::CallQueue).
+	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
 	bool                     has_swap_pc = false;
+	std::vector<CallState>    call_states; // By pc.
+	LaneGroup                 lane_group;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

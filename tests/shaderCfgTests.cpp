@@ -3506,8 +3506,8 @@ void TestNewShaderRecompilerScalarMemoryBindingDomains() {
             raw.program, ShaderRecompiler::IR::ValueOpcode::LoadAddressU32,
             ShaderRecompiler::IR::ResourceKind::ScalarAddress) == 2u,
         "raw scalar load did not remain a live typed address operation");
-  Check(SpirvInstructionOpcodeCount(raw.spirv, 57) == 2u,
-        "aligned scalar DWORDs must each use one BDA lookup");
+  Check(SpirvInstructionOpcodeCount(raw.spirv, 57) == 1u,
+        "the scalar DWORDs of one load must share one BDA lookup");
   Check(SpirvContainsOpcode(raw.spirv, 199),
         "raw scalar SOFFSET alignment was not emitted");
   CheckSpirvBinaryValidates(raw.spirv);
@@ -7423,6 +7423,169 @@ void TestGraphicsComputeGetreg() {
 #endif
 }
 
+void TestTableSelectedLeafCalls() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0080000ull;
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+  } memory;
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address + out.size_bytes() > base + m.words.size() * 4u) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  // Records {function, data} of 16 bytes; three leaves that each set s3.
+  const auto leaf = [&](uint32_t word, uint32_t value) {
+    memory.words[word] = EncodeSMovB32(3, 255);
+    memory.words[word + 1] = value;
+    memory.words[word + 2] = EncodeSop1(0x21, 125, 14);
+  };
+  const auto record = [&](uint32_t index, uint32_t word) {
+    memory.words[index * 4] = static_cast<uint32_t>(base) + word * 4u;
+    memory.words[index * 4 + 1] = static_cast<uint32_t>(base >> 32u);
+  };
+  leaf(64, 0x11111111u);
+  leaf(80, 0x22222222u);
+  leaf(96, 0x33333333u);
+  record(0, 64);
+  record(1, 80);
+  record(2, 64);
+  FakeGuestMemory fake(read, &memory);
+  std::array<uint32_t, 4> user_data{static_cast<uint32_t>(base),
+                                    static_cast<uint32_t>(base >> 32u) | 16u << 16u, 4u, 3u << 28u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory, .read_specialization_memory = read};
+  // s4 = readfirstlane(v0) << 4 selects the record; the call reads its first two words.
+  const uint32_t caller[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x1e, 4, 4, 0x84),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  auto source = PrepareShaderSource(caller, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 1 &&
+            source.calls.front().table && source.calls.front().table->field == 0 &&
+            source.calls.front().table->record_bytes == 16,
+        "table-selected call was not recognized with its record size");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  const auto& table = *source.calls.front().table;
+  const auto& call = linked.instructions[source.calls.front().instruction];
+  // At the call; entering and starting each function; past the last selector; back from the call.
+  Check(source.revision == 1 && table.functions.size() == 2 && source.linked->functions.size() == 2 &&
+            call.opcode == Decoder::Opcode::S_SWAPPC_B64 &&
+            call.dst.kind == Decoder::OperandKind::Null && linked.call_states.size() == 7 &&
+            linked.call_states.front().pc == call.pc && !linked.call_states.front().restore,
+        "table call did not link each named function once behind a selector");
+  const auto selector = std::ranges::find(linked.instructions, call.branch_target, &Decoder::Instruction::pc);
+  Check(selector != linked.instructions.end() && selector->opcode == Decoder::Opcode::S_CMP_EQ_U32 &&
+            std::next(selector)->opcode == Decoder::Opcode::S_CBRANCH_SCC0 &&
+            linked.instructions.back().opcode == Decoder::Opcode::S_BRANCH &&
+            linked.instructions.back().branch_target == call.pc + 4u,
+        "table call selector or its skip to the continuation was lost");
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 1, "unchanged table relinked its functions");
+  record(1, 96);
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 2 && source.calls.front().table->functions.size() == 3,
+        "a function new to the table was not added to the ones linked before");
+  memory.words[8] = 0;
+  memory.words[9] = 0xffffffffu; // A record naming no guest address is not linked.
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 2, "a record without a function relinked the table call");
+  auto translated = TranslateProgram(source.linked->decoded, options);
+  (void)translated;
+  // The index is 3 * n + 1, so record 1 is the only one of four the call reaches.
+  user_data[2] = 4u;
+  record(0, 64);
+  record(1, 80);
+  record(2, 96);
+  record(3, 64);
+  const uint32_t scaled[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x26, 4, 4, 131),
+      EncodeSop2(0x00, 4, 4, 129), EncodeSop2(0x1e, 4, 4, 0x84),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  auto stepped = PrepareShaderSource(scaled, options);
+  Check(stepped.calls.size() == 1 && stepped.calls.front().table &&
+            stepped.calls.front().table->steps.size() == 1,
+        "scaled table index lost its step");
+  (void)RefreshShaderSource(stepped, runtime);
+  Check(stepped.calls.front().table->records == 1 && stepped.calls.front().table->functions.size() == 1 &&
+            (stepped.calls.front().table->functions.front() & 0xffffffffu) == static_cast<uint32_t>(base) + 80u * 4u,
+        "scaled table index reached records its step skips");
+  // The same from a VGPR: a wave takes the lanes with one record at a time, n * 2 + 1 here.
+  const uint32_t vector[] = {EncodeVop2(0x1a, 1, 129, 0), EncodeVop2(0x25, 1, 129, 1),
+      EncodeVop1(0x02, 4, 257), EncodeSop2(0x1e, 4, 4, 0x84),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  auto lanes = PrepareShaderSource(vector, options);
+  Check(lanes.calls.size() == 1 && lanes.calls.front().table &&
+            lanes.calls.front().table->steps.size() == 1 && lanes.calls.front().preserved_vectors.none(),
+        "table index scaled in a VGPR lost its step");
+  (void)RefreshShaderSource(lanes, runtime);
+  Check(lanes.calls.front().table->records == 2 && lanes.calls.front().table->functions.size() == 2,
+        "table index scaled in a VGPR reached records its step skips");
+}
+
+void TestTableCallGroups() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0080000ull;
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+  } memory;
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address + out.size_bytes() > base + m.words.size() * 4u) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  // Eight records {function, data}, each with its own leaf: more than one program holds.
+  for (uint32_t i = 0; i < 8u; ++i) {
+    memory.words[64u + i * 4u] = EncodeSMovB32(3, 255);
+    memory.words[65u + i * 4u] = i;
+    memory.words[66u + i * 4u] = EncodeSop1(0x21, 125, 14);
+    memory.words[i * 4u]       = static_cast<uint32_t>(base) + (64u + i * 4u) * 4u;
+    memory.words[i * 4u + 1u]  = static_cast<uint32_t>(base >> 32u);
+  }
+  FakeGuestMemory fake(read, &memory);
+  std::array<uint32_t, 4> user_data{static_cast<uint32_t>(base),
+                                    static_cast<uint32_t>(base >> 32u) | 16u << 16u, 8u, 3u << 28u};
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory, .read_specialization_memory = read};
+  // The call, then a buffer store of s3 by every lane.
+  const uint32_t caller[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x1e, 4, 4, 0x84),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeVop1(0x01, 1, 3),
+      0xe0700000u, 0x80000100u, EncodeSopp(0x01)};
+  size_t linked = 0;
+  std::shared_ptr<CallGroups> groups;
+  for (uint32_t group = 0; group < 2u; ++group) {
+    ShaderComputeInputInfo compute{};
+    compute.call_group = group;
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    options.user_data = user_data;
+    options.input_info.compute = &compute;
+    auto source = PrepareShaderSource(caller, options);
+    Check(source.groups != nullptr && source.group == group, "a table call was not split in programs");
+    if (group != 0) source.groups = groups;
+    const auto& decoded = RefreshShaderSource(source, runtime);
+    groups = source.groups;
+    Check(source.named_groups.to_ulong() == 3u && decoded.lane_group.enabled && decoded.lane_group.first == (group == 0),
+          "a program of a split table call lost its place");
+    linked += source.calls.front().table->functions.size();
+    const auto program = TranslateProgram(decoded, options).program;
+    uint32_t stores = 0, masked = 0;
+    for (const auto* block: program.blocks) {
+      for (const auto& inst: *block) {
+        if (inst.GetOpcode() != IR::ValueOpcode::StoreBufferU32) continue;
+        ++stores;
+        const auto* lanes = inst.Arg(5).Resolve().TryInstruction();
+        const auto* own = lanes != nullptr && lanes->GetOpcode() == IR::ValueOpcode::LogicalAnd
+                              ? lanes->Arg(1).Resolve().TryInstruction() : nullptr;
+        masked += own != nullptr && own->GetOpcode() == IR::ValueOpcode::IEqual32 ? 1u : 0u;
+      }
+    }
+    // Only the first program writes for lanes that make no call.
+    Check(stores == 1u && masked == group, "a program of a split table call stores for another's lanes");
+  }
+  Check(groups->functions.size() == 8u && linked == 8u, "split table call lost or repeated a function");
+}
+
 void TestMemoryFedScalarLeafCall() {
   using namespace ShaderRecompiler;
   constexpr uint64_t base = 0xfe0040000ull;
@@ -7467,17 +7630,20 @@ void TestMemoryFedScalarLeafCall() {
   const auto options = MakeCompileOptions(ShaderType::Compute);
   const uint32_t gpu_callable[] = {EncodeVop1(0x02, 4, 256),
       EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  // A target read from a buffer the SRT describes is a table call (TestTableSelectedLeafCalls).
   const auto skipped = PrepareShaderSource(gpu_callable, options);
-  Check(skipped.unsupported_call_pc == 12u && skipped.calls.empty(),
-        "GPU-buffer callable did not report its unsupported call site");
+  Check(skipped.unsupported_call_pc == UINT32_MAX && skipped.calls.size() == 1 &&
+            skipped.calls.front().table,
+        "GPU-buffer callable was not taken as a table call");
   // The table index s20 is loop-carried, so two definitions reach the call.
   const uint32_t loop_callable[] = {EncodeSmem0(0x08, 20, 0), 0xfa000000u,
       EncodeSmem0(0x09, 14, 0), 20u << 25u, EncodeSop1(0x21, 14, 14),
       EncodeSmem0(0x08, 20, 0), 20u << 25u, EncodeSopc(0x07, 20, 128),
       EncodeSopp(0x05, 0xfff9u), EncodeSopp(0x01)};
   const auto loop_skipped = PrepareShaderSource(loop_callable, options);
-  Check(loop_skipped.unsupported_call_pc == 16u && loop_skipped.calls.empty(),
-        "loop-selected GPU-buffer callable did not report its unsupported call site");
+  Check(loop_skipped.unsupported_call_pc == UINT32_MAX && loop_skipped.calls.size() == 1 &&
+            loop_skipped.calls.front().table && loop_skipped.calls.front().table->record_bytes == 0,
+        "loop-selected GPU-buffer callable was not taken as a table call with an unknown record size");
   auto source = PrepareShaderSource(shader, options);
   Check(source.calls.size() == 1 && source.decoded.has_swap_pc &&
             source.decoded.instructions[source.calls.front().instruction].branch_target == UINT32_MAX,
@@ -13805,6 +13971,8 @@ int main() {
   TestNewShaderRecompilerSetpcLongBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestTableSelectedLeafCalls();
+  TestTableCallGroups();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();

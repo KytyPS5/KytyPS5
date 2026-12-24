@@ -88,6 +88,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <bit>
 #include <chrono>
 #include <cinttypes>
@@ -110,6 +111,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <xxhash.h>
@@ -1613,6 +1615,7 @@ struct GraphicsCase {
   u32 width = 1;
   std::vector<u32> object_ids;
   std::vector<u32> gds_initial;
+  u32 wave_size = 64;
 };
 
 struct CompiledShader {
@@ -2142,6 +2145,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
 
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Pixel;
+  options.wave_size = pixel_info.wave_size = test.wave_size;
   options.profile = &Maintenance8Profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -13716,6 +13720,233 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Each lane calls the function its record of a table names, in a loop that takes the lanes of one
+  // record at a time. The functions read their record's data, mask and restore EXEC, loop on it and
+  // overwrite the caller's scratch registers. Asynchronous programs and those built on demand
+  // (KYTY_ASYNC_PIPELINES) take several dispatches to have every lane's.
+  void CheckTableCalls() {
+    constexpr const char* name = "TableCalls";
+    constexpr uintptr_t base = 0x0000000205400000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 records = 8;
+    constexpr auto table = base + 0x100;
+    constexpr auto output = base + 0x8000;
+    constexpr auto arguments = base + 0x40;
+    // Lanes of several workgroups wait for one function.
+    constexpr std::array<u32, 3> groups{4, 2, 1};
+    constexpr u32 lanes = 64 * groups[0] * groups[1];
+    const auto function = [](u32 record) { return base + 0x1000 + record * 0x100; };
+    // The words record 2 reads with one base lie on both sides of a caching page boundary.
+    const auto data = [](u32 record) { return base + 0x3d00 + record * 0x140; };
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "call fixture allocation failed");
+    void* mapped = reinterpret_cast<void*>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void*>(base),
+        "call fixture mapping failed");
+    std::memset(mapped, 0, size);
+
+    const auto value = [](u32 record, u32 word) { return float(record * 100 + word); };
+    const auto texel = [](u32 record) { return float(record * 1000 + 7); };
+    for (u32 record = 0; record < records; ++record) {
+      std::array<u32, 0x90 / 4> words{};
+      for (u32 word = 0; word < words.size(); ++word) words[word] = std::bit_cast<u32>(value(record, word));
+      // A texture of one texel for each record.
+      const uint64_t image = base + 0x9000 + record * 0x100;
+      const auto color = texel(record);
+      LibKernel::Memory::WriteBacking(image, &color, sizeof(color));
+      const std::array<u32, 8> texture{
+          static_cast<u32>(image >> 8u),
+          static_cast<u32>(image >> 40u) | (static_cast<u32>(Prospero::BufferFormat::k32Float) << 20u), 0u,
+          DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+              (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+          0u, 0x00700000u, 0u, 0u};
+      std::copy(texture.begin(), texture.end(), words.begin() + 0x60 / 4);
+      const uint64_t next = data(record) + 0x20;
+      std::memcpy(&words[0x40 / 4], &next, sizeof(next));
+      words[0x50 / 4] = 8 * record; // Lanes below it take the other side of a branch.
+      LibKernel::Memory::WriteBacking(data(record), words.data(), sizeof(words));
+      const std::array<uint64_t, 2> entry{function(record), data(record)};
+      LibKernel::Memory::WriteBacking(table + record * sizeof(entry), entry.data(), sizeof(entry));
+      std::vector<u32> code;
+      switch (record == records - 1 ? 4 : record % 4) {
+      case 4: // v6 = data[4] plus the number of the wave's first lane that calls it.
+        code = {EncodeSmem0(0x00, 20, 8), EncodeSmem1(0x10, 125), EncodeSopp(0x0c, 0),
+                EncodeVop1(0x02, 30, Vgpr(0)), EncodeVop1(0x06, 6, 30), EncodeVop2(0x03, 6, 20, 6)};
+        break;
+      case 0: // v6 = lane * data[4] + data[11] + data[33].
+        code = {EncodeSmem0(0x03, 20, 8), EncodeSmem1(0x10, 125), EncodeSmem0(0x01, 28, 8),
+                EncodeSmem1(0x80, 125), EncodeSopp(0x0c, 0), EncodeVop2(0x08, 4, 20, 2),
+                EncodeVop2(0x03, 6, 27, 4), EncodeVop2(0x03, 6, 29, 6)};
+        break;
+      case 1: // v6 = (lane < data[20] ? data[4] : lane) + the texel of the texture at data[24].
+        code = {EncodeSmem0(0x00, 20, 8), EncodeSmem1(0x50, 125), EncodeSmem0(0x00, 21, 8),
+                EncodeSmem1(0x10, 125), EncodeSmem0(0x03, 36, 8), EncodeSmem1(0x60, 125),
+                EncodeSopp(0x0c, 0), EncodeVop1(0x01, 9, InlineU32(0)), EncodeVop1(0x01, 10, InlineU32(0)),
+                EncodeMimg0(0x00, 0x1), EncodeMimg1(8, 9, 36 / 4), EncodeSopp(0x0c, 0),
+                EncodeVopc(0xc4, 20, 0),
+                EncodeSop1(0x24, 22, 106), EncodeVop1(0x01, 6, 21),
+                EncodeSop2(0x15, 126, 22, 126), EncodeVop1(0x01, 6, Vgpr(2)),
+                EncodeSop1(0x04, 126, 22), EncodeVop2(0x03, 6, Vgpr(8), 6)};
+        break;
+      case 2: { // v6 = data[4] added (lane / 8 % 4 + 1) times.
+        code = {EncodeSmem0(0x00, 20, 8), EncodeSmem1(0x10, 125), EncodeSopp(0x0c, 0),
+                EncodeSop1(0x04, 24, 126), EncodeVop2(0x16, 8, InlineU32(3), 0),
+                EncodeVop2(0x1b, 8, InlineU32(3), 8), EncodeVop2(0x25, 8, InlineU32(1), 8),
+                EncodeVop1(0x01, 6, InlineU32(0))};
+        const auto loop = code.size();
+        code.insert(code.end(), {EncodeVop2(0x03, 6, 20, 6), EncodeVop2(0x25, 8, 193, 8),
+                                 EncodeVopc(0xc5, InlineU32(0), 8), EncodeSop2(0x0f, 126, 126, 106)});
+        code.push_back(EncodeSopp(0x09, static_cast<u32>(loop - code.size() - 1u)));
+        code.push_back(EncodeSop1(0x04, 126, 24));
+        break;
+      }
+      default: { // v6 = data[10], through a pointer, plus lane / 8 % 4 read one value at a time.
+        code = {EncodeSmem0(0x01, 24, 8), EncodeSmem1(0x40, 125), EncodeSopp(0x0c, 0),
+                EncodeSmem0(0x00, 26, 12), EncodeSmem1(0x08, 125), EncodeSopp(0x0c, 0),
+                EncodeVop1(0x01, 6, 26), EncodeSop1(0x04, 28, 126), EncodeVop2(0x16, 8, InlineU32(3), 0),
+                EncodeVop2(0x1b, 8, InlineU32(3), 8), EncodeVop1(0x06, 8, Vgpr(8))};
+        const auto loop = code.size();
+        code.insert(code.end(), {EncodeVop1(0x02, 30, Vgpr(8)), EncodeVopc(0xc2, 30, 8),
+                                 EncodeSop1(0x24, 22, 106), EncodeVop2(0x03, 6, 30, 6),
+                                 EncodeSop2(0x15, 126, 22, 126)});
+        code.push_back(EncodeSopp(0x09, static_cast<u32>(loop - code.size() - 1u)));
+        code.push_back(EncodeSop1(0x04, 126, 28));
+        break;
+      }
+      }
+      code.push_back(EncodeSop1(0x20, 0, 14));
+      Require(name, "function size", code.size() <= 64, "a function overlaps the next");
+      LibKernel::Memory::WriteBacking(function(record), code.data(), code.size() * sizeof(u32));
+    }
+
+    // Of a dispatch with more workgroups than the queues of lanes have room for, the last ones: the
+    // lanes before the first of those write past the output.
+    constexpr std::array<u32, 3> many_groups{65535, 2, 1};
+    constexpr u32 first_group = 1u << 16u; // Workgroup (0, 1, 0), below.
+    const auto make_caller = [&](u32 row, u32 first) {
+      std::vector<u32> caller{
+        EncodeVop2(0x1b, 1, InlineU32(records - 1), 0),
+        // v0 becomes the number of the lane in the dispatch.
+        EncodeSop2(0x1e, 13, 13, InlineU32(row)), EncodeSop2(0x00, 12, 12, 13),
+        EncodeSop2(0x01, 12, 12, 255), first,
+        EncodeSop2(0x1e, 12, 12, InlineU32(6)), EncodeVop2(0x25, 0, 12, 0),
+        EncodeSop1(0x04, 32, 126),
+        EncodeVop1(0x06, 2, Vgpr(0)), EncodeVop1(0x01, 6, InlineU32(0)),
+        EncodeVop1(0x01, 3, InlineU32(1))};
+      const auto loop = caller.size();
+      caller.insert(caller.end(), {
+        EncodeVop1(0x02, 106, Vgpr(1)), EncodeSop1(0x04, 12, 126), EncodeVopc(0xd2, 106, 1),
+        EncodeVop1(0x01, 3, InlineU32(0)), EncodeSop2(0x1e, 106, 106, InlineU32(4)),
+        EncodeSmem0(0x0a, 14, 4), EncodeSmem1(0, 106), EncodeSopp(0x0c, 0), EncodeSop1(0x21, 14, 14),
+        EncodeSop1(0x04, 126, 12), EncodeVopc(0xd5, InlineU32(0), 3)});
+      caller.push_back(EncodeSopp(0x09, static_cast<u32>(loop - caller.size() - 1u)));
+      // An offset past 32 bits would come back into the output.
+      caller.insert(caller.end(), {EncodeSop1(0x04, 126, 32), EncodeVop2(0x13, 7, 255, 0), 1u << 28u,
+                                   EncodeVop2(0x1a, 7, InlineU32(2), 7),
+                                   EncodeMubuf0(0x1c), EncodeMubuf1(6, 0, 7)});
+      AppendEnd(&caller);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(caller.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(caller.size() * sizeof(u32))});
+      return caller;
+    };
+    const auto caller = make_caller(std::countr_zero(groups[0]), 0);
+    const auto many_caller = make_caller(16, first_group);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto& cache = context.GetBufferCache();
+      auto& shaders = processor.GetShCtx();
+      ShaderBufferResource out{}, calls{};
+      out.UpdateAddress48(output);
+      out.fields[2] = lanes * sizeof(float);
+      out.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (3u << 28u);
+      calls.UpdateAddress48(table);
+      calls.fields[1] |= 16u << 16u;
+      calls.fields[2] = records;
+      calls.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      std::array<u32, 12> user_data{};
+      std::copy_n(out.fields, 4, user_data.begin());
+      std::copy_n(calls.fields, 4, user_data.begin() + 8);
+      // Pages the first dispatch would find without a buffer read as zero.
+      (void)cache.ObtainBuffer(base, size, false, false);
+      struct Variant {
+        u32 wave_size;
+        bool indirect, many;
+      };
+      for (const auto& [wave_size, indirect, many] :
+           {Variant{32, false, false}, {64, false, false}, {64, true, false}, {64, false, true}, {64, true, true}}) {
+        const auto& count = many ? many_groups : groups;
+        LibKernel::Memory::WriteBacking(arguments, count.data(), sizeof(count));
+        Require(name, "arguments", context.InvalidateMemory(arguments, sizeof(count)), "arguments escaped mapped memory");
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>((many ? many_caller : caller).data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = static_cast<uint8_t>(wave_size), .user_sgpr = 12,
+                             .tgid_x_en = true, .tgid_y_en = true});
+        for (u32 i = 0; i < user_data.size(); ++i) shaders.SetCsUserSgpr(i, user_data[i]);
+        const auto expected = [&](u32 lane) {
+          const auto record = lane % records;
+          const auto steps  = lane / 8 % 4;
+          if (record == records - 1) return value(record, 4) + float(lane / wave_size * wave_size + record);
+          switch (record % 4) {
+          case 0: return float(lane) * value(record, 4) + value(record, 11) + value(record, 33);
+          case 1: return (lane < 8 * record ? value(record, 4) : float(lane)) + texel(record);
+          case 2: return value(record, 4) * float(steps + 1);
+          default: return value(record, 10) + float(steps);
+          }
+        };
+        std::array<float, lanes> actual{};
+        u32 wrong = 0;
+        for (u32 dispatch = 0; dispatch < 400; ++dispatch) {
+          Require(name, "reset output", context.InvalidateMemory(output, sizeof(actual)),
+                  "output escaped mapped memory");
+          actual.fill(-1.0f);
+          LibKernel::Memory::WriteBacking(output, actual.data(), sizeof(actual));
+          const u32 mode = 0x41u | (wave_size == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u);
+          if (indirect) processor.DispatchIndirect(arguments, mode);
+          else processor.DispatchDirect(count[0], count[1], count[2], mode);
+          cache.ReadMemory(output, sizeof(actual));
+          Require(name, "read output", LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
+                  "output was not readable");
+          wrong = 0;
+          for (u32 lane = 0; lane < actual.size(); ++lane) {
+            // A lane whose program is not there yet writes nothing.
+            if (actual[lane] == -1.0f) ++wrong;
+            else
+              Require(name, "called function", actual[lane] == expected(lane),
+                      "wave" + std::to_string(wave_size) + " lane" + std::to_string(lane) + " actual=" +
+                          std::to_string(actual[lane]) + " expected=" + std::to_string(expected(lane)));
+          }
+          if (wrong == 0) {
+            std::printf("[gpu]     %-32s wave%u%s%s: %u dispatches\n", name, wave_size, indirect ? " indirect" : "",
+                        many ? " past the queues" : "", dispatch + 1);
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        Require(name, "every lane", wrong == 0, std::to_string(wrong) + " lanes never had their call");
+      }
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "call fixture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // An empty binding is a null descriptor, so loads and stores without shader checks touch no memory.
   void CheckNullStorageBufferDescriptor() {
     constexpr const char *name = "NullStorageBufferDescriptor";
@@ -13967,6 +14198,119 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Pages the CPU read once are copied back at the next signal: its later reads take what the GPU
+  // wrote before the signal without a submission, and never less than its last write.
+  void CheckReadPageWriteBack() {
+    constexpr const char *name = "ReadPageWriteBack";
+    constexpr uintptr_t base = 0x0000000204600000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr auto words = base + 0x1010u;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "write-back allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "write-back mapping failed");
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &gpu = context.GetGpu();
+    auto &cache = context.GetBufferCache();
+    auto &scheduler = context.GetCommandScheduler();
+    std::optional<CommandProcessor> processor;
+    const auto write = [&](u32 value) {
+      auto [buffer, offset] = cache.ObtainBuffer(words, 16, true);
+      buffer->Fill(offset, 16, value);
+    };
+    gpu.SendCommandSync([&] {
+      processor.emplace(context, 0);
+      processor->BufferInit();
+      context.MapMemory(base, size);
+      write(1);
+    });
+    const auto *cpu = reinterpret_cast<const volatile u32 *>(words);
+    Require(name, "first read", cpu[0] == 1 && cpu[3] == 1 && cpu[4] == 0, "the first read missed the GPU's write");
+    for (u32 value = 2; value < 40; ++value) {
+      uint64_t tick = 0;
+      const bool again = value % 3 == 0;
+      gpu.SendCommandSync([&] {
+        write(value);
+        Require(name, "started", cache.WriteBackReadPages() == true && !cache.WriteBackReadPages(),
+                "a page the CPU reads was not copied once");
+        scheduler.Flush();
+        if (again) write(value + 100u);
+        tick = scheduler.CurrentTick();
+      });
+      if (again) {
+        // What the GPU wrote before the signal, without what it writes since. Many reads of a page in a
+        // short time read it back.
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        Require(name, "read as of the signal", cpu[0] == value && cpu[3] == value && cpu[4] == (value - 1) / 5 * 5,
+                "value " + std::to_string(value) + " read as " + std::to_string(cpu[0]));
+        gpu.SendCommandSync([&] {
+          Require(name, "still the GPU's", scheduler.CurrentTick() == tick && cache.IsRegionGpuModified(words, 16),
+                  "a read as of a signal read the page back");
+          Require(name, "started again", cache.WriteBackReadPages(), "a page written again was not copied");
+          scheduler.Flush();
+          tick = scheduler.CurrentTick();
+        });
+      }
+      const u32 expected = again ? value + 100u : value;
+      if (value % 5 == 0) {
+        // A CPU write beside the GPU's bytes keeps both.
+        reinterpret_cast<volatile u32 *>(words)[4] = value;
+        Require(name, "write beside", cpu[4] == value, "a CPU write was lost");
+      }
+      Require(name, "read", cpu[0] == expected && cpu[3] == expected,
+              "value " + std::to_string(value) + " read as " + std::to_string(cpu[0]));
+      gpu.SendCommandSync([&] {
+        Require(name, "no submission", scheduler.CurrentTick() == tick,
+                "a read of a copied page submitted commands");
+        // A copy that is there gives the page back at the next signal.
+        Require(name, "ownership", !cache.WriteBackReadPages() && !cache.IsRegionGpuModified(words, 16),
+                "the page stayed the GPU's");
+      });
+    }
+    // Threads that read a page the GPU wrote at once: none takes what was there before while the page
+    // is on its way for another one.
+    constexpr auto shared = base + 0x5010u; // Not copied at a signal.
+    for (u32 value = 1000; value < 1200; ++value) {
+      gpu.SendCommandSync([&] {
+        auto [buffer, offset] = cache.ObtainBuffer(shared, 16, true);
+        buffer->Fill(offset, 16, value);
+        scheduler.Flush();
+      });
+      std::array<u32, 4> read{};
+      std::barrier start(static_cast<std::ptrdiff_t>(read.size()));
+      {
+        std::vector<std::jthread> threads;
+        for (u32 i = 0; i < read.size(); ++i) {
+          threads.emplace_back([&, i] {
+            start.arrive_and_wait();
+            read[i] = reinterpret_cast<const volatile u32 *>(shared)[i];
+          });
+        }
+      }
+      for (const auto word : read)
+        Require(name, "reads at once", word == value,
+                "value " + std::to_string(value) + " read as " + std::to_string(word));
+    }
+    gpu.SendCommandSync([&] {
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+      processor.reset();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "write-back release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckNativeIndirectDispatch() {
     constexpr const char *name = "NativeIndirectDispatch";
     constexpr uintptr_t base = 0x0000000204600000ull;
@@ -13986,6 +14330,8 @@ public:
         DispatchCase{{1, 1, 0}, 0x41u, 0},
         DispatchCase{{3, 1, 1}, 0x41u, 12, true},
         DispatchCase{{8, 1, 1}, 0x61u, 8},
+        DispatchCase{{10, 1, 1}, 0x61u, 10},
+        DispatchCase{{0, 1, 1}, 0x61u, 0},
     };
 
     // Separate DWORD descriptors preserve two owners until the indirect argument
@@ -14147,9 +14493,9 @@ public:
         // The writers' trailing barriers already cover indirect argument reads.
         Require(name, "no argument barrier", RecordedCommandCounter::indirect_barriers == 0,
                 "the indirect dispatch recorded its own argument barrier");
+        Require(name, "asynchronous indirect dispatch", scheduler.CurrentTick() == tick,
+                "indirect arguments caused a host submission or readback");
         if (test.mode == 0x41u) {
-          Require(name, "asynchronous indirect dispatch", scheduler.CurrentTick() == tick,
-                  "workgroup-count arguments caused a host submission or readback");
           if (!test.transfer) {
             const auto merged = BufferCacheTestAccess::PageOwner(cache, args);
             Require(name, "argument/output owner merge",
@@ -21315,6 +21661,12 @@ public:
       cmd.fillBuffer(m_bda_pagetable_buffer.buffer, 0,
                      m_bda_pagetable_buffer.size, 0);
       cmd.fillBuffer(m_fault_buffer.buffer, 0, m_fault_buffer.size, 0);
+      std::array<ShaderRecompiler::Format::IndirectFormat,
+                 ShaderRecompiler::Format::IndirectFormat::Count>
+          formats;
+      for (u32 format = 0; format < formats.size(); format++) {
+        formats[format] = ShaderRecompiler::Format::GetIndirectFormat(format);
+      }
       std::array<vk::BufferMemoryBarrier, 2> barriers{};
       barriers[0].sType = vk::StructureType::eBufferMemoryBarrier;
       barriers[0].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -21332,6 +21684,15 @@ public:
       cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                           vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
                           1, barriers.data(), 0, nullptr);
+      cmd.updateBuffer(m_bda_pagetable_buffer.buffer,
+                       BufferCache::BDA_FORMATS_OFFSET, sizeof(formats),
+                       formats.data());
+      const std::array missing{m_missing_pages.device_address,
+                               m_missing_pages.device_address + BufferCache::CACHING_PAGESIZE};
+      cmd.updateBuffer(m_bda_pagetable_buffer.buffer, BufferCache::BDA_MISSING_OFFSET,
+                       sizeof(missing), missing.data());
+      // A mapping can replace pages of an earlier one: writes of one entry would need a barrier.
+      std::map<uint64_t, vk::DeviceAddress> entries;
       for (const auto &[guest_base, backing] : test.bda_mappings) {
         const auto page_offset = guest_base &
                                  (BufferCache::CACHING_PAGESIZE - 1);
@@ -21345,12 +21706,13 @@ public:
         auto address = buffer.device_address + backing - page_offset;
         auto page = BufferCache::PageIndex(guest_base);
         for (uint64_t mapped = 0; mapped < pages; mapped++) {
-          cmd.updateBuffer(m_bda_pagetable_buffer.buffer,
-                           (page + mapped) * sizeof(vk::DeviceAddress),
-                           sizeof(address), &address);
+          entries[page + mapped] = address;
           address += BufferCache::CACHING_PAGESIZE;
         }
       }
+      for (const auto &[page, address] : entries)
+        cmd.updateBuffer(m_bda_pagetable_buffer.buffer, page * sizeof(vk::DeviceAddress),
+                         sizeof(address), &address);
       barriers[0].dstAccessMask = vk::AccessFlagBits::eShaderRead;
       cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                           vk::PipelineStageFlagBits::eComputeShader, {}, 0,
@@ -25345,6 +25707,7 @@ private:
     if (m_device != nullptr) {
       RequireVulkanSuccess(m_device.waitIdle(), "vkDeviceWaitIdle");
       DestroyBuffer(&m_fault_buffer);
+      DestroyBuffer(&m_missing_pages);
       DestroyBuffer(&m_bda_pagetable_buffer);
       if (m_runtime_context.allocator != nullptr) {
         m_renderer.reset();
@@ -25572,6 +25935,9 @@ private:
         CreateDeviceBuffer(shader_name, BufferCache::BDA_PAGETABLE_SIZE, usage);
     m_fault_buffer = CreateDeviceBuffer(
         shader_name, BufferCache::CACHING_NUMPAGES / 8, usage | vk::BufferUsageFlagBits::eTransferSrc);
+    std::vector<u32> missing(2 * BufferCache::CACHING_PAGESIZE / sizeof(u32));
+    std::fill(missing.begin() + missing.size() / 2, missing.end(), ~0u);
+    m_missing_pages = CreateStorageBuffer(shader_name, missing, missing.size(), true);
   }
 
   Buffer CreateHostBuffer(const char *shader_name, vk::DeviceSize size,
@@ -25649,6 +26015,7 @@ private:
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
+  Buffer m_missing_pages; // BufferCache::BDA_MISSING_OFFSET
   GraphicContext m_runtime_context{};
   std::unique_ptr<RenderContext> m_renderer;
 };
@@ -30374,12 +30741,14 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
 
   std::vector<u32> code;
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 7);
+  AppendVMovU32(&code, 31, 8);
+  AppendBufferLoadDword(&code, 12, 31); // No constant, which would fold the minimum.
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
   AppendStoreVgpr(&code, 10, 0);
   AppendVMovLiteral(&code, 10, 0xa1b2c3d4u);
-  AppendVMovU32(&code, 12, 64);
+  AppendVMovU32(&code, 31, 12);
+  AppendBufferLoadDword(&code, 12, 31);
   code.push_back(0x261418f9u);
   code.push_back(0x0686149fu);
   AppendStoreVgpr(&code, 10, 1);
@@ -30388,8 +30757,9 @@ TestCase Vop2SdwaMinU32PreservesWordDestination() {
   TestCase test;
   test.name = "Vop2SdwaMinU32PreservesWordDestination";
   test.code = code;
-  test.expected = {0xa1b20007u, 0xa1b2001fu};
-  test.opcodes = {O::V_MOV_B32, O::V_MIN_U32, O::BUFFER_STORE_DWORD,
+  test.initial = {0, 0, 7, 64};
+  test.expected = {0xa1b20007u, 0xa1b2001fu, 7, 64};
+  test.opcodes = {O::V_MOV_B32, O::V_MIN_U32, O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD,
                   O::S_ENDPGM};
   test.required_spirv = {" UMin ", "OpSelect"};
   return test;
@@ -38231,9 +38601,7 @@ TestCase BufferLoadGpuSelectedDescriptors(u32 wave, ShaderOpcode load) {
   test.compute_info.wave_size = wave;
   test.has_compute_info = true;
   test.required_spirv = {"PhysicalStorageBuffer", "OpLoopMerge"};
-  if (!typed) test.required_spirv.push_back(formatted ? "OpSwitch" : "Volatile");
-  if (!formatted || typed) test.forbidden_spirv = {"convert_indirect_buffer_format",
-                                                  "indirect_buffer_format_geometry"};
+  if (!formatted) test.required_spirv.push_back("Volatile");
   test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_LSHLREV_B32,
                   O::BUFFER_LOAD_DWORD, O::V_READFIRSTLANE_B32, O::S_LSHL_B32,
                   O::S_BUFFER_LOAD_DWORDX8, load,
@@ -38297,7 +38665,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
           ++profile.uses;
         }
       std::map<u32, std::string> functions;
-      u32 function = 0, bda = 0, inline_reads = 0;
+      u32 function = 0, bda = 0, range = 0, inline_reads = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
@@ -38305,6 +38673,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
           const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
           if (name.starts_with("load_indirect_buffer_")) functions.emplace(words[1], name);
           if (name == "get_bda_pointer") bda = words[1];
+          if (name == "get_bda_range") range = words[1];
         }
         if (opcode == spv::OpFunction) {
           function = words[2];
@@ -38312,7 +38681,7 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
         }
         if (opcode == spv::OpFunctionCall) {
           if (functions.contains(words[3])) ++profiles[functions.at(words[3])].calls;
-          if (words[3] == bda) {
+          if (words[3] == bda || words[3] == range) {
             if (functions.contains(function)) ++profiles[functions.at(function)].reads;
             else ++inline_reads;
           }
@@ -38324,8 +38693,8 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
       for (const auto &[name, profile] : profiles)
         Require(test.name, name.c_str(), profile.uses != 0u && profile.definitions == 1u &&
                     profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u) &&
-                    profile.reads == profile.components,
-                "indirect load helpers duplicated definitions, calls or component reads");
+                    profile.reads == 1u,
+                "indirect load helpers duplicated definitions, calls or page lookups");
       auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
       vulkan.Dispatch(test, compiled, buffer);
       CompareWords(test, "shared indirect loads, lane addressing, EXEC and bounds", test.expected,
@@ -40935,6 +41304,40 @@ TestCase GlobalLoadRecordsUnbackedPage() {
   const auto address = test.bda_mappings.front().guest_base + 4;
   test.faults = {address, {1u << (BufferCache::PageIndex(address) & 31u)}};
   test.bda_mappings.front().guest_base += BufferCache::CACHING_PAGESIZE;
+  return test;
+}
+
+// Loads that share their page lookups, of which the last page has no buffer: the others keep theirs.
+TestCase ScalarLoadsKeepBackedPage() {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 words = BufferCache::CACHING_PAGESIZE / sizeof(u32);
+  std::vector<u32> code;
+  AppendVMovU32(&code, 5, 0);
+  code.insert(code.end(), {EncodeMubuf0(0x0c, 16), EncodeMubuf1(4, 0, 5), EncodeSopp(0x0c, 0),
+                           EncodeVop1(0x02, 0, Vgpr(4))}); // An address only the GPU knows.
+  AppendSMovLiteral(&code, 1, static_cast<u32>(GuestBase >> 32u));
+  code.insert(code.end(), {EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeSopp(0x0c, 0)});
+  for (u32 i = 0; i < 4; ++i) {
+    code.push_back(EncodeVop1(0x01, i, 4 + i));
+    AppendStoreVgpr(&code, i, i);
+  }
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ScalarLoadsKeepBackedPage";
+  test.code = std::move(code);
+  test.initial.assign(words, 0xfeedfaceu);
+  test.initial[4] = static_cast<u32>(GuestBase + BufferCache::CACHING_PAGESIZE - 8);
+  test.initial[words - 2] = 0x11111111u;
+  test.initial[words - 1] = 0x22222222u;
+  test.expected = {0x11111111u, 0x22222222u, 0u, 0u};
+  test.bda_mappings = {{GuestBase, 0}};
+  const auto missing = GuestBase + BufferCache::CACHING_PAGESIZE;
+  test.faults = {missing, {1u << (BufferCache::PageIndex(missing) & 31u)}};
+  test.opcodes = {O::S_MOV_B32,        O::V_MOV_B32,           O::BUFFER_LOAD_DWORD,
+                  O::S_WAITCNT,        O::V_READFIRSTLANE_B32, O::S_LOAD_DWORDX4,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   return test;
 }
 
@@ -45364,56 +45767,30 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
       if (count == 8u) {
         std::set<u32> nonuniform;
         std::vector<u32> stores;
-        u32 bda_function = 0, conversion_function = 0, geometry_function = 0, function = 0;
-        u32 bda_calls = 0, conversion_calls = 0, conversion_definitions = 0;
-        u32 geometry_calls = 0, geometry_definitions = 0, geometry_switches = 0;
-        bool geometry_pure = true, geometry_cases = true;
+        u32 bda_function = 0, bda_range = 0, load_function = 0;
+        u32 bda_calls = 0, load_calls = 0, load_definitions = 0;
         for (size_t offset = 5; offset < compiled.spirv.size();) {
           const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
           const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
           if (opcode == spv::OpName) {
             const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
             if (name == "get_bda_pointer") bda_function = words[1];
-            if (name == "convert_indirect_buffer_format") conversion_function = words[1];
-            if (name == "indirect_buffer_format_geometry") geometry_function = words[1];
+            if (name == "get_bda_range") bda_range = words[1];
+            if (name == "load_indirect_buffer_32x1_formatted") load_function = words[1];
           }
           if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
             nonuniform.insert(words[1]);
           if (opcode == spv::OpStore) stores.push_back(words[1]);
-          if (opcode == spv::OpFunction) {
-            function = words[2];
-            conversion_definitions += function == conversion_function;
-            geometry_definitions += function == geometry_function;
-          }
-          if (function == geometry_function && function != 0u) {
-            geometry_pure &= opcode != spv::OpLoad && opcode != spv::OpStore &&
-                             opcode != spv::OpFunctionCall;
-            if (opcode == spv::OpSwitch) {
-              ++geometry_switches;
-              constexpr u32 formats = u32(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
-              geometry_cases &= words.size() == 3u + 2u * formats;
-              if (words.size() == 3u + 2u * formats) {
-                geometry_cases &= words[2] == words[4]; // Invalid formats use format zero.
-                for (u32 format = 0; format < formats; ++format)
-                  geometry_cases &= words[3u + 2u * format] == format;
-              }
-            }
-          }
+          if (opcode == spv::OpFunction) load_definitions += words[2] == load_function;
           if (opcode == spv::OpFunctionCall) {
-            if (words[3] == bda_function) ++bda_calls;
-            if (words[3] == conversion_function) ++conversion_calls;
-            if (words[3] == geometry_function) ++geometry_calls;
+            if (words[3] == bda_function || words[3] == bda_range) ++bda_calls;
+            if (words[3] == load_function) ++load_calls;
           }
-          if (opcode == spv::OpFunctionEnd) function = 0;
           offset += words.size();
         }
-        Require(test.name, "one shared formatted conversion",
-                conversion_definitions == 1u && conversion_calls == 1u,
-                "formatted loads must call one conversion function across virtual halves");
-        Require(test.name, "one shared pure format geometry",
-                geometry_definitions == 1u && geometry_calls == conversion_calls &&
-                    geometry_switches == 1u && geometry_cases && geometry_pure,
-                "format geometry duplicated, lost a format/default or acquired memory accesses");
+        Require(test.name, "one shared formatted load",
+                load_definitions == 1u && load_calls == (wave > vulkan.SubgroupSize() ? 2u : 1u),
+                "formatted loads must call one function, once per virtual half");
         Require(test.name, "one shared indirect store per virtual half",
                 std::ranges::count_if(stores, [&](u32 pointer) { return nonuniform.contains(pointer); }) ==
                     (wave > vulkan.SubgroupSize() ? 2 : 1),
@@ -45529,8 +45906,7 @@ void CheckBoundedRecordBufferAccess(VulkanHarness &vulkan) {
       }
       if (count == 2u || count == 3u) {
         test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
-        test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "convert_indirect_buffer_format",
-                               "indirect_buffer_format_geometry"};
+        test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "load_indirect_buffer_"};
       } else if (count == 6u) test.required_spirv = {"OpSwitch"};
       auto compiled = CompileCase(test, vulkan.SubgroupSize());
       Require(test.name, "mixed native aliases", count != 6u ||
@@ -45659,19 +46035,20 @@ void CheckGpuSelectedRecordBufferAccess(VulkanHarness &vulkan) {
       // Compile against poison selectors. A separate GPU dispatch writes the actual keys.
       auto compiled = CompileCase(test, vulkan.SubgroupSize());
       if (table_bytes == 0u)
-        test.forbidden_spirv = {"convert_indirect_buffer_format", "load_indirect_buffer_",
-                               "indirect_buffer_format_geometry"};
+        test.forbidden_spirv = {"load_indirect_buffer_"};
       else
-        test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
+        test.required_spirv = {"get_bda_pointer", "load_indirect_buffer_"};
       CheckSpirvEmission(test, compiled.spirv);
-      u32 bda_function = 0, bda_calls = 0;
+      std::vector<u32> bda_functions;
+      u32 bda_calls = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-        if (opcode == spv::OpName &&
-            std::string_view(reinterpret_cast<const char *>(words.data() + 2)) == "get_bda_pointer")
-          bda_function = words[1];
-        if (opcode == spv::OpFunctionCall && words[3] == bda_function) ++bda_calls;
+        if (opcode == spv::OpName) {
+          const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
+          if (name == "get_bda_pointer" || name == "get_bda_range") bda_functions.push_back(words[1]);
+        }
+        if (opcode == spv::OpFunctionCall && std::ranges::find(bda_functions, words[3]) != bda_functions.end()) ++bda_calls;
         offset += words.size();
       }
       Require(test.name, "empty descriptor table specialization", (bda_calls == 0u) == (table_bytes == 0u),
@@ -45836,7 +46213,7 @@ void CheckGuardedWaterfallBufferRecords(VulkanHarness &vulkan) {
     if (outer_loop) test.decoded_counts.insert(test.decoded_counts.end(),
         {{"V_CMPX_EQ_U32", 2u}, {"S_CBRANCH_SCC1", 2u}});
     test.required_spirv = {"OpLoopMerge", "OpGroupNonUniformShuffle", "Volatile"};
-    test.forbidden_spirv = {"load_indirect_buffer_", "indirect_buffer_format_geometry"};
+    test.forbidden_spirv = {"load_indirect_buffer_"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
     for (const auto &descriptor : compiled.resources.buffers) {
       ShaderBufferResource resource{};
@@ -45969,7 +46346,7 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
     AppendEnd(&code);
     test.decoded_counts = {{"V_LSHLREV_B32", wide ? 1u : 2u},
         {wide ? "BUFFER_STORE_FORMAT_XYZW" : "BUFFER_STORE_FORMAT_X", 1u}};
-    test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
+    test.required_spirv = {"get_bda_pointer"};
     if (!wide) test.required_spirv.push_back("StorageBufferArrayNonUniformIndexing");
     test.forbidden_spirv = {"OpAtomicCompareExchange"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
@@ -50295,6 +50672,181 @@ GraphicsCase GraphicsDsOrderedCountSkipsHelperLanes() {
   return test;
 }
 
+GraphicsCase GraphicsWave32HelperWaterfallEnds() {
+  using O = ShaderOpcode;
+  constexpr u32 kRoundCap = 64;
+  constexpr u32 kExecHi = 5;
+
+  std::vector<u32> code;
+  AppendVop3(&code, 0x365, 2, 193, InlineU32(0));
+  code.push_back(EncodeSMovB32(127, InlineU32(kExecHi)));
+  code.push_back(EncodeSop1(0x09, 126, 126));
+  code.push_back(EncodeSMovB32(2, 126));
+  code.push_back(EncodeSMovB32(0, InlineU32(0)));
+  const auto loop = code.size();
+  code.push_back(EncodeSop2(0x00, 0, 0, InlineU32(1)));
+  code.push_back(EncodeVop1(0x02, 1, Vgpr(2)));
+  code.push_back(EncodeVopc(0xc2, 1, 2));
+  code.push_back(EncodeSop2(0x14, 126, 126, 106));
+  code.push_back(EncodeSopp(0x04, 2));
+  code.push_back(EncodeSopc(0x0a, 0, InlineU32(kRoundCap)));
+  code.push_back(EncodeSopp(0x05, static_cast<u32>(loop - code.size() - 1u)));
+  code.push_back(EncodeSMovB32(126, 2));
+  code.push_back(EncodeSopc(0x0a, 0, InlineU32(kRoundCap)));
+  code.push_back(EncodeSop2(0x0a, 3, 242, InlineU32(0)));
+  code.push_back(EncodeVop1(0x01, 4, 3));
+  code.push_back(EncodeSopc(0x06, 127, InlineU32(kExecHi)));
+  code.push_back(EncodeSop2(0x0a, 3, 242, InlineU32(0)));
+  code.push_back(EncodeVop1(0x01, 5, 3));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32HelperWaterfallEnds";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = 32;
+  test.expected_pixel = {0, 0, 0, 0, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u};
+  test.opcodes = {O::V_MBCNT_LO_U32_B32, O::S_WQM_B32, O::S_MOV_B32, O::S_ADD_U32,
+                  O::V_READFIRSTLANE_B32, O::V_CMP_EQ_U32, O::S_ANDN2_B32, O::S_CBRANCH_SCC0,
+                  O::S_CMP_LT_U32, O::S_CBRANCH_SCC1, O::S_CSELECT_B32, O::S_CMP_EQ_U32, O::V_MOV_B32, O::EXP,
+                  O::S_ENDPGM};
+  return test;
+}
+
+GraphicsCase GraphicsWave32ExecSccFollowsKeptLanes() {
+  using O = ShaderOpcode;
+
+  // One live lane and three helpers. A result whose bits are all for lanes EXEC does not keep
+  // (helpers and lanes the host does not run) leaves EXEC empty, so SCC is 0, as for
+  // S_CBRANCH_EXECZ. Each check exports 1.0 when SCC is 0: s_not_b32 exec_lo, exec_lo, then
+  // s_orn2_saveexec_b32 with 0 (EXEC = ~EXEC).
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(2, 126));
+  code.push_back(EncodeSop1(0x07, 126, 126));
+  code.push_back(EncodeSop2(0x0a, 3, InlineU32(0), 242));
+  code.push_back(EncodeSMovB32(126, 2));
+  code.push_back(EncodeSop1(0x40, 4, InlineU32(0)));
+  code.push_back(EncodeSop2(0x0a, 5, InlineU32(0), 242));
+  code.push_back(EncodeSMovB32(126, 2));
+  code.push_back(EncodeVop1(0x01, 4, 3));
+  code.push_back(EncodeVop1(0x01, 5, 5));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32ExecSccFollowsKeptLanes";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = 32;
+  test.expected_pixel = {0, 0, 0, 0, 0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u};
+  test.opcodes = {O::S_MOV_B32, O::S_NOT_B32, O::S_CSELECT_B32, O::S_ORN2_SAVEEXEC_B32,
+                  O::V_MOV_B32, O::EXP, O::S_ENDPGM};
+  return test;
+}
+
+GraphicsCase GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter() {
+  using O = ShaderOpcode;
+  constexpr u32 kExecLo = 126;
+  constexpr u32 kSavedExec = 2;
+  constexpr u32 kCheckBit = 3;
+  constexpr u32 kPassedChecks = 4;
+  constexpr u32 kField = 6;
+  constexpr u32 kSixteenZeroBits = 7;
+  constexpr u32 kSixteenOneBits = 8;
+  constexpr u32 kFifthQuadBits = 10;
+  constexpr u32 kAbsentLane = 16;
+  constexpr u32 kAbsentLaneField = 0x00050000u;
+  constexpr u32 kShiftedToAbsentLane = 64;
+  constexpr u32 kShift = 2;
+  constexpr u32 kAllPassed = 0x42fe0000u;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(kSavedExec, kExecLo));
+  AppendSMovLiteral(&code, kField, kAbsentLaneField);
+  AppendSMovLiteral(&code, kSixteenZeroBits, 0xffff0000u);
+  AppendSMovLiteral(&code, kSixteenOneBits, 0x0000ffffu);
+  code.push_back(EncodeSMovB32(kSixteenOneBits + 1, InlineU32(0)));
+  AppendSMovLiteral(&code, kFifthQuadBits, 0x00010000u);
+  code.push_back(EncodeSMovB32(kFifthQuadBits + 1, InlineU32(0)));
+  code.push_back(EncodeSMovB32(kPassedChecks, InlineU32(0)));
+  const std::vector<u32> writers = {
+      EncodeSop2(0x2c, kExecLo, InlineU32(0), InlineU32(kAbsentLane)),
+      EncodeSop2(0x27, kExecLo, InlineU32(kAbsentLane), kField),
+      EncodeSop1(0x0d, kExecLo, kSixteenZeroBits),
+      EncodeSop1(0x10, kExecLo, kSixteenOneBits),
+      EncodeSop2(0x23, kExecLo, InlineU32(kShiftedToAbsentLane), InlineU32(kShift)),
+      EncodeSop1(0x2d, kExecLo, kFifthQuadBits),
+      EncodeSop2(0x29, kExecLo, InlineU32(kAbsentLane), kField),
+  };
+  for (u32 check = 0; check < writers.size(); check++) {
+    code.push_back(writers[check]);
+    code.push_back(EncodeSop2(0x0a, kCheckBit, InlineU32(0), InlineU32(1u << check)));
+    code.push_back(EncodeSMovB32(kExecLo, kSavedExec));
+    code.push_back(EncodeSop2(0x10, kPassedChecks, kPassedChecks, kCheckBit));
+  }
+  code.push_back(EncodeVop1(0x01, 4, kPassedChecks));
+  code.push_back(EncodeVop1(0x06, 4, Vgpr(4)));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = "GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = 32;
+  test.expected_pixel = {0, 0, 0, 0, kAllPassed, kAllPassed, kAllPassed, kAllPassed};
+  test.opcodes = {O::S_MOV_B32, O::S_ABSDIFF_I32, O::S_BFE_U32, O::S_BCNT0_I32_B32,
+                  O::S_BCNT1_I32_B64, O::S_ASHR_I64, O::S_QUADMASK_B64, O::S_BFE_U64,
+                  O::S_CSELECT_B32, O::S_OR_B32, O::V_MOV_B32, O::V_CVT_F32_U32, O::EXP,
+                  O::S_ENDPGM};
+  return test;
+}
+
+GraphicsCase GraphicsExecHiWriteKeepsHelperLanes(u32 wave_size) {
+  using O = ShaderOpcode;
+  constexpr u32 kExecLo = 126;
+  constexpr u32 kExecHi = 127;
+  constexpr u32 kSum = 0x41e00000u; // 28.0f: 7 from each lane of the quad
+
+  // Enables the quad's helper lanes through EXEC_LO (the stored word keeps only the live lane),
+  // writes EXEC_HI, writes 7 to v5, then adds v5 of the four lanes of the quad with quad
+  // permutes. Writing EXEC_HI must not rebuild the per-lane EXEC of lanes 0-31 from the stored
+  // EXEC_LO, which leaves the helpers out.
+  std::vector<u32> code;
+  AppendVMovU32(&code, 5, 0);
+  AppendVMovU32(&code, 6, 0);
+  code.push_back(EncodeSMovB32(kExecLo, InlineU32(15)));
+  code.push_back(EncodeSMovB32(kExecHi, InlineU32(0)));
+  AppendVMovU32(&code, 5, 7);
+  for (u32 lane = 0; lane < 4; lane++) {
+    code.push_back(EncodeVop2(0x25, 6, 250, 6));
+    code.push_back(EncodeVop2Dpp(5, lane * 0x55u));
+  }
+  code.push_back(EncodeVop1(0x06, 4, Vgpr(6)));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+
+  GraphicsCase test;
+  test.name = wave_size == 32 ? "GraphicsWave32ExecHiWriteKeepsHelperLanes"
+                              : "GraphicsWave64ExecHiWriteKeepsHelperLanes";
+  test.fragment_code = std::move(code);
+  CoverOnePixelOfQuad(&test);
+  test.gds_initial.clear();
+  test.wave_size = wave_size;
+  test.expected_pixel = {0, 0, 0, 0, kSum, kSum, kSum, kSum};
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CVT_F32_U32, O::EXP,
+                  O::S_ENDPGM};
+  return test;
+}
+
 GraphicsCase GraphicsDirectSgprPushConstantExport() {
   using O = ShaderOpcode;
 
@@ -51010,6 +51562,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(FlatVirtualAddressRebasesGuestAllocation);
   AddCase(GlobalSignedImmediateRebasesBeforeSaddr);
   AddCase(GlobalLoadRecordsUnbackedPage);
+  AddCase(ScalarLoadsKeepBackedPage);
   AddCase(FlatSegmentIgnoresSaddrAndMasksOffsetMsb);
   AddCase(ScratchIsPrivatePerInvocation);
   cases.push_back(FlatStackApertures(32));
@@ -51234,6 +51787,11 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
+      GraphicsWave32HelperWaterfallEnds(),
+      GraphicsWave32ExecSccFollowsKeptLanes(),
+      GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter(),
+      GraphicsExecHiWriteKeepsHelperLanes(32),
+      GraphicsExecHiWriteKeepsHelperLanes(64),
       GraphicsDirectSgprPushConstantExport(),
       GraphicsInlineSrtScalarPromotionExport(),
       GraphicsNullVmExportDiscardsInactiveExec(),
@@ -58592,6 +59150,11 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(false));
     RunGraphicsCase(&vulkan, GraphicsDsAppendSkipsHelperLanes(true));
     RunGraphicsCase(&vulkan, GraphicsDsOrderedCountSkipsHelperLanes());
+    RunGraphicsCase(&vulkan, GraphicsWave32HelperWaterfallEnds());
+    RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanes());
+    RunGraphicsCase(&vulkan, GraphicsWave32ExecSccFollowsKeptLanesInEveryWriter());
+    RunGraphicsCase(&vulkan, GraphicsExecHiWriteKeepsHelperLanes(32));
+    RunGraphicsCase(&vulkan, GraphicsExecHiWriteKeepsHelperLanes(64));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-only") == 0) {
@@ -58926,6 +59489,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
     RunCase(&vulkan, GlobalSignedImmediateRebasesBeforeSaddr());
     RunCase(&vulkan, GlobalLoadRecordsUnbackedPage());
+    RunCase(&vulkan, ScalarLoadsKeepBackedPage());
     RunCase(&vulkan, FlatSegmentIgnoresSaddrAndMasksOffsetMsb());
     RunCase(&vulkan, ScratchIsPrivatePerInvocation());
     return 0;
@@ -59456,6 +60020,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRayQueryTraversal();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--table-calls-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckTableCalls();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--pssr-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckPssr();
@@ -59553,6 +60122,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--read-page-write-back-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckReadPageWriteBack();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--native-indirect-only") == 0) {
@@ -59856,6 +60430,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
+  vulkan.CheckReadPageWriteBack();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
@@ -59914,6 +60489,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();
+  vulkan.CheckTableCalls();
   if (skipped_device_checks) {
     std::printf(
         "ShaderRecompilerComputeTests: device rasterization checks skipped, this "

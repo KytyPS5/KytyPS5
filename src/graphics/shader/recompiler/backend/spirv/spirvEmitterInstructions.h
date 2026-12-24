@@ -341,6 +341,12 @@ uint32_t              EmitBvhIntersect(ValueEmitContext& ctx, const IR::Inst& in
 uint32_t              EmitBvh8Intersect(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitBvh8Extract(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitBvhStack(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitReportCall(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitLeaveUnless(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t              EmitGetCallFunction(ValueEmitContext& ctx, const IR::Inst& inst);
+// Ends a split program's workgroup none of whose lanes calls a function of the program.
+void                  EmitLeaveWithoutCalls(EmitterState& state);
+uint32_t              EmitWorkgroupIndex(EmitterState& state); // Among all those of the dispatch.
 uint32_t              EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryProceed(ValueEmitContext& ctx, const IR::Inst& inst);
@@ -386,6 +392,8 @@ inline constexpr auto EmitGetVectorRegister          = EmitUnreachable;
 inline constexpr auto EmitSetVectorRegister          = EmitUnreachable;
 inline constexpr auto EmitGetGotoVariable            = EmitUnreachable;
 inline constexpr auto EmitSetGotoVariable            = EmitUnreachable;
+inline constexpr auto EmitGetCallScalar              = EmitUnreachable;
+inline constexpr auto EmitSetCallScalar              = EmitUnreachable;
 inline constexpr auto EmitGetScc                     = EmitUnreachable;
 inline constexpr auto EmitSetScc                     = EmitUnreachable;
 inline constexpr auto EmitGetExec                    = EmitUnreachable;

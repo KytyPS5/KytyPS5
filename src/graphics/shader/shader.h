@@ -8,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <array>
+#include <bitset>
 #include <span>
 #include <string>
 #include <string_view>
@@ -178,11 +179,20 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	uint64_t           indirect_args_address       = 0;
 	bool               group_id[3]                = {false, false, false};
 	bool               dispatch_thread_dimensions = false;
+	bool               indirect_threads            = false; // The GPU has the size in threads.
 	bool               lds_storage                = false;
 	int                thread_ids_num             = 0;
 	int                workgroup_register         = 0;
 	bool               tg_size_en                 = false;
 	ShaderStageRuntime stage;
+	// Programs that call through a table with more functions than one should hold are split in
+	// groups of functions, dispatched one after the other: the one to get, and a bit for each to
+	// dispatch.
+	static constexpr uint32_t  MaxCallGroups = 256;
+	uint32_t                   call_group    = 0;
+	std::bitset<MaxCallGroups> call_groups {1};
+	uint64_t                   call_report  = 0;     // Device address of the calls' report, if any.
+	bool                       call_pending = false; // No program: its calls are being compiled.
 };
 
 enum class ShaderAlphaBlendSource : uint8_t { None, SourceAlpha, SourceAlphaOne, SourceAlphaZero };

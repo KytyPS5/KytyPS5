@@ -267,6 +267,27 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	if (state.program.reports_calls) {
+		bindings.call_report_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
+	if (state.program.reports_calls || state.program.call_mask != 0u) {
+		bindings.call_mask_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
+	if (state.program.queues_calls || state.program.call_queue) {
+		bindings.call_queue_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 3u;
+	}
+	bindings.call_words = state.program.call_functions;
+	if (const auto mask = state.program.call_mask; mask != 0u) {
+		bindings.call_words.push_back(static_cast<uint32_t>(mask));
+		bindings.call_words.push_back(static_cast<uint32_t>(mask >> 32u));
+	}
+	if (!bindings.call_words.empty()) {
+		bindings.call_words_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += static_cast<uint32_t>(bindings.call_words.size());
+	}
 	bindings.push_data_start_dword =
 	    state.push_data.StartFor(bindings.ShaderDataDwords(), state.program.stage);
 	counts[static_cast<size_t>(Kind::ShaderData)] =
@@ -484,7 +505,14 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
-	if (state.lane_count == 2) {
+	if (state.program.reports_calls || state.program.call_mask != 0u) {
+		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
+		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
+	}
+	if (state.program.queues_calls || state.program.call_queue) {
+		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+	}
+	if (state.lane_count == 2 || state.wave_split) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
 			    return input.kind == IR::StageInputKind::GlobalInvocationId;
@@ -772,7 +800,8 @@ void DefineModule(EmitterState& state) {
 	}
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
-	    state.program.info.uses_device_address || state.program.info.ray_query;
+	    state.program.info.uses_device_address || state.program.info.ray_query ||
+	    state.program.reports_calls || state.program.call_mask != 0u;
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
@@ -816,13 +845,13 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.image_gather_extended) {
 		state.builder.RequireCapability(spv::CapabilityImageGatherExtended);
 	}
-	if (state.lane_count == 2 || state.program.info.subgroup_barrier ||
+	if (state.lane_count == 2 || state.wave_split || state.program.info.subgroup_barrier ||
 	    state.program.info.subgroup_ballot || state.program.info.subgroup_vote ||
-	    state.program.info.subgroup_shuffle ||
-	    state.program.info.subgroup_arithmetic || state.program.info.subgroup_local_invocation_id) {
+	    state.program.info.subgroup_shuffle || state.program.info.subgroup_arithmetic ||
+	    state.program.info.subgroup_local_invocation_id) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 	}
-	if (state.lane_count == 2 || state.program.info.subgroup_ballot) {
+	if (state.lane_count == 2 || state.wave_split || state.program.info.subgroup_ballot) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
 	}
 	if (state.program.info.subgroup_vote) {
@@ -881,6 +910,10 @@ void DefineModule(EmitterState& state) {
 				local_y = local_x / 2u;
 				local_x = 2u;
 			}
+		} else if (state.wave_split) {
+			// In a row, so that each host subgroup is half a wave.
+			local_x = (local_x * local_y * local_z + 31u) / 32u * 32u;
+			local_y = local_z = 1u;
 		}
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeLocalSize, local_x,
 		                               local_y, local_z);

@@ -304,6 +304,9 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	// The CPU may take this as a signal. The next flush submits the copies, before this thread
+	// waits.
+	(void)m_renderer.GetBufferCache().WriteBackReadPages();
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -890,7 +893,11 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+	// Thread counts the GPU has yet to write stay there: reading them here would wait for it.
+	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 &&
+	    ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 ||
+	     !m_renderer.GetBufferCache().HasGpuDirtyBytes(args_addr,
+	                                                   sizeof(vk::DispatchIndirectCommand)))) {
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);
@@ -943,6 +950,11 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 	if (data_sel == 0 && !interrupt) {
 		return;
+	}
+
+	// What the signal tells the CPU is there may be on its way before the CPU asks for it.
+	if (m_renderer.GetBufferCache().WriteBackReadPages()) {
+		GetScheduler().Flush();
 	}
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
@@ -1081,6 +1093,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	}
 	m_renderer.GetOcclusionQueries().Publish();
 
+	(void)m_renderer.GetBufferCache().WriteBackReadPages();
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(

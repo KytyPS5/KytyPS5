@@ -24,6 +24,8 @@ enum Tag : uint32_t {
 	VccHi,
 	M0,
 	Goto,
+	// Call scalars (ValueOpcode::GetCallScalar) follow the goto variables.
+	CallScalar = Goto + (1u << 30u),
 };
 static_assert(std::tuple_size_v<decltype(Block::ssa_values)> == Goto);
 
@@ -36,8 +38,8 @@ uint32_t RegisterTag(uint32_t base, uint32_t index, uint32_t count) {
 
 // SCC, EXEC, VCC, the thread-bit and mask-tag views and goto variables are U1.
 Type TypeOf(uint32_t tag) {
-	const bool u1 =
-	    (tag >= ThreadBit && tag < Vgpr) || tag == Scc || tag == Exec || tag == Vcc || tag >= Goto;
+	const bool u1 = (tag >= ThreadBit && tag < Vgpr) || tag == Scc || tag == Exec || tag == Vcc ||
+	                (tag >= Goto && tag < CallScalar);
 	return u1 ? Type::U1 : Type::U32;
 }
 
@@ -173,6 +175,7 @@ bool VisitInstruction(Pass& pass, Block* block, Inst& inst) {
 		case ValueOpcode::SetScalarMaskTag: return write(scalar(MaskTag), inst.Arg(1));
 		case ValueOpcode::SetVectorRegister: return write(vector(), inst.Arg(1));
 		case ValueOpcode::SetGotoVariable: return write(Goto + inst.Arg(0).U32(), inst.Arg(1));
+		case ValueOpcode::SetCallScalar: return write(CallScalar + inst.Arg(0).U32(), inst.Arg(1));
 		case ValueOpcode::SetScc: return write(Scc, inst.Arg(0));
 		case ValueOpcode::SetExec: return write(Exec, inst.Arg(0));
 		case ValueOpcode::SetExecLo: return write(ExecLo, inst.Arg(0));
@@ -186,6 +189,7 @@ bool VisitInstruction(Pass& pass, Block* block, Inst& inst) {
 		case ValueOpcode::GetScalarMaskTag: return read(scalar(MaskTag));
 		case ValueOpcode::GetVectorRegister: return read(vector());
 		case ValueOpcode::GetGotoVariable: return read(Goto + inst.Arg(0).U32());
+		case ValueOpcode::GetCallScalar: return read(CallScalar + inst.Arg(0).U32());
 		case ValueOpcode::GetScc: return read(Scc);
 		case ValueOpcode::GetExec: return read(Exec);
 		case ValueOpcode::GetExecLo: return read(ExecLo);

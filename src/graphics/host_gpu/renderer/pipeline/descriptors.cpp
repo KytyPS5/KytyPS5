@@ -602,9 +602,11 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	} else {
 		desc.info.UpdateSize();
 	}
-	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
-	// their layout.
-	if (resource.heap && !m_context.IsMapped(address, desc.info.data.size)) {
+	// Image heaps and tables keep the descriptors of unmapped textures, which PS5 never samples,
+	// whatever their layout.
+	const bool table =
+	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	if ((resource.heap || table) && !m_context.IsMapped(address, desc.info.data.size)) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	const auto alignment = desc.info.DataAlignment();
@@ -1009,11 +1011,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                                            ? vk::AccessFlagBits2::eShaderWrite
 				                                            : vk::AccessFlags2 {};
 				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer,
+				              !m_split_dispatch_open);
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range, vk_buffer);
+				              range, vk_buffer, !m_split_dispatch_open);
 			} else {
 				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}

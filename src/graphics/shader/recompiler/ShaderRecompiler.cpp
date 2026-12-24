@@ -1,9 +1,9 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
-#include "graphics/shader/recompiler/ShaderCalls.h"
-#include "graphics/shader/recompiler/Tessellation.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "graphics/shader/recompiler/ShaderCalls.h"
+#include "graphics/shader/recompiler/Tessellation.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/InactiveLanes.h"
 #include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
@@ -465,6 +466,17 @@ Decoder::Program DecodeFusedProgram(std::span<const uint32_t> front, std::span<c
 	return result;
 }
 
+// Whether the caller reads a scalar register a function that ran on its own lanes wrote
+// (Translator::LeaveFunction flags those).
+bool TakesReturnedScalars(const IR::Program& program) {
+	return std::ranges::any_of(program.blocks, [](const auto* block) {
+		return std::ranges::any_of(*block, [](const auto& inst) {
+			return inst.GetOpcode() == IR::ValueOpcode::ReadFirstLane &&
+			       inst.template Flags<uint32_t>() != 0u;
+		});
+	});
+}
+
 } // namespace
 
 const char* StageName(ShaderType stage) {
@@ -483,6 +495,7 @@ const char* StageName(ShaderType stage) {
 ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOptions& options) {
 	EXIT_IF(code.empty());
 	ShaderSource source;
+	source.hash = options.shader_hash;
 	if (!options.back_code.empty()) {
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);
 	} else if (options.stage == ShaderType::Local) {
@@ -620,6 +633,31 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		LOGF("ShaderRecompiler %s native IR before resource tracking:\n%s", stage,
 		     MakeIrDump(cfg_dump, ir).c_str());
 	}
+	ir.table_calls        = !decoded.call_states.empty();
+	ir.reports_calls      = decoded.lane_group.report.has_value();
+	ir.call_mask          = decoded.lane_group.mask;
+	ir.call_functions     = decoded.lane_group.functions;
+	const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
+	const bool  pairs =
+	    options.wave_size == 64u && workgroup != nullptr && workgroup->host_subgroup_size == 32u;
+	if (decoded.lane_group.apart &&
+	    ((pairs && !IR::CanSplitWaves(ir)) || TakesReturnedScalars(ir))) {
+		// An invocation of two lanes cannot take a branch for one of them, and a scalar the caller
+		// takes from a function, a descriptor say, must stay the value the function gave it.
+		auto together             = decoded;
+		together.lane_group.apart = false;
+		return TranslateProgram(together, options);
+	}
+	// One wave per workgroup, whole: a lane's number tells its workgroup.
+	const bool whole_wave = options.stage == ShaderType::Compute && workgroup != nullptr &&
+	                        uint64_t {std::max(workgroup->threads_num[0], 1u)} *
+	                                std::max(workgroup->threads_num[1], 1u) *
+	                                std::max(workgroup->threads_num[2], 1u) ==
+	                            options.wave_size;
+	ir.queues_calls       = decoded.lane_group.queued && ir.reports_calls && whole_wave;
+	// A lane from a queue stands for itself: an invocation of two lanes cannot take one.
+	ir.call_queue = decoded.lane_group.queued && ir.call_mask != 0u && whole_wave &&
+	                (!pairs || IR::CanSplitWaves(ir)) && IR::CanMixWorkgroups(ir);
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
 	result.program = std::move(ir);
@@ -684,6 +722,15 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 
+	if (const auto dropped = IR::DropInactiveLaneValues(ir); dropped != 0u) {
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+		LOGF("ShaderRecompiler %s values of inactive lanes dropped: hash=0x%016" PRIx64
+		     " writes=%u\n",
+		     stage, ir.shader_hash, dropped);
+	}
+	IR::TakeCallFunctionsAsData(ir);
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;
 	if (options.dump_ir) {

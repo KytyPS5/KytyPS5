@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/ir/IREmitter.h"
 
 #include <array>
+#include <optional>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -36,7 +37,30 @@ public:
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
 	      float_mode(float_mode) {}
 
+	// A program of a call group keeps each lane's state in `reg` (LaneState). `drops`: in this
+	// block EXEC may take lanes the program dropped, and leaves them out.
+	enum class LaneState : uint32_t { Undecided, Own, Dropped };
+	void KeepLaneState(IR::VectorReg reg, bool drops) {
+		lane_state  = reg;
+		drops_lanes = drops;
+	}
+	void SetLanes(Decoder::Program::Lanes lanes);
+
 	void TranslateInstruction(const Decoder::Instruction& inst);
+	// Saves the scalar registers of call `call`, or starts a function it runs from them.
+	void CallState(uint32_t call, bool restore);
+	// A program that runs functions apart keeps in `reg` whether a lane entered one.
+	void KeepEntered(IR::VectorReg reg) { entered = reg; }
+	void StartCall() {
+		if (entered) ir.SetVectorReg(*entered, IR::U32(IR::Value(0u)));
+	}
+	void EnterFunction();
+	void ReportCall(uint32_t reg);
+	// Ends the program for a wave none of whose lanes it still runs, once all calls are made.
+	// `first`: as LaneGroup::first.
+	void LeaveWithoutLanes(bool first);
+	void LeaveFunction(const std::bitset<128>& written);
+	bool lane_branch = false; // The block ends in a branch each lane takes by itself.
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
@@ -49,12 +73,16 @@ private:
 	Decoder::Operand PlainOperand(const Decoder::Operand& operand);
 	std::array<IR::U32, 2> BallotMask(IR::U1 value);
 	std::array<IR::U32, 2> ExecMask();
+	std::array<IR::U32, 2> PresentMask();
+	IR::U1                 LiveLanes();
+	void                   SetExec(IR::U1 value);
 	std::array<IR::U32, 2> VectorMask(IR::U1 value);
 	IR::U32                ReadRawU32(const Decoder::Operand& operand);
 	IR::U32                ReadScalarCode(uint32_t code);
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
+	IR::U1                 HalfThreadBit(bool high, IR::U32 word);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);
@@ -78,6 +106,7 @@ private:
 	void    WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	                  const std::array<IR::U32, 2>& mask, bool write_64 = false);
 	void    WriteVectorMask(const Decoder::Operand& operand, IR::U1 value);
+	IR::U1  WrittenScc(const Decoder::Operand& operand, IR::U1 result_scc, bool write_64 = false);
 
 	IR::MemoryFlags AddMemoryInfo(const IR::MemoryInfo& memory, uint32_t pc);
 	IR::ExportFlags AddExportInfo(const Decoder::Instruction& inst);
@@ -281,6 +310,9 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	uint8_t           float_mode;
+	std::optional<IR::VectorReg> lane_state;
+	bool                         drops_lanes = false;
+	std::optional<IR::VectorReg> entered;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

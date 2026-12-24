@@ -22,24 +22,30 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t& 
 }
 
 uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
+	const bool queued = state.queued_lane != 0;
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
-		return EmitLocalInvocationIndex(state);
+		return queued ? state.queued_lane : EmitLocalInvocationIndex(state);
 	}
-	if (state.lane_count == 2 && (kind == IR::StageInputKind::LocalInvocationId ||
-	                              kind == IR::StageInputKind::GlobalInvocationId)) {
+	if (queued && kind == IR::StageInputKind::WorkgroupId) return state.queued_workgroup[component];
+	if ((state.lane_count == 2 || state.wave_split || queued) &&
+	    (kind == IR::StageInputKind::LocalInvocationId ||
+	     kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
 		uint32_t    divisor = 1;
 		for (uint32_t axis = 0; axis < component; axis++) {
 			divisor *= std::max(cs->threads_num[axis], 1u);
 		}
 		const auto size    = std::max(cs->threads_num[component], 1u);
-		const auto divided = EmitBinaryU32(state, spv::OpUDiv, EmitLocalInvocationIndex(state),
-		                                   ConstantU32(state, divisor));
+		const auto divided = EmitBinaryU32(
+		    state, spv::OpUDiv, queued ? state.queued_lane : EmitLocalInvocationIndex(state),
+		    ConstantU32(state, divisor));
 		const auto local   = EmitBinaryU32(state, spv::OpUMod, divided, ConstantU32(state, size));
 		if (kind == IR::StageInputKind::LocalInvocationId) {
 			return local;
 		}
-		const auto group = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, component);
+		const auto group =
+		    queued ? state.queued_workgroup[component]
+		           : EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, component);
 		return EmitAddU32(state, local,
 		                  EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, size)));
 	}
@@ -127,6 +133,42 @@ uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lan
 	                                                                        lane);
 }
 
+// In a pixel shader the source of a quad_perm can be a helper invocation. Helpers only surely
+// take part in quad operations: AMD drivers and lavapipe leave them out of shuffles and ballots,
+// so a quad_perm there reads its source with quad broadcasts.
+static bool DppReadsQuad(const EmitterState& state, const IR::DppMoveFlags& flags) {
+	return state.program.stage == ShaderType::Pixel && !flags.dpp8 && flags.control <= 0xffu;
+}
+
+// The value of the quad lane that the quad_perm control gives the caller (two bits per lane).
+static uint32_t EmitQuadPermRead(EmitterState& state, uint32_t type, uint32_t value,
+                                 uint32_t control) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto scope     = ConstantU32(state, spv::ScopeSubgroup);
+	const auto broadcast = [&](uint32_t index) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, result, scope, value,
+		                          ConstantU32(state, index));
+		return result;
+	};
+	const uint32_t first = control & 3u;
+	if (control == first * 0x55u) {
+		return broadcast(first);
+	}
+	const auto quad_lane = EmitAndConstant(state, EmitSubgroupLocalInvocationId(state), 3);
+	const auto offset =
+	    EmitBinaryU32(state, spv::OpShiftLeftLogical, quad_lane, ConstantU32(state, 1));
+	const auto source = EmitNative<spv::OpBitFieldUExtract, IR::Type::U32>(
+	    state, ConstantU32(state, control), offset, ConstantU32(state, 2));
+	uint32_t result = broadcast(3);
+	for (uint32_t index = 0; index < 3; index++) {
+		const auto picked =
+		    Binary(state, spv::OpIEqual, TypeBool(state), source, ConstantU32(state, index));
+		result = Select(state, type, picked, broadcast(index), result);
+	}
+	return result;
+}
+
 uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& flags,
                                uint32_t exec) {
 	auto&    state    = ctx.state;
@@ -152,6 +194,10 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 		return writable;
 	}
 	// Without BOUND_CTRL, a vacated source or, without FI, an EXEC-disabled one disables the write.
+	if (DppReadsQuad(state, flags)) {
+		return Binary(state, spv::OpLogicalAnd, TypeBool(state), writable,
+		              EmitQuadPermRead(state, TypeBool(state), exec, flags.control));
+	}
 	const auto target = EmitDppTargetLane(state, flags);
 	if (row_shift) {
 		writable = Binary(state, spv::OpLogicalAnd, TypeBool(state), writable, target.valid);
@@ -773,7 +819,19 @@ uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst
 	if (start == IR::PushData::NoStart || !inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= 3u) {
 		ctx.Fail(inst, "invalid dispatch thread extent");
 	}
-	return EmitShaderDataDwordLoad(ctx.state, start + inst.Arg(0).U32());
+	auto& s = ctx.state;
+	if (!s.program.info.indirect_threads)
+		return EmitShaderDataDwordLoad(s, start + inst.Arg(0).U32());
+	// Their device address takes the first two dwords.
+	const auto base =
+	    PackU64(s, EmitShaderDataDwordLoad(s, start), EmitShaderDataDwordLoad(s, start + 1u));
+	const auto address = Binary(s, spv::OpIAdd, TypeU64(s), base,
+	                            ConstantU64(s, inst.Arg(0).U32() * uint64_t {sizeof(uint32_t)}));
+	const auto value   = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpLoad, TypeU32(s), value,
+	                      Unary(s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s), address),
+	                      spv::MemoryAccessAlignedMask, 4u);
+	return value;
 }
 
 uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
@@ -785,6 +843,17 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
+	if (DppReadsQuad(state, flags)) {
+		const auto value = EmitQuadPermRead(state, TypeId(state, inst.Arg(0).GetType()),
+		                                    ctx.Arg(inst, 0), flags.control);
+		if (flags.fetch_inactive) {
+			return value;
+		}
+		const auto active =
+		    EmitQuadPermRead(state, TypeBool(state), ctx.Arg(inst, 1), flags.control);
+		return EmitNative<spv::OpSelect, IR::Type::U32>(state, active, value,
+		                                                ConstantU32(state, 0));
+	}
 	const auto target   = EmitDppTargetLane(state, flags);
 	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {

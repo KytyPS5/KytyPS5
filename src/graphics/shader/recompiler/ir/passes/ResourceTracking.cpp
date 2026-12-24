@@ -539,6 +539,13 @@ public:
 				    [&](const Inst& inst) { return &inst == plan.handle; });
 				key = Value(&*block->PrependNewInst(
 				    where, ValueOpcode::ShiftLeftLogical32, {key, Value(2u)}));
+			} else if (plan.row_read != nullptr) {
+				// The mapping holds one DWORD per row, which starts at a multiple of the stride's
+				// lowest bit.
+				auto*      block = plan.handle->Parent();
+				const auto where = std::ranges::find_if(
+				    block->Instructions(), [&](const Inst& inst) { return &inst == plan.handle; });
+				key = ScalarTableKey(*block, where, *plan.row_read, indirect.table_stride);
 			}
 			if (plan.handle->GetOpcode() == ValueOpcode::GetBufferResource) {
 				Value selected;
@@ -643,6 +650,7 @@ private:
 		bool retain_reads = false;
 		bool table_indexed = false;
 		const Inst* table_read = nullptr;
+		const Inst* row_read         = nullptr; // The pointer read of a table no bound limits.
 		const Inst* selection_anchor = nullptr;
 	};
 
@@ -1271,6 +1279,47 @@ private:
 			return true;
 		});
 		return guarded ? excluded : std::nullopt;
+	}
+
+	// The words of low's table row, by byte offset, that every path from that read to block finds
+	// equal to a constant.
+	std::vector<std::pair<uint32_t, uint32_t>> RequiredRowWords(const Inst&  low,
+	                                                            const Block* block) const {
+		using Word = std::pair<uint32_t, uint32_t>;
+		std::vector<Word> required;
+		const auto        equal_word = [&](const EdgePredicate& edge) -> std::optional<Word> {
+			const auto* test = edge.condition.TryInstruction();
+			if (edge.lanes != LaneQuantifier::All || test == nullptr || test->NumArgs() != 2u ||
+			    test->GetOpcode() !=
+			        (edge.positive ? ValueOpcode::IEqual32 : ValueOpcode::INotEqual32))
+				return {};
+			for (uint32_t arg = 0; arg < 2u; ++arg) {
+				uint32_t immediate = 0, index = 0;
+				if (!ImmediateU32(test->Arg(arg), immediate)) continue;
+				const auto* read   = test->Arg(arg ^ 1u).Resolve().TryInstruction();
+				const auto* memory = read != nullptr ? ScalarReadMemory(*read, index) : nullptr;
+				if (memory != nullptr && memory->kind == ResourceKind::ScalarBuffer &&
+				    (memory->offset & 3u) == 0u &&
+				    EquivalentValue(m_program, read->Arg(0), low.Arg(0)) &&
+				    EquivalentValue(m_program, read->Arg(1), low.Arg(1)))
+					return Word {memory->offset, immediate};
+			}
+			return {};
+		};
+		const auto read_block = [&](const Block* current) { return current == low.Parent(); };
+		for (;;) {
+			std::optional<Word> found;
+			const bool guarded = GuardedOnEntry(block, read_block, [&](const EdgePredicate& edge) {
+				const auto word = equal_word(edge);
+				if (!word || (found && *found != *word) ||
+				    std::ranges::find(required, word->first, &Word::first) != required.end())
+					return false;
+				found = word;
+				return true;
+			});
+			if (!guarded || !found) return required;
+			required.push_back(*found);
+		}
 	}
 
 	// The workgroup ID axis of key; with first, also of a runtime first + workgroup ID sum.
@@ -3208,6 +3257,32 @@ private:
 			// Missing scalar-buffer pointer words are zero-filled. Only the existing
 			// unmapped first page permits omitted rows to map directly to a null image.
 			if (uint64_t {child.offset} + plan.read_dwords * 4u > 0x4000u) return false;
+			// Pointers read from pointers at fixed offsets lead back to the table row.
+			while (pointer != nullptr && pointer->GetOpcode() == ValueOpcode::GetAddressResource) {
+				const auto* low       = pointer->Arg(0).Resolve().TryInstruction();
+				const auto* high      = pointer->Arg(1).Resolve().TryInstruction();
+				uint32_t    low_index = 0, high_index = 0, low_offset = 1u, high_offset = 1u;
+				const auto* low_memory =
+				    low != nullptr ? ScalarReadMemory(*low, low_index) : nullptr;
+				const auto* high_memory =
+				    high != nullptr ? ScalarReadMemory(*high, high_index) : nullptr;
+				if (low_memory == nullptr || high_memory == nullptr ||
+				    low_memory->kind != ResourceKind::ScalarAddress ||
+				    high_memory->kind != ResourceKind::ScalarAddress)
+					break;
+				const auto* parent = low->Arg(0).ResolveInstruction();
+				if (child.hops.size() >= 4u || !ImmediateU32(low->Arg(1), low_offset) ||
+				    low_offset != 0u || !ImmediateU32(high->Arg(1), high_offset) ||
+				    high_offset != 0u || (low_memory->offset & 3u) != 0u ||
+				    low_memory->offset >= 0x4000u ||
+				    high_memory->offset != low_memory->offset + 4u || parent == nullptr ||
+				    parent->GetOpcode() != ValueOpcode::GetAddressResource ||
+				    !EquivalentValue(m_program, low->Arg(0), high->Arg(0)) ||
+				    !AvailableBefore(*low, *pointer) || !AvailableBefore(*high, *pointer))
+					return false;
+				child.hops.insert(child.hops.begin(), low_memory->offset);
+				pointer = parent;
+			}
 			const auto* low = pointer->Arg(0).Resolve().TryInstruction();
 			const auto* high = pointer->Arg(1).Resolve().TryInstruction();
 			uint32_t low_index, high_index;
@@ -3215,17 +3290,23 @@ private:
 			const auto* high_memory = high != nullptr ? ScalarReadMemory(*high, high_index) : nullptr;
 			if (low_memory == nullptr || high_memory == nullptr ||
 			    low_memory->kind != ResourceKind::ScalarBuffer ||
-			    high_memory->kind != ResourceKind::ScalarBuffer ||
-			    low_memory->offset > INT32_MAX || high_memory->offset > INT32_MAX ||
+			    high_memory->kind != ResourceKind::ScalarBuffer || low_memory->offset > INT32_MAX ||
+			    high_memory->offset > INT32_MAX ||
 			    (low_memory->offset & ~3u) + 4u != (high_memory->offset & ~3u) ||
 			    !EquivalentValue(m_program, low->Arg(0), high->Arg(0)) ||
 			    !EquivalentValue(m_program, low->Arg(1), high->Arg(1)) ||
 			    !AvailableBefore(*low, *pointer) || !AvailableBefore(*high, *pointer) ||
 			    !MatchTableOffset(low->Arg(1), key, indirect.table_offset, indirect.table_stride) ||
 			    indirect.table_stride < 8u || (indirect.table_stride & 3u) != 0u ||
-			    !SetExactTableMaximum(key, indirect) ||
 			    (key.TryInstruction() != nullptr && !AvailableBefore(*key.Instruction(), handle)) ||
-			    !MakeRuntimeTableSource(*low, table_source)) return false;
+			    !MakeRuntimeTableSource(*low, table_source))
+				return false;
+			child.required = RequiredRowWords(*low, handle.Parent());
+			// A key with no known bound selects among the rows of a V# table that name this reader.
+			if (!SetExactTableMaximum(key, indirect)) {
+				if (child.required.empty() || table_source.dword_count != 4u) return false;
+				plan.row_read = low;
+			}
 			indirect.table_immediate = low_memory->offset & ~3u;
 		} else {
 			if (handle.GetOpcode() != ValueOpcode::GetImageResource ||

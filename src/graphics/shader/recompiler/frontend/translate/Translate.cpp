@@ -119,6 +119,96 @@ std::array<IR::U32, 2> Translator::BallotMask(IR::U1 value) {
 	        program.wave_size == 64u ? ir.CompositeExtract(mask, 1) : IR::U32(IR::Value(0u))};
 }
 
+// The lanes this invocation's host subgroup really has: a written EXEC word keeps only those
+// (pixel EXEC words also leave the helpers out, as the initial words do).
+// The guest may enable every lane of its wave (S_MOV_B64 EXEC, -1, S_OR_SAVEEXEC with -1), but
+// a lane the host does not run never clears its bit, and a waterfall loop waiting for EXEC to
+// empty would spin forever (GT7's tessellation vertex shaders on a 32-lane host).
+std::array<IR::U32, 2> Translator::PresentMask() {
+	const bool    wave64 = program.wave_size == 64u;
+	const IR::U32 unmasked(IR::Value(0xffffffffu));
+	if (!wave64 && program.stage == ShaderType::Compute && !drops_lanes) {
+		return {unmasked, unmasked};
+	}
+	const auto mask = program.stage == ShaderType::Pixel
+	                      ? ir.Emit(IR::ValueOpcode::LiveMask)
+	                      : ir.Emit(IR::ValueOpcode::Ballot, {LiveLanes()});
+	return {ir.CompositeExtract(mask, 0), wave64 ? ir.CompositeExtract(mask, 1) : unmasked};
+}
+
+// The lanes a program of a call group has not left to another one.
+IR::U1 Translator::LiveLanes() {
+	if (!lane_state || !drops_lanes) return IR::U1(IR::Value(true));
+	return ir.INotEqual(ir.GetVectorReg(*lane_state),
+	                    IR::U32(IR::Value(static_cast<uint32_t>(LaneState::Dropped))));
+}
+
+void Translator::SetExec(IR::U1 value) {
+	ir.SetExec(lane_state && drops_lanes ? ir.LogicalAnd(value, LiveLanes()) : value);
+}
+
+void Translator::SetLanes(Decoder::Program::Lanes lanes) {
+	if (!lane_state || lanes == Decoder::Program::Lanes::Keep) return;
+	const auto state = lanes == Decoder::Program::Lanes::Take ? LaneState::Own : LaneState::Dropped;
+	ir.SetVectorReg(*lane_state,
+	                ir.Select(ir.GetExec(), IR::U32(IR::Value(static_cast<uint32_t>(state))),
+	                          ir.GetVectorReg(*lane_state)));
+	if (state != LaneState::Dropped) return;
+	// Every lane that runs this is dropped.
+	ir.SetExec(IR::U1(IR::Value(false)));
+	ir.SetExecLo(IR::U32(IR::Value(0u)));
+	ir.SetExecHi(IR::U32(IR::Value(0u)));
+}
+
+void Translator::ReportCall(uint32_t reg) {
+	ir.Emit(IR::ValueOpcode::ReportCall,
+	        {ir.GetScalarReg(static_cast<IR::ScalarReg>(reg)), ir.GetExec()});
+}
+
+void Translator::LeaveWithoutLanes(bool first) {
+	const auto state = ir.GetVectorReg(*lane_state);
+	const auto runs =
+	    first ? ir.INotEqual(state, IR::U32(IR::Value(static_cast<uint32_t>(LaneState::Dropped))))
+	          : ir.IEqual(state, IR::U32(IR::Value(static_cast<uint32_t>(LaneState::Own))));
+	const auto mask = ir.Emit(IR::ValueOpcode::Ballot, {runs});
+	ir.Emit(IR::ValueOpcode::LeaveUnless,
+	        {ir.INotEqual(ir.BitwiseOr(ir.CompositeExtract(mask, 0), ir.CompositeExtract(mask, 1)),
+	                      IR::U32(IR::Value(0u)))});
+}
+
+void Translator::EnterFunction() {
+	if (!entered) return;
+	ir.SetExec(IR::U1(IR::Value(true)));
+	ir.SetVectorReg(*entered, IR::U32(IR::Value(1u)));
+}
+
+void Translator::LeaveFunction(const std::bitset<128>& written) {
+	if (!entered) return;
+	const auto inside = ir.INotEqual(ir.GetVectorReg(*entered), IR::U32(IR::Value(0u)));
+	const auto shared = [&](IR::U32 value, bool returned = false) {
+		return IR::U32(
+		    ir.Emit(IR::ValueOpcode::ReadFirstLane, {value, inside}, uint32_t {returned}));
+	};
+	for (uint32_t code = 0; code < 106u; ++code) {
+		if (!written[code]) continue;
+		const auto reg = static_cast<IR::ScalarReg>(code);
+		ir.SetScalarReg(reg, shared(ir.GetScalarReg(reg), true));
+		ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
+	}
+	if (written[106] || written[107]) {
+		const std::array vcc {shared(ir.GetVccLo()), shared(ir.GetVccHi())};
+		ir.SetVccLo(vcc[0]);
+		ir.SetVccHi(vcc[1]);
+		ir.SetVcc(ThreadBit(vcc));
+	}
+	if (written[124]) ir.SetM0(shared(ir.GetM0()));
+	ir.SetScc(
+	    ir.INotEqual(shared(ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u)))),
+	                 IR::U32(IR::Value(0u))));
+	ir.SetExecLo(shared(ir.GetExecLo()));
+	if (program.wave_size == 64u) ir.SetExecHi(shared(ir.GetExecHi()));
+}
+
 std::array<IR::U32, 2> Translator::ExecMask() {
 	return {ir.GetExecLo(), program.wave_size == 64u ? ir.GetExecHi() : IR::U32(IR::Value(0u))};
 }
@@ -184,6 +274,37 @@ IR::U32 Translator::ReadScalarCode(uint32_t code) {
 			return mask[code - 126u];
 		}
 		default: return IR::U32(IR::Value(0u));
+	}
+}
+
+void Translator::CallState(uint32_t call, bool restore) {
+	// The SGPRs, VCC, M0, and SCC in the slot behind them: finding the function writes it.
+	constexpr uint32_t Scc = 125u;
+	for (uint32_t code = 0; code <= Scc; ++code) {
+		if (code >= 108u && code < 124u) continue;
+		const auto slot = IR::Value(call * 128u + code);
+		if (code == Scc) {
+			const auto zero = IR::U32(IR::Value(0u));
+			if (restore) {
+				ir.SetScc(
+				    ir.INotEqual(IR::U32(ir.Emit(IR::ValueOpcode::GetCallScalar, {slot})), zero));
+			} else {
+				ir.Emit(IR::ValueOpcode::SetCallScalar,
+				        {slot, ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), zero)});
+			}
+			continue;
+		}
+		if (!restore) {
+			ir.Emit(IR::ValueOpcode::SetCallScalar, {slot, ReadScalarCode(code)});
+			continue;
+		}
+		const auto value = IR::U32(ir.Emit(IR::ValueOpcode::GetCallScalar, {slot}));
+		switch (code) {
+			case 106u: ir.SetVccLo(value); break;
+			case 107u: ir.SetVccHi(value); break;
+			case 124u: ir.SetM0(value); break;
+			default: ir.SetScalarReg(static_cast<IR::ScalarReg>(code), value); break;
+		}
 	}
 }
 
@@ -345,14 +466,20 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 			ir.SetVcc(ThreadBit({ir.GetVccLo(), value}));
 			break;
 		case Decoder::OperandKind::M0: ir.SetM0(IR::U32(value)); break;
-		case Decoder::OperandKind::ExecLo:
-			ir.SetExecLo(IR::U32(value));
-			ir.SetExec(ThreadBit({value, ir.GetExecHi()}));
+		case Decoder::OperandKind::ExecLo: {
+			// The per-lane EXEC takes the written word as is (pixel helpers stay enabled), in that
+			// word's lanes only (HalfThreadBit).
+			SetExec(HalfThreadBit(false, IR::U32(value)));
+			ir.SetExecLo(ir.BitwiseAnd(IR::U32(value), PresentMask()[0]));
 			break;
-		case Decoder::OperandKind::ExecHi:
-			ir.SetExecHi(IR::U32(value));
-			ir.SetExec(ThreadBit({ir.GetExecLo(), value}));
+		}
+		case Decoder::OperandKind::ExecHi: {
+			if (program.wave_size == 64u) {
+				SetExec(HalfThreadBit(true, IR::U32(value)));
+			}
+			ir.SetExecHi(ir.BitwiseAnd(IR::U32(value), PresentMask()[1]));
 			break;
+		}
 		case Decoder::OperandKind::Scc:
 			ir.SetScc(ir.INotEqual(value, IR::U32(IR::Value(0u))));
 			break;
@@ -589,11 +716,13 @@ void Translator::WriteU32Pair(const Decoder::Operand&       operand,
 		return;
 	}
 	switch (operand.kind) {
-		case Decoder::OperandKind::ExecLo:
-			ir.SetExec(ThreadBit(value));
-			ir.SetExecLo(value[0]);
-			ir.SetExecHi(value[1]);
+		case Decoder::OperandKind::ExecLo: {
+			const auto present = PresentMask();
+			SetExec(ThreadBit(value));
+			ir.SetExecLo(ir.BitwiseAnd(value[0], present[0]));
+			ir.SetExecHi(ir.BitwiseAnd(value[1], present[1]));
 			return;
+		}
 		case Decoder::OperandKind::VccLo:
 			ir.SetVcc(ThreadBit(value));
 			ir.SetVccLo(value[0]);
@@ -614,6 +743,24 @@ IR::U1 Translator::ThreadBit(const std::array<IR::U32, 2>& mask) {
 	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
 	return ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
 	                    IR::U32(IR::Value(0u)));
+}
+
+// A write to one EXEC word sets the per-lane EXEC of that word's lanes only. The other half keeps
+// its own: its stored word leaves the pixel helpers out (PresentMask), so rebuilding that half from
+// it would disable them. Wave32 has no lane in EXEC_HI.
+IR::U1 Translator::HalfThreadBit(bool high, IR::U32 word) {
+	const auto lane = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
+	const auto bit  = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
+	const auto set =
+	    ir.INotEqual(ir.BitwiseAnd(ir.ShiftRightLogical(word, bit), IR::U32(IR::Value(1u))),
+	                 IR::U32(IR::Value(0u)));
+	if (program.wave_size != 64u) {
+		return high ? ir.GetExec() : set;
+	}
+	const auto low     = ir.ULessThan(lane, IR::U32(IR::Value(32u)));
+	const auto in_half = high ? ir.LogicalNot(low) : low;
+	return ir.LogicalOr(ir.LogicalAnd(in_half, set),
+	                    ir.LogicalAnd(ir.LogicalNot(in_half), ir.GetExec()));
 }
 
 IR::U32 Translator::ConditionBit(const Decoder::Operand& operand) {
@@ -701,9 +848,12 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 		}
 		case Decoder::OperandKind::ExecLo:
 		case Decoder::OperandKind::ExecHi: {
-			ir.SetExec(value);
-			ir.SetExecLo(mask[0]);
-			ir.SetExecHi(mask[1]);
+			// The per-lane EXEC takes the value as is; the words keep only the lanes the host
+			// runs (S_ORN2_SAVEEXEC, S_U64_MASK to EXEC and the like can set every bit).
+			const auto present = PresentMask();
+			SetExec(value);
+			ir.SetExecLo(ir.BitwiseAnd(mask[0], present[0]));
+			ir.SetExecHi(ir.BitwiseAnd(mask[1], present[1]));
 			return;
 		}
 		case Decoder::OperandKind::VccLo:
@@ -728,6 +878,21 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	}
 }
 
+// SCC of a scalar result just written to `operand` (`result_scc`: the result is not zero). EXEC
+// keeps only the lanes the host runs (PresentMask), so after a write to EXEC, SCC comes from the
+// words EXEC now holds: a result whose bits are all for lanes the host does not run leaves EXEC
+// empty, and SCC must agree with S_CBRANCH_EXECZ instead of taking the path for active lanes.
+IR::U1 Translator::WrittenScc(const Decoder::Operand& operand, IR::U1 result_scc, bool write_64) {
+	const auto zero = IR::U32(IR::Value(0u));
+	switch (operand.kind) {
+		case Decoder::OperandKind::ExecLo:
+			return ir.INotEqual(
+			    write_64 ? ir.BitwiseOr(ir.GetExecLo(), ir.GetExecHi()) : ir.GetExecLo(), zero);
+		case Decoder::OperandKind::ExecHi: return ir.INotEqual(ir.GetExecHi(), zero);
+		default: return result_scc;
+	}
+}
+
 void Translator::WriteVectorMask(const Decoder::Operand& operand, IR::U1 value) {
 	// VALU instructions only write lanes enabled by the incoming EXEC mask. This is
 	// especially important for V_CMPX: replacing EXEC with the ungated comparison would
@@ -744,6 +909,10 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 		                  kind == CFG::BranchCondition::VccZero ||
 		                  kind == CFG::BranchCondition::ExecZero;
 		if (zero) kind = static_cast<CFG::BranchCondition>(static_cast<int>(kind) + 1);
+		if (lane_branch) {
+			EXIT_IF(kind != CFG::BranchCondition::ExecNonZero);
+			return zero ? ir.LogicalNot(ir.GetExec()) : ir.GetExec();
+		}
 		IR::U1 condition;
 		switch (kind) {
 			case CFG::BranchCondition::Always: condition = IR::U1(IR::Value(true)); break;
@@ -990,6 +1159,14 @@ void ValidateTranslateOptions(const TranslateOptions& options) {
 
 } // namespace
 
+// Whether an instruction writes memory other dispatches see, for the lanes of its last argument.
+static bool WritesMemory(IR::ValueOpcode op) {
+	return IR::HasSideEffects(op) && IR::SharedAccessOf(op) == IR::SharedAccess::None &&
+	       IR::NumArgsOf(op) != 0 && IR::NumArgsOf(op) < 16u &&
+	       IR::ArgTypeOf(op, IR::NumArgsOf(op) - 1u) == IR::Type::U1 &&
+	       op != IR::ValueOpcode::Reference && op != IR::ValueOpcode::SetExec;
+}
+
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
                              const TranslateOptions& options) {
 	ValidateTranslateOptions(options);
@@ -1057,6 +1234,24 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				last       = std::max(last, instruction.pc);
 			}
 		}
+	}
+
+	const auto&                  group = decoded.lane_group;
+	std::optional<IR::VectorReg> lane_state;
+	if (group.enabled) {
+		// The wave starts with its thread IDs in the first registers, read or not.
+		if (options.input_info.compute != nullptr)
+			vector_limit =
+			    std::max(vector_limit, static_cast<uint32_t>(std::clamp<int>(
+			                               options.input_info.compute->thread_ids_num, 0, 3)));
+		EXIT_NOT_IMPLEMENTED(options.stage != ShaderType::Compute ||
+		                     vector_limit >= IR::NumVectorRegs);
+		lane_state = static_cast<IR::VectorReg>(vector_limit++);
+	}
+	std::optional<IR::VectorReg> entered;
+	if (group.enabled && group.apart) {
+		EXIT_NOT_IMPLEMENTED(vector_limit >= IR::NumVectorRegs);
+		entered = static_cast<IR::VectorReg>(vector_limit++);
 	}
 
 	result.block_storage.reserve(cfg.blocks.size() + 1u);
@@ -1136,6 +1331,12 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			entry_ir.SetScalarReg(reg, value);
 			entry_ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
 		}
+		if (lane_state) {
+			entry_ir.SetVectorReg(
+			    *lane_state,
+			    IR::U32(IR::Value(static_cast<uint32_t>(Translator::LaneState::Undecided))));
+		}
+		if (entered) entry_ir.SetVectorReg(*entered, IR::U32(IR::Value(0u)));
 		auto                 initial_exec  = IR::U1(IR::Value(true));
 		uint32_t             total_threads = 0;
 		const auto*          workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
@@ -1442,9 +1643,38 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                            IR::StageInputKind::BaseInstance));
 		}
 	}
+	// Where all calls are made: past the last one and the loops around it.
+	uint32_t decided = UINT32_MAX;
+	if (lane_state && !decoded.call_states.empty() &&
+	    std::ranges::none_of(decoded.instructions, [](const auto& inst) {
+		    return inst.opcode == Decoder::Opcode::S_BARRIER;
+	    })) {
+		uint32_t last = 0;
+		for (const auto& state: decoded.call_states) {
+			if (state.pc < group.caller_end) last = std::max(last, state.pc);
+		}
+		for (bool grown = true; grown;) {
+			grown = false;
+			for (const auto& inst: decoded.instructions) {
+				if (!Decoder::IsDirectBranch(inst.opcode) || inst.branch_target > last ||
+				    inst.pc <= last || inst.pc >= group.caller_end)
+					continue;
+				last  = inst.pc;
+				grown = true;
+			}
+		}
+		for (const auto& block: cfg.blocks) {
+			if (block.start_pc > last && block.start_pc < group.caller_end)
+				decided = std::min(decided, block.start_pc);
+		}
+	}
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, float_mode);
+		if (lane_state)
+			translator.KeepLaneState(*lane_state, cfg_block.start_pc < group.caller_end);
+		if (entered) translator.KeepEntered(*entered);
+		if (cfg_block.start_pc == decided) translator.LeaveWithoutLanes(group.first);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
@@ -1465,9 +1695,46 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  options.input_info.vertex->resources[resource]);
 				continue;
 			}
+			for (auto state = std::ranges::lower_bound(decoded.call_states, instruction.pc, {},
+			                                           &Decoder::Program::CallState::pc);
+			     state != decoded.call_states.end() && state->pc == instruction.pc; ++state) {
+				using Lanes = Decoder::Program::Lanes;
+				if (state->lanes == Lanes::Enter || state->lanes == Lanes::Leave) {
+					if (state->lanes == Lanes::Leave) translator.LeaveFunction(group.written);
+					translator.lane_branch = entered && state->lanes == Lanes::Enter;
+					continue;
+				}
+				// Lanes that are not this program's leave before any other code runs.
+				if (state->lanes != Lanes::Drop)
+					translator.CallState(state->call, state->restore);
+				else if (group.report)
+					translator.ReportCall(*group.report);
+				translator.SetLanes(state->lanes);
+				if (state->lanes == Lanes::Take) translator.EnterFunction();
+				if (!state->restore) translator.StartCall();
+			}
 			translator.TranslateInstruction(instruction);
 		}
 		translator.AddBranchCondition(cfg, cfg_block, *block);
+	}
+	if (lane_state && !group.first) {
+		// The group's first program writes for the lanes that make no call, and before the call.
+		for (auto* block: result.blocks) {
+			for (auto inst = block->begin(); inst != block->end(); ++inst) {
+				const auto op = inst->GetOpcode();
+				if (!WritesMemory(op)) continue;
+				const auto last  = inst->NumArgs() - 1u;
+				const auto state = block->PrependNewInst(inst, IR::ValueOpcode::GetVectorRegister,
+				                                         {IR::Value(*lane_state)});
+				const auto own   = block->PrependNewInst(
+				    inst, IR::ValueOpcode::IEqual32,
+				    {IR::Value(&*state),
+				     IR::Value(static_cast<uint32_t>(Translator::LaneState::Own))});
+				const auto lanes = block->PrependNewInst(inst, IR::ValueOpcode::LogicalAnd,
+				                                         {inst->Arg(last), IR::Value(&*own)});
+				inst->SetArg(last, IR::Value(&*lanes));
+			}
+		}
 	}
 	return result;
 }

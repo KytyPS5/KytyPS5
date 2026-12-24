@@ -97,6 +97,8 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::MeshAllocate:
 		case ValueOpcode::StoreCompletion:
 		case ValueOpcode::DataCacheInvalidate:
+		case ValueOpcode::ReportCall:
+		case ValueOpcode::LeaveUnless:
 		case ValueOpcode::RayQueryInitialize:
 		case ValueOpcode::RayQueryProceed:
 		case ValueOpcode::RayQueryConfirm:

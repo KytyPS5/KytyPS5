@@ -8,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <array>
+#include <bitset>
 #include <span>
 #include <string>
 #include <string_view>
@@ -186,8 +187,11 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	// Programs that call through a table with more functions than one should hold are split in
 	// groups of functions, dispatched one after the other: the one to get, and a bit for each to
 	// dispatch.
-	uint32_t call_group  = 0;
-	uint64_t call_groups = 1;
+	static constexpr uint32_t  MaxCallGroups = 256;
+	uint32_t                   call_group    = 0;
+	std::bitset<MaxCallGroups> call_groups {1};
+	uint64_t                   call_report  = 0;     // Device address of the calls' report, if any.
+	bool                       call_pending = false; // No program: its calls are being compiled.
 };
 
 enum class ShaderAlphaBlendSource : uint8_t { None, SourceAlpha, SourceAlphaOne, SourceAlphaZero };

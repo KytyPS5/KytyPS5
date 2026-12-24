@@ -35,6 +35,32 @@ uint32_t LoadContext(EmitterState& s, uint32_t address, uint32_t offset, uint32_
 
 } // namespace
 
+// One lane of a subgroup marks the function they all call: its slot takes the address's low word,
+// which tells it from another function of the slot.
+void EmitReportCall(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& s = ctx.state;
+	EmitIfCondition(s, ctx.Arg(inst, 1), [&] {
+		const auto elected = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpGroupNonUniformElect, TypeBool(s), elected,
+		                      ConstantU32(s, spv::ScopeSubgroup));
+		EmitIfCondition(s, elected, [&] {
+			const auto dword  = s.program.bindings.call_report_dword;
+			const auto base   = PackU64(s, EmitShaderDataDwordLoad(s, dword),
+			                            EmitShaderDataDwordLoad(s, dword + 1));
+			const auto target = ctx.Arg(inst, 0);
+			const auto offset = Binary(s, spv::OpBitwiseAnd, TypeU32(s),
+			                           Binary(s, spv::OpShiftRightLogical, TypeU32(s), target,
+			                                  ConstantU32(s, IR::CallReportShift - 2u)),
+			                           ConstantU32(s, (IR::CallReportWords - 1u) * 4u));
+			const auto at     = Binary(s, spv::OpIAdd, TypeU64(s), base,
+			                           Unary(s, spv::OpUConvert, TypeU64(s), offset));
+			s.builder.AddFunction(spv::OpStore,
+			                      Unary(s, spv::OpConvertUToPtr, TypePhysicalU32Pointer(s), at),
+			                      target, spv::MemoryAccessAlignedMask, 4u);
+		});
+	});
+}
+
 // Flag 1 also takes a mirror that leaves out the instances the host has no mirror of yet.
 uint32_t EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      s       = ctx.state;

@@ -250,6 +250,13 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }
 
+static void BindCallReport(const ShaderComputeInputInfo& input, PreparedBindings& bindings) {
+	const auto dword = input.stage.module->info.bindings.call_report_dword;
+	if (dword == ShaderRecompiler::IR::PushData::NoStart) return;
+	bindings.shader_data[dword]     = static_cast<uint32_t>(input.call_report);
+	bindings.shader_data[dword + 1] = static_cast<uint32_t>(input.call_report >> 32u);
+}
+
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
                              PreparedBindings& bindings, uint64_t indirect_args = 0) {
 	if (input.stage.module->info.bindings.descriptor_counts[
@@ -287,6 +294,26 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 		       return image.written &&
 			          image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
 	       });
+}
+
+bool RenderExecutor::WaitsForCalls(uint64_t shader, const ShaderComputeInputInfo& input_info,
+                                   bool compiled) {
+	const bool split = input_info.call_group != 0 || input_info.call_report != 0;
+	if (!split) {
+		if (compiled) {
+			m_missing_calls.erase(shader);
+		} else if (input_info.call_pending) {
+			m_missing_calls[shader] = 0;
+		}
+	}
+	if (!compiled) return true;
+	if (!split || m_missing_calls.empty()) return false;
+	// One the game no longer dispatches holds nothing back.
+	constexpr uint32_t MaxWaits = 256;
+	if (input_info.call_group == 0) {
+		std::erase_if(m_missing_calls, [](auto& missing) { return ++missing.second > MaxWaits; });
+	}
+	return !m_missing_calls.empty();
 }
 
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
@@ -332,18 +359,19 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	// The first program tells which others the shader's calls need (CallGroups).
-	uint64_t groups = 1;
-	for (uint32_t group = 0; group < 64u && (groups >> group) != 0; ++group) {
-		if ((groups >> group & 1u) == 0) continue;
+	CallGroupBits groups {1};
+	for (uint32_t group = 0; group < groups.size(); ++group) {
+		if (!groups[group]) continue;
 		const auto named = DispatchDirectProgram(buffer, thread_group_x, thread_group_y,
 		                                         thread_group_z, mode, async_compute, group);
 		if (group == 0) groups = named;
 	}
 }
 
-uint64_t RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_group_x,
-                                               uint32_t thread_group_y, uint32_t thread_group_z,
-                                               uint32_t mode, bool async_compute, uint32_t group) {
+RenderExecutor::CallGroupBits
+RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_group_x,
+                                      uint32_t thread_group_y, uint32_t thread_group_z,
+                                      uint32_t mode, bool async_compute, uint32_t group) {
 	auto&       sh_ctx  = buffer.GetShaders();
 	const auto& cs_regs = sh_ctx.GetCs();
 
@@ -366,7 +394,9 @@ uint64_t RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t t
 		}
 	}
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info))
+	const bool compiled =
+	    m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info) != nullptr;
+	if (WaitsForCalls(cs_regs.cs_regs.data_addr, input_info, compiled))
 		return input_info.call_groups;
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
@@ -405,6 +435,7 @@ uint64_t RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t t
 		m_context.PrepareBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
+	BindCallReport(input_info, bindings);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
@@ -528,23 +559,27 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
 	}
-	uint64_t groups = 1;
-	for (uint32_t group = 0; group < 64u && (groups >> group) != 0; ++group) {
-		if ((groups >> group & 1u) == 0) continue;
+	CallGroupBits groups {1};
+	for (uint32_t group = 0; group < groups.size(); ++group) {
+		if (!groups[group]) continue;
 		const auto named = DispatchIndirectProgram(buffer, args_addr, async_compute, group);
 		if (group == 0) groups = named;
 	}
 }
 
-uint64_t RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr,
-                                                 bool async_compute, uint32_t group) {
+RenderExecutor::CallGroupBits RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer,
+                                                                      uint64_t       args_addr,
+                                                                      bool           async_compute,
+                                                                      uint32_t       group) {
 	const auto&            cs_regs = buffer.GetShaders().GetCs();
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
 	input_info.call_group            = group;
 	m_context.GetImageHeap().BeginDraw();
-	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info))
+	const bool compiled =
+	    m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info) != nullptr;
+	if (WaitsForCalls(cs_regs.cs_regs.data_addr, input_info, compiled))
 		return input_info.call_groups;
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -558,6 +593,7 @@ uint64_t RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t
 		m_context.PrepareBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
+	BindCallReport(input_info, bindings);
 	BindSharedMemory(m_context, input_info, bindings, args_addr);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);

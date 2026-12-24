@@ -524,6 +524,27 @@ bool PipelineCache::AsyncShader(const ShaderParams& params, InputInfo& input_inf
 	return true;
 }
 
+// Whether a shader writes memory: later work (indirect arguments, counters, lists) can read it, so
+// its draws are not left out while it is built.
+static bool WritesMemory(std::span<const ShaderRecompiler::Decoder::Instruction> instructions) {
+	using Op = ShaderRecompiler::Decoder::Opcode;
+	return std::ranges::any_of(instructions, [](const auto& inst) {
+		const auto op     = inst.opcode;
+		const auto within = [&](Op first, Op last) { return op >= first && op <= last; };
+		return within(Op::BUFFER_STORE_FORMAT_X, Op::BUFFER_STORE_FORMAT_D16_XYZW) ||
+		       within(Op::BUFFER_STORE_BYTE, Op::BUFFER_STORE_DWORDX4) ||
+		       within(Op::TBUFFER_STORE_FORMAT_X, Op::BUFFER_ATOMIC_FMAX) ||
+		       within(Op::FLAT_STORE_BYTE, Op::FLAT_STORE_DWORDX4) ||
+		       within(Op::DS_CONSUME, Op::DS_ORDERED_COUNT) ||
+		       within(Op::IMAGE_STORE, Op::IMAGE_ATOMIC_FMAX);
+	});
+}
+
+static bool WritesMemory(const ShaderRecompiler::IR::ShaderInfo& info) {
+	const auto written = [](const auto& resource) { return resource.written; };
+	return std::ranges::any_of(info.buffers, written) || std::ranges::any_of(info.images, written);
+}
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data) {
@@ -569,9 +590,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	// Which programs of a shader split by its calls to dispatch; whether this one is.
 	[[maybe_unused]] const auto grouped = [&](const ShaderRecompiler::ShaderSource& calls) {
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			if (input_info.call_group != 0)
-				return (calls.named_groups >> input_info.call_group & 1u) != 0;
+			if (input_info.call_group != 0) return bool {calls.named_groups[input_info.call_group]};
 			input_info.call_groups = calls.named_groups;
+			input_info.call_report = calls.groups != nullptr ? calls.groups->report_address : 0;
 			m_call_groups          = calls.groups;
 		}
 		return true;
@@ -647,7 +668,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		const bool no_calls = entry == m_program_cache.end() ? source.calls.empty()
 		                                                     : entry->second.call_source == nullptr;
-		if (m_workers != nullptr && AsyncShadersEnabled() && no_calls && !source_changed) {
+		const auto writes   = [&] {
+			if (entry == m_program_cache.end()) return WritesMemory(source.decoded.instructions);
+			const auto& modules = entry->second.modules;
+			return !modules.empty() && WritesMemory(modules.front().info.info);
+		};
+		if (m_workers != nullptr && AsyncShadersEnabled() && no_calls && !source_changed &&
+		    !writes()) {
 			const ShaderModule* module = nullptr;
 			if (AsyncShader(params, input_info, options, runtime, push_data, &module)) {
 				return async_result(module);
@@ -656,7 +683,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		if (entry == m_program_cache.end() && !source.calls.empty()) {
-			if (input_info.call_group != 0) source.groups = m_call_groups;
+			if (input_info.call_group != 0) {
+				source.groups = m_call_groups;
+			} else if (source.groups != nullptr && m_call_reports != nullptr) {
+				// Shaders past the last report share one: their functions tell them apart.
+				const auto offset =
+				    uint64_t {m_call_report_count++ % MaxCallReports} * CallReportSize;
+				source.groups->report =
+				    reinterpret_cast<const uint32_t*>(m_call_reports->Mapped().data() + offset);
+				source.groups->report_address = m_call_reports->BufferDeviceAddress() + offset;
+			}
 			ShaderRecompiler::RefreshShaderSource(source, runtime);
 			const bool dispatched = grouped(source);
 			if (on_workers(source) || !dispatched) {
@@ -677,6 +713,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		    on_workers(*entry->second.call_source)) {
 			const auto* module =
 			    AsyncCallProgram(entry->second, params, input_info, options, runtime, push_data);
+			input_info.call_pending = module == nullptr;
 			return module != nullptr ? bind(*module) : nullptr;
 		}
 	}
@@ -890,6 +927,18 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			m_call_workers = std::make_unique<PipelineWorkers>(4u, true);
 		}
 	}
+}
+
+void PipelineCache::ReportCalls(CommandScheduler& scheduler) {
+	if (m_call_workers == nullptr) return;
+	auto reports = std::make_unique<Buffer>(m_graphics, scheduler, MemoryUsage::Download, 0,
+	                                        vk::BufferUsageFlagBits::eStorageBuffer |
+	                                            vk::BufferUsageFlagBits::eShaderDeviceAddress,
+	                                        MaxCallReports * CallReportSize);
+	// Read while the GPU writes.
+	if (!reports->IsCoherent()) return;
+	std::ranges::fill(reports->Mapped(), uint8_t {0});
+	m_call_reports = std::move(reports);
 }
 
 PipelineCache::~PipelineCache() {

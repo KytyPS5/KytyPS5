@@ -28,11 +28,21 @@ namespace Libs::Graphics::ShaderRecompiler {
 
 namespace {
 
-constexpr size_t CallGroupSize     = 6;   // Functions per program of a call group.
 constexpr size_t MaxTableFunctions = 256; // Linked per table call site.
 // Larger tables are read in part; longer functions are not leaves this linker takes.
 constexpr uint64_t MaxTableBytes    = 1ull << 20u;
 constexpr uint32_t MaxFunctionWords = 1u << 16u;
+
+// LDS accesses to the word of the lane alone, where a compiler spills registers.
+bool TakesOwnSharedWord(Decoder::Opcode op) {
+	return op == Decoder::Opcode::DS_WRITE_ADDTID_B32 || op == Decoder::Opcode::DS_READ_ADDTID_B32;
+}
+
+// Functions per program of a call group: 1 when only the called ones get a program
+// (CallGroups::report), so that a new one leaves the others as they are.
+size_t CallGroupSize(const CallGroups& groups) {
+	return groups.report != nullptr ? 1u : 6u;
+}
 
 // Whether programs that hold some of a shader's functions each can stand for it: one call through a
 // table, and nothing before it that another program must not repeat or whose result differs then.
@@ -47,11 +57,24 @@ bool CanSplitCalls(const ShaderSource& source) {
 		       (op >= Op::IMAGE_ATOMIC_SWAP && op <= Op::IMAGE_ATOMIC_FMAX);
 	};
 	return std::ranges::none_of(source.decoded.instructions, [&](const auto& inst) {
-		// A lane's own LDS words (spilled registers) are written and read again in each program.
-		const bool own =
-		    inst.opcode == Op::DS_WRITE_ADDTID_B32 || inst.opcode == Op::DS_READ_ADDTID_B32;
-		return (inst.family == Decoder::Family::DS && !own) ||
+		// Spilled registers are written and read again in each program.
+		return (inst.family == Decoder::Family::DS && !TakesOwnSharedWord(inst.opcode)) ||
 		       (inst.pc < call && call_atomic(inst.opcode));
+	});
+}
+
+// Whether a function can run on its lanes alone (LaneGroup::apart): nothing it or the caller does
+// reads other lanes.
+bool RunsApart(std::span<const Decoder::Instruction> code) {
+	using Op = Decoder::Opcode;
+	return std::ranges::none_of(code, [](const Decoder::Instruction& inst) {
+		return (inst.family == Decoder::Family::DS && !TakesOwnSharedWord(inst.opcode)) ||
+		       inst.opcode == Op::V_READLANE_B32 || inst.opcode == Op::V_WRITELANE_B32 ||
+		       inst.opcode == Op::V_PERMLANE16_B32 || inst.opcode == Op::V_PERMLANEX16_B32 ||
+		       std::ranges::any_of(
+		           std::array {&inst.dst, &inst.dst2, &inst.src0, &inst.src1, &inst.src2,
+		                       &inst.src3},
+		           [](const auto* operand) { return operand->dpp || operand->dpp8; });
 	});
 }
 
@@ -581,8 +604,9 @@ namespace {
 constexpr uint32_t CompareEqualLiteral(uint32_t reg) {
 	return 0xbf000000u | 6u << 16u | reg << 8u | 255u;
 }
-constexpr uint32_t BranchIfSccZero = 0xbf840000u;
-constexpr uint32_t Branch          = 0xbf820000u;
+constexpr uint32_t BranchIfSccZero  = 0xbf840000u;
+constexpr uint32_t Branch           = 0xbf820000u;
+constexpr uint32_t BranchIfExecZero = 0xbf880000u;
 
 // The record values a table names now: nonzero addresses that fit the guest address space.
 std::vector<uint64_t> TableFunctions(ShaderSource::CallTable&       table,
@@ -710,14 +734,26 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			};
 			if (source.groups) {
 				// The table's functions this program holds.
-				auto& all           = source.groups->functions;
-				source.named_groups = 1;
+				auto&       all    = source.groups->functions;
+				const auto* report = source.groups->report;
+				const auto  called = [&](uint64_t value) {
+					if (report == nullptr) return true;
+					const auto low = static_cast<uint32_t>(value);
+					return source.group == 0 &&
+					       report[(low >> IR::CallReportShift) % IR::CallReportWords] == low;
+				};
+				const size_t first = report != nullptr ? 1u : 0u;
+				source.named_groups.reset();
+				source.named_groups.set(0);
 				std::erase_if(named[i], [&](uint64_t value) {
 					auto place = static_cast<size_t>(std::ranges::find(all, value) - all.begin());
-					if (place == all.size()) all.push_back(value);
-					place /= CallGroupSize;
+					if (place == all.size()) {
+						if (!called(value)) return true;
+						all.push_back(value);
+					}
+					place = place / CallGroupSize(*source.groups) + first;
 					if (place >= CallGroups::Max) return true;
-					source.named_groups |= uint64_t {1} << place;
+					source.named_groups.set(place);
 					return place != source.group;
 				});
 			}
@@ -788,6 +824,24 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			problems[address] = reason;
 			return nullptr;
 		};
+		// Guest memory is read a stretch of code at a time where it is mapped that far.
+		std::vector<uint32_t> ahead;
+		uint64_t              ahead_at = 0;
+		const auto            fetch    = [&](uint64_t at, std::span<uint32_t> words) {
+			if (at < ahead_at ||
+			    at + words.size_bytes() > ahead_at + ahead.size() * sizeof(uint32_t)) {
+				ahead.resize(1024);
+				ahead_at = at;
+				if (runtime.read_specialization_memory == nullptr ||
+				    !runtime.read_specialization_memory(runtime.userdata, at, ahead)) {
+					ahead.clear();
+					return read_code(at, words);
+				}
+			}
+			std::copy_n(ahead.begin() + (at - ahead_at) / sizeof(uint32_t), words.size(),
+			            words.begin());
+			return true;
+		};
 		for (uint32_t index = 0;;) {
 			std::array<uint32_t, Decoder::MaxInstructionRawWords> words {};
 			EXIT_IF(index > UINT32_MAX / sizeof(uint32_t) - words.size() ||
@@ -796,8 +850,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			uint32_t             count = 1;
 			Decoder::Instruction inst;
 			for (;;) {
-				if (!read_code(address + uint64_t {index} * sizeof(uint32_t),
-				               std::span(words).first(count))) {
+				if (!fetch(address + uint64_t {index} * sizeof(uint32_t),
+				           std::span(words).first(count))) {
 					if (soft) return reject("its code is not readable");
 					EXIT("shader call at pc 0x%08x cannot read leaf code", call.pc);
 				}
@@ -885,6 +939,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		// An if-else chain, in the order a compiler lays one out, so that each function's code is
 		// on its own path: per function S_CMP_EQ_U32 high; S_CBRANCH_SCC0 next; S_CMP_EQ_U32 low;
 		// S_CBRANCH_SCC0 next; then its copy, which returns. No match skips the call.
+		bool apart = source.groups != nullptr && RunsApart(source.decoded.instructions);
+		for (const auto value: table.functions) {
+			const auto* function = apart ? read_leaf(value & ~uint64_t {3}, call, true) : nullptr;
+			apart                = apart && (function == nullptr || RunsApart(*function));
+		}
 		const uint32_t selector = function_pc;
 		const auto     reg      = call.dst.reg;
 		for (const auto value: table.functions) {
@@ -899,11 +958,22 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			}
 			const uint32_t size =
 			    function->back().pc + function->back().word_count * sizeof(uint32_t);
-			const uint32_t next = function_pc + 24u + size;
+			const uint32_t next = function_pc + 24u + (apart ? 4u : 0u) + size;
 			emit({CompareEqualLiteral(reg + 1u), static_cast<uint32_t>(value >> 32u)});
 			emit({BranchIfSccZero}, next);
 			emit({CompareEqualLiteral(reg), static_cast<uint32_t>(value)});
 			emit({BranchIfSccZero}, next);
+			if (apart) {
+				linked.decoded.call_states.push_back(
+				    {function_pc, static_cast<uint32_t>(i), true, Decoder::Program::Lanes::Enter});
+				emit({BranchIfExecZero}, return_pc);
+				for (uint32_t code = 0; code < linked.decoded.lane_group.written.size(); ++code) {
+					if (std::ranges::any_of(*function, [&](const auto& inst) {
+						    return CFG::MayWriteScalarRegister(inst, code, source.wave_size);
+					    }))
+						linked.decoded.lane_group.written.set(code);
+				}
+			}
 			linked.decoded.call_states.push_back(
 			    {function_pc, static_cast<uint32_t>(i), true,
 			     source.groups ? Decoder::Program::Lanes::Take : Decoder::Program::Lanes::Keep});
@@ -915,7 +985,17 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		if (source.groups) {
 			linked.decoded.call_states.push_back(
 			    {function_pc, static_cast<uint32_t>(i), false, Decoder::Program::Lanes::Drop});
-			linked.decoded.lane_group = {true, source.group == 0, call_end};
+			linked.decoded.lane_group.enabled    = true;
+			linked.decoded.lane_group.first      = source.group == 0;
+			linked.decoded.lane_group.caller_end = call_end;
+			linked.decoded.lane_group.apart      = apart;
+			if (source.groups->report != nullptr && source.group == 0)
+				linked.decoded.lane_group.report = call.dst.reg;
+			if (apart) {
+				linked.decoded.call_states.push_back({static_cast<uint32_t>(return_pc),
+				                                      static_cast<uint32_t>(i), true,
+				                                      Decoder::Program::Lanes::Leave});
+			}
 		}
 		emit({Branch}, return_pc);
 		// The call keeps its return edge (block order follows execution), but writes no return

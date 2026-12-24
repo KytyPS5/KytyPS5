@@ -341,6 +341,7 @@ uint32_t              EmitBvhIntersect(ValueEmitContext& ctx, const IR::Inst& in
 uint32_t              EmitBvh8Intersect(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitBvh8Extract(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitBvhStack(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitReportCall(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst);
 void                  EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t              EmitRayQueryProceed(ValueEmitContext& ctx, const IR::Inst& inst);

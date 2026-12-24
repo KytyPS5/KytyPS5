@@ -465,6 +465,17 @@ Decoder::Program DecodeFusedProgram(std::span<const uint32_t> front, std::span<c
 	return result;
 }
 
+// Whether the caller reads a scalar register a function that ran on its own lanes wrote
+// (Translator::LeaveFunction flags those).
+bool TakesReturnedScalars(const IR::Program& program) {
+	return std::ranges::any_of(program.blocks, [](const auto* block) {
+		return std::ranges::any_of(*block, [](const auto& inst) {
+			return inst.GetOpcode() == IR::ValueOpcode::ReadFirstLane &&
+			       inst.template Flags<uint32_t>() != 0u;
+		});
+	});
+}
+
 } // namespace
 
 const char* StageName(ShaderType stage) {
@@ -621,7 +632,19 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		LOGF("ShaderRecompiler %s native IR before resource tracking:\n%s", stage,
 		     MakeIrDump(cfg_dump, ir).c_str());
 	}
-	ir.table_calls = !decoded.call_states.empty();
+	ir.table_calls        = !decoded.call_states.empty();
+	ir.reports_calls      = decoded.lane_group.report.has_value();
+	const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
+	const bool  pairs =
+	    options.wave_size == 64u && workgroup != nullptr && workgroup->host_subgroup_size == 32u;
+	if (decoded.lane_group.apart &&
+	    ((pairs && !IR::CanSplitWaves(ir)) || TakesReturnedScalars(ir))) {
+		// An invocation of two lanes cannot take a branch for one of them, and a scalar the caller
+		// takes from a function, a descriptor say, must stay the value the function gave it.
+		auto together             = decoded;
+		together.lane_group.apart = false;
+		return TranslateProgram(together, options);
+	}
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
 	result.program = std::move(ir);

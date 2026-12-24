@@ -49,6 +49,15 @@ public:
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	// Saves the scalar registers of call `call`, or starts a function it runs from them.
 	void CallState(uint32_t call, bool restore);
+	// A program that runs functions apart keeps in `reg` whether a lane entered one.
+	void KeepEntered(IR::VectorReg reg) { entered = reg; }
+	void StartCall() {
+		if (entered) ir.SetVectorReg(*entered, IR::U32(IR::Value(0u)));
+	}
+	void EnterFunction();
+	void ReportCall(uint32_t reg);
+	void LeaveFunction(const std::bitset<128>& written);
+	bool lane_branch = false; // The block ends in a branch each lane takes by itself.
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
@@ -300,6 +309,7 @@ private:
 	uint8_t           float_mode;
 	std::optional<IR::VectorReg> lane_state;
 	bool                         drops_lanes = false;
+	std::optional<IR::VectorReg> entered;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

@@ -28,6 +28,10 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Finite descriptor domains also bound the arithmetic used to prove their indices.
 constexpr uint32_t MaxIndirectDescriptorProbes = 65536u;
+// Shader code starts at multiples of 256 bytes: the bits above them pick a function's word of
+// CallGroups::report.
+constexpr uint32_t CallReportShift = 8u;
+constexpr uint32_t CallReportWords = 4096u;
 
 enum class ResourceKind {
 	None,
@@ -516,6 +520,7 @@ struct Bindings {
 	uint32_t push_data_start_dword = PushData::NoStart;
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
+	uint32_t call_report_dword     = PushData::NoStart; // Device address of CallGroups::report.
 	uint32_t memory_offset_dword = 0;
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
@@ -797,6 +802,7 @@ struct Program: ResourcePlan {
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
 	bool                          table_calls          = false; // Holds functions of a call table.
+	bool                          reports_calls        = false; // Has a ReportCall.
 	bool                          shader_info_complete = false;
 	Bindings                      bindings;
 

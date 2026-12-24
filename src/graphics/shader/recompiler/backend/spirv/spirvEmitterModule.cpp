@@ -267,6 +267,10 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	if (state.program.reports_calls) {
+		bindings.call_report_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
 	bindings.push_data_start_dword =
 	    state.push_data.StartFor(bindings.ShaderDataDwords(), state.program.stage);
 	counts[static_cast<size_t>(Kind::ShaderData)] =
@@ -770,9 +774,10 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.buffer_u16) {
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
 	}
-	const bool physical_addresses =
-	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
-	    state.program.info.uses_device_address || state.program.info.ray_query;
+	const bool physical_addresses = state.program.info.uses_dma ||
+	                                state.program.info.uses_image_heap ||
+	                                state.program.info.uses_device_address ||
+	                                state.program.info.ray_query || state.program.reports_calls;
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);

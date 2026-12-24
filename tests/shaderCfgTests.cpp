@@ -7469,9 +7469,10 @@ void TestTableSelectedLeafCalls() {
   const auto& linked = RefreshShaderSource(source, runtime);
   const auto& table = *source.calls.front().table;
   const auto& call = linked.instructions[source.calls.front().instruction];
+  // At the call; entering and starting each function; past the last selector; back from the call.
   Check(source.revision == 1 && table.functions.size() == 2 && source.linked->functions.size() == 2 &&
             call.opcode == Decoder::Opcode::S_SWAPPC_B64 &&
-            call.dst.kind == Decoder::OperandKind::Null && linked.call_states.size() == 4 &&
+            call.dst.kind == Decoder::OperandKind::Null && linked.call_states.size() == 7 &&
             linked.call_states.front().pc == call.pc && !linked.call_states.front().restore,
         "table call did not link each named function once behind a selector");
   const auto selector = std::ranges::find(linked.instructions, call.branch_target, &Decoder::Instruction::pc);
@@ -7564,7 +7565,7 @@ void TestTableCallGroups() {
     if (group != 0) source.groups = groups;
     const auto& decoded = RefreshShaderSource(source, runtime);
     groups = source.groups;
-    Check(source.named_groups == 3u && decoded.lane_group.enabled && decoded.lane_group.first == (group == 0),
+    Check(source.named_groups.to_ulong() == 3u && decoded.lane_group.enabled && decoded.lane_group.first == (group == 0),
           "a program of a split table call lost its place");
     linked += source.calls.front().table->functions.size();
     const auto program = TranslateProgram(decoded, options).program;

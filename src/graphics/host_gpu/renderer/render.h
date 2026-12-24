@@ -12,6 +12,7 @@
 
 #include <array>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -146,11 +147,17 @@ public:
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
 	// Dispatch one program of the bound shader; each returns the bits of those to dispatch.
-	uint64_t DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_group_x,
-	                               uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
-	                               bool async_compute, uint32_t group);
-	uint64_t DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr, bool async_compute,
-	                                 uint32_t group);
+	using CallGroupBits = std::bitset<ShaderComputeInputInfo::MaxCallGroups>;
+	CallGroupBits DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_group_x,
+	                                    uint32_t thread_group_y, uint32_t thread_group_z,
+	                                    uint32_t mode, bool async_compute, uint32_t group);
+	CallGroupBits DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr,
+	                                      bool async_compute, uint32_t group);
+	// Kernels split by their calls shade what one with all its calls in a program has queued. Until
+	// that one is compiled the queue holds an earlier scene, whose records no longer name what the
+	// functions expect: they can loop for seconds. Whether to leave this dispatch out.
+	[[nodiscard]] bool WaitsForCalls(uint64_t shader, const ShaderComputeInputInfo& input_info,
+	                                 bool compiled);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
@@ -224,6 +231,8 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them again for each draw.
 	DrawTargets                           m_targets;
 	PreparedBindings                     m_compute_bindings;
+	// Kernels left out for want of a program, by address, and the dispatches that waited since.
+	std::unordered_map<uint64_t, uint32_t> m_missing_calls;
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

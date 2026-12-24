@@ -3,7 +3,9 @@
 
 #include "common/common.h"
 
+#include <bitset>
 #include <magic_enum.hpp>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -903,7 +905,10 @@ struct Program {
 	// function it may run starts from them, so that no function sees what another one wrote.
 	// In a program of a call group (CallGroups) the lanes that enter a function are its
 	// own, and those whose target it does not link are left to the program that does.
-	enum class Lanes : uint8_t { Keep, Take, Drop };
+	// A group that runs apart enters a function through a branch each lane takes by its own EXEC
+	// bit (Enter), so that its code runs with EXEC full, and what it wrote to scalar registers is
+	// every lane's again where it returns (Leave).
+	enum class Lanes : uint8_t { Keep, Take, Drop, Enter, Leave };
 	struct CallState {
 		uint32_t pc;
 		uint32_t call;
@@ -911,9 +916,12 @@ struct Program {
 		Lanes    lanes = Lanes::Keep;
 	};
 	struct LaneGroup {
-		bool     enabled    = false;
-		bool     first      = true; // Runs what the lanes that make no call write.
-		uint32_t caller_end = 0;    // Where the caller's code ends and the functions start.
+		bool             enabled    = false;
+		bool             first      = true; // Runs what the lanes that make no call write.
+		uint32_t         caller_end = 0;    // Where the caller's code ends and the functions start.
+		bool             apart      = false;
+		std::bitset<128> written;       // Scalar registers the functions may write.
+		std::optional<uint32_t> report; // The SGPR that holds a target the program marks as called.
 	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;

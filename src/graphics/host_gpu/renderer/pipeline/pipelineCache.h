@@ -33,6 +33,9 @@
 
 namespace Libs::Graphics {
 
+class Buffer;
+class CommandScheduler;
+
 struct GraphicContext;
 struct ShaderParams;
 class CommandBuffer;
@@ -224,6 +227,8 @@ public:
 	              const std::filesystem::path& shader_store = {});
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
+	// Builds only the functions of a call table that lanes call, once the GPU says which.
+	void ReportCalls(CommandScheduler& scheduler);
 	// Finishes the queued writes and stops the store thread, then writes the driver cache if it
 	// changed.
 	void Save();
@@ -360,6 +365,12 @@ private:
 	void                DropCallJob(const PendingShader& job);
 	// The functions of the shader last looked up for its first program, for its other ones.
 	std::shared_ptr<ShaderRecompiler::CallGroups> m_call_groups;
+	// The functions of call tables that lanes call (CallGroups::report), a range per shader.
+	static constexpr uint32_t MaxCallReports = 128;
+	static constexpr uint64_t CallReportSize =
+	    uint64_t {ShaderRecompiler::IR::CallReportWords} * 4u;
+	std::unique_ptr<Buffer> m_call_reports;
+	uint32_t                m_call_report_count = 0;
 	// The program job whose translation the next module job reuses.
 	std::shared_ptr<PendingShader> m_reuse_translation;
 	template <typename InputInfo>

@@ -110,6 +110,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <xxhash.h>
@@ -13707,6 +13708,197 @@ public:
             }
           }
         }
+      }
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "call fixture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Each lane calls the function its record of a table names, in a loop that takes the lanes of one
+  // record at a time. The functions read their record's data, mask and restore EXEC, loop on it and
+  // overwrite the caller's scratch registers. Asynchronous programs and those built on demand
+  // (KYTY_ASYNC_PIPELINES) take several dispatches to have every lane's.
+  void CheckTableCalls() {
+    constexpr const char* name = "TableCalls";
+    constexpr uintptr_t base = 0x0000000205400000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 records = 8;
+    constexpr auto table = base + 0x100;
+    constexpr auto output = base + 0x8000;
+    const auto function = [](u32 record) { return base + 0x1000 + record * 0x100; };
+    // The words record 2 reads with one base lie on both sides of a caching page boundary.
+    const auto data = [](u32 record) { return base + 0x3d00 + record * 0x140; };
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "call fixture allocation failed");
+    void* mapped = reinterpret_cast<void*>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void*>(base),
+        "call fixture mapping failed");
+    std::memset(mapped, 0, size);
+
+    const auto value = [](u32 record, u32 word) { return float(record * 100 + word); };
+    const auto texel = [](u32 record) { return float(record * 1000 + 7); };
+    for (u32 record = 0; record < records; ++record) {
+      std::array<u32, 0x90 / 4> words{};
+      for (u32 word = 0; word < words.size(); ++word) words[word] = std::bit_cast<u32>(value(record, word));
+      // A texture of one texel for each record.
+      const uint64_t image = base + 0x9000 + record * 0x100;
+      const auto color = texel(record);
+      LibKernel::Memory::WriteBacking(image, &color, sizeof(color));
+      const std::array<u32, 8> texture{
+          static_cast<u32>(image >> 8u),
+          static_cast<u32>(image >> 40u) | (static_cast<u32>(Prospero::BufferFormat::k32Float) << 20u), 0u,
+          DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+              (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+          0u, 0x00700000u, 0u, 0u};
+      std::copy(texture.begin(), texture.end(), words.begin() + 0x60 / 4);
+      const uint64_t next = data(record) + 0x20;
+      std::memcpy(&words[0x40 / 4], &next, sizeof(next));
+      words[0x50 / 4] = 8 * record; // Lanes below it take the other side of a branch.
+      LibKernel::Memory::WriteBacking(data(record), words.data(), sizeof(words));
+      const std::array<uint64_t, 2> entry{function(record), data(record)};
+      LibKernel::Memory::WriteBacking(table + record * sizeof(entry), entry.data(), sizeof(entry));
+      std::vector<u32> code;
+      switch (record % 4) {
+      case 0: // v6 = lane * data[4] + data[11] + data[33].
+        code = {EncodeSmem0(0x03, 20, 8), EncodeSmem1(0x10, 125), EncodeSmem0(0x01, 28, 8),
+                EncodeSmem1(0x80, 125), EncodeSopp(0x0c, 0), EncodeVop2(0x08, 4, 20, 2),
+                EncodeVop2(0x03, 6, 27, 4), EncodeVop2(0x03, 6, 29, 6)};
+        break;
+      case 1: // v6 = (lane < data[20] ? data[4] : lane) + the texel of the texture at data[24].
+        code = {EncodeSmem0(0x00, 20, 8), EncodeSmem1(0x50, 125), EncodeSmem0(0x00, 21, 8),
+                EncodeSmem1(0x10, 125), EncodeSmem0(0x03, 36, 8), EncodeSmem1(0x60, 125),
+                EncodeSopp(0x0c, 0), EncodeVop1(0x01, 9, InlineU32(0)), EncodeVop1(0x01, 10, InlineU32(0)),
+                EncodeMimg0(0x00, 0x1), EncodeMimg1(8, 9, 36 / 4), EncodeSopp(0x0c, 0),
+                EncodeVopc(0xc4, 20, 0),
+                EncodeSop1(0x24, 22, 106), EncodeVop1(0x01, 6, 21),
+                EncodeSop2(0x15, 126, 22, 126), EncodeVop1(0x01, 6, Vgpr(2)),
+                EncodeSop1(0x04, 126, 22), EncodeVop2(0x03, 6, Vgpr(8), 6)};
+        break;
+      case 2: { // v6 = data[4] added (lane / 8 % 4 + 1) times.
+        code = {EncodeSmem0(0x00, 20, 8), EncodeSmem1(0x10, 125), EncodeSopp(0x0c, 0),
+                EncodeSop1(0x04, 24, 126), EncodeVop2(0x16, 8, InlineU32(3), 0),
+                EncodeVop2(0x1b, 8, InlineU32(3), 8), EncodeVop2(0x25, 8, InlineU32(1), 8),
+                EncodeVop1(0x01, 6, InlineU32(0))};
+        const auto loop = code.size();
+        code.insert(code.end(), {EncodeVop2(0x03, 6, 20, 6), EncodeVop2(0x25, 8, 193, 8),
+                                 EncodeVopc(0xc5, InlineU32(0), 8), EncodeSop2(0x0f, 126, 126, 106)});
+        code.push_back(EncodeSopp(0x09, static_cast<u32>(loop - code.size() - 1u)));
+        code.push_back(EncodeSop1(0x04, 126, 24));
+        break;
+      }
+      default: { // v6 = data[10], through a pointer, plus lane / 8 % 4 read one value at a time.
+        code = {EncodeSmem0(0x01, 24, 8), EncodeSmem1(0x40, 125), EncodeSopp(0x0c, 0),
+                EncodeSmem0(0x00, 26, 12), EncodeSmem1(0x08, 125), EncodeSopp(0x0c, 0),
+                EncodeVop1(0x01, 6, 26), EncodeSop1(0x04, 28, 126), EncodeVop2(0x16, 8, InlineU32(3), 0),
+                EncodeVop2(0x1b, 8, InlineU32(3), 8), EncodeVop1(0x06, 8, Vgpr(8))};
+        const auto loop = code.size();
+        code.insert(code.end(), {EncodeVop1(0x02, 30, Vgpr(8)), EncodeVopc(0xc2, 30, 8),
+                                 EncodeSop1(0x24, 22, 106), EncodeVop2(0x03, 6, 30, 6),
+                                 EncodeSop2(0x15, 126, 22, 126)});
+        code.push_back(EncodeSopp(0x09, static_cast<u32>(loop - code.size() - 1u)));
+        code.push_back(EncodeSop1(0x04, 126, 28));
+        break;
+      }
+      }
+      code.push_back(EncodeSop1(0x20, 0, 14));
+      Require(name, "function size", code.size() <= 64, "a function overlaps the next");
+      LibKernel::Memory::WriteBacking(function(record), code.data(), code.size() * sizeof(u32));
+    }
+
+    std::vector<u32> caller{
+        EncodeSop1(0x04, 32, 126), EncodeVop2(0x1b, 1, InlineU32(records - 1), 0),
+        EncodeVop1(0x06, 2, Vgpr(0)), EncodeVop1(0x01, 6, InlineU32(0)),
+        EncodeVop1(0x01, 3, InlineU32(1))};
+    const auto loop = caller.size();
+    caller.insert(caller.end(), {
+        EncodeVop1(0x02, 106, Vgpr(1)), EncodeSop1(0x04, 12, 126), EncodeVopc(0xd2, 106, 1),
+        EncodeVop1(0x01, 3, InlineU32(0)), EncodeSop2(0x1e, 106, 106, InlineU32(4)),
+        EncodeSmem0(0x0a, 14, 4), EncodeSmem1(0, 106), EncodeSopp(0x0c, 0), EncodeSop1(0x21, 14, 14),
+        EncodeSop1(0x04, 126, 12), EncodeVopc(0xd5, InlineU32(0), 3)});
+    caller.push_back(EncodeSopp(0x09, static_cast<u32>(loop - caller.size() - 1u)));
+    caller.insert(caller.end(), {EncodeSop1(0x04, 126, 32), EncodeVop2(0x1a, 7, InlineU32(2), 0),
+                                 EncodeMubuf0(0x1c), EncodeMubuf1(6, 0, 7)});
+    AppendEnd(&caller);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(caller.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(caller.size() * sizeof(u32))});
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto& cache = context.GetBufferCache();
+      auto& shaders = processor.GetShCtx();
+      ShaderBufferResource out{}, calls{};
+      out.UpdateAddress48(output);
+      out.fields[2] = 64 * sizeof(float);
+      out.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (3u << 28u);
+      calls.UpdateAddress48(table);
+      calls.fields[1] |= 16u << 16u;
+      calls.fields[2] = records;
+      calls.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      std::array<u32, 12> user_data{};
+      std::copy_n(out.fields, 4, user_data.begin());
+      std::copy_n(calls.fields, 4, user_data.begin() + 8);
+      // Pages the first dispatch would find without a buffer read as zero.
+      (void)cache.ObtainBuffer(base, size, false, false);
+      for (const u32 wave_size : {32u, 64u}) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(caller.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = static_cast<uint8_t>(wave_size), .user_sgpr = 12});
+        for (u32 i = 0; i < user_data.size(); ++i) shaders.SetCsUserSgpr(i, user_data[i]);
+        const auto expected = [&](u32 lane) {
+          const auto record = lane % records;
+          const auto steps  = lane / 8 % 4;
+          switch (record % 4) {
+          case 0: return float(lane) * value(record, 4) + value(record, 11) + value(record, 33);
+          case 1: return (lane < 8 * record ? value(record, 4) : float(lane)) + texel(record);
+          case 2: return value(record, 4) * float(steps + 1);
+          default: return value(record, 10) + float(steps);
+          }
+        };
+        std::array<float, 64> actual{};
+        u32 wrong = 0;
+        for (u32 dispatch = 0; dispatch < 400; ++dispatch) {
+          Require(name, "reset output", context.InvalidateMemory(output, sizeof(actual)),
+                  "output escaped mapped memory");
+          actual.fill(-1.0f);
+          LibKernel::Memory::WriteBacking(output, actual.data(), sizeof(actual));
+          processor.DispatchDirect(1, 1, 1, 0x41u |
+              (wave_size == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u));
+          cache.ReadMemory(output, sizeof(actual));
+          Require(name, "read output", LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
+                  "output was not readable");
+          wrong = 0;
+          for (u32 lane = 0; lane < actual.size(); ++lane) {
+            // A lane whose program is not there yet writes nothing.
+            if (actual[lane] == -1.0f) ++wrong;
+            else
+              Require(name, "called function", actual[lane] == expected(lane),
+                      "wave" + std::to_string(wave_size) + " lane" + std::to_string(lane) + " actual=" +
+                          std::to_string(actual[lane]) + " expected=" + std::to_string(expected(lane)));
+          }
+          if (wrong == 0) {
+            std::printf("[gpu]     %-32s wave%u: %u dispatches\n", name, wave_size, dispatch + 1);
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        Require(name, "every lane", wrong == 0, std::to_string(wrong) + " lanes never had their call");
       }
       context.UnmapMemory(base, size);
       context.GetCommandScheduler().Finish();
@@ -59645,6 +59837,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRayQueryTraversal();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--table-calls-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckTableCalls();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--pssr-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckPssr();
@@ -60103,6 +60300,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();
+  vulkan.CheckTableCalls();
   if (skipped_device_checks) {
     std::printf(
         "ShaderRecompilerComputeTests: device rasterization checks skipped, this "

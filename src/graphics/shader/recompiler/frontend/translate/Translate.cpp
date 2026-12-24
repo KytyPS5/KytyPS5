@@ -160,6 +160,44 @@ void Translator::SetLanes(Decoder::Program::Lanes lanes) {
 	ir.SetExecHi(IR::U32(IR::Value(0u)));
 }
 
+void Translator::ReportCall(uint32_t reg) {
+	ir.Emit(IR::ValueOpcode::ReportCall,
+	        {ir.GetScalarReg(static_cast<IR::ScalarReg>(reg)), ir.GetExec()});
+}
+
+void Translator::EnterFunction() {
+	if (!entered) return;
+	ir.SetExec(IR::U1(IR::Value(true)));
+	ir.SetVectorReg(*entered, IR::U32(IR::Value(1u)));
+}
+
+void Translator::LeaveFunction(const std::bitset<128>& written) {
+	if (!entered) return;
+	const auto inside = ir.INotEqual(ir.GetVectorReg(*entered), IR::U32(IR::Value(0u)));
+	const auto shared = [&](IR::U32 value, bool returned = false) {
+		return IR::U32(
+		    ir.Emit(IR::ValueOpcode::ReadFirstLane, {value, inside}, uint32_t {returned}));
+	};
+	for (uint32_t code = 0; code < 106u; ++code) {
+		if (!written[code]) continue;
+		const auto reg = static_cast<IR::ScalarReg>(code);
+		ir.SetScalarReg(reg, shared(ir.GetScalarReg(reg), true));
+		ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
+	}
+	if (written[106] || written[107]) {
+		const std::array vcc {shared(ir.GetVccLo()), shared(ir.GetVccHi())};
+		ir.SetVccLo(vcc[0]);
+		ir.SetVccHi(vcc[1]);
+		ir.SetVcc(ThreadBit(vcc));
+	}
+	if (written[124]) ir.SetM0(shared(ir.GetM0()));
+	ir.SetScc(
+	    ir.INotEqual(shared(ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u)))),
+	                 IR::U32(IR::Value(0u))));
+	ir.SetExecLo(shared(ir.GetExecLo()));
+	if (program.wave_size == 64u) ir.SetExecHi(shared(ir.GetExecHi()));
+}
+
 std::array<IR::U32, 2> Translator::ExecMask() {
 	return {ir.GetExecLo(), program.wave_size == 64u ? ir.GetExecHi() : IR::U32(IR::Value(0u))};
 }
@@ -848,6 +886,10 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 		                  kind == CFG::BranchCondition::VccZero ||
 		                  kind == CFG::BranchCondition::ExecZero;
 		if (zero) kind = static_cast<CFG::BranchCondition>(static_cast<int>(kind) + 1);
+		if (lane_branch) {
+			EXIT_IF(kind != CFG::BranchCondition::ExecNonZero);
+			return zero ? ir.LogicalNot(ir.GetExec()) : ir.GetExec();
+		}
 		IR::U1 condition;
 		switch (kind) {
 			case CFG::BranchCondition::Always: condition = IR::U1(IR::Value(true)); break;
@@ -1178,6 +1220,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		                     vector_limit >= IR::NumVectorRegs);
 		lane_state = static_cast<IR::VectorReg>(vector_limit++);
 	}
+	std::optional<IR::VectorReg> entered;
+	if (group.enabled && group.apart) {
+		EXIT_NOT_IMPLEMENTED(vector_limit >= IR::NumVectorRegs);
+		entered = static_cast<IR::VectorReg>(vector_limit++);
+	}
 
 	result.block_storage.reserve(cfg.blocks.size() + 1u);
 	result.blocks.reserve(cfg.blocks.size() + 1u);
@@ -1261,6 +1308,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    *lane_state,
 			    IR::U32(IR::Value(static_cast<uint32_t>(Translator::LaneState::Undecided))));
 		}
+		if (entered) entry_ir.SetVectorReg(*entered, IR::U32(IR::Value(0u)));
 		auto                 initial_exec  = IR::U1(IR::Value(true));
 		uint32_t             total_threads = 0;
 		const auto*          workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
@@ -1572,6 +1620,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		Translator translator(result, block, vector_limit, lane_spills, float_mode);
 		if (lane_state)
 			translator.KeepLaneState(*lane_state, cfg_block.start_pc < group.caller_end);
+		if (entered) translator.KeepEntered(*entered);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
@@ -1595,10 +1644,20 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			for (auto state = std::ranges::lower_bound(decoded.call_states, instruction.pc, {},
 			                                           &Decoder::Program::CallState::pc);
 			     state != decoded.call_states.end() && state->pc == instruction.pc; ++state) {
+				using Lanes = Decoder::Program::Lanes;
+				if (state->lanes == Lanes::Enter || state->lanes == Lanes::Leave) {
+					if (state->lanes == Lanes::Leave) translator.LeaveFunction(group.written);
+					translator.lane_branch = entered && state->lanes == Lanes::Enter;
+					continue;
+				}
 				// Lanes that are not this program's leave before any other code runs.
-				if (state->lanes != Decoder::Program::Lanes::Drop)
+				if (state->lanes != Lanes::Drop)
 					translator.CallState(state->call, state->restore);
+				else if (group.report)
+					translator.ReportCall(*group.report);
 				translator.SetLanes(state->lanes);
+				if (state->lanes == Lanes::Take) translator.EnterFunction();
+				if (!state->restore) translator.StartCall();
 			}
 			translator.TranslateInstruction(instruction);
 		}

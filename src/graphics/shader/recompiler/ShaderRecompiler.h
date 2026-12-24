@@ -49,8 +49,13 @@ struct CompileResult {
 // so that dispatching every program does what the shader does; the first one also has the lanes
 // that make no call. Functions keep the place they were first seen at.
 struct CallGroups {
-	static constexpr uint32_t Max = 64; // Bits of ShaderSource::named_groups.
+	static constexpr uint32_t Max = ShaderComputeInputInfo::MaxCallGroups;
 	std::vector<uint64_t>     functions;
+	// Of the functions a table names, lanes call few. With a report, IR::CallReportWords words of
+	// host memory the GPU writes, the first program holds no function and marks those its lanes
+	// call; only they get a program. Without one every function the table names does.
+	const volatile uint32_t* report         = nullptr;
+	uint64_t                 report_address = 0; // On the device.
 };
 
 struct ShaderSource {
@@ -99,9 +104,9 @@ struct ShaderSource {
 		std::vector<uint32_t> observed_function;
 		std::vector<uint32_t> call_functions; // Per scalar call, its entry in functions.
 	};
-	std::shared_ptr<CallGroups> groups; // Shared by the shader's programs; null for one program.
-	uint32_t                    group        = 0;
-	uint64_t                    named_groups = 1; // The groups the table names functions of now.
+	std::shared_ptr<CallGroups>  groups; // Shared by the shader's programs; null for one program.
+	uint32_t                     group = 0;
+	std::bitset<CallGroups::Max> named_groups {1}; // The groups the table names functions of now.
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
 	IR::ResourcePlan call_targets;
@@ -110,7 +115,7 @@ struct ShaderSource {
 	uint32_t wave_size = 64;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
-	uint64_t                    hash     = 0; // Of the caller, for diagnostics.
+	uint64_t                     hash     = 0; // Of the caller, for diagnostics.
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };
 

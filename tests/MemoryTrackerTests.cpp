@@ -530,6 +530,55 @@ void TestRangeInvalidation() {
   Release(memory);
 }
 
+void TestWritesInOrder() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t pages = 256;
+  auto *memory = AllocateFixedGuestRange(Libs::Graphics::TRACKER_REGION_SIZE, 0x1000000);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto clean = [&](uint64_t first, uint64_t count, bool written) {
+    tracker.ForEachUploadRange(address + first * page_size, count * page_size, written,
+                               [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+  };
+  const auto write = [&](uint64_t page) {
+    return tracker.InvalidateWrite(address + page * page_size + 8, [] { Check(false, "a write flushed a clean page"); });
+  };
+  clean(0, pages, false);
+  auto window = write(100);
+  Check(window.address == address + 100 * page_size && window.size == page_size && IsWritable(memory + 100 * page_size) &&
+            !IsWritable(memory + 101 * page_size) && !IsWritable(memory + 99 * page_size),
+        "a lone write opened more than its page");
+  uint32_t faults = 0;
+  for (uint64_t page = 101; page < 200; ++page) {
+    if (IsWritable(memory + page * page_size)) continue;
+    window = write(page);
+    ++faults;
+    Check(window.address == address + page * page_size && window.size <= 33 * page_size &&
+              tracker.IsRegionCpuModified(window.address, window.size) &&
+              IsWritable(memory + (window.address + window.size - address) - 1),
+          "a window is not what the CPU may write");
+  }
+  Check(faults <= 9, "writes in order fault too often");
+  // The window ends at a page the CPU can write, and at one the GPU wrote.
+  tracker.MarkRegionAsCpuModified(address, pages * page_size);
+  clean(0, pages, false);
+  (void)write(10);
+  (void)write(11);
+  (void)write(13);
+  clean(18, 1, true);
+  window = write(17);
+  Check(window.size == page_size && tracker.IsRegionGpuModified(address + 18 * page_size, page_size) &&
+            !tracker.IsRegionCpuModified(address + 18 * page_size, 1),
+        "a window took a page the GPU wrote");
+  uint32_t flushes = 0;
+  window = tracker.InvalidateWrite(address + 18 * page_size, [&] { ++flushes; });
+  Check(flushes == 1 && window.size == 1, "a write to a page the GPU wrote did not flush it");
+  tracker.UnmarkRegionAsGpuModified(address, pages * page_size);
+  tracker.MarkRegionAsCpuModified(address, pages * page_size);
+  Release(memory);
+}
+
 void TestGpuReacquisitionAfterInvalidation() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
@@ -1235,6 +1284,7 @@ int main(int argc, char **argv) {
   TestCpuDirtyUpload();
   TestCleanUploadPreservesOwnership();
   TestRangeInvalidation();
+  TestWritesInOrder();
   TestGpuReacquisitionAfterInvalidation();
   TestGpuDirtyBits();
   TestExactDirtyIntervalsSharingTrackerPage();

@@ -655,6 +655,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
+		// Bytes the GPU did not write need no readback of their page, whatever the GPU wrote beside
+		// them.
+		if (access == GpuAccess::Read && Loader::X64InstructionEmulator::TryEmulateLoad(
+		                                     info->native_context, info->access_violation_vaddr,
+		                                     Libs::LibKernel::Memory::TryReadBesideGpuWrites)) {
+			return true;
+		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;

@@ -6,10 +6,11 @@
 #include <Zydis/Zydis.h>
 #include <atomic>
 #include <bit>
+#include <cpuid.h>
 #include <cstring>
 #include <emmintrin.h>
+#include <type_traits>
 #include <xmmintrin.h>
-#include <cpuid.h>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
@@ -417,6 +418,8 @@ struct Context {
 		return *registers[index];
 	}
 
+	[[nodiscard]] auto& Flags() const { return native->EFlags; }
+
 	void ClearUpperYmm(uint8_t index) const {
 		if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE) {
 			return;
@@ -448,6 +451,7 @@ struct Context {
 		                         &state->__r12, &state->__r13, &state->__r14, &state->__r15};
 		return *registers[index];
 	}
+	[[nodiscard]] auto& Flags() const { return native->uc_mcontext->__ss.__rflags; }
 	// Darwin names the XMM file __fpu_xmm0..__fpu_xmm15 instead of exposing an array.
 	[[nodiscard]] void* Xmm(uint8_t index) const {
 		auto* fs = &native->uc_mcontext->__fs;
@@ -503,6 +507,7 @@ struct Context {
 		                             REG_R12, REG_R13, REG_R14, REG_R15};
 		return native->uc_mcontext.gregs[registers[index]];
 	}
+	[[nodiscard]] auto& Flags() const { return native->uc_mcontext.gregs[REG_EFL]; }
 
 	void ClearUpperYmm(uint8_t index) const {
 		// Linux signal frames use the standard XSAVE layout. An absent AVX component
@@ -856,6 +861,165 @@ void CompleteLoad(void* native_context, size_t length, uint32_t value) {
 	Context context {static_cast<decltype(Context::native)>(native_context)};
 	context.Gpr(0) = value;
 	context.Advance(length);
+}
+
+// The arithmetic flags of a comparison (SUB) or a test (AND) of two values of `size` bytes.
+static uint64_t CompareFlags(uint64_t left, uint64_t right, uint32_t size, bool test) {
+	const uint32_t top  = size * 8u - 1u;
+	const uint64_t mask = size == 8u ? ~uint64_t {0} : (uint64_t {1} << (size * 8u)) - 1u;
+	left &= mask;
+	right &= mask;
+	const uint64_t result = (test ? left & right : left - right) & mask;
+	uint64_t       flags  = 0;
+	if (!test) {
+		flags |= static_cast<uint64_t>(left < right);                     // CF
+		flags |= ((left ^ right ^ result) >> 4u & 1u) << 4u;              // AF
+		flags |= (((left ^ right) & (left ^ result)) >> top & 1u) << 11u; // OF
+	}
+	flags |= static_cast<uint64_t>((std::popcount(static_cast<uint8_t>(result)) & 1) == 0)
+	         << 2u;                                    // PF
+	flags |= static_cast<uint64_t>(result == 0) << 6u; // ZF
+	flags |= (result >> top & 1u) << 7u;               // SF
+	return flags;
+}
+
+bool TryEmulateLoad(void* native_context, uint64_t fault_address,
+                    bool (*read)(uint64_t address, void* data, uint64_t size)) {
+	if (native_context == nullptr) {
+		return false;
+	}
+	Context                 context {static_cast<decltype(Context::native)>(native_context)};
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(
+	        ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(context.Rip()),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction,
+	                                         operands)) ||
+	    instruction.operand_count_visible != 2) {
+		return false;
+	}
+	const uint32_t memory = operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? 0u : 1u;
+	const auto&    source = operands[memory];
+	const auto&    other  = operands[memory ^ 1u];
+	const uint32_t size   = source.size / 8u;
+	if (source.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+	    (source.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0 ||
+	    source.mem.segment == ZYDIS_REGISTER_FS || source.mem.segment == ZYDIS_REGISTER_GS ||
+	    size == 0 || size > 16) {
+		return false;
+	}
+	ZydisRegisterContext registers {};
+	for (uint8_t i = 0; i < 16; ++i) {
+		const auto value                         = static_cast<uint64_t>(context.Gpr(i));
+		registers.values[ZYDIS_REGISTER_RAX + i] = value;
+		registers.values[ZYDIS_REGISTER_EAX + i] = static_cast<uint32_t>(value);
+	}
+	uint64_t address = 0;
+	if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddressEx(&instruction, &source, context.Rip(), &registers,
+	                                             &address)) ||
+	    fault_address < address || fault_address >= address + size) {
+		return false;
+	}
+
+	const auto gpr = [&](ZydisRegister reg, uint8_t& index, uint32_t& shift) {
+		const auto whole = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, reg);
+		if (ZydisRegisterGetClass(whole) != ZYDIS_REGCLASS_GPR64) return false;
+		index = static_cast<uint8_t>(ZydisRegisterGetId(whole));
+		shift = reg >= ZYDIS_REGISTER_AH && reg <= ZYDIS_REGISTER_BH ? 8u : 0u;
+		return index < 16;
+	};
+	uint64_t bytes[2] {};
+	uint8_t  index = 0;
+	uint32_t shift = 0;
+	switch (instruction.mnemonic) {
+		case ZYDIS_MNEMONIC_MOV:
+		case ZYDIS_MNEMONIC_MOVZX:
+		case ZYDIS_MNEMONIC_MOVSX:
+		case ZYDIS_MNEMONIC_MOVSXD: {
+			const uint32_t width = other.size / 8u;
+			if (other.type != ZYDIS_OPERAND_TYPE_REGISTER || size > 8 ||
+			    !gpr(other.reg.value, index, shift) || !read(address, bytes, size))
+				return false;
+			auto value = bytes[0];
+			if (instruction.mnemonic == ZYDIS_MNEMONIC_MOVSX ||
+			    instruction.mnemonic == ZYDIS_MNEMONIC_MOVSXD) {
+				const uint32_t unused = 64u - size * 8u;
+				value = static_cast<uint64_t>(static_cast<int64_t>(value << unused) >> unused);
+			}
+			auto& target = context.Gpr(index);
+			if (width == 8) {
+				target = static_cast<std::remove_reference_t<decltype(target)>>(value);
+			} else if (width == 4) {
+				target = static_cast<uint32_t>(value);
+			} else {
+				const uint64_t mask = (width == 2 ? 0xffffull : 0xffull) << shift;
+				target              = static_cast<std::remove_reference_t<decltype(target)>>(
+				    (static_cast<uint64_t>(target) & ~mask) | (value << shift & mask));
+			}
+			break;
+		}
+		case ZYDIS_MNEMONIC_CMP:
+		case ZYDIS_MNEMONIC_TEST: {
+			uint64_t operand = 0;
+			if (other.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+				operand = other.imm.value.u;
+			} else if (other.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+			           gpr(other.reg.value, index, shift)) {
+				operand = static_cast<uint64_t>(context.Gpr(index)) >> shift;
+			} else {
+				return false;
+			}
+			if (size > 8 || !read(address, bytes, size)) return false;
+			const bool         test  = instruction.mnemonic == ZYDIS_MNEMONIC_TEST;
+			const uint64_t     flags = memory == 0 ? CompareFlags(bytes[0], operand, size, test)
+			                                       : CompareFlags(operand, bytes[0], size, test);
+			constexpr uint64_t arithmetic = 0x8d5;
+			auto&              saved      = context.Flags();
+			saved                         = static_cast<std::remove_reference_t<decltype(saved)>>(
+			    (static_cast<uint64_t>(saved) & ~arithmetic) | flags);
+			break;
+		}
+		case ZYDIS_MNEMONIC_MOVD:
+		case ZYDIS_MNEMONIC_MOVQ:
+		case ZYDIS_MNEMONIC_MOVSS:
+		case ZYDIS_MNEMONIC_MOVSD:
+		case ZYDIS_MNEMONIC_MOVAPS:
+		case ZYDIS_MNEMONIC_MOVUPS:
+		case ZYDIS_MNEMONIC_MOVAPD:
+		case ZYDIS_MNEMONIC_MOVUPD:
+		case ZYDIS_MNEMONIC_MOVDQA:
+		case ZYDIS_MNEMONIC_MOVDQU:
+		case ZYDIS_MNEMONIC_LDDQU:
+		case ZYDIS_MNEMONIC_VMOVD:
+		case ZYDIS_MNEMONIC_VMOVQ:
+		case ZYDIS_MNEMONIC_VMOVSS:
+		case ZYDIS_MNEMONIC_VMOVSD:
+		case ZYDIS_MNEMONIC_VMOVAPS:
+		case ZYDIS_MNEMONIC_VMOVUPS:
+		case ZYDIS_MNEMONIC_VMOVAPD:
+		case ZYDIS_MNEMONIC_VMOVUPD:
+		case ZYDIS_MNEMONIC_VMOVDQA:
+		case ZYDIS_MNEMONIC_VMOVDQU:
+		case ZYDIS_MNEMONIC_VLDDQU: {
+			if (memory != 1 || other.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+			    ZydisRegisterGetClass(other.reg.value) != ZYDIS_REGCLASS_XMM ||
+			    ZydisRegisterGetId(other.reg.value) >= 16)
+				return false;
+			index     = static_cast<uint8_t>(ZydisRegisterGetId(other.reg.value));
+			void* xmm = context.Xmm(index);
+			// A load narrower than the register clears the rest of its 16 bytes.
+			if (xmm == nullptr || !read(address, bytes, size)) return false;
+			std::memcpy(xmm, bytes, sizeof(bytes));
+			if (instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX)
+				context.ClearUpperYmm(index);
+			break;
+		}
+		default: return false;
+	}
+	context.Advance(instruction.length);
+	return true;
 }
 
 } // namespace Loader::X64InstructionEmulator

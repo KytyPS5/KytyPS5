@@ -12,9 +12,12 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
+#include <chrono>
 #include <map>
 #include <mutex>
+#include <set>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -90,6 +93,14 @@ public:
 	void               MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys);
 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
 	void               ProcessFaultBuffer();
+	// Starts copying what the GPU wrote to pages the CPU was seen to need back to guest memory, so
+	// that an access to them waits for these copies at most, not for all the work recorded since.
+	// Returns whether it recorded any.
+	[[nodiscard]] bool WriteBackReadPages();
+	// A write of the CPU faulted at an address: lets it write there, and likely what comes next.
+	void InvalidateWrite(uint64_t vaddr);
+	// See RenderContext::OwnsNoneOf.
+	[[nodiscard]] bool AllowReadBesideGpuWrites(uint64_t vaddr, uint64_t size);
 	// Uploads the CPU-dirty bytes of the queued ranges `mapped` covers behind one barrier pair.
 	void SynchronizeBda(const RangeSet& mapped);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
@@ -147,6 +158,13 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// Ends the write-backs whose copies are in guest memory. The pages of those the GPU has not
+	// written since belong to the CPU again.
+	void               FinishWriteBacks();
+	[[nodiscard]] bool WaitReadCopy(uint64_t vaddr, uint64_t size);
+	void               KeepReadPage(uint64_t page);
+	// Waits for the write-backs of the range, if the GPU has not written there since they started.
+	void               WaitWriteBacks(uint64_t vaddr, uint64_t size);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&                                   m_graphics;
@@ -158,7 +176,32 @@ private:
 	Common::LeastRecentlyUsedCache<BufferId, uint64_t> m_lru_cache;
 	BufferMap                                         m_buffers;
 	PageTable                                         m_page_table;
+	// Only the GPU thread changes it, under the mutex, which other threads take to read it.
 	RangeSet                                          m_gpu_modified_ranges;
+	std::mutex                                        m_gpu_modified_mutex;
+	struct ReadsBeside {
+		std::chrono::steady_clock::time_point since;
+		uint32_t                              count = 0;
+	};
+	std::unordered_map<uint64_t, ReadsBeside> m_reads_beside; // By page, under the mutex.
+	// A copy of the GPU-written bytes of a page on its way to guest memory. The page stays the
+	// GPU's until it is there; `stale` when the GPU wrote it again.
+	struct WriteBack {
+		uint64_t page  = 0;
+		uint64_t tick  = 0;
+		bool     stale = false;
+	};
+	std::vector<WriteBack>       m_write_backs;        // In order of ticks.
+	std::map<uint64_t, uint64_t> m_read_pages;         // And the tick of the last read known.
+	std::set<uint64_t>           m_read_pages_written; // Those written since the last copies.
+	// By page, the tick of the copy with all that the GPU wrote to it before the last signal. A
+	// thread of the guest waits for that and no more, while this one records on. Under the mutex
+	// above.
+	struct ReadCopy {
+		uint64_t tick = 0;
+		bool     used = false;
+	};
+	std::unordered_map<uint64_t, ReadCopy> m_read_copies;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	MemoryTracker                                     m_memory_tracker;

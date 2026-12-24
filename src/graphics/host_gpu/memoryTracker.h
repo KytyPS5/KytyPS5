@@ -47,6 +47,27 @@ public:
 			}
 		});
 	}
+	// The same for a write the CPU makes at an address. Returns the range it may write from now on.
+	template <typename Flush>
+	GuestRange InvalidateWrite(uint64_t vaddr, Flush&& on_flush) noexcept {
+		GuestRange window {vaddr, 1};
+		Iterate<false>(vaddr, 1, [&](RegionManager* manager, uint64_t offset, uint64_t) {
+			const bool should_flush = [&] {
+				std::scoped_lock lock(manager->lock);
+				if (manager->IsModified<DirtySource::Gpu>(offset, 1)) {
+					return true;
+				}
+				const auto [begin, bytes] = manager->WriteWindow(offset);
+				manager->ChangeState<DirtySource::Cpu, true>(begin, bytes);
+				window = {vaddr - offset + begin, bytes};
+				return false;
+			}();
+			if (should_flush) {
+				on_flush();
+			}
+		});
+		return window;
+	}
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
 	void ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
 	                           const char* operation) const noexcept;

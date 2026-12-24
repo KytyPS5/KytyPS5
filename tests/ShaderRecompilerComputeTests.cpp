@@ -14161,6 +14161,95 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Pages the CPU read once are copied back at the next signal: its later reads take what the GPU
+  // wrote before the signal without a submission, and never less than its last write.
+  void CheckReadPageWriteBack() {
+    constexpr const char *name = "ReadPageWriteBack";
+    constexpr uintptr_t base = 0x0000000204600000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr auto words = base + 0x1010u;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "write-back allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "write-back mapping failed");
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &gpu = context.GetGpu();
+    auto &cache = context.GetBufferCache();
+    auto &scheduler = context.GetCommandScheduler();
+    std::optional<CommandProcessor> processor;
+    const auto write = [&](u32 value) {
+      auto [buffer, offset] = cache.ObtainBuffer(words, 16, true);
+      buffer->Fill(offset, 16, value);
+    };
+    gpu.SendCommandSync([&] {
+      processor.emplace(context, 0);
+      processor->BufferInit();
+      context.MapMemory(base, size);
+      write(1);
+    });
+    const auto *cpu = reinterpret_cast<const volatile u32 *>(words);
+    Require(name, "first read", cpu[0] == 1 && cpu[3] == 1 && cpu[4] == 0, "the first read missed the GPU's write");
+    for (u32 value = 2; value < 40; ++value) {
+      uint64_t tick = 0;
+      const bool again = value % 3 == 0;
+      gpu.SendCommandSync([&] {
+        write(value);
+        Require(name, "started", cache.WriteBackReadPages() == true && !cache.WriteBackReadPages(),
+                "a page the CPU reads was not copied once");
+        scheduler.Flush();
+        if (again) write(value + 100u);
+        tick = scheduler.CurrentTick();
+      });
+      if (again) {
+        // What the GPU wrote before the signal, without what it writes since. Many reads of a page in a
+        // short time read it back.
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        Require(name, "read as of the signal", cpu[0] == value && cpu[3] == value && cpu[4] == (value - 1) / 5 * 5,
+                "value " + std::to_string(value) + " read as " + std::to_string(cpu[0]));
+        gpu.SendCommandSync([&] {
+          Require(name, "still the GPU's", scheduler.CurrentTick() == tick && cache.IsRegionGpuModified(words, 16),
+                  "a read as of a signal read the page back");
+          Require(name, "started again", cache.WriteBackReadPages(), "a page written again was not copied");
+          scheduler.Flush();
+          tick = scheduler.CurrentTick();
+        });
+      }
+      const u32 expected = again ? value + 100u : value;
+      if (value % 5 == 0) {
+        // A CPU write beside the GPU's bytes keeps both.
+        reinterpret_cast<volatile u32 *>(words)[4] = value;
+        Require(name, "write beside", cpu[4] == value, "a CPU write was lost");
+      }
+      Require(name, "read", cpu[0] == expected && cpu[3] == expected,
+              "value " + std::to_string(value) + " read as " + std::to_string(cpu[0]));
+      gpu.SendCommandSync([&] {
+        Require(name, "no submission", scheduler.CurrentTick() == tick,
+                "a read of a copied page submitted commands");
+        // A copy that is there gives the page back at the next signal.
+        Require(name, "ownership", !cache.WriteBackReadPages() && !cache.IsRegionGpuModified(words, 16),
+                "the page stayed the GPU's");
+      });
+    }
+    gpu.SendCommandSync([&] {
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+      processor.reset();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "write-back release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckNativeIndirectDispatch() {
     constexpr const char *name = "NativeIndirectDispatch";
     constexpr uintptr_t base = 0x0000000204600000ull;
@@ -59946,6 +60035,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--read-page-write-back-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckReadPageWriteBack();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--native-indirect-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckNativeIndirectDispatch();
@@ -60247,6 +60341,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStreamCopyWindow();
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
+  vulkan.CheckReadPageWriteBack();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);

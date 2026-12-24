@@ -133,6 +133,22 @@ public:
 		}
 	}
 
+	// The pages a CPU write at `offset` lets the CPU write: its own and, as memory is often written
+	// in order, as many clean ones after it as were written just before it, so that a run of N
+	// pages faults about log2(N) times.
+	[[nodiscard]] std::pair<uint64_t, uint64_t> WriteWindow(uint64_t offset) const {
+		constexpr size_t MaxAhead = 32;
+		const auto       page     = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		size_t           ahead    = 0;
+		while (ahead < MaxAhead && ahead < page && m_cpu_dirty.Get(page - ahead - 1u))
+			ahead++;
+		auto end = page + 1u;
+		while (end <= page + ahead && end < TRACKER_REGION_PAGES && !m_cpu_dirty.Get(end) &&
+		       !m_gpu_dirty.Get(end))
+			end++;
+		return {page * TRACKER_PAGE_SIZE, (end - page) * TRACKER_PAGE_SIZE};
+	}
+
 	TrackingSpinLock lock;
 
 private:

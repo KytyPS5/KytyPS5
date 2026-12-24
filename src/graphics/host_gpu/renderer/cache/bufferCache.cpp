@@ -29,6 +29,7 @@ constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 // GPU-modified ranges come as many small scattered islands, so a readback widens to a window.
 constexpr uint64_t DownloadWindowSize = 512 * 1024;
+constexpr size_t   MaxReadPages       = 1024;
 
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
@@ -165,7 +166,10 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
-		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    {
+			    std::scoped_lock lock {m_gpu_modified_mutex};
+			    m_gpu_modified_ranges.Subtract(address, bytes);
+		    }
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -282,18 +286,27 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	QueueBdaSync(vaddr, size);
 }
 
+void BufferCache::InvalidateWrite(uint64_t vaddr) {
+	const auto window =
+	    m_memory_tracker.InvalidateWrite(vaddr, [this, vaddr] { ReadMemory(vaddr, 1, true); });
+	QueueBdaSync(window.address, window.size);
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	(void)WaitReadCopy(vaddr, size);
 	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			return;
 		}
+		WaitWriteBacks(vaddr, size);
 		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 		if (IsRegionGpuModified(vaddr, size)) {
+			KeepReadPage(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
 			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
@@ -307,6 +320,190 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			QueueBdaSync(vaddr, size);
 		}
 	});
+}
+
+bool BufferCache::AllowReadBesideGpuWrites(uint64_t vaddr, uint64_t size) {
+	constexpr auto     Period   = std::chrono::milliseconds(10);
+	constexpr uint32_t MaxReads = 64; // Each costs an exception.
+	const auto         now      = std::chrono::steady_clock::now();
+	{
+		std::scoped_lock lock {m_gpu_modified_mutex};
+		auto&            reads = m_reads_beside[Common::AlignDown(vaddr, TRACKER_PAGE_SIZE)];
+		if (now - reads.since > Period) reads = {now};
+		if (++reads.count > MaxReads) return false;
+		if (!m_gpu_modified_ranges.Intersects(vaddr, size)) return true;
+	}
+	return WaitReadCopy(vaddr, size);
+}
+
+bool BufferCache::WaitReadCopy(uint64_t vaddr, uint64_t size) {
+	const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	if (GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation() ||
+	    vaddr + size > page + TRACKER_PAGE_SIZE)
+		return false;
+	uint64_t tick = 0;
+	{
+		std::scoped_lock lock {m_gpu_modified_mutex};
+		const auto       copy = m_read_copies.find(page);
+		if (copy == m_read_copies.end()) return false;
+		copy->second.used = true;
+		tick              = copy->second.tick;
+	}
+	if (tick == 0) return true;
+	if (tick == m_scheduler.CurrentTick()) {
+		// Its commands may stay unsubmitted while the thread that records waits for others.
+		m_scheduler.Context().GetGpu().SendCommandSync([this, tick] {
+			if (tick == m_scheduler.CurrentTick()) m_scheduler.Flush();
+		});
+	}
+	m_scheduler.GetMasterSemaphore().Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+	return true;
+}
+
+void BufferCache::KeepReadPage(uint64_t page) {
+	const auto tick = m_scheduler.CurrentTick();
+	if (m_read_pages.size() >= MaxReadPages && !m_read_pages.contains(page)) {
+		// The page last read the longest ago makes room. Threads of the guest read copies too.
+		std::scoped_lock lock {m_gpu_modified_mutex};
+		for (auto& [read, copy]: m_read_copies) {
+			if (std::exchange(copy.used, false)) m_read_pages.at(read) = tick;
+		}
+		const auto oldest = std::ranges::min_element(m_read_pages, {},
+		                                             [](const auto& read) { return read.second; });
+		m_read_copies.erase(oldest->first);
+		m_read_pages_written.erase(oldest->first);
+		m_read_pages.erase(oldest);
+	}
+	if (m_read_pages.insert_or_assign(page, tick).second) m_read_pages_written.insert(page);
+}
+
+void BufferCache::FinishWriteBacks() {
+	size_t done = 0;
+	for (; done < m_write_backs.size() && m_scheduler.IsFree(m_write_backs[done].tick); ++done) {
+		const auto& copy = m_write_backs[done];
+		// Its bytes reach guest memory in a priority operation, after the GPU signals the tick.
+		m_scheduler.WaitPriorityOperations(copy.tick);
+		if (copy.stale) continue;
+		{
+			std::scoped_lock lock {m_gpu_modified_mutex};
+			m_gpu_modified_ranges.Subtract(copy.page, TRACKER_PAGE_SIZE);
+		}
+		ForgetColorMetadataChecks(copy.page, TRACKER_PAGE_SIZE);
+		m_memory_tracker.UnmarkRegionAsGpuModified(copy.page, TRACKER_PAGE_SIZE);
+	}
+	m_write_backs.erase(m_write_backs.begin(),
+	                    m_write_backs.begin() + static_cast<std::ptrdiff_t>(done));
+}
+
+void BufferCache::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
+	FinishWriteBacks();
+	uint64_t tick = 0;
+	for (const auto& copy: m_write_backs) {
+		if (!copy.stale && copy.page < vaddr + size && vaddr < copy.page + TRACKER_PAGE_SIZE)
+			tick = copy.tick;
+	}
+	if (tick == 0) return;
+	m_scheduler.Wait(tick);
+	FinishWriteBacks();
+}
+
+bool BufferCache::WriteBackReadPages() {
+	FinishWriteBacks();
+	if (m_read_pages_written.empty()) return false;
+	const auto                  written = std::exchange(m_read_pages_written, {});
+	std::vector<vk::BufferCopy> copies;
+	struct Target {
+		uint64_t address = 0;
+		uint64_t offset  = 0;
+		uint64_t size    = 0;
+	};
+	std::vector<Target>       targets;
+	std::vector<BufferUpload> sources; // Copies up to `end` come from `buffer`.
+	uint64_t                  total_size = 0;
+	const auto                tick       = m_scheduler.CurrentTick();
+	std::unordered_map<uint64_t, uint64_t>
+	           covered; // The pages whose copies hold all, and their ticks.
+	const auto publish = [&] {
+		std::scoped_lock lock {m_gpu_modified_mutex};
+		for (const auto page: written) {
+			const auto copy = covered.find(page);
+			if (copy == covered.end())
+				m_read_copies.erase(page);
+			else
+				m_read_copies[page].tick = copy->second;
+		}
+	};
+	for (const auto page: written) {
+		if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+			covered[page] = 0;
+			continue;
+		}
+		if (const auto copy = std::ranges::find_if(
+		        m_write_backs, [&](const auto& back) { return back.page == page && !back.stale; });
+		    copy != m_write_backs.end()) {
+			covered[page] = copy->tick;
+			continue;
+		}
+		const auto* owner = m_page_table.Find(page >> PageTable::kPageBits);
+		if (owner == nullptr || !*owner) continue;
+		auto& buffer = m_slot_buffers[*owner];
+		if (!buffer.IsInBounds(page, TRACKER_PAGE_SIZE)) continue;
+		m_gpu_modified_ranges.ForEachInRange(
+		    page, TRACKER_PAGE_SIZE, [&](uint64_t start, uint64_t end) {
+			    copies.emplace_back(buffer.Offset(start), total_size, end - start);
+			    targets.push_back({start, total_size, end - start});
+			    total_size += Common::AlignUp(end - start, 64);
+		    });
+		if (sources.empty() || sources.back().buffer != &buffer) sources.push_back({&buffer, 0});
+		sources.back().end = copies.size();
+		m_write_backs.push_back({page, tick});
+	}
+	if (copies.empty()) {
+		publish();
+		return false;
+	}
+	auto download = m_download_buffer.MapDownload(total_size, 64);
+	// Room in the ring can take a wait, which submits: the copies go into the next command buffer.
+	for (auto& copy: m_write_backs) {
+		if (copy.tick != tick) continue;
+		copy.tick = m_scheduler.CurrentTick();
+		if (!copy.stale) covered[copy.page] = copy.tick;
+	}
+	for (auto& copy: copies)
+		copy.dstOffset += download.offset;
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto        native = command.Handle();
+	vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                           .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                       vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
+	                       nullptr);
+	size_t first = 0;
+	for (const auto& source: sources) {
+		native.copyBuffer(source.buffer->Handle(), download.buffer->Handle(),
+		                  static_cast<uint32_t>(source.end - first), copies.data() + first);
+		first = source.end;
+	}
+	// Later writes wait for the reads of the copies.
+	barrier = {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	           .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                       vk::PipelineStageFlagBits::eAllCommands |
+	                           vk::PipelineStageFlagBits::eHost,
+	                       {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	m_scheduler.DeferPriorityOperation(
+	    [total_size, targets = std::move(targets), download = std::move(download)] {
+		    download.buffer->Invalidate(download.offset, total_size);
+		    for (const auto& target: targets) {
+			    Libs::LibKernel::Memory::WriteBacking(target.address,
+			                                          download.mapped + target.offset, target.size);
+		    }
+	    });
+	publish();
+	return true;
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
@@ -516,7 +713,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
-		m_gpu_modified_ranges.Add(vaddr, size);
+		{
+			std::scoped_lock lock {m_gpu_modified_mutex};
+			m_gpu_modified_ranges.Add(vaddr, size);
+		}
+		for (auto page = m_read_pages.lower_bound(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
+		     page != m_read_pages.end() && page->first < vaddr + size; ++page)
+			m_read_pages_written.insert(page->first);
+		for (auto& copy: m_write_backs) {
+			copy.stale |= copy.page < vaddr + size && vaddr < copy.page + TRACKER_PAGE_SIZE;
+		}
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};

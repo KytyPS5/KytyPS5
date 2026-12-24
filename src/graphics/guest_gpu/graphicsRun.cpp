@@ -304,6 +304,9 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
+	// The CPU may take this as a signal. The next flush submits the copies, before this thread
+	// waits.
+	(void)m_renderer.GetBufferCache().WriteBackReadPages();
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -949,6 +952,11 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		return;
 	}
 
+	// What the signal tells the CPU is there may be on its way before the CPU asks for it.
+	if (m_renderer.GetBufferCache().WriteBackReadPages()) {
+		GetScheduler().Flush();
+	}
+
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
 	m_renderer.GetOcclusionQueries().Publish();
 
@@ -1085,6 +1093,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	}
 	m_renderer.GetOcclusionQueries().Publish();
 
+	(void)m_renderer.GetBufferCache().WriteBackReadPages();
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(

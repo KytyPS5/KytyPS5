@@ -882,7 +882,7 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
 	                                              thread_group_z, mode, IsAsyncComputeQueue());
-	GetScheduler().FlushForIdle();
+	if (m_flush_draws == 0) GetScheduler().FlushForIdle();
 }
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
@@ -901,7 +901,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
 	                                                IsAsyncComputeQueue());
-	GetScheduler().FlushForIdle();
+	if (m_flush_draws == 0) GetScheduler().FlushForIdle();
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {

@@ -14180,6 +14180,8 @@ public:
         DispatchCase{{1, 1, 0}, 0x41u, 0},
         DispatchCase{{3, 1, 1}, 0x41u, 12, true},
         DispatchCase{{8, 1, 1}, 0x61u, 8},
+        DispatchCase{{10, 1, 1}, 0x61u, 10},
+        DispatchCase{{0, 1, 1}, 0x61u, 0},
     };
 
     // Separate DWORD descriptors preserve two owners until the indirect argument
@@ -14341,9 +14343,9 @@ public:
         // The writers' trailing barriers already cover indirect argument reads.
         Require(name, "no argument barrier", RecordedCommandCounter::indirect_barriers == 0,
                 "the indirect dispatch recorded its own argument barrier");
+        Require(name, "asynchronous indirect dispatch", scheduler.CurrentTick() == tick,
+                "indirect arguments caused a host submission or readback");
         if (test.mode == 0x41u) {
-          Require(name, "asynchronous indirect dispatch", scheduler.CurrentTick() == tick,
-                  "workgroup-count arguments caused a host submission or readback");
           if (!test.transfer) {
             const auto merged = BufferCacheTestAccess::PageOwner(cache, args);
             Require(name, "argument/output owner merge",

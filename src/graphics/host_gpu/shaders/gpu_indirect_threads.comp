@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// The workgroups that hold the threads an indirect dispatch asks for in guest memory, for the host
+// dispatch, and those threads, for the shader to leave out the rest of the last workgroups.
+
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Guest { uint threads[3]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Host {
+	uint groups[4];
+	uint threads[4];
+};
+
+layout(push_constant) uniform Push {
+	uvec2 guest;
+	uvec2 host;
+	uint  group_size[3];
+};
+
+void main() {
+	for (uint axis = 0; axis < 3; ++axis) {
+		const uint threads       = Guest(guest).threads[axis];
+		Host(host).groups[axis]  = threads / group_size[axis] + uint(threads % group_size[axis] != 0);
+		Host(host).threads[axis] = threads;
+	}
+}

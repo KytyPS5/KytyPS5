@@ -36,6 +36,7 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -251,6 +252,10 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 }
 
 static void BindCallReport(const ShaderComputeInputInfo& input, PreparedBindings& bindings) {
+	const auto& program = input.stage.module->info.bindings;
+	std::ranges::copy(program.call_words,
+	                  bindings.shader_data.begin() +
+	                      (program.call_words.empty() ? 0u : program.call_words_dword));
 	const auto dword = input.stage.module->info.bindings.call_report_dword;
 	if (dword == ShaderRecompiler::IR::PushData::NoStart) return;
 	bindings.shader_data[dword]     = static_cast<uint32_t>(input.call_report);
@@ -264,7 +269,7 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 		return;
 	}
 	auto& cache = context.GetBufferCache();
-	if (indirect_args != 0) {
+	if (indirect_args != 0 && !input.indirect_threads) {
 		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
@@ -275,7 +280,9 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	const auto limit = std::min<uint64_t>(storage.Size(),
 	    context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
 	uint64_t size = sizeof(uint32_t);
-	if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
+	if (input.indirect_threads) {
+		size = limit; // Only the GPU knows how many workgroups take their part.
+	} else if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
 		size = uint64_t {input.lds_size_dwords} * sizeof(uint32_t);
 		EXIT_IF(size == 0 || size > limit);
 		for (const auto count: input.workgroup_counts) {
@@ -294,6 +301,22 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 		       return image.written &&
 			          image.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
 	       });
+}
+
+void RenderExecutor::OpenSplitDispatch(vk::CommandBuffer             command,
+                                       const ShaderComputeInputInfo& input_info,
+                                       const PreparedBindings&       bindings) {
+	// The storage behind shared memory serves every program.
+	m_split_dispatch_open = (input_info.call_group != 0 || input_info.call_groups.count() > 1u) &&
+	                        bindings.shared_memory.buffer == nullptr;
+	if (!m_split_dispatch_open)
+		ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+}
+
+void RenderExecutor::CloseSplitDispatch(CommandBuffer& buffer) {
+	if (!std::exchange(m_split_dispatch_open, false)) return;
+	buffer.EndRendering();
+	ShaderAccessBarrier(buffer.Handle(), vk::PipelineStageFlagBits::eComputeShader);
 }
 
 bool RenderExecutor::WaitsForCalls(uint64_t shader, const ShaderComputeInputInfo& input_info,
@@ -366,6 +389,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		                                         thread_group_z, mode, async_compute, group);
 		if (group == 0) groups = named;
 	}
+	CloseSplitDispatch(buffer);
 }
 
 RenderExecutor::CallGroupBits
@@ -446,7 +470,8 @@ RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_gro
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
-	if (HasStorageWrites(input_info, bindings)) {
+	if (HasStorageWrites(input_info, bindings) &&
+	    (!m_split_dispatch_open || bindings.shared_memory.buffer != nullptr)) {
 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
 		// while allowing the queue to execute asynchronously.
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -538,15 +563,14 @@ RenderExecutor::DispatchDirectProgram(CommandBuffer& buffer, uint32_t thread_gro
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 
 	// The removed host fence also ordered read-only dispatches before later writers.
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	OpenSplitDispatch(vk_buffer, input_info, bindings);
 	ResetBindings();
 	return input_info.call_groups;
 }
 
 void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
                                       bool async_compute) {
-	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
-	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
+	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
@@ -559,23 +583,34 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
 	}
+	std::optional<IndirectThreads::Arguments> threads;
+	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+		if (m_indirect_threads == nullptr)
+			m_indirect_threads = std::make_unique<IndirectThreads>(m_context);
+		threads = m_indirect_threads->Convert(args_addr, {cs_regs.cs_regs.num_thread_x,
+		                                                  cs_regs.cs_regs.num_thread_y,
+		                                                  cs_regs.cs_regs.num_thread_z});
+	}
 	CallGroupBits groups {1};
 	for (uint32_t group = 0; group < groups.size(); ++group) {
 		if (!groups[group]) continue;
-		const auto named = DispatchIndirectProgram(buffer, args_addr, async_compute, group);
+		const auto named = DispatchIndirectProgram(buffer, args_addr, async_compute, group,
+		                                           threads ? &*threads : nullptr);
 		if (group == 0) groups = named;
 	}
+	CloseSplitDispatch(buffer);
 }
 
-RenderExecutor::CallGroupBits RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer,
-                                                                      uint64_t       args_addr,
-                                                                      bool           async_compute,
-                                                                      uint32_t       group) {
+RenderExecutor::CallGroupBits
+RenderExecutor::DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr,
+                                        bool async_compute, uint32_t group,
+                                        const IndirectThreads::Arguments* threads) {
 	const auto&            cs_regs = buffer.GetShaders().GetCs();
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.indirect_args_address = args_addr;
-	input_info.call_group            = group;
+	input_info.call_group                 = group;
+	input_info.dispatch_thread_dimensions = input_info.indirect_threads = threads != nullptr;
 	m_context.GetImageHeap().BeginDraw();
 	const bool compiled =
 	    m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info) != nullptr;
@@ -585,10 +620,15 @@ RenderExecutor::CallGroupBits RenderExecutor::DispatchIndirectProgram(CommandBuf
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
+	const auto& program = input_info.stage.module->info;
+	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		EXIT_IF(threads == nullptr);
+		std::memcpy(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+		            &threads->threads, sizeof(threads->threads));
+	}
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
-	const auto& program = input_info.stage.module->info;
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
@@ -600,20 +640,27 @@ RenderExecutor::CallGroupBits RenderExecutor::DispatchIndirectProgram(CommandBuf
 	}
 	RebindImages(bindings);
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
-	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
-	    args_addr, sizeof(vk::DispatchIndirectCommand), false);
-	EXIT_IF((args_offset & 3u) != 0);
+	IndirectThreads::Arguments host;
+	if (threads != nullptr) {
+		host = *threads;
+	} else {
+		const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
+		    args_addr, sizeof(vk::DispatchIndirectCommand), false);
+		EXIT_IF((args_offset & 3u) != 0);
+		host = {.buffer = args_buffer->Handle(), .offset = args_offset};
+	}
 	RebindBuffers(bindings);
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
 	const auto vk_buffer = buffer.Handle();
-	if (HasStorageWrites(input_info, bindings)) {
+	if (HasStorageWrites(input_info, bindings) &&
+	    (!m_split_dispatch_open || bindings.shared_memory.buffer != nullptr)) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
+	vk_buffer.dispatchIndirect(host.buffer, host.offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
+	OpenSplitDispatch(vk_buffer, input_info, bindings);
 	ResetBindings();
 	return input_info.call_groups;
 }

@@ -271,6 +271,11 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.call_report_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 2u;
 	}
+	bindings.call_words = state.program.call_functions;
+	if (!bindings.call_words.empty()) {
+		bindings.call_words_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += static_cast<uint32_t>(bindings.call_words.size());
+	}
 	bindings.push_data_start_dword =
 	    state.push_data.StartFor(bindings.ShaderDataDwords(), state.program.stage);
 	counts[static_cast<size_t>(Kind::ShaderData)] =

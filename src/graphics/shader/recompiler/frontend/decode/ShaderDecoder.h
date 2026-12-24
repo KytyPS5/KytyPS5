@@ -922,6 +922,7 @@ struct Program {
 		bool             apart      = false;
 		std::bitset<128> written;       // Scalar registers the functions may write.
 		std::optional<uint32_t> report; // The SGPR that holds a target the program marks as called.
+		std::vector<uint32_t>   functions; // The low words of its functions' addresses.
 	};
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;

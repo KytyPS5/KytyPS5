@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/indirectThreads.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -11,6 +12,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -152,7 +154,8 @@ public:
 	                                    uint32_t thread_group_y, uint32_t thread_group_z,
 	                                    uint32_t mode, bool async_compute, uint32_t group);
 	CallGroupBits DispatchIndirectProgram(CommandBuffer& buffer, uint64_t args_addr,
-	                                      bool async_compute, uint32_t group);
+	                                      bool async_compute, uint32_t group,
+	                                      const IndirectThreads::Arguments* threads);
 	// Kernels split by their calls shade what one with all its calls in a program has queued. Until
 	// that one is compiled the queue holds an earlier scene, whose records no longer name what the
 	// functions expect: they can loop for seconds. Whether to leave this dispatch out.
@@ -233,6 +236,13 @@ private:
 	PreparedBindings                     m_compute_bindings;
 	// Kernels left out for want of a program, by address, and the dispatches that waited since.
 	std::unordered_map<uint64_t, uint32_t> m_missing_calls;
+	std::unique_ptr<IndirectThreads>       m_indirect_threads;
+	// The programs a dispatch is split into stand for one dispatch, whose threads have no order: no
+	// barrier comes between them. Set while the one after the last of them is to come.
+	bool m_split_dispatch_open = false;
+	void OpenSplitDispatch(vk::CommandBuffer command, const ShaderComputeInputInfo& input_info,
+	                       const PreparedBindings& bindings);
+	void CloseSplitDispatch(CommandBuffer& buffer);
 	std::vector<ImageId>                  m_bound_images;
 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;

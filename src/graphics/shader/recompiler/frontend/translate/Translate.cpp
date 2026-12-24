@@ -165,6 +165,17 @@ void Translator::ReportCall(uint32_t reg) {
 	        {ir.GetScalarReg(static_cast<IR::ScalarReg>(reg)), ir.GetExec()});
 }
 
+void Translator::LeaveWithoutLanes(bool first) {
+	const auto state = ir.GetVectorReg(*lane_state);
+	const auto runs =
+	    first ? ir.INotEqual(state, IR::U32(IR::Value(static_cast<uint32_t>(LaneState::Dropped))))
+	          : ir.IEqual(state, IR::U32(IR::Value(static_cast<uint32_t>(LaneState::Own))));
+	const auto mask = ir.Emit(IR::ValueOpcode::Ballot, {runs});
+	ir.Emit(IR::ValueOpcode::LeaveUnless,
+	        {ir.INotEqual(ir.BitwiseOr(ir.CompositeExtract(mask, 0), ir.CompositeExtract(mask, 1)),
+	                      IR::U32(IR::Value(0u)))});
+}
+
 void Translator::EnterFunction() {
 	if (!entered) return;
 	ir.SetExec(IR::U1(IR::Value(true)));
@@ -1615,12 +1626,38 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                            IR::StageInputKind::BaseInstance));
 		}
 	}
+	// Where all calls are made: past the last one and the loops around it.
+	uint32_t decided = UINT32_MAX;
+	if (lane_state && !decoded.call_states.empty() &&
+	    std::ranges::none_of(decoded.instructions, [](const auto& inst) {
+		    return inst.opcode == Decoder::Opcode::S_BARRIER;
+	    })) {
+		uint32_t last = 0;
+		for (const auto& state: decoded.call_states) {
+			if (state.pc < group.caller_end) last = std::max(last, state.pc);
+		}
+		for (bool grown = true; grown;) {
+			grown = false;
+			for (const auto& inst: decoded.instructions) {
+				if (!Decoder::IsDirectBranch(inst.opcode) || inst.branch_target > last ||
+				    inst.pc <= last || inst.pc >= group.caller_end)
+					continue;
+				last  = inst.pc;
+				grown = true;
+			}
+		}
+		for (const auto& block: cfg.blocks) {
+			if (block.start_pc > last && block.start_pc < group.caller_end)
+				decided = std::min(decided, block.start_pc);
+		}
+	}
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, float_mode);
 		if (lane_state)
 			translator.KeepLaneState(*lane_state, cfg_block.start_pc < group.caller_end);
 		if (entered) translator.KeepEntered(*entered);
+		if (cfg_block.start_pc == decided) translator.LeaveWithoutLanes(group.first);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

@@ -215,6 +215,26 @@ bool CanSplitWaves(const Program& program) {
 	});
 }
 
+void TakeCallFunctionsAsData(Program& program) {
+	if (program.call_functions.empty()) return;
+	for (auto* block: program.blocks) {
+		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+			if (inst->GetOpcode() != ValueOpcode::IEqual32 &&
+			    inst->GetOpcode() != ValueOpcode::INotEqual32)
+				continue;
+			for (size_t arg = 0; arg < 2u; ++arg) {
+				const auto value = inst->Arg(arg).Resolve();
+				if (!value.IsImmediate() || value.GetType() != Type::U32) continue;
+				const auto function = std::ranges::find(program.call_functions, value.U32());
+				if (function == program.call_functions.end()) continue;
+				const auto index = static_cast<uint32_t>(function - program.call_functions.begin());
+				inst->SetArg(arg, Value(&*block->PrependNewInst(inst, ValueOpcode::GetCallFunction,
+				                                                {Value(index)})));
+			}
+		}
+	}
+}
+
 bool EquivalentValue(const ResourcePlan& program, Value left, Value right) {
 	std::vector<std::pair<const Inst*, const Inst*>> visited;
 	return EquivalentValue(program, left, right, visited);

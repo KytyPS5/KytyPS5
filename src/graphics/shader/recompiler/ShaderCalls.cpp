@@ -978,6 +978,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			    {function_pc, static_cast<uint32_t>(i), true,
 			     source.groups ? Decoder::Program::Lanes::Take : Decoder::Program::Lanes::Keep});
 			link(*function, address, return_pc, true);
+			if (source.groups)
+				linked.decoded.lane_group.functions.push_back(static_cast<uint32_t>(value));
 		}
 		std::erase_if(table.functions, [&](uint64_t value) {
 			return std::ranges::find(table.rejected, value) != table.rejected.end();

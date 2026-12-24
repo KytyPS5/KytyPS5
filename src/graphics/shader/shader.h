@@ -179,6 +179,7 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	uint64_t           indirect_args_address       = 0;
 	bool               group_id[3]                = {false, false, false};
 	bool               dispatch_thread_dimensions = false;
+	bool               indirect_threads            = false; // The GPU has the size in threads.
 	bool               lds_storage                = false;
 	int                thread_ids_num             = 0;
 	int                workgroup_register         = 0;

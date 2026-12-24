@@ -44,6 +44,7 @@ struct SrtRuntime {
 	SrtMemoryReader           read_specialization_memory = nullptr;
 	std::span<const uint32_t> workgroup_counts;
 	uint64_t                  indirect_args_address = 0;
+	const uint32_t*           indirect_group_size   = nullptr; // Of arguments that count threads.
 	ImageHeapSource*          image_heap            = nullptr;
 };
 

@@ -890,7 +890,11 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+	// Thread counts the GPU has yet to write stay there: reading them here would wait for it.
+	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 &&
+	    ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 ||
+	     !m_renderer.GetBufferCache().HasGpuDirtyBytes(args_addr,
+	                                                   sizeof(vk::DispatchIndirectCommand)))) {
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);

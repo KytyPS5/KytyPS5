@@ -634,6 +634,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	ir.table_calls        = !decoded.call_states.empty();
 	ir.reports_calls      = decoded.lane_group.report.has_value();
+	ir.call_functions     = decoded.lane_group.functions;
 	const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
 	const bool  pairs =
 	    options.wave_size == 64u && workgroup != nullptr && workgroup->host_subgroup_size == 32u;
@@ -709,6 +710,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 
+	IR::TakeCallFunctionsAsData(ir);
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;
 	if (options.dump_ir) {

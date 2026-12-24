@@ -35,6 +35,30 @@ uint32_t LoadContext(EmitterState& s, uint32_t address, uint32_t offset, uint32_
 
 } // namespace
 
+namespace {
+
+void ReturnUnless(EmitterState& s, uint32_t condition) {
+	const auto run   = s.builder.AllocateId();
+	const auto leave = s.builder.AllocateId();
+	s.builder.AddFunction(spv::OpSelectionMerge, run, spv::SelectionControlMaskNone);
+	s.builder.AddFunction(spv::OpBranchConditional, condition, run, leave);
+	EmitLabel(s, leave);
+	s.builder.AddFunction(spv::OpReturn);
+	EmitLabel(s, run);
+}
+
+} // namespace
+
+uint32_t EmitGetCallFunction(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitShaderDataDwordLoad(ctx.state,
+	                               ctx.state.program.bindings.call_words_dword + inst.Arg(0).U32());
+}
+
+// Both halves of an invocation's lanes leave with the first.
+void EmitLeaveUnless(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (ctx.half == 0) ReturnUnless(ctx.state, ctx.Arg(inst, 0));
+}
+
 // One lane of a subgroup marks the function they all call: its slot takes the address's low word,
 // which tells it from another function of the slot.
 void EmitReportCall(ValueEmitContext& ctx, const IR::Inst& inst) {

@@ -329,6 +329,8 @@ VALUE_OPCODE(BvhStack, U32x2, U32, U32, U32x4, U32x4, U1)
 // xyz, direction xyz, t_max and cull mask; then per candidate {t, u, v, guest prim record}, the
 // guest address of its instance and whether it faces the ray.
 VALUE_OPCODE(ReportCall, Void, U32, U1) // The table function a lane calls; see CallGroups::report.
+VALUE_OPCODE(GetCallFunction, U32, U32) // Program::call_functions at an index.
+VALUE_OPCODE(LeaveUnless, Void, U1) // Ends the program for a wave, with a value all its lanes have.
 VALUE_OPCODE(RayQueryValid, U1)
 VALUE_OPCODE(RayQueryInitialize, Void, U32, U32, U32, U32, U32, U32, U32, U32, U1)
 VALUE_OPCODE(RayQueryProceed, U1, U1)

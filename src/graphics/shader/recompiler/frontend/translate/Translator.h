@@ -56,6 +56,9 @@ public:
 	}
 	void EnterFunction();
 	void ReportCall(uint32_t reg);
+	// Ends the program for a wave none of whose lanes it still runs, once all calls are made.
+	// `first`: as LaneGroup::first.
+	void LeaveWithoutLanes(bool first);
 	void LeaveFunction(const std::bitset<128>& written);
 	bool lane_branch = false; // The block ends in a branch each lane takes by itself.
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,

@@ -521,6 +521,9 @@ struct Bindings {
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
 	uint32_t call_report_dword     = PushData::NoStart; // Device address of CallGroups::report.
+	// Program::call_functions.
+	uint32_t              call_words_dword = PushData::NoStart;
+	std::vector<uint32_t> call_words;
 	uint32_t memory_offset_dword = 0;
 
 	// Packed 8-bit binding offsets, then each binding's bound range in bytes: OpArrayLength
@@ -575,6 +578,7 @@ struct ShaderInfo {
 	bool                            uses_image_heap               = false;
 	bool                            uses_device_address           = false;
 	bool                            uses_dispatch_threads         = false;
+	bool                                 indirect_threads = false; // They are in device memory.
 	bool                            bvh                           = false;
 	bool                            bvh8                          = false;
 	bool                            bvh_stack                     = false;
@@ -801,8 +805,12 @@ struct Program: ResourcePlan {
 	// Decoder-only details (such as NSA register numbers) have already become IR operands.
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
-	bool                          table_calls          = false; // Holds functions of a call table.
-	bool                          reports_calls        = false; // Has a ReportCall.
+	bool                          table_calls        = false; // Holds functions of a call table.
+	bool                          reports_calls      = false; // Has a ReportCall.
+	// The low words of the addresses it compares a call's target with. A game loads its code
+	// elsewhere each run: the program takes them as data, so that the driver's cache knows it
+	// again.
+	std::vector<uint32_t>         call_functions;
 	bool                          shader_info_complete = false;
 	Bindings                      bindings;
 
@@ -817,7 +825,9 @@ void  ValidateProgram(const Program& program);
 // subgroups of 32. Each then is the guest wave with only its half active, which nothing but reads
 // of other lanes and shared memory without a barrier can tell. The code is half as long as two
 // lanes per invocation, which counts for the functions of a call table.
-bool  CanSplitWaves(const Program& program);
+bool CanSplitWaves(const Program& program);
+// Compares with Program::call_functions instead of the constants the resources were tracked with.
+void  TakeCallFunctionsAsData(Program& program);
 bool  EquivalentValue(const ResourcePlan& program, Value left, Value right);
 bool  EquivalentSelectorDomain(const ResourcePlan& program,
                                const DescriptorSource::IndirectDescriptor& left,

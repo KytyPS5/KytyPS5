@@ -278,10 +278,22 @@ IR::U32 Translator::ReadScalarCode(uint32_t code) {
 }
 
 void Translator::CallState(uint32_t call, bool restore) {
-	// The SGPRs, VCC and M0.
-	for (uint32_t code = 0; code < 125u; ++code) {
-		if (code >= 108u && code != 124u) continue;
+	// The SGPRs, VCC, M0, and SCC in the slot behind them: finding the function writes it.
+	constexpr uint32_t Scc = 125u;
+	for (uint32_t code = 0; code <= Scc; ++code) {
+		if (code >= 108u && code < 124u) continue;
 		const auto slot = IR::Value(call * 128u + code);
+		if (code == Scc) {
+			const auto zero = IR::U32(IR::Value(0u));
+			if (restore) {
+				ir.SetScc(
+				    ir.INotEqual(IR::U32(ir.Emit(IR::ValueOpcode::GetCallScalar, {slot})), zero));
+			} else {
+				ir.Emit(IR::ValueOpcode::SetCallScalar,
+				        {slot, ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), zero)});
+			}
+			continue;
+		}
 		if (!restore) {
 			ir.Emit(IR::ValueOpcode::SetCallScalar, {slot, ReadScalarCode(code)});
 			continue;
@@ -1227,6 +1239,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	const auto&                  group = decoded.lane_group;
 	std::optional<IR::VectorReg> lane_state;
 	if (group.enabled) {
+		// The wave starts with its thread IDs in the first registers, read or not.
+		if (options.input_info.compute != nullptr)
+			vector_limit =
+			    std::max(vector_limit, static_cast<uint32_t>(std::clamp<int>(
+			                               options.input_info.compute->thread_ids_num, 0, 3)));
 		EXIT_NOT_IMPLEMENTED(options.stage != ShaderType::Compute ||
 		                     vector_limit >= IR::NumVectorRegs);
 		lane_state = static_cast<IR::VectorReg>(vector_limit++);

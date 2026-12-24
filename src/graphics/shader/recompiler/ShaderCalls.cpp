@@ -617,8 +617,13 @@ std::vector<uint64_t> TableFunctions(ShaderSource::CallTable&       table,
 	const uint64_t base    = descriptor[0] | uint64_t {descriptor[1] & 0xffffu} << 32u;
 	const uint32_t stride  = (descriptor[1] >> 16u) & 0x3fffu;
 	const bool     stepped = step >= 8u && step % 4u == 0u && start % 4u == 0u;
-	const uint32_t spacing = stepped ? step : table.record_bytes != 0 ? table.record_bytes : stride;
-	const uint32_t first   = table.field + (stepped ? start % step : 0u);
+	// The offset has 32 bits, so a step past half of them walks the table backwards. No other
+	// index is taken to wrap: the words between two records are not functions.
+	const uint32_t apart   = std::min(step, 0u - step);
+	const uint32_t spacing = stepped                   ? apart
+	                         : table.record_bytes != 0 ? table.record_bytes
+	                                                   : stride;
+	const uint32_t first   = table.field + (stepped ? start % apart : 0u);
 	const uint64_t bytes   = std::min(
 	    stride != 0 ? uint64_t {descriptor[2]} * stride : uint64_t {descriptor[2]}, MaxTableBytes);
 	if (base == 0 || spacing < 8u || spacing % 4u != 0 || table.field % 4u != 0 ||
@@ -1006,6 +1011,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				                                      static_cast<uint32_t>(i), true,
 				                                      Decoder::Program::Lanes::Leave});
 			}
+		} else {
+			linked.decoded.call_states.push_back({function_pc, static_cast<uint32_t>(i), true});
 		}
 		emit({Branch}, return_pc);
 		// The call keeps its return edge (block order follows execution), but writes no return

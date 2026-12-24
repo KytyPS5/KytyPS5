@@ -13772,7 +13772,11 @@ public:
       const std::array<uint64_t, 2> entry{function(record), data(record)};
       LibKernel::Memory::WriteBacking(table + record * sizeof(entry), entry.data(), sizeof(entry));
       std::vector<u32> code;
-      switch (record % 4) {
+      switch (record == records - 1 ? 4 : record % 4) {
+      case 4: // v6 = data[4] plus the number of the wave's first lane that calls it.
+        code = {EncodeSmem0(0x00, 20, 8), EncodeSmem1(0x10, 125), EncodeSopp(0x0c, 0),
+                EncodeVop1(0x02, 30, Vgpr(0)), EncodeVop1(0x06, 6, 30), EncodeVop2(0x03, 6, 20, 6)};
+        break;
       case 0: // v6 = lane * data[4] + data[11] + data[33].
         code = {EncodeSmem0(0x03, 20, 8), EncodeSmem1(0x10, 125), EncodeSmem0(0x01, 28, 8),
                 EncodeSmem1(0x80, 125), EncodeSopp(0x0c, 0), EncodeVop2(0x08, 4, 20, 2),
@@ -13894,6 +13898,7 @@ public:
         const auto expected = [&](u32 lane) {
           const auto record = lane % records;
           const auto steps  = lane / 8 % 4;
+          if (record == records - 1) return value(record, 4) + float(lane / wave_size * wave_size + record);
           switch (record % 4) {
           case 0: return float(lane) * value(record, 4) + value(record, 11) + value(record, 33);
           case 1: return (lane < 8 * record ? value(record, 4) : float(lane)) + texel(record);

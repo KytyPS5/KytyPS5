@@ -185,6 +185,18 @@ static bool TakesOwnSharedWord(const Program& program, const Inst& inst) {
 	       producer(word->Arg(0), ValueOpcode::LaneId) != nullptr && base % 256u == 0u;
 }
 
+// Whether the lanes whose value is the first one's are told from the others: a shader loops over
+// the values of its lanes this way, whichever lanes run together.
+static bool LoopsOverLanes(const Inst& first_lane) {
+	const auto source = first_lane.Arg(0).Resolve();
+	return std::ranges::any_of(first_lane.Uses(), [&](const auto& use) {
+		const auto& test = *use.user;
+		return (test.GetOpcode() == ValueOpcode::IEqual32 ||
+		        test.GetOpcode() == ValueOpcode::INotEqual32) &&
+		       (test.Arg(0).Resolve() == source || test.Arg(1).Resolve() == source);
+	});
+}
+
 bool CanSplitWaves(const Program& program) {
 	if (program.stage != ShaderType::Compute || !program.table_calls ||
 	    program.dispatcher_fallback) {
@@ -193,6 +205,9 @@ bool CanSplitWaves(const Program& program) {
 	return std::ranges::none_of(program.blocks, [&](const Block* block) {
 		return std::ranges::any_of(*block, [&](const Inst& inst) {
 			switch (inst.GetOpcode()) {
+				case ValueOpcode::ReadFirstLane:
+					if (!LoopsOverLanes(inst)) return true;
+					break;
 				// DPP reads lanes of the same 16.
 				case ValueOpcode::ReadLane:
 				case ValueOpcode::WriteLane:
@@ -231,9 +246,9 @@ bool CanMixWorkgroups(const Program& program) {
 		pending.pop_back();
 		for (const auto& use: inst->Uses()) {
 			switch (use.user->GetOpcode()) {
-				// A shader makes a value of its lanes one of the wave with this, and loops over
-				// them.
-				case ValueOpcode::ReadFirstLane: continue;
+				case ValueOpcode::ReadFirstLane:
+					if (!LoopsOverLanes(*use.user)) return false;
+					continue;
 				case ValueOpcode::GetSrtResource:
 				case ValueOpcode::GetBufferResource:
 				case ValueOpcode::GetBufferResourceIndex:

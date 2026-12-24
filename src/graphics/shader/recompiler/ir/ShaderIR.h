@@ -45,17 +45,18 @@ constexpr uint32_t CallMaskShift = 26u;
 // by the slot CallMaskHash gives it, a sort (gpu_call_queues.comp) lists the lanes of each slot,
 // and each program runs over its list alone, lanes of any workgroups side by side.
 struct CallQueue {
-	uint32_t groups; // An indirect dispatch: workgroups, 1, 1.
-	uint32_t one[2];
-	uint32_t first; // Of its lanes in the list.
+	uint32_t groups[3]; // An indirect dispatch.
+	uint32_t first;     // Of its lanes in the list.
 	uint32_t end;
 	uint32_t unused[3];
 
 	static constexpr uint32_t Slots = 64u;
 	static constexpr uint32_t HeaderSize =
 	    64u; // Bytes: the workgroups of the guest's dispatch first.
-	static constexpr uint32_t ListOffset = 4096u; // Bytes, from the header.
-	static constexpr uint32_t MaxLanes   = CallMaskGroups * 64u;
+	static constexpr uint32_t UnlistedOffset = 28u;    // Bytes: the workgroups past MaxLanes.
+	static constexpr uint32_t MaxWidth       = 65535u; // Of the dispatch: longer ones have rows.
+	static constexpr uint32_t ListOffset     = 4096u;  // Bytes, from the header.
+	static constexpr uint32_t MaxLanes       = CallMaskGroups * 64u;
 };
 
 enum class ResourceKind {

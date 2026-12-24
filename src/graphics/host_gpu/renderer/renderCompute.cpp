@@ -369,6 +369,8 @@ void RenderExecutor::CloseSplitDispatch(CommandBuffer& buffer) {
 bool RenderExecutor::WaitsForCalls(uint64_t shader, const ShaderComputeInputInfo& input_info,
                                    bool compiled) {
 	const bool split = input_info.call_group != 0 || input_info.call_report != 0;
+	// Without the first program of the dispatch, the others would take the calls of an earlier one.
+	if (input_info.call_group == 0) m_split_without_calls = !compiled;
 	if (!split) {
 		if (compiled) {
 			m_missing_calls.erase(shader);
@@ -376,7 +378,7 @@ bool RenderExecutor::WaitsForCalls(uint64_t shader, const ShaderComputeInputInfo
 			m_missing_calls[shader] = 0;
 		}
 	}
-	if (!compiled) return true;
+	if (!compiled || m_split_without_calls) return true;
 	if (!split || m_missing_calls.empty()) return false;
 	// One the game no longer dispatches holds nothing back.
 	constexpr uint32_t MaxWaits = 256;

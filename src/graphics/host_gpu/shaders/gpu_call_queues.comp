@@ -4,15 +4,18 @@
 
 // Lists the lanes of a dispatch by the function each one calls (IR::CallQueue): the first program of
 // the dispatch wrote its slot for each. Four passes: Begin finds how many lanes there are, Count how
-// many each slot has, Place where its list begins, and Fill writes the lists.
+// many each slot has, Place where its list begins, and Fill writes the lists. The lanes of workgroups
+// past MaxGroups are in no list: they run in every program, behind the ones of its list.
 
 layout(local_size_x = 256) in;
 
 const uint Slots     = 64;
 const uint MaxGroups = 65536;
+const uint MaxTotal  = 1 << 26;
+const uint MaxWidth  = 65535; // Of a dispatch, on any host.
 
 struct Queue {
-	uint groups[3]; // The indirect dispatch over the list.
+	uint groups[3]; // The indirect dispatch over the list, then over the workgroups in none.
 	uint first;
 	uint end;
 	uint unused[3];
@@ -24,7 +27,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Queues {
 	uint  groups[3]; // Of the guest's dispatch.
 	uint  lanes;
 	uint  passes[3]; // The indirect dispatch of Count and Fill.
-	uint  unused[9];
+	uint  unlisted; // Workgroups past MaxGroups.
+	uint  unused[8];
 	Queue queue[Slots];
 	uint  next[Slots]; // Lanes of the slot, then where the next one goes.
 };
@@ -54,11 +58,16 @@ void main() {
 		if (slot != 0) return;
 		uint count[3] = groups;
 		if (arguments != uvec2(0)) count = Groups(arguments).count;
-		// No size is over 65535, so no product here is too large.
-		const uint plane = min(count[0] * count[1], MaxGroups);
-		const uint all   = min(plane * count[2], MaxGroups) * group_size;
+		// A lane's number has 32 bits.
+		uint total, high;
+		umulExtended(count[0], count[1], high, total);
+		if (high != 0) total = MaxTotal;
+		umulExtended(min(total, MaxTotal), count[2], high, total);
+		total = high != 0 ? MaxTotal : min(total, MaxTotal);
+		const uint all = min(total, MaxGroups) * group_size;
 		to.groups      = count;
 		to.lanes       = all;
+		to.unlisted    = total - min(total, MaxGroups);
 		to.passes      = uint[3]((all + 255) / 256, 1, 1);
 		return;
 	}
@@ -67,7 +76,8 @@ void main() {
 		uint first = 0;
 		for (uint slot = 0; slot < Slots; ++slot) {
 			const uint count      = to.next[slot];
-			to.queue[slot].groups = uint[3]((count + group_size - 1) / group_size, 1, 1);
+			const uint groups     = (count + group_size - 1) / group_size + to.unlisted;
+			to.queue[slot].groups = uint[3](min(groups, MaxWidth), (groups + MaxWidth - 1) / MaxWidth, 1);
 			to.queue[slot].first  = first;
 			to.queue[slot].end    = first + count;
 			to.next[slot]         = first;

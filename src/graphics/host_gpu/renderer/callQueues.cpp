@@ -59,6 +59,16 @@ CallQueues::~CallQueues() {
 	device.destroyPipelineLayout(m_layout, nullptr);
 }
 
+void CallQueues::Begin() {
+	m_sorted = false;
+	m_number += 1u;
+	// A number is what is left of a word beside the slot. Before they repeat, none is to be found.
+	if (m_number > UINT32_MAX / Queue::Slots) {
+		m_lanes.Fill(0, m_lanes.Size(), 0);
+		m_number = 1u;
+	}
+}
+
 uint32_t CallQueues::Number() const {
 	return m_number << static_cast<uint32_t>(std::countr_zero(Queue::Slots));
 }

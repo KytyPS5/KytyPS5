@@ -13819,27 +13819,39 @@ public:
       LibKernel::Memory::WriteBacking(function(record), code.data(), code.size() * sizeof(u32));
     }
 
-    std::vector<u32> caller{
+    // Of a dispatch with more workgroups than the queues of lanes have room for, the last ones: the
+    // lanes before the first of those write past the output.
+    constexpr std::array<u32, 3> many_groups{65535, 2, 1};
+    constexpr u32 first_group = 1u << 16u; // Workgroup (0, 1, 0), below.
+    const auto make_caller = [&](u32 row, u32 first) {
+      std::vector<u32> caller{
         EncodeVop2(0x1b, 1, InlineU32(records - 1), 0),
         // v0 becomes the number of the lane in the dispatch.
-        EncodeSop2(0x1e, 13, 13, InlineU32(std::countr_zero(groups[0]))), EncodeSop2(0x00, 12, 12, 13),
+        EncodeSop2(0x1e, 13, 13, InlineU32(row)), EncodeSop2(0x00, 12, 12, 13),
+        EncodeSop2(0x01, 12, 12, 255), first,
         EncodeSop2(0x1e, 12, 12, InlineU32(6)), EncodeVop2(0x25, 0, 12, 0),
         EncodeSop1(0x04, 32, 126),
         EncodeVop1(0x06, 2, Vgpr(0)), EncodeVop1(0x01, 6, InlineU32(0)),
         EncodeVop1(0x01, 3, InlineU32(1))};
-    const auto loop = caller.size();
-    caller.insert(caller.end(), {
+      const auto loop = caller.size();
+      caller.insert(caller.end(), {
         EncodeVop1(0x02, 106, Vgpr(1)), EncodeSop1(0x04, 12, 126), EncodeVopc(0xd2, 106, 1),
         EncodeVop1(0x01, 3, InlineU32(0)), EncodeSop2(0x1e, 106, 106, InlineU32(4)),
         EncodeSmem0(0x0a, 14, 4), EncodeSmem1(0, 106), EncodeSopp(0x0c, 0), EncodeSop1(0x21, 14, 14),
         EncodeSop1(0x04, 126, 12), EncodeVopc(0xd5, InlineU32(0), 3)});
-    caller.push_back(EncodeSopp(0x09, static_cast<u32>(loop - caller.size() - 1u)));
-    caller.insert(caller.end(), {EncodeSop1(0x04, 126, 32), EncodeVop2(0x1a, 7, InlineU32(2), 0),
-                                 EncodeMubuf0(0x1c), EncodeMubuf1(6, 0, 7)});
-    AppendEnd(&caller);
-    ShaderMapUserData(reinterpret_cast<uint64_t>(caller.data()),
-        {.type = Prospero::ShaderBinaryType::kCs,
-         .code_size_bytes = static_cast<u32>(caller.size() * sizeof(u32))});
+      caller.push_back(EncodeSopp(0x09, static_cast<u32>(loop - caller.size() - 1u)));
+      // An offset past 32 bits would come back into the output.
+      caller.insert(caller.end(), {EncodeSop1(0x04, 126, 32), EncodeVop2(0x13, 7, 255, 0), 1u << 28u,
+                                   EncodeVop2(0x1a, 7, InlineU32(2), 7),
+                                   EncodeMubuf0(0x1c), EncodeMubuf1(6, 0, 7)});
+      AppendEnd(&caller);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(caller.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(caller.size() * sizeof(u32))});
+      return caller;
+    };
+    const auto caller = make_caller(std::countr_zero(groups[0]), 0);
+    const auto many_caller = make_caller(16, first_group);
 
     RenderContext context(m_runtime_context);
     context.InitializeGpu(nullptr);
@@ -13865,10 +13877,16 @@ public:
       std::copy_n(calls.fields, 4, user_data.begin() + 8);
       // Pages the first dispatch would find without a buffer read as zero.
       (void)cache.ObtainBuffer(base, size, false, false);
-      LibKernel::Memory::WriteBacking(arguments, groups.data(), sizeof(groups));
-      Require(name, "arguments", context.InvalidateMemory(arguments, sizeof(groups)), "arguments escaped mapped memory");
-      for (const auto& [wave_size, indirect] : {std::pair{32u, false}, {64u, false}, {64u, true}}) {
-        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(caller.data()),
+      struct Variant {
+        u32 wave_size;
+        bool indirect, many;
+      };
+      for (const auto& [wave_size, indirect, many] :
+           {Variant{32, false, false}, {64, false, false}, {64, true, false}, {64, false, true}, {64, true, true}}) {
+        const auto& count = many ? many_groups : groups;
+        LibKernel::Memory::WriteBacking(arguments, count.data(), sizeof(count));
+        Require(name, "arguments", context.InvalidateMemory(arguments, sizeof(count)), "arguments escaped mapped memory");
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>((many ? many_caller : caller).data()),
                              .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
                              .wave_size = static_cast<uint8_t>(wave_size), .user_sgpr = 12,
                              .tgid_x_en = true, .tgid_y_en = true});
@@ -13892,7 +13910,7 @@ public:
           LibKernel::Memory::WriteBacking(output, actual.data(), sizeof(actual));
           const u32 mode = 0x41u | (wave_size == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u);
           if (indirect) processor.DispatchIndirect(arguments, mode);
-          else processor.DispatchDirect(groups[0], groups[1], groups[2], mode);
+          else processor.DispatchDirect(count[0], count[1], count[2], mode);
           cache.ReadMemory(output, sizeof(actual));
           Require(name, "read output", LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
                   "output was not readable");
@@ -13906,7 +13924,8 @@ public:
                           std::to_string(actual[lane]) + " expected=" + std::to_string(expected(lane)));
           }
           if (wrong == 0) {
-            std::printf("[gpu]     %-32s wave%u%s: %u dispatches\n", name, wave_size, indirect ? " indirect" : "", dispatch + 1);
+            std::printf("[gpu]     %-32s wave%u%s%s: %u dispatches\n", name, wave_size, indirect ? " indirect" : "",
+                        many ? " past the queues" : "", dispatch + 1);
             break;
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(20));

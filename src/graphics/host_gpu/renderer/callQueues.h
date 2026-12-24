@@ -21,10 +21,7 @@ public:
 	KYTY_CLASS_NO_COPY(CallQueues);
 
 	// A dispatch begins: what its first program needs to write the functions of its lanes.
-	void Begin() {
-		m_number += 1u;
-		m_sorted = false;
-	}
+	void                            Begin();
 	[[nodiscard]] vk::DeviceAddress Lanes() const { return m_lanes.BufferDeviceAddress(); }
 	[[nodiscard]] uint32_t          Number() const;
 	// Records the sort, once per dispatch, after the first program and before the first that takes

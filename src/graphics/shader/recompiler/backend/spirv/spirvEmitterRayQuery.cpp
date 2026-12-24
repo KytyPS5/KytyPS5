@@ -94,8 +94,9 @@ uint32_t PointerAt(EmitterState& s, uint32_t base, uint32_t dword) {
 	                 EmitBinaryU32(s, spv::OpShiftLeftLogical, dword, ConstantU32(s, 2u)))));
 }
 
-// Takes the lane this one stands for from the program's queue. One past its end leaves: the host
-// then runs a wave without it.
+// Takes the lane this one stands for from the program's queue. Behind it come the lanes of the
+// workgroups in no queue (gpu_call_queues.comp). One past the end of either leaves: the host then
+// runs a wave without it.
 void TakeQueuedLane(EmitterState& s) {
 	using Queue      = IR::CallQueue;
 	const auto dword = s.program.bindings.call_queue_dword;
@@ -115,16 +116,39 @@ void TakeQueuedLane(EmitterState& s) {
 	const auto  lanes =
 	    ConstantU32(s, std::max(cs->threads_num[0], 1u) * std::max(cs->threads_num[1], 1u) *
 	                       std::max(cs->threads_num[2], 1u));
-	const auto place = EmitAddU32(
-	    s, field(offsetof(Queue, first)),
+	const auto first      = field(offsetof(Queue, first));
+	const auto listed     = EmitBinaryU32(s, spv::OpISub, field(offsetof(Queue, end)), first);
+	const auto host_group = EmitAddU32(
+	    s, EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 0),
+	    EmitBinaryU32(s, spv::OpIMul, EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 1),
+	                  ConstantU32(s, Queue::MaxWidth)));
+	const auto listed_groups = EmitBinaryU32(
+	    s, spv::OpUDiv,
+	    EmitAddU32(s, listed, EmitBinaryU32(s, spv::OpISub, lanes, ConstantU32(s, 1u))), lanes);
+	const auto in_list = Binary(s, spv::OpULessThan, TypeBool(s), host_group, listed_groups);
+	// Counted from the first lane of its part.
+	const auto place =
 	    EmitAddU32(s,
 	               EmitBinaryU32(s, spv::OpIMul,
-	                             EmitInputComponentU32(s, IR::StageInputKind::WorkgroupId, 0),
+	                             EmitBinaryU32(s, spv::OpISub, host_group,
+	                                           Select(s, TypeU32(s), in_list, ConstantU32(s, 0u),
+	                                                  listed_groups)),
 	                             lanes),
-	               EmitLocalInvocationIndex(s)));
-	ReturnUnless(s, Binary(s, spv::OpULessThan, TypeBool(s), place, field(offsetof(Queue, end))));
-	const auto lane = LoadU32(
-	    s, PointerAt(s, base, EmitAddU32(s, place, ConstantU32(s, Queue::ListOffset / 4u))));
+	               EmitLocalInvocationIndex(s));
+	const auto unlisted = EmitBinaryU32(
+	    s, spv::OpIMul, LoadU32(s, PointerAt(s, base, ConstantU32(s, Queue::UnlistedOffset / 4u))),
+	    lanes);
+	ReturnUnless(s, Binary(s, spv::OpULessThan, TypeBool(s), place,
+	                       Select(s, TypeU32(s), in_list, listed, unlisted)));
+	const auto lane = EmitValueOrDefaultIfCondition(
+	    s, in_list, TypeU32(s),
+	    EmitAddU32(s, place,
+	               EmitBinaryU32(s, spv::OpIMul, ConstantU32(s, IR::CallMaskGroups), lanes)),
+	    [&] {
+		    return LoadU32(s, PointerAt(s, base,
+		                                EmitAddU32(s, EmitAddU32(s, first, place),
+		                                           ConstantU32(s, Queue::ListOffset / 4u))));
+	    });
 	s.queued_lane = EmitBinaryU32(s, spv::OpUMod, lane, lanes);
 	auto group    = EmitBinaryU32(s, spv::OpUDiv, lane, lanes);
 	for (uint32_t axis = 0; axis < 2u; ++axis) {

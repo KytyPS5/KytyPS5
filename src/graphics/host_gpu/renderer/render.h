@@ -242,6 +242,8 @@ private:
 	// The programs a dispatch is split into stand for one dispatch, whose threads have no order: no
 	// barrier comes between them. Set while the one after the last of them is to come.
 	bool m_split_dispatch_open = false;
+	// Whether the first program of the split dispatch under way did not run.
+	bool m_split_without_calls = false;
 	void OpenSplitDispatch(vk::CommandBuffer command, const ShaderComputeInputInfo& input_info,
 	                       const PreparedBindings& bindings);
 	void CloseSplitDispatch(CommandBuffer& buffer);

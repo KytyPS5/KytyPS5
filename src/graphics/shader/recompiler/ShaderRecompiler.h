@@ -60,10 +60,11 @@ struct ShaderSource {
 		// Record values linked so far, sorted. They only grow, so a program settles on what the
 		// table held over time instead of following each rewrite of it.
 		std::vector<uint64_t> functions;
-		std::vector<uint64_t> rejected;    // Not leaf functions this linker can inline.
-		uint32_t              records = 0; // Of the last read.
-		uint64_t              base    = 0; // Where the last read found the table, and its size.
-		uint64_t              bytes   = 0;
+		std::vector<uint64_t> rejected; // Not leaf functions this linker can inline.
+		bool     hit_test = false;      // Runs on each triangle a BVH walk tests; see HitTests.
+		uint32_t records  = 0;          // Of the last read.
+		uint64_t base     = 0;          // Where the last read found the table, and its size.
+		uint64_t bytes    = 0;
 	};
 	struct Call {
 		uint32_t instruction;

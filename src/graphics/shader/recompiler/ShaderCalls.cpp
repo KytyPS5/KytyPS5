@@ -32,6 +32,32 @@ constexpr size_t MaxTableFunctions = 256; // Linked per table call site.
 constexpr uint64_t MaxTableBytes    = 1ull << 20u;
 constexpr uint32_t MaxFunctionWords = 1u << 16u;
 
+// Whether to link the functions a BVH walk calls on each triangle it tests (alpha tests, most
+// say): when ray queries run the walk. A walk the shader runs itself takes drivers minutes to
+// compile with them inlined, so there every triangle is a hit, as the walk assumes before the call.
+bool HitTests(const CompileOptions& options) {
+	return options.profile != nullptr && options.profile->ray_query;
+}
+
+// Whether the innermost loop around an instruction intersects BVH nodes.
+bool InBvhLoop(const Decoder::Program& program, uint32_t index) {
+	const auto pc   = program.instructions[index].pc;
+	uint32_t   size = UINT32_MAX, first = 0, last = 0;
+	for (const auto& inst: program.instructions) {
+		if (!Decoder::IsDirectBranch(inst.opcode) || inst.branch_target > pc || inst.pc < pc)
+			continue;
+		if (inst.pc - inst.branch_target >= size) continue;
+		size  = inst.pc - inst.branch_target;
+		first = inst.branch_target;
+		last  = inst.pc;
+	}
+	return size != UINT32_MAX && std::ranges::any_of(program.instructions, [&](const auto& inst) {
+		       return inst.pc >= first && inst.pc <= last &&
+		              (inst.opcode == Decoder::Opcode::IMAGE_BVH_INTERSECT_RAY ||
+		               inst.opcode == Decoder::Opcode::IMAGE_BVH8_INTERSECT_RAY);
+	       });
+}
+
 // A constant the value folds to, before constant propagation has run.
 std::optional<uint32_t> Folded(IR::Value value, uint32_t depth = 0) {
 	using namespace IR;
@@ -322,6 +348,8 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 			// The GPU selects the target: supported when it comes from a table of records.
 			if (auto table = FindCallTable(query, words)) {
 				site.table = std::move(table);
+				site.table->hit_test =
+				    !HitTests(options) && InBvhLoop(source.decoded, site.instruction);
 				continue;
 			}
 			for (const auto& value: words) {
@@ -481,7 +509,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	for (size_t i = 0; i < source.calls.size(); ++i) {
 		auto& site = source.calls[i];
 		if (site.table) {
-			auto&                   table = *site.table;
+			auto& table = *site.table;
+			if (table.hit_test) continue;
 			std::array<uint32_t, 4> descriptor {};
 			bool                    known = walked;
 			for (uint32_t dword = 0; known && dword < 4u; ++dword) {

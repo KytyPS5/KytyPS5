@@ -14,13 +14,16 @@
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+
 #include <queue>
+
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -176,6 +179,23 @@ private:
 	std::jthread m_thread;
 };
 
+// Runs jobs on a fixed set of threads (KYTY_ASYNC_SHADERS, KYTY_ASYNC_PIPELINES).
+class PipelineWorkers {
+public:
+	explicit PipelineWorkers(uint32_t count);
+	// Drops the jobs not started yet and joins the threads.
+	~PipelineWorkers();
+	KYTY_CLASS_NO_COPY(PipelineWorkers);
+	void Submit(Common::UniqueFunction<void>&& job);
+
+private:
+	std::mutex                               m_mutex;
+	std::condition_variable_any              m_ready;
+	std::queue<Common::UniqueFunction<void>> m_jobs;
+	// Declared last, so the threads stop before the queue is destroyed.
+	std::vector<std::jthread> m_threads;
+};
+
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 public:
@@ -206,6 +226,10 @@ public:
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets);
+	// KYTY_ASYNC_PIPELINES=1: null while the pipeline is created on a worker; the caller skips
+	// the draw. Otherwise as GetGraphicsPipeline.
+	Pipeline* TryGetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
+	                                 const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
 private:
@@ -269,6 +293,46 @@ private:
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
 	                            ShaderRecompiler::IR::PushData::Window push_data);
+	// A module's SPIR-V and host module, built without touching the cache (any thread).
+	struct ModuleBuild {
+		std::vector<uint32_t>                        spirv;
+		decltype(ShaderModule::info)                 info;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+		std::vector<uint32_t>                        function_code;
+		uint64_t                                     id     = 0;
+		vk::ShaderModule                             module = nullptr;
+	};
+	static ModuleBuild BuildModule(
+	    GraphicContext& graphics, const ProgramKey& key, ShaderRecompiler::CompileOptions options,
+	    ShaderRecompiler::TranslateResult                   translated,
+	    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+	    std::span<const uint32_t> function_code, ShaderRecompiler::IR::PushData::Window push_data);
+	ShaderModule& InstallModule(Program& program, const ProgramKey& key,
+	                            const ShaderRecompiler::CompileOptions& options, ModuleBuild build);
+
+	// KYTY_ASYNC_SHADERS=1: a graphics program missing from the cache is translated and compiled
+	// on the workers; its draws are skipped until it is ready (the program, then its module),
+	// instead of stalling the GPU thread.
+	struct PendingShader;
+	std::unordered_map<uint64_t, std::shared_ptr<PendingShader>> m_pending_shaders;
+	// The program job whose translation the next module job reuses.
+	std::shared_ptr<PendingShader> m_reuse_translation;
+	template <typename InputInfo>
+	bool AsyncShader(const ShaderParams& params, InputInfo& input_info,
+	                 const ShaderRecompiler::CompileOptions& options,
+	                 const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                 ShaderRecompiler::IR::PushData::Window push_data, const ShaderModule** module);
+	struct PendingPipeline {
+		Pipeline         pipeline;
+		std::atomic_bool done {false};
+	};
+	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>,
+	                   GraphicsPipelineKeyHash>
+	          m_pending_pipelines;
+	Pipeline* GetGraphicsPipelineImpl(const CommandBuffer& command, const DrawRenderState& state,
+	                                  const DrawTargets& targets, bool async);
+	// Null unless an asynchronous mode is on; reset first when the cache is destroyed.
+	std::unique_ptr<PipelineWorkers> m_workers;
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();

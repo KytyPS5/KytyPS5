@@ -28,12 +28,15 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -234,32 +237,55 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
                                            ShaderRecompiler::IR::PushData::Window push_data) {
+	return InstallModule(program, key, options,
+	                     BuildModule(m_graphics, key, options, std::move(translated),
+	                                 program.specialization, program.FunctionCode(), push_data));
+}
+
+PipelineCache::ModuleBuild PipelineCache::BuildModule(
+    GraphicContext& graphics, const ProgramKey& key, ShaderRecompiler::CompileOptions options,
+    ShaderRecompiler::TranslateResult                   translated,
+    const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+    std::span<const uint32_t> function_code, ShaderRecompiler::IR::PushData::Window push_data) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
-	const auto profile = SpirvProfile(m_graphics);
+	const auto                         profile = SpirvProfile(graphics);
 	options.profile    = &profile;
-	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
-	                                               program.specialization, push_data);
-	auto info = std::move(result.program).TakeCompiledInfo();
+	auto result =
+	    ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, push_data);
+	ModuleBuild build {
+	    .info           = std::move(result.program).TakeCompiledInfo(),
+	    .specialization = specialization,
+	    .function_code  = {function_code.begin(), function_code.end()},
+	};
 
 	// The same inputs give the same module id across runs.
-	const auto function_code = program.FunctionCode();
 	ShaderRecompiler::IR::Writer inputs;
 	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
-	                            info.bindings.push_data_start_dword, program.specialization);
+	                            build.info.bindings.push_data_start_dword, specialization);
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
-	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	build.id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
-	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, build.id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	build.module = CompileSPV(result.spirv, graphics.device);
+	build.spirv  = std::move(result.spirv);
+	return build;
+}
+
+ShaderModule& PipelineCache::InstallModule(Program& program, const ProgramKey& key,
+                                           const ShaderRecompiler::CompileOptions& options,
+                                           ModuleBuild                             build) {
+	// The module keeps the specialization it was built with, which an asynchronous build took
+	// from an earlier draw.
 	auto& module = program.modules.emplace_back(ShaderModule {
-	    .id             = id,
-	    .module         = CompileSPV(result.spirv, m_graphics.device),
-	    .info           = std::move(info),
-	    .specialization = program.specialization,
-	    .function_code  = {function_code.begin(), function_code.end()},
+	    .id             = build.id,
+	    .module         = build.module,
+	    .info           = std::move(build.info),
+	    .specialization = std::move(build.specialization),
+	    .function_code  = std::move(build.function_code),
 	});
 	m_compiled[static_cast<size_t>(key.stage)]++;
 	// Guest geometry shaders are compiled through the host mesh stage.
@@ -280,9 +306,176 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
-		StoreModule(key, program, module, result.spirv);
+		StoreModule(key, program, module, build.spirv);
 	}
 	return module;
+}
+
+namespace {
+
+bool EnvFlag(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && *value == '1';
+}
+
+bool AsyncShadersEnabled() {
+	static const bool enabled = EnvFlag("KYTY_ASYNC_SHADERS");
+	return enabled;
+}
+
+bool AsyncPipelinesEnabled() {
+	static const bool enabled = EnvFlag("KYTY_ASYNC_PIPELINES");
+	return enabled;
+}
+
+} // namespace
+
+PipelineWorkers::PipelineWorkers(uint32_t count) {
+	m_threads.reserve(count);
+	for (uint32_t i = 0; i < count; i++) {
+		m_threads.emplace_back([this](std::stop_token stop) {
+			std::unique_lock lock(m_mutex);
+			while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
+				const auto job = std::move(m_jobs.front());
+				m_jobs.pop();
+				lock.unlock();
+				job();
+				lock.lock();
+			}
+		});
+	}
+}
+
+PipelineWorkers::~PipelineWorkers() {
+	{
+		std::scoped_lock lock(m_mutex);
+		m_jobs = {};
+	}
+	for (auto& thread: m_threads) {
+		thread.request_stop();
+	}
+	m_threads.clear();
+}
+
+void PipelineWorkers::Submit(Common::UniqueFunction<void>&& job) {
+	{
+		std::scoped_lock lock(m_mutex);
+		m_jobs.push(std::move(job));
+	}
+	m_ready.notify_one();
+}
+
+struct PipelineCache::PendingShader {
+	std::atomic_bool done {false};
+	bool             new_program = false;
+	// Inputs, owned here: the draw that queued the job is gone when it runs.
+	std::vector<uint32_t>                        code;
+	std::vector<uint32_t>                        back_code;
+	std::vector<uint32_t>                        user_data;
+	std::vector<uint32_t>                        function_code;
+	std::shared_ptr<void>                        input_info;
+	ShaderRecompiler::CompileOptions             options;
+	ShaderRecompiler::IR::ResourceSpecialization specialization;
+	ProgramKey                                   key;
+	ShaderRecompiler::IR::PushData::Window       push_data;
+	// A module job right after its program job: that job's translation, not a second one.
+	bool                           pretranslated = false;
+	std::shared_ptr<PendingShader> source;
+	// Outputs.
+	ShaderRecompiler::TranslateResult translated;
+	ModuleBuild                       build;
+};
+
+// True when the asynchronous path took the request: *module is the module, or null while it is
+// built (the draw is skipped). False sends the caller down the synchronous path.
+template <typename InputInfo>
+bool PipelineCache::AsyncShader(const ShaderParams& params, InputInfo& input_info,
+                                const ShaderRecompiler::CompileOptions& options,
+                                const ShaderRecompiler::IR::SrtRuntime& runtime,
+                                ShaderRecompiler::IR::PushData::Window  push_data,
+                                const ShaderModule**                    module) {
+	*module                                  = nullptr;
+	auto                         entry       = m_program_cache.find(m_lookup_key);
+	const bool                   new_program = entry == m_program_cache.end();
+	ShaderRecompiler::IR::Writer id;
+	ShaderRecompiler::IR::IoAll(id, static_cast<uint32_t>(new_program), m_lookup_key.stage,
+	                            m_lookup_key.hash, m_lookup_key.user_data_count,
+	                            m_lookup_key.static_state);
+	if (!new_program) {
+		ShaderRecompiler::IR::IoAll(id, entry->second.specialization, push_data.begin,
+		                            push_data.end);
+	}
+	const auto job_id = XXH3_64bits(id.bytes.data(), id.bytes.size());
+	auto       found  = m_pending_shaders.find(job_id);
+	if (found == m_pending_shaders.end()) {
+		auto job         = std::make_shared<PendingShader>();
+		job->new_program = new_program;
+		job->key         = m_lookup_key;
+		job->code.assign(params.code.begin(), params.code.end());
+		job->back_code.assign(options.back_code.begin(), options.back_code.end());
+		job->user_data.assign(options.user_data.begin(), options.user_data.end());
+		auto info    = std::make_shared<InputInfo>(input_info);
+		job->options = options;
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			job->options.input_info.pixel = info.get();
+		} else {
+			job->options.input_info.vertex = info.get();
+		}
+		job->input_info        = info;
+		job->options.user_data = job->user_data;
+		job->options.back_code = job->back_code;
+		job->push_data         = push_data;
+		if (!new_program) {
+			job->specialization      = entry->second.specialization;
+			const auto function_code = entry->second.FunctionCode();
+			job->function_code.assign(function_code.begin(), function_code.end());
+		}
+		if (m_reuse_translation != nullptr) {
+			job->source        = std::move(m_reuse_translation);
+			job->translated    = std::move(job->source->translated);
+			job->pretranslated = true;
+		}
+		m_pending_shaders.emplace(job_id, job);
+		m_workers->Submit([job, &graphics = m_graphics] {
+			if (!job->pretranslated) {
+				job->translated = ShaderRecompiler::TranslateProgram(job->code, job->options);
+			}
+			if (!job->new_program) {
+				job->build =
+				    BuildModule(graphics, job->key, job->options, std::move(job->translated),
+				                job->specialization, job->function_code, job->push_data);
+			}
+			job->done.store(true, std::memory_order_release);
+		});
+		return true;
+	}
+	auto job = found->second;
+	if (!job->done.load(std::memory_order_acquire)) {
+		return true;
+	}
+	m_pending_shaders.erase(found);
+	if (job->new_program) {
+		entry         = m_program_cache
+		                    .emplace(m_lookup_key,
+		                             Program {
+		                                 .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(
+		                                     job->translated.program),
+		                             })
+		                    .first;
+		auto& program = entry->second;
+		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
+		    program.resource_plan, runtime, program.resources, program.specialization));
+		// Its module is the next job, from the same translation.
+		m_reuse_translation = job;
+		const bool handled  = AsyncShader(params, input_info, options, runtime, push_data, module);
+		m_reuse_translation = nullptr;
+		return handled;
+	}
+	auto& installed =
+	    InstallModule(entry->second, entry->first, job->options, std::move(job->build));
+	input_info.stage = {.module = &installed, .resources = &entry->second.resources};
+	*module          = &installed;
+	return true;
 }
 
 template <typename InputInfo>
@@ -347,6 +540,29 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
+	// KYTY_ASYNC_SHADERS: a graphics shader without calls is built on the workers.
+	[[maybe_unused]] const auto async_result = [&](const ShaderModule* module) {
+		if (module == nullptr) {
+			input_info.stage = {};
+			return module;
+		}
+		module->info.bindings.AdvancePushData(push_data, module->info.stage);
+		return module;
+	};
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		// A new program already being built: its source needs no second decoding.
+		if (entry == m_program_cache.end() && m_workers != nullptr && AsyncShadersEnabled() &&
+		    !m_pending_shaders.empty()) {
+			ShaderRecompiler::IR::Writer id;
+			ShaderRecompiler::IR::IoAll(id, 1u, m_lookup_key.stage, m_lookup_key.hash,
+			                            m_lookup_key.user_data_count, m_lookup_key.static_state);
+			if (m_pending_shaders.contains(XXH3_64bits(id.bytes.data(), id.bytes.size()))) {
+				const ShaderModule* module = nullptr;
+				AsyncShader(params, input_info, options, runtime, push_data, &module);
+				return async_result(module);
+			}
+		}
+	}
 	if (entry == m_program_cache.end()) {
 		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
 		                                    ShaderRecompiler::StageName(options.stage), params.hash));
@@ -357,6 +573,16 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			                 params.hash, source.unsupported_call_pc);
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
+		}
+	}
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		const bool no_calls = entry == m_program_cache.end() ? source.calls.empty()
+		                                                     : entry->second.call_source == nullptr;
+		if (m_workers != nullptr && AsyncShadersEnabled() && no_calls && !source_changed) {
+			const ShaderModule* module = nullptr;
+			if (AsyncShader(params, input_info, options, runtime, push_data, &module)) {
+				return async_result(module);
+			}
 		}
 	}
 	auto* current = entry == m_program_cache.end() ? &source : entry->second.call_source.get();
@@ -401,9 +627,31 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	InitializeDriverCache();
 	WarmUp(shader_store);
+	if (AsyncShadersEnabled() || AsyncPipelinesEnabled()) {
+		constexpr uint32_t threads = 6;
+		m_workers                  = std::make_unique<PipelineWorkers>(threads);
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Pipeline workers: {} threads{}{}\n", threads,
+		                AsyncShadersEnabled() ? ", asynchronous graphics shaders" : "",
+		                AsyncPipelinesEnabled() ? ", asynchronous graphics pipelines" : ""));
+	}
 }
 
 PipelineCache::~PipelineCache() {
+	// Joined workers have finished their jobs; those not started never run.
+	m_workers.reset();
+	for (const auto& job: m_pending_shaders | std::views::values) {
+		if (job->done.load(std::memory_order_acquire) && job->build.module) {
+			m_graphics.device.destroyShaderModule(job->build.module, nullptr);
+		}
+	}
+	m_pending_shaders.clear();
+	m_reuse_translation = nullptr;
+	for (auto& [key, job]: m_pending_pipelines) {
+		// Handles of a job that never ran are null.
+		m_graphics_pipelines.emplace(key, job->pipeline);
+	}
+	m_pending_pipelines.clear();
 	Save();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -794,7 +1042,13 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	if (pixel_active) {
-		const auto& pixel_module = *GetProgram(pixel_params, pixel_info, push_data);
+		const auto* pixel_program = GetProgram(pixel_params, pixel_info, push_data);
+		if (pixel_program == nullptr) {
+			// KYTY_ASYNC_SHADERS: still being built; the draw is skipped.
+			vertex_info[0].stage = {};
+			return;
+		}
+		const auto& pixel_module = *pixel_program;
 		for (const auto& output: pixel_module.info.info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
@@ -804,7 +1058,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		GetProgram(vertex_params[i], vertex_info[i], push_data);
+		if (GetProgram(vertex_params[i], vertex_info[i], push_data) == nullptr) {
+			// KYTY_ASYNC_SHADERS: a stage still being built skips the draw.
+			vertex_info[0].stage = {};
+			return;
+		}
 	}
 }
 
@@ -825,6 +1083,20 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets) {
+	return *GetGraphicsPipelineImpl(command, state, targets, false);
+}
+
+PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(const CommandBuffer&   command,
+                                                               const DrawRenderState& state,
+                                                               const DrawTargets&     targets) {
+	return GetGraphicsPipelineImpl(command, state, targets,
+	                               m_workers != nullptr && AsyncPipelinesEnabled());
+}
+
+PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuffer&   command,
+                                                                const DrawRenderState& state,
+                                                                const DrawTargets&     targets,
+                                                                bool                   async) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -992,11 +1264,48 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
-	auto& pipeline        = iter->second;
-	if (!inserted) {
-		return pipeline;
+	if (const auto found = m_graphics_pipelines.find(key); found != m_graphics_pipelines.end()) {
+		return &found->second;
 	}
+	if (const auto pending = m_pending_pipelines.find(key); pending != m_pending_pipelines.end()) {
+		const auto job = pending->second;
+		if (async && !job->done.load(std::memory_order_acquire)) {
+			return nullptr;
+		}
+		while (!job->done.load(std::memory_order_acquire)) {
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+		}
+		m_pending_pipelines.erase(pending);
+		auto& ready = m_graphics_pipelines.emplace(key, job->pipeline).first->second;
+		StorePipeline(key);
+		CheckpointDriverCache();
+		return &ready;
+	}
+	if (async) {
+		auto job = std::make_shared<PendingPipeline>();
+		m_pending_pipelines.emplace(key, job);
+		// Later compilations grow Program::modules: the worker gets copies, not pointers into it.
+		auto copies = std::make_shared<std::array<std::optional<ShaderModule>, 4>>();
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (stages[i] != nullptr) {
+				(*copies)[i].emplace(*stages[i]);
+			}
+		}
+		m_workers->Submit([this, job, key, copies] {
+			std::array<const ShaderModule*, 4> copied {};
+			for (size_t i = 0; i < copied.size(); i++) {
+				copied[i] = (*copies)[i] ? &*(*copies)[i] : nullptr;
+			}
+			Common::DebugCounters::ScopedTimer timer(
+			    Common::DebugCounters::Counter::PipelinesCreated,
+			    Common::DebugCounters::Counter::PipelineCreateNs,
+			    Common::DebugCounters::Peak::PipelineCreateNs);
+			CreatePipelineInternal(m_graphics, job->pipeline, key, copied, m_driver_cache);
+			job->done.store(true, std::memory_order_release);
+		});
+		return nullptr;
+	}
+	auto& pipeline = m_graphics_pipelines.try_emplace(key).first->second;
 
 	if (graphics_debug_dump_enabled()) {
 		ShaderDbgDumpInputInfo(vs_input_info);
@@ -1014,7 +1323,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	StorePipeline(key);
 	CheckpointDriverCache();
 
-	return pipeline;
+	return &pipeline;
 }
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {

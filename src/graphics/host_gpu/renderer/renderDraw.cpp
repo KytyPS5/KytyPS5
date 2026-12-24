@@ -1126,7 +1126,23 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		args_buffer = m_context.GetBufferCache().ObtainBuffer(emit.indirect.address, size, false);
 		EXIT_IF((args_buffer.second & 3u) != 0);
 	}
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	// KYTY_ASYNC_PIPELINES: a draw whose shaders write memory waits for its pipeline, since later
+	// work (indirect arguments, counters, flags) can read what it writes; others are skipped.
+	const auto writes_memory = [](const ShaderStageRuntime& stage) {
+		return HasShaderBufferWrites(stage) ||
+		       std::ranges::any_of(stage.module->info.info.images,
+		                           [](const auto& image) { return image.written; });
+	};
+	const bool draw_writes_memory =
+	    std::ranges::any_of(vertex_stages, writes_memory, &ShaderVertexInputInfo::stage) ||
+	    (state.ps_active && writes_memory(state.ps_input_info.stage));
+	auto& pipeline_cache = m_context.GetPipelineCache();
+	auto* pipeline_ptr   = draw_writes_memory
+	                           ? &pipeline_cache.GetGraphicsPipeline(buffer, state, m_targets)
+	                           : pipeline_cache.TryGetGraphicsPipeline(buffer, state, m_targets);
+	// Still being created: this draw is left out.
+	if (pipeline_ptr == nullptr) return;
+	auto&                pipeline = *pipeline_ptr;
 	vk::ImageAspectFlags feedback_aspects;
 	const auto rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 	                                            m_targets.depth, feedback_aspects, stages);

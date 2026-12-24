@@ -655,8 +655,9 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	                                std::max(workgroup->threads_num[2], 1u) ==
 	                            options.wave_size;
 	ir.queues_calls       = decoded.lane_group.queued && ir.reports_calls && whole_wave;
-	ir.call_queue =
-	    decoded.lane_group.queued && ir.call_mask != 0u && whole_wave && IR::CanMixWorkgroups(ir);
+	// A lane from a queue stands for itself: an invocation of two lanes cannot take one.
+	ir.call_queue = decoded.lane_group.queued && ir.call_mask != 0u && whole_wave &&
+	                (!pairs || IR::CanSplitWaves(ir)) && IR::CanMixWorkgroups(ir);
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
 	TranslateResult result;
 	result.program = std::move(ir);

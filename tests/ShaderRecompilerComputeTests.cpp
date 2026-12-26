@@ -12424,6 +12424,209 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckComputeFillOverImage() {
+    constexpr const char *name = "ComputeFillOverImage";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x40000;
+    constexpr uint64_t address = base + 0x10000;
+    constexpr uint64_t layer_size = 0x10000;
+    constexpr uint64_t size = 2 * layer_size;
+    constexpr uint64_t copy_source = address + size;
+    constexpr u32 old_word = 0xa5a5a5a5u;
+    constexpr u32 drawn_word = 0x22222222u;
+    constexpr u32 copied_word = 0x33333333u;
+    static constexpr std::array<uint32_t, 6> zero_fill{
+        0xd7460000u, 0x04010c04u, 0x7e020280u, 0xe0102000u, 0x80000100u, 0xbf810000u};
+    ShaderMapUserData(reinterpret_cast<uint64_t>(zero_fill.data()),
+        {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(zero_fill)});
+    enum class Then { Nothing, Evict, ReadBack, Copy, Fill };
+    enum class Older { None, Longer, Inside };
+    struct FillCase {
+      const char *label;
+      uint32_t layers;
+      bool drawn;
+      Then then;
+      uint64_t written = 0;
+      bool gpu_buffers = false;
+      Older older = Older::None;
+    };
+    constexpr std::array cases{
+        FillCase{"no image", 0, false, Then::Nothing},
+        FillCase{"image of half the size", 1, false, Then::Nothing},
+        FillCase{"image of the same size", 2, false, Then::Nothing},
+        FillCase{"evicted without a draw", 2, false, Then::Evict},
+        FillCase{"drawn into, then evicted", 2, true, Then::Evict},
+        FillCase{"drawn into, then read back", 2, true, Then::ReadBack},
+        FillCase{"layer copied over", 2, false, Then::Copy, layer_size},
+        FillCase{"drawn into, then layer copied over", 2, true, Then::Copy, layer_size},
+        FillCase{"half a layer copied over", 2, false, Then::Copy, layer_size / 2},
+        FillCase{"half a layer filled again", 2, false, Then::Fill, layer_size / 2},
+        FillCase{"over GPU buffer writes", 2, false, Then::Nothing, 0, true},
+        FillCase{"half a layer copied over from a GPU buffer", 2, false, Then::Copy, layer_size / 2,
+                 true},
+        FillCase{"longer drawn image at the same address", 2, false, Then::Nothing, 0, false,
+                 Older::Longer},
+        FillCase{"drawn image inside the range", 2, false, Then::Nothing, 0, false,
+                 Older::Inside}};
+    EnsureRuntimeContext();
+    uint32_t failures = 0;
+    for (const auto &test : cases) {
+      int64_t direct_offset = -1;
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "direct mapping",
+              Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                  0, &direct_offset) == 0 &&
+                  Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                                direct_offset, 0x10000) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "fill allocation failed");
+      std::fill_n(reinterpret_cast<u32 *>(base), allocation_size / sizeof(u32), old_word);
+      std::fill_n(reinterpret_cast<u32 *>(copy_source), layer_size / sizeof(u32), copied_word);
+      {
+        RenderContext context(m_runtime_context);
+        HW::Context registers{};
+        HW::UserConfig user_config{};
+        HW::Shader shaders{};
+        context.InitializeGpu(nullptr);
+        LibKernel::Memory::InstallGpuResources(&context);
+        context.GetGpu().SendCommandSync([&] {
+          auto &scheduler = context.GetCommandScheduler();
+          auto &textures = context.GetTextureCache();
+          scheduler.Begin(registers, user_config, shaders);
+          context.MapMemory(base, allocation_size);
+          const auto acquire = [&] {
+            auto desc = MakeLinearDesc(address, 0, vk::Format::eR32Uint,
+                                       Prospero::BufferFormat::k32UInt,
+                                       Prospero::ImageType::kColor2D, {128, 128, 1},
+                                       test.layers, 4, 1);
+            desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+            desc.info.pitch = 0;
+            desc.info.UpdateSize();
+            Require(name, "image size", desc.info.data.size == test.layers * layer_size,
+                    "the cached image does not cover whole layers of the fill");
+            const auto id = textures.FindImage(desc);
+            (void)textures.FindTexture(id, desc);
+            return id;
+          };
+          const auto write_buffer = [&](uint64_t begin, uint64_t bytes, u32 word) {
+            const auto [buffer, offset] =
+                context.GetBufferCache().ObtainBuffer(begin, bytes, true, true);
+            buffer->Fill(offset, bytes, word);
+          };
+          const uint32_t older_layers = test.older == Older::Longer ? 3 : 1;
+          const auto acquire_older = [&] {
+            auto desc = MakeLinearDesc(
+                test.older == Older::Longer ? address : address + layer_size, 0,
+                vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                Prospero::ImageType::kColor2D, {128, 128, 1}, older_layers, 4, 1);
+            desc.info.UpdateSize();
+            const auto id = textures.FindImage(desc);
+            (void)textures.FindTexture(id, desc);
+            return id;
+          };
+          const auto draw = [&](ImageId id, uint32_t layers) {
+            vk::ClearColorValue drawing{};
+            drawing.uint32[0] = drawn_word;
+            TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, layers},
+                                               vk::ClearValue{drawing});
+          };
+          const auto older = test.older != Older::None ? acquire_older() : ImageId{};
+          if (older) {
+            draw(older, older_layers);
+          }
+          if (test.gpu_buffers) {
+            write_buffer(test.written != 0 ? copy_source : address,
+                         test.written != 0 ? layer_size : size,
+                         test.written != 0 ? copied_word : old_word);
+          }
+          const auto id = test.layers != 0 ? acquire() : ImageId{};
+          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(zero_fill.data()),
+                               .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+          const std::array<uint32_t, 4> user_data{
+              static_cast<uint32_t>(address),
+              static_cast<uint32_t>(address >> 32u) | (4u << 16u), size / 4, 0x00014004u};
+          for (uint32_t i = 0; i < user_data.size(); i++) {
+            shaders.SetCsUserSgpr(i, user_data[i]);
+          }
+          context.GetRenderExecutor().DispatchDirect(scheduler.Current(), size / 256, 1, 1, 0x41u,
+                                                     false);
+          if (id) {
+            failures += acquire() != id || ReadCachedTexel(name, context, id).front() != 0;
+          }
+          if (test.drawn) {
+            draw(id, test.layers);
+          }
+          bool saved = true;
+          if (test.then == Then::Evict) {
+            TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 81, 0);
+            textures.RunGarbageCollector();
+            saved = !TextureCacheTestAccess::Contains(textures, id);
+          } else if (test.then == Then::ReadBack) {
+            saved = TextureCacheTestAccess::TryDownload(textures, id);
+          } else if (test.then == Then::Copy) {
+            context.GetBufferCache().CopyBuffer(address + layer_size, copy_source, test.written,
+                                                false, false);
+          } else if (test.then == Then::Fill) {
+            context.GetBufferCache().FillBuffer(address + layer_size, test.written, copied_word,
+                                                false);
+          }
+          if (test.drawn && test.then == Then::Copy) {
+            saved = TextureCacheTestAccess::TryDownload(textures, id);
+          }
+          scheduler.Finish();
+          scheduler.DrainPriorityOperations();
+          const u32 expected = test.drawn ? drawn_word : 0;
+          const std::array layers{expected, test.written != 0 ? copied_word : expected};
+          auto texels = layers;
+          if (id) {
+            const auto again = acquire();
+            for (uint32_t layer = 0; layer < test.layers; layer++) {
+              texels[layer] =
+                  ReadCachedTexel(name, context, again, {}, {1, 1, 1}, layer).front();
+            }
+          }
+          if (older) {
+            const u32 kept = test.older == Older::Longer ? drawn_word : 0;
+            const auto again = acquire_older();
+            const auto texel =
+                ReadCachedTexel(name, context, again, {}, {1, 1, 1}, older_layers - 1).front();
+            std::printf("[gpu]     %-32s older image: same=%d texel=%08x\n", name, again == older,
+                        texel);
+            failures += again != older || texel != kept;
+          }
+          context.GetBufferCache().ReadMemory(address, size, false);
+          std::vector<u32> words(size / sizeof(u32));
+          const bool read = LibKernel::Memory::TryReadBacking(address, words.data(), size);
+          uint64_t wrong = 0;
+          for (uint64_t i = 0; i < words.size(); i++) {
+            const auto offset = i * sizeof(u32);
+            const bool written = offset >= layer_size && offset - layer_size < test.written;
+            wrong += words[i] != (written ? copied_word : expected);
+          }
+          std::printf("[gpu]     %-32s %s: saved=%d texels=%08x %08x wrong words=%d of %d\n", name,
+                      test.label, saved, texels[0], texels[1], static_cast<int>(wrong),
+                      static_cast<int>(words.size()));
+          failures += !read || !saved || texels != layers || wrong != 0;
+          context.UnmapMemory(base, allocation_size);
+          scheduler.Finish();
+        });
+        context.ShutdownGpu();
+        LibKernel::Memory::InstallGpuResources(nullptr);
+      }
+      Require(name, "release",
+              Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                  Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                     allocation_size) == 0,
+              "fill allocation release failed");
+    }
+    Require(name, "filled bytes", failures == 0,
+            "a fill taken as an image clear, or a draw after it, is missing in the bytes");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
   void CheckSampledSrgbViews() {
@@ -15367,6 +15570,23 @@ public:
         Require(name, "native color clear after HTile reuse", read_texel() == expected,
                 "the former HTile entry swallowed the native color metadata fill");
         check_expanded_metadata();
+        if (!fill_case.dcc_mips) {
+          for (const uint64_t image_size : {metadata_size / 2, metadata_size}) {
+            WriteMetadata(context, dcc_address, metadata_size, 0xa5a5a5a5u);
+            auto stale = MakeLinearDesc(
+                dcc_address, image_size, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                Prospero::ImageType::kColor2D, {64, static_cast<uint32_t>(image_size / 256), 1}, 1,
+                4, 1);
+            (void)texture_cache.FindTexture(texture_cache.FindImage(stale), stale);
+            paint();
+            fill_metadata(metadata_words);
+            bind();
+            Require(name, "metadata fill over a cached image", read_texel() == expected,
+                    "a cached image took the metadata fill and the target was not cleared");
+            (void)resources.GetBufferCache().ObtainBuffer(dcc_address, metadata_size, false, true);
+            check_expanded_metadata();
+          }
+        }
         if (fill_case.dcc_mips) {
           // A layered view checks and expands each slice's mip-0 run, one slice apart.
           registers.SetColorView(0, {.base_array_slice_index = 0, .last_array_slice_index = 1});
@@ -58824,6 +59044,11 @@ int main(int argc, char **argv) {
     vulkan.CheckMsaaStorageClear();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--fill-over-image-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckComputeFillOverImage();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckImageEdgeWrites();
@@ -59888,6 +60113,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckComputeFillOverImage();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();

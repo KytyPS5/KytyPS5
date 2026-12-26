@@ -15,6 +15,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstring>
 #include <memory>
@@ -567,9 +568,32 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		return;
 	}
 
-	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, TextureCache::BufferWrite::Exact);
 	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
 	dst->Fill(dst_offset, size, value);
+}
+
+void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value) {
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size, TextureCache::BufferWrite::ClearedImage);
+	if (IsRegionGpuModified(vaddr, size)) {
+		auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+		dst->Fill(dst_offset, size, value);
+		return;
+	}
+	if (const auto tick = m_texture_cache.WriteBackTick(vaddr, size); tick != 0) {
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
+	InvalidateMemory(vaddr, size);
+	std::array<uint32_t, CACHING_PAGESIZE / sizeof(uint32_t)> block;
+	block.fill(value);
+	for (uint64_t offset = 0; offset < size; offset += sizeof(block)) {
+		if (!LibKernel::Memory::TryWriteBacking(vaddr + offset, block.data(),
+		                                        std::min<uint64_t>(sizeof(block), size - offset))) {
+			FillBuffer(vaddr, size, value, false);
+			return;
+		}
+	}
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -600,7 +624,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 
 	auto& command = m_scheduler.Current();
 	if (dst_memory) {
-		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
+		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size, TextureCache::BufferWrite::Exact);
 	}
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};

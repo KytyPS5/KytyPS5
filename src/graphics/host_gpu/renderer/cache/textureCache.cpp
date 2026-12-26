@@ -1973,10 +1973,22 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
-void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, BufferWrite write) {
 	std::scoped_lock lock {m_lock};
+	const GuestRange written {address, size};
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
-		if (image.info.data.address != address) {
+		const auto& data = image.info.data;
+		if (write == BufferWrite::ClearedImage && data == written) {
+			if (CanDownload(image) && !image.info.HasStencil() && !m_readback_linear_images &&
+			    !m_readback_tiled_images) {
+				image.ClearGpuModified();
+			}
+			return;
+		}
+		const bool starts_here = data.address == address && write != BufferWrite::ClearedImage;
+		const bool covered     = data.address >= address && data.End() <= written.End();
+		if (!starts_here && (write == BufferWrite::Binding || image.depth_id ||
+		                     !CanDownload(image) || (image.IsGpuModified() && !covered))) {
 			return;
 		}
 		image.ClearGpuModified();
